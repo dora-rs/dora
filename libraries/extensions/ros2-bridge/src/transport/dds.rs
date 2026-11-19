@@ -42,6 +42,32 @@ pub fn detect_service_mapping() -> ros2_client::ServiceMapping {
     }
 }
 
+/// How long a DDS client waits for its server before its first request: up
+/// to [`SERVER_WAIT_TRIES`] periods of [`SERVER_WAIT_PERIOD`], logging each
+/// retry.
+pub const SERVER_WAIT_TRIES: u32 = 10;
+/// See [`SERVER_WAIT_TRIES`].
+pub const SERVER_WAIT_PERIOD: Duration = Duration::from_secs(2);
+
+/// Waits up to `tries` periods of `period` for `ready()` to resolve, building
+/// a fresh future for each try. Returns whether it resolved.
+pub async fn wait_until_ready<F: std::future::Future<Output = ()>>(
+    tries: u32,
+    period: Duration,
+    mut ready: impl FnMut() -> F,
+) -> bool {
+    for attempt in 1..=tries {
+        let wait = ready();
+        futures::pin_mut!(wait);
+        let timeout = futures_timer::Delay::new(period);
+        if let futures::future::Either::Left(_) = futures::future::select(wait, timeout).await {
+            return true;
+        }
+        tracing::info!("still waiting for the ROS 2 server ({attempt}/{tries})");
+    }
+    false
+}
+
 /// Existing DDS ROS2 context.
 pub struct Context {
     inner: ros2_client::Context,
@@ -373,5 +399,29 @@ mod tests {
             ips.iter().all(|ip| *ip == IpAddr::V4(Ipv4Addr::LOCALHOST)),
             "{ips:?}"
         );
+    }
+
+    #[test]
+    fn a_ready_server_needs_no_retry() {
+        let mut tries = 0;
+        let ready =
+            futures::executor::block_on(wait_until_ready(3, Duration::from_millis(10), || {
+                tries += 1;
+                std::future::ready(())
+            }));
+        assert!(ready);
+        assert_eq!(tries, 1);
+    }
+
+    #[test]
+    fn an_absent_server_is_given_up_after_the_tries() {
+        let mut tries = 0;
+        let ready =
+            futures::executor::block_on(wait_until_ready(2, Duration::from_millis(10), || {
+                tries += 1;
+                std::future::pending::<()>()
+            }));
+        assert!(!ready);
+        assert_eq!(tries, 2);
     }
 }
