@@ -1358,6 +1358,13 @@ DDS only the status stream shows `Aborted`.
   clients raise an error, the YAML service client fails, and the YAML action
   client logs a warning and keeps running (its goals time out until a server
   appears).
+- **Type hashes (Iron and later).** dora's DDS endpoints announce the
+  REP-2016 hash of their type (`typehash=RIHS01_…` in the endpoint's USER_DATA),
+  as `rmw` does, so `ros2 topic info -v` and rclpy's `topic_type_hash` show it
+  instead of `INVALID`. The hash comes from the type descriptions that ROS 2
+  installs under `AMENT_PREFIX_PATH` (`share/<package>/msg/<Name>.json`, and
+  `srv`, `action`); a type without one announces no hash. Humble installs none
+  and has no type hashes, so there dora announces none either.
 
 ### Interop testing
 
