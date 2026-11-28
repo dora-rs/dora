@@ -402,7 +402,8 @@ fn local_build_misses_daemon_metadata(descriptor: &Descriptor, session: &Dataflo
     };
     descriptor.nodes.iter().any(|n| n.git.is_some())
         || !local_build.confined_nodes.is_empty()
-        || session.resolved_dataflow.is_some()
+        || !session.git_sources.is_empty()
+        || session.has_hub_overrides
 }
 
 #[cfg(test)]
@@ -556,9 +557,22 @@ mod tests {
             &working_dir_session,
         ));
 
-        // Desugared hub / `--hub-override` builds set `resolved_dataflow`.
+        // Binary-resolved `hub:` nodes desugar to `path: <url>` with
+        // `resolved_dataflow` set and no git sources or overrides; the daemon
+        // downloads the URL at spawn without build metadata, so allow them.
+        let binary_hub_session = DataflowSession {
+            resolved_dataflow: Some(plain_desc.clone()),
+            ..working_dir_session.clone()
+        };
+        assert!(!local_build_misses_daemon_metadata(
+            &plain_desc,
+            &binary_hub_session,
+        ));
+
+        // `--hub-override` builds set `has_hub_overrides`.
         let hub_override_session = DataflowSession {
             resolved_dataflow: Some(plain_desc.clone()),
+            has_hub_overrides: true,
             ..working_dir_session
         };
         assert!(local_build_misses_daemon_metadata(

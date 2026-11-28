@@ -602,6 +602,7 @@ pub fn build(cfg: BuildConfig) -> eyre::Result<()> {
                 dataflow_session.build_id = Some(BuildId::generate());
             }
             dataflow_session.local_build = Some(build_info);
+            dataflow_session.has_hub_overrides = !hub_override_node_dirs.is_empty();
             // Record the build-inputs fingerprint so subsequent `dora start`
             // / `dora run` / `dora daemon --run-dataflow` invocations can
             // detect descriptor drift and invalidate cached build metadata
@@ -696,6 +697,7 @@ fn finalize_distributed_build_session(
     dataflow_session.git_sources = git_sources;
     dataflow_session.build_id = Some(build_id);
     dataflow_session.local_build = None;
+    dataflow_session.has_hub_overrides = false;
     // Same fingerprint-recording rationale as the local-build branch above
     // (#1444). The session file is the source of truth for "what descriptor
     // produced this `build_id`."
