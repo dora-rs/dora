@@ -339,7 +339,7 @@ For each Arrow goal input:
 The action bridge sends feedback and results on separate outputs:
 
 - **`feedback`**: Streamed as each feedback message arrives from the action server. Contains the action's feedback message as Arrow (e.g., `{sequence: int32[]}` for Fibonacci). Each message carries the `goal_id` metadata parameter.
-- **`result`**: Sent once when the action completes, fails, or is rejected. Contains the action's result message as Arrow (e.g., `{sequence: int32[]}` for Fibonacci), or empty data if rejected or unavailable. Each result carries `goal_id` and `goal_status` metadata parameters.
+- **`result`**: Sent once when the action completes, fails, or is rejected. Contains the action's result message as Arrow (e.g., `{sequence: int32[]}` for Fibonacci), or an empty `NullArray` if rejected or unavailable (not an empty `StructArray`). Each result carries `goal_id` and `goal_status` metadata parameters.
 
 ### Goal ID and Status Metadata
 
@@ -355,7 +355,7 @@ The `result` output carries the `goal_status` metadata parameter (`dora_node_api
 
 ### Concurrent Goals
 
-The bridge supports up to 8 concurrent in-flight goals (`MAX_CONCURRENT_GOALS`). Additional goals are dropped with a warning and emit an empty `result` with `goal_status: aborted`. Each goal spawns dedicated feedback and result reader threads.
+The bridge supports up to 8 concurrent in-flight goals (`MAX_CONCURRENT_GOALS`). Additional goals are dropped with a warning and emit a `result` carrying an empty `NullArray` with `goal_status: aborted`. Each goal spawns dedicated feedback and result reader threads.
 
 ### Timeouts
 
