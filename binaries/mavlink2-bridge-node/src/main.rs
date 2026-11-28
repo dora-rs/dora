@@ -12,6 +12,10 @@
 //! endpoint: tcp://127.0.0.1:5760
 //! system_id: 255
 //! component_id: 1
+//! # Optional: buffer outbound `*_cmd` inputs (except `heartbeat_cmd`) for up
+//! # to this many milliseconds while waiting for a UDP server (`udp://`) peer
+//! # to connect. Omitted or `0` disables buffering (default: drop with warning).
+//! outbound_queue_max_age_ms: 1500
 //! ```
 //!
 //! ## Outputs (telemetry, MAVLink → dora)
@@ -70,6 +74,7 @@ use mavlink::{
 };
 use serde::Deserialize;
 use std::{
+    collections::VecDeque,
     pin::pin,
     sync::{
         Arc,
@@ -80,6 +85,14 @@ use std::{
 use url::Url;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Maximum number of outbound MAVLink commands buffered while waiting for a
+/// UDP server-mode (`udpin:`) peer to send its first packet.
+///
+/// Bounded to match the inbound `flume::bounded(64)` queue so a disconnected
+/// peer under continuous `*_cmd` inputs cannot grow process memory without
+/// bound. When full, the oldest queued command is evicted so newer commands
+/// remain deliverable in FIFO order.
+const MAX_PENDING_OUTBOUND: usize = 64;
 
 /// What woke the main loop in [`wait_for_event_or_frame`].
 enum Wake<T> {
@@ -232,6 +245,12 @@ struct Config {
     system_id: u8,
     #[serde(default = "default_component_id")]
     component_id: u8,
+    /// Optional opt-in max age (ms) for buffering outbound `*_cmd` inputs while
+    /// waiting for a UDP server (`udpin:`) peer to send its first packet.
+    /// Disabled (`None` or `0`) by default to avoid replaying stale vehicle
+    /// commands when a peer connects late.
+    #[serde(default)]
+    outbound_queue_max_age_ms: Option<u64>,
 }
 
 fn default_system_id() -> u8 {
@@ -253,6 +272,12 @@ impl Config {
     fn parsed_endpoint(&self) -> Result<Url> {
         Url::parse(&self.endpoint)
             .with_context(|| format!("parsing endpoint URL '{}'", self.endpoint))
+    }
+
+    fn outbound_queue_max_age(&self) -> Option<Duration> {
+        self.outbound_queue_max_age_ms
+            .filter(|&ms| ms > 0)
+            .map(Duration::from_millis)
     }
 }
 
@@ -473,16 +498,290 @@ fn decode_input<T: MavlinkArrow>(data: &ArrayRef, input: &str) -> Result<T> {
     T::from_record_batch(&batch).with_context(|| format!("decoding {input} from incoming Arrow"))
 }
 
-/// Forward one incoming dora `Event::Input` as a MAVLink frame on
-/// `conn`. Unknown input ids are silently ignored — the bridge does
-/// not abort the whole node on misrouted inputs.
-fn handle_input(
+/// A decoded outbound MAVLink command awaiting peer binding in UDP server mode.
+struct QueuedCommand {
+    id: DataId,
+    msg: MavMessage,
+    enqueued_at: Instant,
+}
+
+/// Optional, bounded, TTL-expiring FIFO buffer for outbound MAVLink commands
+/// that `conn.send` could not transmit yet because a UDP server-mode (`udpin:`)
+/// connection has no peer address until its first inbound packet arrives.
+///
+/// Disabled by default (`max_age == None`) so stale commands are dropped rather
+/// than replayed unexpectedly when a vehicle connects late.
+struct OutboundQueue {
+    pending: VecDeque<QueuedCommand>,
+    capacity: usize,
+    max_age: Option<Duration>,
+    last_overflow_warn: Option<Instant>,
+    dropped_since_warn: usize,
+}
+
+impl OutboundQueue {
+    fn disabled() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            capacity: 0,
+            max_age: None,
+            last_overflow_warn: None,
+            dropped_since_warn: 0,
+        }
+    }
+
+    fn new(capacity: usize, max_age: Duration) -> Self {
+        if capacity == 0 || max_age.is_zero() {
+            return Self::disabled();
+        }
+        Self {
+            pending: VecDeque::with_capacity(capacity),
+            capacity,
+            max_age: Some(max_age),
+            last_overflow_warn: None,
+            dropped_since_warn: 0,
+        }
+    }
+
+    fn from_config(cfg: &Config) -> Self {
+        match cfg.outbound_queue_max_age() {
+            Some(max_age) => Self::new(MAX_PENDING_OUTBOUND, max_age),
+            None => Self::disabled(),
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.capacity > 0 && self.max_age.is_some()
+    }
+
+    fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Drop any queued commands older than `max_age` at `now`.
+    fn prune_expired(&mut self, now: Instant) -> usize {
+        let Some(max_age) = self.max_age else {
+            return 0;
+        };
+        let mut expired = 0;
+        while let Some(front) = self.pending.front() {
+            if now.saturating_duration_since(front.enqueued_at) > max_age {
+                self.pending.pop_front();
+                expired += 1;
+            } else {
+                break;
+            }
+        }
+        if expired > 0 {
+            tracing::warn!(
+                expired,
+                max_age_ms = max_age.as_millis() as u64,
+                "dropped stale queued MAVLink command(s) older than outbound_queue_max_age_ms"
+            );
+        }
+        expired
+    }
+
+    fn enqueue_at(&mut self, id: DataId, msg: MavMessage, now: Instant) {
+        if !self.is_enabled() {
+            return;
+        }
+        self.prune_expired(now);
+        if self.pending.len() >= self.capacity
+            && let Some(evicted) = self.pending.pop_front()
+        {
+            self.dropped_since_warn += 1;
+            let should_warn = self
+                .last_overflow_warn
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= RECV_WARN_INTERVAL);
+            if should_warn {
+                tracing::warn!(
+                    capacity = self.capacity,
+                    dropped_count = self.dropped_since_warn,
+                    oldest_dropped = %evicted.id,
+                    "outbound command queue full while waiting for MAVLink peer; dropping oldest command(s)"
+                );
+                self.last_overflow_warn = Some(now);
+                self.dropped_since_warn = 0;
+            }
+        }
+        self.pending.push_back(QueuedCommand {
+            id,
+            msg,
+            enqueued_at: now,
+        });
+    }
+
+    /// Attempt to send still-fresh buffered commands in FIFO order at `now`.
+    ///
+    /// Expired items are pruned before sending so stale commands are never
+    /// replayed after a long disconnect. Stops immediately if `conn.send`
+    /// still returns `Ok(0)` so the head item stays at the front. Hard send
+    /// errors drop only the failing item so later commands are not wedged.
+    fn drain_at(
+        &mut self,
+        conn: &(dyn MavConnection<MavMessage> + Send + Sync),
+        header: &MavHeader,
+        now: Instant,
+    ) -> usize {
+        self.prune_expired(now);
+        let mut sent_count = 0;
+        while let Some(front) = self.pending.front() {
+            match conn.send(header, &front.msg) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if let Some(cmd) = self.pending.pop_front() {
+                        tracing::debug!(id = %cmd.id, "flushed queued MAVLink command");
+                    }
+                    sent_count += 1;
+                }
+                Err(e) => {
+                    if let Some(cmd) = self.pending.pop_front() {
+                        tracing::error!(
+                            "writer error on queued input '{}': mavlink send: {e}",
+                            cmd.id
+                        );
+                    }
+                }
+            }
+        }
+        if sent_count > 0 {
+            tracing::info!(
+                sent = sent_count,
+                remaining = self.pending.len(),
+                "flushed queued MAVLink command(s)"
+            );
+        }
+        sent_count
+    }
+
+    fn drain(
+        &mut self,
+        conn: &(dyn MavConnection<MavMessage> + Send + Sync),
+        header: &MavHeader,
+    ) -> usize {
+        self.drain_at(conn, header, Instant::now())
+    }
+
+    /// Transmit `msg` immediately when ready and no older commands are queued;
+    /// otherwise drain older queued commands first or append `msg` (when
+    /// opted-in and not a heartbeat) to preserve strict FIFO ordering.
+    fn send_or_queue_at(
+        &mut self,
+        conn: &(dyn MavConnection<MavMessage> + Send + Sync),
+        header: &MavHeader,
+        id: &DataId,
+        msg: MavMessage,
+        now: Instant,
+    ) -> Result<()> {
+        if !self.pending.is_empty() {
+            self.drain_at(conn, header, now);
+        }
+        if !self.pending.is_empty() {
+            if matches!(msg, MavMessage::HEARTBEAT(_)) {
+                tracing::debug!(
+                    id = %id,
+                    "dropping heartbeat_cmd while waiting for MAVLink peer"
+                );
+                return Ok(());
+            }
+            tracing::debug!(
+                id = %id,
+                pending = self.pending.len() + 1,
+                "queued command behind pending commands: no MAVLink peer connected yet"
+            );
+            self.enqueue_at(id.clone(), msg, now);
+            return Ok(());
+        }
+        let sent = conn
+            .send(header, &msg)
+            .map_err(|e| eyre!("mavlink send: {e}"))?;
+        if sent == 0 {
+            // UDP server mode (`udpin:`) reports a successful 0-byte send until
+            // a client has connected. Only queue when the user explicitly opted
+            // in via `outbound_queue_max_age_ms`, and never queue heartbeats.
+            if self.is_enabled() && !matches!(msg, MavMessage::HEARTBEAT(_)) {
+                tracing::warn!("command '{id}' queued: no MAVLink peer connected yet");
+                self.enqueue_at(id.clone(), msg, now);
+            } else {
+                tracing::warn!("command '{id}' dropped: no MAVLink peer connected yet");
+            }
+        }
+        Ok(())
+    }
+
+    fn send_or_queue(
+        &mut self,
+        conn: &(dyn MavConnection<MavMessage> + Send + Sync),
+        header: &MavHeader,
+        id: &DataId,
+        msg: MavMessage,
+    ) -> Result<()> {
+        self.send_or_queue_at(conn, header, id, msg, Instant::now())
+    }
+}
+
+/// Per-iteration housekeeping before waiting for the next event or frame:
+/// retries `REQUEST_DATA_STREAM` and flushes any buffered outbound commands
+/// once a UDP server-mode peer has sent its first packet.
+fn step_pre_wait(
     conn: &(dyn MavConnection<MavMessage> + Send + Sync),
     header: &MavHeader,
-    id: &DataId,
-    data: &ArrayRef,
-) -> Result<()> {
-    let outgoing = match id.as_str() {
+    data_stream_requested: &mut bool,
+    outbound_queue: &mut OutboundQueue,
+) {
+    if !*data_stream_requested {
+        *data_stream_requested = attempt_data_stream_request(conn, header);
+    }
+    if !outbound_queue.is_empty() {
+        outbound_queue.drain(conn, header);
+    }
+}
+
+/// Best-effort drain of any still-fresh queued commands BEFORE flipping
+/// `shutdown` and sending the UDP self-loopback wake packet (which overwrites
+/// `udpin:`'s reply destination with an ephemeral loopback port), then wake
+/// the reader thread so it exits promptly.
+fn drain_and_signal_shutdown(
+    conn: &(dyn MavConnection<MavMessage> + Send + Sync),
+    header: &MavHeader,
+    url: &Url,
+    cfg: &Config,
+    outbound_queue: &mut OutboundQueue,
+    shutdown: &AtomicBool,
+) {
+    if !outbound_queue.is_empty() {
+        outbound_queue.drain(conn, header);
+    }
+    if !outbound_queue.is_empty() {
+        tracing::warn!(
+            dropped = outbound_queue.len(),
+            "shutting down with unsent queued MAVLink command(s); no peer connected"
+        );
+    }
+
+    shutdown.store(true, Ordering::Relaxed);
+    if url.scheme() == "udp"
+        && let Err(e) = wake_udp_recv(
+            url,
+            conn.protocol_version(),
+            cfg.system_id,
+            cfg.component_id,
+        )
+    {
+        tracing::debug!("UDP wake send failed (non-fatal): {e}");
+    }
+}
+
+/// Decode one supported `*_cmd` Arrow input into a [`MavMessage`]. Returns
+/// `Ok(None)` for unknown input ids so misrouted inputs are ignored rather
+/// than aborting the bridge node.
+fn decode_command(id: &DataId, data: &ArrayRef) -> Result<Option<MavMessage>> {
+    let msg = match id.as_str() {
         "heartbeat_cmd" => {
             let d: HEARTBEAT_DATA = decode_input(data, id.as_str())?;
             MavMessage::HEARTBEAT(d)
@@ -510,19 +809,25 @@ fn handle_input(
             let d: SET_POSITION_TARGET_LOCAL_NED_DATA = decode_input(data, id.as_str())?;
             MavMessage::SET_POSITION_TARGET_LOCAL_NED(d)
         }
-        _ => return Ok(()), // unknown input id, ignore
+        _ => return Ok(None),
     };
-    let sent = conn
-        .send(header, &outgoing)
-        .map_err(|e| eyre!("mavlink send: {e}"))?;
-    if sent == 0 {
-        // UDP server mode (`udpin:`) reports a successful 0-byte send until a
-        // client has connected, so the command was silently dropped rather
-        // than transmitted. Surface it instead of logging a false success
-        // (dora-rs/dora#2027).
-        tracing::warn!("command '{id}' not transmitted: no MAVLink peer connected yet");
-    }
-    Ok(())
+    Ok(Some(msg))
+}
+
+/// Forward one incoming dora `Event::Input` as a MAVLink frame on `conn`,
+/// or buffer it in `outbound_queue` if `conn.send` returns `Ok(0)` before
+/// a UDP server-mode peer connects. Unknown input ids are silently ignored.
+fn handle_input(
+    conn: &(dyn MavConnection<MavMessage> + Send + Sync),
+    header: &MavHeader,
+    id: &DataId,
+    data: &ArrayRef,
+    outbound_queue: &mut OutboundQueue,
+) -> Result<()> {
+    let Some(outgoing) = decode_command(id, data)? else {
+        return Ok(()); // unknown input id, ignore
+    };
+    outbound_queue.send_or_queue(conn, header, id, outgoing)
 }
 
 /// Try to send the `REQUEST_DATA_STREAM` setup message. Returns `true` once it
@@ -644,6 +949,9 @@ fn main() -> Result<()> {
     // A frame whose arrival woke the wait below; forwarded first on the next
     // iteration, ahead of anything queued behind it.
     let mut woken_frame = None;
+    // Optional bounded FIFO queue for outbound commands received before a UDP
+    // server peer sends its first packet (disabled unless configured).
+    let mut outbound_queue = OutboundQueue::from_config(&cfg);
     'run: loop {
         for (id, arr) in frames_for_pass(woken_frame.take(), &rx) {
             if let Err(e) = node.send_output(id, MetadataParameters::default(), arr) {
@@ -667,13 +975,14 @@ fn main() -> Result<()> {
             break;
         }
 
-        // Retry the data-stream request until it is actually transmitted. In
-        // UDP server mode the initial attempt is dropped because no client has
-        // connected; once the reader receives a packet the shared connection
-        // learns the peer and this send goes out (dora-rs/dora#2027).
-        if !data_stream_requested {
-            data_stream_requested = attempt_data_stream_request(conn.as_ref(), &header);
-        }
+        // Retry the data-stream request and drain any opt-in queued outbound
+        // commands once `run_reader` binds the UDP peer (dora-rs/dora#2027).
+        step_pre_wait(
+            conn.as_ref(),
+            &header,
+            &mut data_stream_requested,
+            &mut outbound_queue,
+        );
 
         let event = match wait_for_event_or_frame(events.recv_async_timeout(POLL_INTERVAL), &rx) {
             Wake::Frame(frame) => {
@@ -692,7 +1001,9 @@ fn main() -> Result<()> {
         match event {
             Event::Input { id, data, .. } => {
                 let array_ref: ArrayRef = data.into();
-                if let Err(e) = handle_input(conn.as_ref(), &header, &id, &array_ref) {
+                if let Err(e) =
+                    handle_input(conn.as_ref(), &header, &id, &array_ref, &mut outbound_queue)
+                {
                     // Writer errors mean the dora node's command did NOT reach the
                     // autopilot. Surface at error level so users debugging missions see
                     // it in default log filters rather than treating it as routine noise.
@@ -714,40 +1025,19 @@ fn main() -> Result<()> {
         let _ = node.send_output(id, MetadataParameters::default(), arr);
     }
 
-    // Three-layer shutdown sequence — each layer covers a transport
-    // mavlink-core 0.18 leaves un-interruptible at the previous layer:
-    //
-    //   1. Set the shutdown flag. `run_reader` checks it at the top of
-    //      every loop iteration; **TCP** wakes within ~100 ms because
-    //      mavlink's TCP socket has a 100 ms `set_read_timeout` so each
-    //      `recv()` returns `Err(WouldBlock)` and we revisit the flag.
-    //
-    //   2. Send a self-loopback HEARTBEAT for **UDP**, since
-    //      `UdpConnection::recv` blocks in `recv_from` with no read
-    //      timeout — only an inbound packet gets us back
-    //      to the flag check. The wake packet is a valid HEARTBEAT to
-    //      our own bound port; the reader receives it, hits the flag,
-    //      exits. Send errors are non-fatal (the grace window below
-    //      catches us).
-    //
-    //   3. Bounded grace + detach. **Serial** has no externally usable
-    //      wake path in mavlink 0.18 (`SerialConnection`'s port handles
-    //      are private and `recv` loops internally on non-EOF errors),
-    //      so on serial we fall through to here, drop the JoinHandle,
-    //      and let the OS reap the reader thread on process exit.
-    //      `dora stop` / `--stop-after` get control back within
-    //      `READER_SHUTDOWN_GRACE` regardless.
-    shutdown.store(true, Ordering::Relaxed);
-    if url.scheme() == "udp"
-        && let Err(e) = wake_udp_recv(
-            &url,
-            conn.protocol_version(),
-            cfg.system_id,
-            cfg.component_id,
-        )
-    {
-        tracing::debug!("UDP wake send failed (non-fatal): {e}");
-    }
+    // Three-layer shutdown sequence (flush outbound queue BEFORE waking UDP
+    // so `wake_udp_recv` cannot overwrite `writer.dest` with an ephemeral port):
+    //   1. Set `shutdown` flag (TCP wakes within ~100 ms read timeout).
+    //   2. Send self-loopback HEARTBEAT for UDP (`recv_from` has no timeout).
+    //   3. Bounded grace + detach for Serial (private handles in mavlink 0.18).
+    drain_and_signal_shutdown(
+        conn.as_ref(),
+        &header,
+        &url,
+        &cfg,
+        &mut outbound_queue,
+        &shutdown,
+    );
     drop(rx);
     drop(node);
     drop(events);
@@ -1328,5 +1618,409 @@ mod tests {
             wait_for_event_or_frame(std::future::pending(), &rx),
             Wake::ReaderGone
         ));
+    }
+
+    fn encode_command_long_input(param1: f32) -> ArrayRef {
+        let cmd = COMMAND_LONG_DATA {
+            param1,
+            param2: 0.0,
+            param3: 0.0,
+            param4: 0.0,
+            param5: 0.0,
+            param6: 0.0,
+            param7: 0.0,
+            command: mavlink::dialects::common::MavCmd::MAV_CMD_NAV_TAKEOFF,
+            target_system: 1,
+            target_component: 1,
+            confirmation: 0,
+        };
+        let batch = MavlinkArrow::to_record_batch(&cmd).expect("to_record_batch");
+        Arc::new(StructArray::from(batch))
+    }
+
+    fn encode_heartbeat_input() -> ArrayRef {
+        use mavlink::dialects::common::{MavAutopilot, MavModeFlag, MavState, MavType};
+        let hb = HEARTBEAT_DATA {
+            custom_mode: 0,
+            mavtype: MavType::MAV_TYPE_GCS,
+            autopilot: MavAutopilot::MAV_AUTOPILOT_INVALID,
+            base_mode: MavModeFlag::empty(),
+            system_status: MavState::MAV_STATE_ACTIVE,
+            mavlink_version: 3,
+        };
+        let batch = MavlinkArrow::to_record_batch(&hb).expect("to_record_batch");
+        Arc::new(StructArray::from(batch))
+    }
+
+    struct StubConn {
+        outcomes: std::sync::Mutex<
+            VecDeque<std::result::Result<usize, mavlink::error::MessageWriteError>>,
+        >,
+        sent: std::sync::Mutex<Vec<f32>>,
+    }
+
+    impl StubConn {
+        fn new(
+            outcomes: impl IntoIterator<
+                Item = std::result::Result<usize, mavlink::error::MessageWriteError>,
+            >,
+        ) -> Self {
+            Self {
+                outcomes: std::sync::Mutex::new(outcomes.into_iter().collect()),
+                sent: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl MavConnection<MavMessage> for StubConn {
+        fn recv(&self) -> std::result::Result<(MavHeader, MavMessage), MessageReadError> {
+            Err(MessageReadError::Io(std::io::Error::other("unused")))
+        }
+
+        fn recv_raw(&self) -> std::result::Result<mavlink::MAVLinkMessageRaw, MessageReadError> {
+            Err(MessageReadError::Io(std::io::Error::other("unused")))
+        }
+
+        fn try_recv(&self) -> std::result::Result<(MavHeader, MavMessage), MessageReadError> {
+            Err(MessageReadError::Io(std::io::Error::other("unused")))
+        }
+
+        fn send(
+            &self,
+            _header: &MavHeader,
+            data: &MavMessage,
+        ) -> std::result::Result<usize, mavlink::error::MessageWriteError> {
+            let outcome = self
+                .outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected send");
+            if let Ok(n) = outcome
+                && n > 0
+                && let MavMessage::COMMAND_LONG(cmd) = data
+            {
+                self.sent.lock().unwrap().push(cmd.param1);
+            }
+            outcome
+        }
+
+        fn set_protocol_version(&mut self, _version: MavlinkVersion) {}
+        fn protocol_version(&self) -> MavlinkVersion {
+            MavlinkVersion::V2
+        }
+        fn set_allow_recv_any_version(&mut self, _allow: bool) {}
+        fn allow_recv_any_version(&self) -> bool {
+            false
+        }
+    }
+
+    fn bind_udp_peer_and_send_heartbeat(port: u16) -> UdpSocket {
+        use mavlink::dialects::common::{MavAutopilot, MavModeFlag, MavState, MavType};
+
+        let peer = UdpSocket::bind("127.0.0.1:0").expect("bind peer");
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set_read_timeout");
+        let hb = MavMessage::HEARTBEAT(HEARTBEAT_DATA {
+            custom_mode: 0,
+            mavtype: MavType::MAV_TYPE_QUADROTOR,
+            autopilot: MavAutopilot::MAV_AUTOPILOT_ARDUPILOTMEGA,
+            base_mode: MavModeFlag::empty(),
+            system_status: MavState::MAV_STATE_STANDBY,
+            mavlink_version: 3,
+        });
+        let mut hb_buf = Vec::new();
+        mavlink::write_versioned_msg(
+            &mut hb_buf,
+            MavlinkVersion::V2,
+            MavHeader {
+                system_id: 1,
+                component_id: 1,
+                sequence: 0,
+            },
+            &hb,
+        )
+        .expect("encode peer heartbeat");
+        peer.send_to(&hb_buf, format!("127.0.0.1:{port}"))
+            .expect("peer send_to");
+        peer
+    }
+
+    fn recv_command_long_param1(peer: &UdpSocket) -> f32 {
+        loop {
+            let mut buf = [0u8; 512];
+            let (n, _) = peer.recv_from(&mut buf).expect("peer recv_from");
+            let mut reader = mavlink::peek_reader::PeekReader::new(&buf[..n]);
+            let (_h, msg): (MavHeader, MavMessage) =
+                mavlink::read_v2_msg(&mut reader).expect("decode outbound mavlink");
+            if let MavMessage::COMMAND_LONG(c) = msg {
+                return c.param1;
+            }
+        }
+    }
+
+    #[test]
+    fn config_outbound_queue_max_age_is_opt_in() {
+        let default_cfg: Config =
+            serde_yaml::from_str("endpoint: udp://127.0.0.1:14550\n").unwrap();
+        assert_eq!(default_cfg.outbound_queue_max_age(), None);
+        assert!(!OutboundQueue::from_config(&default_cfg).is_enabled());
+
+        let zero_cfg: Config =
+            serde_yaml::from_str("endpoint: udp://127.0.0.1:14550\noutbound_queue_max_age_ms: 0\n")
+                .unwrap();
+        assert_eq!(zero_cfg.outbound_queue_max_age(), None);
+        assert!(!OutboundQueue::from_config(&zero_cfg).is_enabled());
+
+        let enabled_cfg: Config = serde_yaml::from_str(
+            "endpoint: udp://127.0.0.1:14550\noutbound_queue_max_age_ms: 1500\n",
+        )
+        .unwrap();
+        assert_eq!(
+            enabled_cfg.outbound_queue_max_age(),
+            Some(Duration::from_millis(1500))
+        );
+        assert!(OutboundQueue::from_config(&enabled_cfg).is_enabled());
+    }
+
+    #[test]
+    fn disabled_queue_drops_commands_and_heartbeats_are_never_queued() {
+        let header = MavHeader {
+            system_id: 1,
+            component_id: 1,
+            sequence: 0,
+        };
+        let cmd_id = DataId::from("command_long_cmd".to_string());
+        let hb_id = DataId::from("heartbeat_cmd".to_string());
+
+        // Disabled by default: Ok(0) drops without buffering.
+        let conn = StubConn::new([Ok(0)]);
+        let mut disabled = OutboundQueue::disabled();
+        handle_input(
+            &conn,
+            &header,
+            &cmd_id,
+            &encode_command_long_input(1.0),
+            &mut disabled,
+        )
+        .unwrap();
+        assert!(disabled.is_empty());
+
+        // Even when opted in, heartbeat_cmd is never buffered on Ok(0).
+        let conn = StubConn::new([Ok(0), Ok(0), Ok(0)]);
+        let mut enabled = OutboundQueue::new(4, Duration::from_secs(2));
+        handle_input(
+            &conn,
+            &header,
+            &hb_id,
+            &encode_heartbeat_input(),
+            &mut enabled,
+        )
+        .unwrap();
+        assert!(enabled.is_empty());
+
+        // And heartbeats arriving behind queued commands are dropped rather than buffered.
+        handle_input(
+            &conn,
+            &header,
+            &cmd_id,
+            &encode_command_long_input(2.0),
+            &mut enabled,
+        )
+        .unwrap();
+        assert_eq!(enabled.len(), 1);
+        handle_input(
+            &conn,
+            &header,
+            &hb_id,
+            &encode_heartbeat_input(),
+            &mut enabled,
+        )
+        .unwrap();
+        assert_eq!(enabled.len(), 1);
+    }
+
+    #[test]
+    fn outbound_queue_expires_stale_evicts_oldest_and_handles_send_errors() {
+        use mavlink::error::MessageWriteError;
+
+        let header = MavHeader {
+            system_id: 1,
+            component_id: 1,
+            sequence: 0,
+        };
+        let cmd_id = DataId::from("command_long_cmd".to_string());
+        let t0 = Instant::now();
+
+        // Stale entry (> max_age) is pruned before send; fresh entries drain FIFO.
+        let mut queue = OutboundQueue::new(3, Duration::from_secs(2));
+        let m = |p| {
+            decode_command(&cmd_id, &encode_command_long_input(p))
+                .unwrap()
+                .unwrap()
+        };
+        queue.enqueue_at(cmd_id.clone(), m(1.0), t0);
+        queue.enqueue_at(cmd_id.clone(), m(2.0), t0 + Duration::from_millis(1500));
+        queue.enqueue_at(cmd_id.clone(), m(3.0), t0 + Duration::from_millis(2000));
+        // Capacity 3: pushing a 4th while all 3 are still fresh evicts 1.0 -> [2.0, 3.0, 4.0].
+        queue.enqueue_at(cmd_id.clone(), m(4.0), t0 + Duration::from_millis(2000));
+        assert_eq!(queue.len(), 3);
+
+        // At t0 + 3600 ms: 2.0 (age 2100 ms) is expired; 3.0 and 4.0 (age 1600 ms) remain fresh.
+        // Simulate Ok(0) first (keeps [3.0, 4.0]), then Err on 3.0 (dropped) and Ok on 4.0 (sent).
+        let conn = StubConn::new([
+            Ok(0),
+            Err(MessageWriteError::Io(std::io::Error::other("bad frame"))),
+            Ok(42),
+        ]);
+        assert_eq!(
+            queue.drain_at(&conn, &header, t0 + Duration::from_millis(3600)),
+            0
+        );
+        assert_eq!(queue.len(), 2);
+        assert_eq!(
+            queue.drain_at(&conn, &header, t0 + Duration::from_millis(3600)),
+            1
+        );
+        assert_eq!(*conn.sent.lock().unwrap(), vec![4.0]);
+        assert!(queue.is_empty());
+    }
+
+    /// Exercises the main-loop `step_pre_wait` path: a single queued command
+    /// with NO follow-up input must be flushed to the UDP peer once `run_reader`
+    /// receives the peer's first packet.
+    #[test]
+    fn step_pre_wait_flushes_single_queued_command_without_followup_input() {
+        let port = pick_free_udp_port();
+        let url = Url::parse(&format!("udp://127.0.0.1:{port}")).unwrap();
+        let conn: Arc<dyn MavConnection<MavMessage> + Send + Sync> =
+            Arc::from(transport::connect(&url).expect("transport::connect"));
+
+        let (tx, rx) = flume::bounded::<(DataId, ArrayRef)>(64);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let reader_handle = std::thread::spawn({
+            let conn = Arc::clone(&conn);
+            let shutdown = Arc::clone(&shutdown);
+            move || run_reader(conn, tx, shutdown, true)
+        });
+        std::thread::sleep(Duration::from_millis(100));
+
+        let header = MavHeader {
+            system_id: 255,
+            component_id: 1,
+            sequence: 0,
+        };
+        let cmd_id = DataId::from("command_long_cmd".to_string());
+        let mut data_stream_requested = attempt_data_stream_request(conn.as_ref(), &header);
+        assert!(!data_stream_requested);
+
+        let mut outbound_queue = OutboundQueue::new(MAX_PENDING_OUTBOUND, Duration::from_secs(2));
+        handle_input(
+            conn.as_ref(),
+            &header,
+            &cmd_id,
+            &encode_command_long_input(42.0),
+            &mut outbound_queue,
+        )
+        .expect("queue command");
+        assert_eq!(outbound_queue.len(), 1);
+
+        // Peer connects by sending its first packet; no new dora input arrives.
+        let peer = bind_udp_peer_and_send_heartbeat(port);
+        let (tele_id, _) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader forwards peer heartbeat");
+        assert_eq!(tele_id.as_str(), "heartbeat");
+
+        // Top-of-loop housekeeping must flush both REQUEST_DATA_STREAM and the queued command.
+        step_pre_wait(
+            conn.as_ref(),
+            &header,
+            &mut data_stream_requested,
+            &mut outbound_queue,
+        );
+        assert!(data_stream_requested);
+        assert!(outbound_queue.is_empty());
+        assert_eq!(recv_command_long_param1(&peer), 42.0);
+
+        let cfg = Config {
+            endpoint: url.to_string(),
+            system_id: 255,
+            component_id: 1,
+            outbound_queue_max_age_ms: Some(2000),
+        };
+        drain_and_signal_shutdown(
+            conn.as_ref(),
+            &header,
+            &url,
+            &cfg,
+            &mut outbound_queue,
+            &shutdown,
+        );
+        reader_handle
+            .join()
+            .expect("reader join")
+            .expect("reader ok");
+    }
+
+    /// Exercises `drain_and_signal_shutdown`: queued commands must flush to the
+    /// real UDP peer BEFORE `wake_udp_recv` overwrites `udpin:`'s reply address
+    /// with an ephemeral loopback port.
+    #[test]
+    fn shutdown_drains_queued_command_before_udp_wake_overwrites_peer() {
+        let port = pick_free_udp_port();
+        let url = Url::parse(&format!("udp://127.0.0.1:{port}")).unwrap();
+        let conn: Arc<dyn MavConnection<MavMessage> + Send + Sync> =
+            Arc::from(transport::connect(&url).expect("transport::connect"));
+
+        let (tx, rx) = flume::bounded::<(DataId, ArrayRef)>(64);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let reader_handle = std::thread::spawn({
+            let conn = Arc::clone(&conn);
+            let shutdown = Arc::clone(&shutdown);
+            move || run_reader(conn, tx, shutdown, true)
+        });
+        std::thread::sleep(Duration::from_millis(100));
+
+        let header = MavHeader {
+            system_id: 255,
+            component_id: 1,
+            sequence: 0,
+        };
+        let cmd_id = DataId::from("command_long_cmd".to_string());
+        let mut outbound_queue = OutboundQueue::new(MAX_PENDING_OUTBOUND, Duration::from_secs(2));
+        handle_input(
+            conn.as_ref(),
+            &header,
+            &cmd_id,
+            &encode_command_long_input(99.0),
+            &mut outbound_queue,
+        )
+        .expect("queue command");
+        assert_eq!(outbound_queue.len(), 1);
+
+        let peer = bind_udp_peer_and_send_heartbeat(port);
+        let _ = rx.recv_timeout(Duration::from_secs(2)).expect("peer bound");
+
+        let cfg = Config {
+            endpoint: url.to_string(),
+            system_id: 255,
+            component_id: 1,
+            outbound_queue_max_age_ms: Some(2000),
+        };
+        drain_and_signal_shutdown(
+            conn.as_ref(),
+            &header,
+            &url,
+            &cfg,
+            &mut outbound_queue,
+            &shutdown,
+        );
+        assert!(outbound_queue.is_empty());
+        assert_eq!(recv_command_long_param1(&peer), 99.0);
+        reader_handle
+            .join()
+            .expect("reader join")
+            .expect("reader ok");
     }
 }
