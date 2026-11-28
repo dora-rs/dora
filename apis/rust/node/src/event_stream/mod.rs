@@ -2640,8 +2640,14 @@ impl WriteEventsTo {
         );
         inputs_file.insert("events".into(), events_buffer.into());
 
-        serde_json::to_writer_pretty(file, &inputs_file)
+        // `serde_json` issues a separate `write` per token, so writing to the
+        // bare `File` cost one syscall per token of the whole recording,
+        // during the node's shutdown. Buffer it, and flush explicitly: a
+        // `BufWriter` dropped with unwritten data swallows the write error.
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, &inputs_file)
             .context("failed to write events to file")?;
+        std::io::Write::flush(&mut writer).context("failed to write events to file")?;
         Ok(())
     }
 }
