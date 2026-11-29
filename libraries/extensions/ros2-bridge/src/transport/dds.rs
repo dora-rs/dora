@@ -563,21 +563,26 @@ mod tests {
             ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
             ca_params
                 .distinguished_name
-                .push(DnType::CommonName, "DoraTestIdCA");
+                .push(DnType::OrganizationName, "Dora");
             ca_params
                 .distinguished_name
-                .push(DnType::OrganizationName, "Dora");
+                .push(DnType::CommonName, "DoraTestIdCA");
             let ca_cert = ca_params.self_signed(&ca_key).unwrap();
 
             let part_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
             let mut part_params = CertificateParams::default();
             part_params.is_ca = IsCa::NoCa;
-            part_params
-                .distinguished_name
-                .push(DnType::CommonName, "dora_test_node");
+            // In X.500 DER encoding, the sequence of RelativeDistinguishedNames starts
+            // with the most general attribute (O=Dora) and ends with the most specific (CN=dora_test_node).
+            // RFC 4514 string representation reverses this sequence ("CN=dora_test_node,O=Dora").
+            // Pushing OrganizationName first ensures the DER RDNSequence matches what
+            // x509-cert parses from the permissions document subject_name string.
             part_params
                 .distinguished_name
                 .push(DnType::OrganizationName, "Dora");
+            part_params
+                .distinguished_name
+                .push(DnType::CommonName, "dora_test_node");
             let issuer = Issuer::from_params(&ca_params, &ca_key);
             let part_cert = part_params.signed_by(&part_key, &issuer).unwrap();
 
