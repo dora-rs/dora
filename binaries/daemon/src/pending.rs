@@ -181,11 +181,12 @@ impl PendingNodes {
                 .await;
             self.exited_before_subscribe.push(node_id.clone());
             // Return the barrier status so the caller can drive the same
-            // start-or-teardown transition that `Subscribe` and `RemoveNode`
-            // do. A death can complete the barrier just as a subscribe can;
-            // dropping the status here left a non-cohort survivor (answered
-            // `Ok(())` since #2933) parked on a dataflow that never starts
-            // and never tears down (#2967).
+            // transition that `Subscribe` and `RemoveNode` do. A death can
+            // complete the barrier just as a subscribe can — and then it
+            // completes it as `StartupFailed`, whose `spared` non-cohort
+            // survivors (answered `Ok(())` since #2933) the caller stops.
+            // Dropping the status here left them parked on a dataflow that
+            // never starts and never tears down (#2967, #4355).
             return self
                 .update_dataflow_status(coordinator_sender, clock, cascading_errors, logger)
                 .await;
@@ -228,18 +229,14 @@ impl PendingNodes {
         }
 
         // The start verdict must agree with the reply each parked subscriber
-        // actually receives. `answer_subscribe_requests` (below) prioritizes
-        // this daemon's LOCAL `exited_before_subscribe`, so fold it into the
-        // verdict here — otherwise a local cohort loss the coordinator never
-        // learned about (a node that died before subscribing while this daemon
-        // was disconnected, so the replayed barrier carries an empty external
-        // list — #3013/#3052) would start the dataflow while simultaneously
-        // failing a surviving cohort node's `Node()` init. This mirrors the
-        // late-subscriber fold-in in `update_dataflow_status`, keeping the
-        // "start verdict == subscriber reply" invariant on the release path too
+        // actually receives, which is why `answer_subscribe_requests` (below)
+        // computes both. It folds in this daemon's LOCAL
+        // `exited_before_subscribe`, so a local cohort loss the coordinator
+        // never learned about (a node that died before subscribing while this
+        // daemon was disconnected, so the replayed barrier carries an empty
+        // external list — #3013/#3052) fails the barrier instead of starting
+        // the dataflow while failing a surviving cohort node's `Node()` init
         // (dora-rs/dora#3243).
-        let barrier_succeeded =
-            exited_before_subscribe.is_empty() && self.exited_before_subscribe.is_empty();
 
         // Latch before answering: the coordinator fires this once, so
         // everything that subscribes from here on has to be answered
@@ -247,14 +244,9 @@ impl PendingNodes {
         // flag — a later subscriber has to inherit a failed startup too.
         self.external_ready = Some(exited_before_subscribe.clone());
 
-        self.answer_subscribe_requests(exited_before_subscribe, cascading_errors)
-            .await;
-
-        Ok(if barrier_succeeded {
-            DataflowStatus::AllNodesReady
-        } else {
-            DataflowStatus::Pending
-        })
+        Ok(self
+            .answer_subscribe_requests(exited_before_subscribe, cascading_errors)
+            .await)
     }
 
     /// Re-evaluate the barrier after something changed the pending set.
@@ -289,49 +281,45 @@ impl PendingNodes {
                     // The barrier is already down; a late subscriber must
                     // not wait for an event that has been and gone.
                     //
-                    // The start verdict must agree with the reply each
-                    // subscriber actually receives. `answer_subscribe_requests`
-                    // prioritizes this daemon's LOCAL `exited_before_subscribe`,
-                    // so folding it in here keeps the two halves consistent
-                    // (dora-rs/dora#3052): a local cohort loss the coordinator
-                    // never learned about (e.g. a node that died before
-                    // subscribing while the daemon was disconnected, so the
-                    // released barrier carried an empty external list — #3013)
-                    // must keep the dataflow from starting, not start it while
-                    // simultaneously failing a surviving cohort node's init.
-                    let barrier_succeeded = exited_before_subscribe.is_empty()
-                        && self.exited_before_subscribe.is_empty();
-                    self.answer_subscribe_requests(exited_before_subscribe, cascading_errors)
-                        .await;
-                    // Only report ready if the barrier actually succeeded.
-                    // `AllNodesReady` is what makes the daemon call
-                    // `dataflow.start()`, and the release path deliberately
-                    // does not start a dataflow whose barrier reported a
-                    // node that died before subscribing. Saying "ready"
-                    // here would let a late subscriber start a dataflow the
-                    // coordinator already declared failed.
-                    return Ok(if barrier_succeeded {
-                        DataflowStatus::AllNodesReady
-                    } else {
-                        DataflowStatus::Pending
-                    });
+                    // `answer_subscribe_requests` folds this daemon's LOCAL
+                    // `exited_before_subscribe` into the verdict (#3052): a
+                    // local cohort loss the coordinator never learned about
+                    // (a node that died before subscribing while the daemon
+                    // was disconnected, so the released barrier carried an
+                    // empty external list — #3013) must keep a late
+                    // subscriber from starting the dataflow, just as it
+                    // does on the release path.
+                    return Ok(self
+                        .answer_subscribe_requests(exited_before_subscribe, cascading_errors)
+                        .await);
                 }
                 Ok(DataflowStatus::Pending)
             } else {
-                self.answer_subscribe_requests(Vec::new(), cascading_errors)
-                    .await;
-                Ok(DataflowStatus::AllNodesReady)
+                // Same verdict as the multi-daemon branches: a cohort
+                // member that exited before subscribing fails the
+                // barrier, so the dataflow must not start while its
+                // surviving cohort members are told their init failed
+                // (dora-rs/dora#4355).
+                Ok(self
+                    .answer_subscribe_requests(Vec::new(), cascading_errors)
+                    .await)
             }
         } else {
             Ok(DataflowStatus::Pending)
         }
     }
 
+    /// Answer every parked subscriber and return the barrier's verdict.
+    ///
+    /// The verdict is derived from the same lists as the replies, so the
+    /// start decision can never disagree with what a subscriber was told
+    /// (dora-rs/dora#3052, #3243, #4355): `AllNodesReady` if no cohort member
+    /// exited before subscribing, `StartupFailed` otherwise.
     async fn answer_subscribe_requests(
         &mut self,
         exited_before_subscribe_external: Vec<NodeId>,
         cascading_errors: &mut CascadingErrorCauses,
-    ) {
+    ) -> DataflowStatus {
         // Prefer this daemon's local `exited_before_subscribe`, falling back to
         // the external list, and take the first node from whichever applies.
         let node_exited_before_subscribe = self
@@ -349,6 +337,7 @@ impl PendingNodes {
         };
 
         // answer all subscribe requests
+        let mut spared = Vec::new();
         let subscribe_replies = std::mem::take(&mut self.waiting_subscribers);
         for (node_id, reply_sender) in subscribe_replies {
             // A startup failure belongs to the startup cohort, not to
@@ -361,6 +350,9 @@ impl PendingNodes {
             let scoped_result = if self.cohort.contains(&node_id) {
                 result.clone()
             } else {
+                if result.is_err() {
+                    spared.push(node_id.clone());
+                }
                 Ok(())
             };
             if scoped_result.is_err()
@@ -369,6 +361,12 @@ impl PendingNodes {
                 cascading_errors.report_cascading_error(causing_node.clone(), node_id.clone());
             }
             let _ = reply_sender.send(DaemonReply::Result(scoped_result));
+        }
+
+        if result.is_ok() {
+            DataflowStatus::AllNodesReady
+        } else {
+            DataflowStatus::StartupFailed { spared }
         }
     }
 
@@ -420,6 +418,19 @@ impl PendingNodes {
 pub enum DataflowStatus {
     AllNodesReady,
     Pending,
+    /// The barrier completed, but a cohort member exited before it
+    /// subscribed. The dataflow must not start: its surviving cohort
+    /// members were answered with the startup error and are exiting.
+    ///
+    /// `spared` lists the non-cohort nodes (a `dora node add` or a dynamic
+    /// node arriving mid-startup) that were answered `Ok(())` in the same
+    /// pass, because the failure is not theirs (dora-rs/dora#2917). Nothing
+    /// will ever start them either, so the daemon stops them instead of
+    /// leaving them parked on a dataflow that neither starts nor finishes
+    /// (dora-rs/dora#2967, #4355).
+    StartupFailed {
+        spared: Vec<NodeId>,
+    },
 }
 
 #[cfg(test)]
@@ -739,12 +750,38 @@ mod tests {
         );
     }
 
-    /// #2967: when a death is the *final* transition that completes the
-    /// startup barrier, `handle_node_stop` must report `AllNodesReady` — the
-    /// signal the daemon acts on to call `dataflow.start()`. Dropping it left
-    /// a non-cohort survivor parked on a dataflow that never started.
+    /// The `spared` list of a failed barrier, or a panic naming the status.
+    fn spared_of(status: &DataflowStatus) -> Vec<NodeId> {
+        match status {
+            DataflowStatus::StartupFailed { spared } => {
+                let mut spared = spared.clone();
+                spared.sort();
+                spared
+            }
+            other => panic!("expected a failed startup barrier, got {other:?}"),
+        }
+    }
+
+    async fn stop(p: &mut PendingNodes, id: &NodeId) -> DataflowStatus {
+        let mut daemon_logger = test_logger();
+        p.handle_node_stop(
+            id,
+            &mut None,
+            &HLC::default(),
+            &mut CascadingErrorCauses::default(),
+            &mut daemon_logger.for_dataflow(uuid::Uuid::nil()),
+        )
+        .await
+        .expect("stop should succeed")
+    }
+
+    /// #2967/#4355: when a cohort member's death is the *final* transition
+    /// that completes the startup barrier, the barrier failed. The non-cohort
+    /// survivor is released with `Ok(())` (#2917) and reported in `spared`, so
+    /// the daemon stops it instead of leaving it parked on a dataflow that
+    /// never starts.
     #[tokio::test]
-    async fn death_completing_the_barrier_reports_all_nodes_ready() {
+    async fn death_completing_the_barrier_fails_startup_and_reports_the_spared() {
         let (last, survivor) = (node("last"), node("survivor"));
         let mut p = pending();
         // `last` is the only cohort member still pending; `survivor` joined
@@ -752,28 +789,44 @@ mod tests {
         p.insert(last.clone());
         let mut rx = park(&mut p, &survivor);
 
-        let mut daemon_logger = test_logger();
-        let status = p
-            .handle_node_stop(
-                &last,
-                &mut None,
-                &HLC::default(),
-                &mut CascadingErrorCauses::default(),
-                &mut daemon_logger.for_dataflow(uuid::Uuid::nil()),
-            )
-            .await
-            .expect("stop should succeed");
+        let status = stop(&mut p, &last).await;
 
-        assert!(
-            matches!(status, DataflowStatus::AllNodesReady),
-            "a death that empties the cohort must report the barrier ready so \
-             the dataflow can start"
+        assert_eq!(
+            spared_of(&status),
+            vec![survivor],
+            "the non-cohort survivor must be reported so the daemon stops it"
         );
         assert_eq!(
             reply_of(&mut rx),
             Ok(()),
             "the non-cohort survivor should be released, not stranded"
         );
+    }
+
+    /// dora-rs/dora#4355: on a single-daemon dataflow a cohort death that
+    /// completes the barrier must not report `AllNodesReady` (which starts the
+    /// dataflow) while it fails the parked cohort survivor's init. Both kinds
+    /// of parked survivor are covered: the cohort one gets the error, the
+    /// non-cohort one is spared and reported.
+    #[tokio::test]
+    async fn local_failed_barrier_does_not_start_the_dataflow() {
+        let (dead, member, added) = (node("dead"), node("member"), node("added"));
+        let mut p = pending();
+        p.insert(dead.clone());
+        p.insert(member.clone());
+        let mut member_rx = park(&mut p, &member);
+        p.local_nodes.remove(&member);
+        let mut added_rx = park(&mut p, &added);
+
+        let status = stop(&mut p, &dead).await;
+
+        assert_eq!(spared_of(&status), vec![added]);
+        let err = reply_of(&mut member_rx).expect_err("the cohort survivor must be failed");
+        assert!(
+            err.contains("dead"),
+            "the failure must name the dead node: {err}"
+        );
+        assert_eq!(reply_of(&mut added_rx), Ok(()));
     }
 
     /// A death that does *not* complete the barrier (other members still
@@ -1042,9 +1095,11 @@ mod tests {
         let status = settle(&mut p).await;
 
         reply_of(&mut rx).expect("a non-cohort node must not inherit the failure");
-        assert!(
-            !matches!(status, DataflowStatus::AllNodesReady),
-            "adding a node must not start a dataflow whose barrier failed; got {status:?}"
+        assert_eq!(
+            spared_of(&status),
+            vec![added],
+            "adding a node must not start a dataflow whose barrier failed, and \
+             the spared node must be reported so the daemon stops it (#4355)"
         );
     }
 
@@ -1054,7 +1109,7 @@ mod tests {
     /// `exited_before_subscribe`, so when the coordinator released the barrier
     /// as success (empty external list — the #3013 reconnect path, where this
     /// daemon's own loss was never reported) but a local cohort member died
-    /// before subscribing, the dataflow must report `Pending`, not
+    /// before subscribing, the dataflow must report `StartupFailed`, not
     /// `AllNodesReady`. Otherwise it would start while simultaneously failing a
     /// surviving cohort node's `Node()` init — the exact "survivor left on an
     /// inconsistently started dataflow" class #2970/#2967 set out to remove.
@@ -1075,10 +1130,11 @@ mod tests {
         let mut rx = park(&mut p, &survivor);
         let status = settle(&mut p).await;
 
-        assert!(
-            matches!(status, DataflowStatus::Pending),
+        assert_eq!(
+            spared_of(&status),
+            Vec::<NodeId>::new(),
             "a local cohort loss must keep the dataflow from starting even when \
-             the coordinator's external verdict was success; got {status:?}"
+             the coordinator's external verdict was success"
         );
         let err = reply_of(&mut rx)
             .expect_err("the surviving cohort member must inherit the local startup failure");
@@ -1092,8 +1148,8 @@ mod tests {
     /// verdict the late-subscriber path does. When a cohort member is already
     /// parked at release/replay time and a local cohort member died before
     /// subscribing (a loss the coordinator never saw, so its replayed external
-    /// list is empty), `handle_external_all_nodes_ready` must report `Pending`
-    /// — otherwise the daemon starts the dataflow while `answer_subscribe_requests`
+    /// list is empty), `handle_external_all_nodes_ready` must report
+    /// `StartupFailed` — otherwise the daemon starts the dataflow while `answer_subscribe_requests`
     /// simultaneously fails the parked survivor's `Node()` init, the exact
     /// inconsistency #3052 set out to remove, one step earlier than #3055 fixed.
     #[tokio::test]
@@ -1114,11 +1170,11 @@ mod tests {
             .await
             .expect("handle the replayed barrier");
 
-        assert!(
-            matches!(status, DataflowStatus::Pending),
-            "a local cohort loss must keep the release path from starting the \
-             dataflow even when the coordinator's external verdict was success; \
-             got {status:?}"
+        assert_eq!(
+            spared_of(&status),
+            Vec::<NodeId>::new(),
+            "a local cohort loss must keep the dataflow from starting even when \
+             the coordinator's external verdict was success"
         );
         let err = reply_of(&mut rx)
             .expect_err("the pre-parked survivor must inherit the local startup failure");
@@ -1126,5 +1182,30 @@ mod tests {
             err.contains("locally-dead"),
             "the failure must name the locally dead node: {err}"
         );
+    }
+
+    /// dora-rs/dora#4355: a multi-daemon barrier released as failed with both
+    /// a cohort and a non-cohort node parked. The non-cohort one used to get
+    /// `Ok(())` on a `Pending` dataflow that never started or finished; it
+    /// must be reported as spared so the daemon stops it.
+    #[tokio::test]
+    async fn external_failed_release_reports_the_parked_non_cohort_node() {
+        let (member, added) = (node("member"), node("added"));
+        let mut p = external_barrier();
+        p.cohort.insert(member.clone());
+        let mut member_rx = park(&mut p, &member);
+        let mut added_rx = park(&mut p, &added);
+
+        let status = p
+            .handle_external_all_nodes_ready(
+                vec![node("died-on-another-daemon")],
+                &mut CascadingErrorCauses::default(),
+            )
+            .await
+            .expect("release the barrier");
+
+        assert_eq!(spared_of(&status), vec![added]);
+        reply_of(&mut member_rx).expect_err("the cohort member must inherit the failure");
+        assert_eq!(reply_of(&mut added_rx), Ok(()));
     }
 }

@@ -333,6 +333,9 @@ impl Daemon {
                             ).await;
                             dataflow.start(&self.events_tx, &self.clock).await?;
                         }
+                        dataflow
+                            .stop_spared_by_failed_startup(&status, &self.clock, &mut logger)
+                            .await;
                     }
                     None => {
                         tracing::warn!(
@@ -980,7 +983,16 @@ impl Daemon {
                                             .await;
                                         dataflow.start(&self.events_tx, &self.clock).await
                                     }
-                                    Ok(_) => Ok(()),
+                                    Ok(status) => {
+                                        dataflow
+                                            .stop_spared_by_failed_startup(
+                                                &status,
+                                                &self.clock,
+                                                &mut logger,
+                                            )
+                                            .await;
+                                        Ok(())
+                                    }
                                     Err(err) => Err(err),
                                 }
                             }

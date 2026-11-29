@@ -291,6 +291,9 @@ impl Daemon {
                                 .await;
                             dataflow.start(&self.events_tx, &self.clock).await?;
                         }
+                        dataflow
+                            .stop_spared_by_failed_startup(&status, &self.clock, &mut logger)
+                            .await;
                     }
                 }
             }
@@ -1171,6 +1174,13 @@ impl Daemon {
                 .await;
             dataflow.start(&self.events_tx, &self.clock).await?;
         }
+        // A death that completes the barrier usually completes it as
+        // `StartupFailed` (the dying node was a cohort member that never
+        // subscribed): nothing starts, so stop the non-cohort survivors it
+        // released rather than strand them (#2967, #4355).
+        dataflow
+            .stop_spared_by_failed_startup(&status, &self.clock, &mut logger)
+            .await;
 
         // node only reaches here if it will not be restarted
         let might_restart = false;

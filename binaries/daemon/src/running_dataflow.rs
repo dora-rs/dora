@@ -12,6 +12,7 @@ use dora_core::{
     uhlc::HLC,
 };
 use dora_message::{
+    daemon_to_coordinator::LogLevel,
     daemon_to_node::{NodeConfig, NodeEvent},
     descriptor::RestartPolicy,
     metadata::{self},
@@ -697,6 +698,48 @@ impl RunningDataflow {
     /// tasks of its own.
     pub(crate) fn should_start_on_barrier_completion(&self, status: &DataflowStatus) -> bool {
         matches!(status, DataflowStatus::AllNodesReady) && !self.dataflow_started && !self.stop_sent
+    }
+
+    /// Stop the non-cohort nodes a failed startup barrier released with
+    /// `Ok(())` ([`DataflowStatus::StartupFailed`]'s `spared` list).
+    ///
+    /// A failed barrier never starts the dataflow, and its surviving cohort
+    /// members are exiting on the startup error. A spared node — a
+    /// `dora node add` or a dynamic node that arrived mid-startup — would
+    /// otherwise sit subscribed on a dataflow that never ticks a timer and,
+    /// being alive, keeps a non-dynamic one from ever finishing
+    /// (dora-rs/dora#2967, #4355). Every barrier-completion trigger calls
+    /// this alongside [`Self::should_start_on_barrier_completion`], on both
+    /// single- and multi-daemon dataflows.
+    ///
+    /// Nothing to do once `stop_sent` is set: `stop_all` already stopped
+    /// every node, and `Daemon::subscribe` answers a late subscriber of a
+    /// stopping dataflow with `Stop`.
+    pub(crate) async fn stop_spared_by_failed_startup(
+        &mut self,
+        status: &DataflowStatus,
+        clock: &HLC,
+        logger: &mut crate::log::DataflowLogger<'_>,
+    ) {
+        let DataflowStatus::StartupFailed { spared } = status else {
+            return;
+        };
+        if self.stop_sent {
+            return;
+        }
+        for node_id in spared {
+            logger
+                .log(
+                    LogLevel::Warn,
+                    Some(node_id.clone()),
+                    Some("daemon".into()),
+                    "stopping node: the dataflow failed during startup, so it will never start",
+                )
+                .await;
+            if let Err(err) = self.stop_single_node(node_id, clock, None) {
+                tracing::debug!("could not stop spared node `{node_id}`: {err}");
+            }
+        }
     }
 
     pub(crate) async fn start(
