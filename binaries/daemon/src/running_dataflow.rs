@@ -710,7 +710,8 @@ impl RunningDataflow {
     /// survivors are already exiting on the startup error, and `stop_all`
     /// would mark them as cleanly stopped rather than failed. Once `stop_sent`
     /// is set nothing is left to do — `stop_all` stopped every node, and
-    /// `Daemon::subscribe` answers a later subscriber with `Stop`.
+    /// `Daemon::subscribe` answers a later subscriber with `Stop` — and once
+    /// the dataflow has started, the spared nodes are running on it.
     pub(crate) async fn on_barrier_completion(
         &mut self,
         status: DataflowStatus,
@@ -726,7 +727,14 @@ impl RunningDataflow {
                     .await;
                 self.start(events_tx, clock).await?;
             }
-            DataflowStatus::StartupFailed { spared } if !self.stop_sent => {
+            // Startup-only: once the dataflow has started (a coordinator
+            // release can arrive while local cohort members are still
+            // pending, and a later death of one then reports a failed
+            // barrier), the spared nodes are running normally and must be
+            // left alone.
+            DataflowStatus::StartupFailed { spared }
+                if !self.stop_sent && !self.dataflow_started =>
+            {
                 for node_id in spared {
                     logger
                         .log(
