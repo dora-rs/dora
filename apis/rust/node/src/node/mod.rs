@@ -211,6 +211,26 @@ fn parse_shm_pool_size(raw: Option<&str>) -> Option<usize> {
 /// healthy run's logs clean.
 const LARGE_SEND_DIAG_LIMIT: u32 = 3;
 
+/// Minimum time between two `OutputSent` reports for the same output when the
+/// payload itself goes over the direct zenoh path (dora-rs/dora#3984).
+///
+/// The daemon only needs the report to refresh `input_timeout` deadlines,
+/// reopen a circuit-broken input and stamp liveness; one report per output per
+/// millisecond covers all three. Reporting every message instead costs the
+/// daemon about 10 us and one event-loop turn per sent message, which dominated
+/// the CPU time of a fast producer. A report can therefore be up to one
+/// millisecond stale, and a send inside a throttled interval is not reported.
+const OUTPUT_SENT_REPORT_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Whether a direct zenoh send should report `OutputSent` to the daemon.
+///
+/// Split out of [`DoraNode::send_output_sample_unchecked`] so the throttle is
+/// testable without a daemon or a zenoh session. `last` is when this output
+/// last reported, or `None` if it never has.
+fn output_sent_report_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= OUTPUT_SENT_REPORT_INTERVAL)
+}
+
 /// How often a starting node re-publishes its startup route-probe markers.
 ///
 /// See [`StartupHandshake`]. Markers stop per output as soon as that output's
@@ -845,6 +865,12 @@ pub struct DoraNode {
     /// first few large sends pins the stuck hop without spamming a healthy run.
     /// Remove together with the runtime's stall watchdog once #2742 is closed.
     large_send_diag_count: u32,
+    /// When each output last sent an `OutputSent` report to the daemon.
+    ///
+    /// Only direct zenoh sends report at all, and they are throttled to one per
+    /// [`OUTPUT_SENT_REPORT_INTERVAL`] per output (dora-rs/dora#3984). An absent
+    /// entry means "never reported", so the first send always reports.
+    last_output_sent_report: HashMap<DataId, Instant>,
 
     dataflow_descriptor: serde_yaml::Result<Descriptor>,
     warned_unknown_output: BTreeSet<DataId>,
@@ -1501,6 +1527,7 @@ impl DoraNode {
                 direct_outputs: Some(direct_outputs),
             },
             large_send_diag_count: 0,
+            last_output_sent_report: HashMap::new(),
             dataflow_descriptor: serde_yaml::from_value(dataflow_descriptor),
             warned_unknown_output: BTreeSet::new(),
             closed_interactive_outputs: BTreeSet::new(),
@@ -1961,15 +1988,28 @@ impl DoraNode {
                 // Keep the daemon's control-plane state in sync (input
                 // deadlines, circuit-breaker recovery) without duplicating the
                 // data payload that zenoh already delivered.
-                if diag {
-                    warn!(
-                        "output `{output_id}`: entering report_output_sent \
-                         (dora-rs/dora#2742 diagnostic)"
-                    );
+                //
+                // One report per output per millisecond covers both uses, and
+                // reporting every message made the daemon spend about 10 us and
+                // one event-loop turn per sent message (dora-rs/dora#3984). The
+                // first send of an output always reports, and so does any send
+                // after a quiet interval.
+                let now = Instant::now();
+                if output_sent_report_due(
+                    self.last_output_sent_report.get(&output_id).copied(),
+                    now,
+                ) {
+                    if diag {
+                        warn!(
+                            "output `{output_id}`: entering report_output_sent \
+                             (dora-rs/dora#2742 diagnostic)"
+                        );
+                    }
+                    self.control_channel
+                        .report_output_sent(output_id.clone(), metadata)
+                        .wrap_err_with(|| format!("failed to report output {output_id}"))?;
+                    self.last_output_sent_report.insert(output_id, now);
                 }
-                self.control_channel
-                    .report_output_sent(output_id.clone(), metadata)
-                    .wrap_err_with(|| format!("failed to report output {output_id}"))?;
             }
             Delivery::Daemon(data) => {
                 // The daemon/TCP path serializes the whole message; an oversized
@@ -3896,6 +3936,37 @@ mod tests {
         assert_eq!(parse_shm_pool_size(Some("64 KB")), Some(64 << 10));
         assert_eq!(parse_shm_pool_size(Some("junk")), None);
         assert_eq!(parse_shm_pool_size(Some("-1MB")), None);
+    }
+
+    /// A direct zenoh output reports `OutputSent` at most once per millisecond,
+    /// but its first send always reports and so does a send after a quiet
+    /// interval (dora-rs/dora#3984).
+    #[test]
+    fn output_sent_reports_are_throttled_per_output() {
+        let never = Instant::now();
+        assert!(
+            output_sent_report_due(None, never),
+            "the first send must always report"
+        );
+
+        // A burst inside the interval is throttled.
+        assert!(!output_sent_report_due(
+            Some(never),
+            never + Duration::from_micros(100)
+        ));
+        assert!(!output_sent_report_due(
+            Some(never),
+            never + Duration::from_micros(999)
+        ));
+        // The interval itself, and any send after a quiet period, reports.
+        assert!(output_sent_report_due(
+            Some(never),
+            never + OUTPUT_SENT_REPORT_INTERVAL
+        ));
+        assert!(output_sent_report_due(
+            Some(never),
+            never + Duration::from_secs(1)
+        ));
     }
 
     #[test]
