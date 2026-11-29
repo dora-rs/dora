@@ -174,9 +174,9 @@ pub(crate) use dora_core::debug_topic::{
     DebugSchemaCache, prepare_debug_topic_frame, retain_published_schema,
 };
 pub(crate) use event_types::{
-    CONTROL_EVENT_HEADROOM, DaemonNodeEvent, DoraEvent, Event, GAVE_UP_RECOVERY_ROOM,
-    InterDaemonEvent, NODE_EVENT_CHANNEL_CAPACITY, OutputId, RunStatus, ZenohOutbound,
-    send_timestamped, send_with_timestamp,
+    CONTROL_EVENT_HEADROOM, CoordinatorHandshake, DaemonNodeEvent, DoraEvent, Event,
+    GAVE_UP_RECOVERY_ROOM, InterDaemonEvent, NODE_EVENT_CHANNEL_CAPACITY, OutputId, RunStatus,
+    ZenohOutbound, send_timestamped, send_with_timestamp,
 };
 pub(crate) use fault_tolerance::{CascadingErrorCauses, FaultToleranceStats};
 pub(crate) use local_delivery::{
@@ -496,6 +496,79 @@ pub struct Daemon {
 }
 
 type DaemonRunResult = BTreeMap<Uuid, BTreeMap<NodeId, Result<(), NodeError>>>;
+
+/// Everything the event loop needs to re-establish the coordinator connection
+/// from inside the loop (dora-rs/dora#4123).
+///
+/// Before this, reconnecting was an outer-loop step: `run_inner` returned, the
+/// caller sat in `register`'s backoff, and `run_inner` was only re-entered once
+/// the connection was back. For the whole outage the daemon polled no events,
+/// so timer inputs stopped, `input_timeout` deadlines were not enforced and a
+/// dataflow's start barrier could not clear. With this config the loop keeps
+/// running and the reconnect happens beside it.
+#[derive(Clone)]
+pub(crate) struct ReconnectConfig {
+    coordinator_ws_addr: SocketAddr,
+    machine_id: Option<String>,
+    labels: BTreeMap<String, String>,
+    zenoh_bind: ZenohBind,
+    /// The endpoint the open session actually bound. Re-advertised after a
+    /// reconnect; `None` withdraws a previously advertised one.
+    bound_listen_endpoint: Option<String>,
+    /// The endpoint `register` reserved on the first connect. Reused so a
+    /// reconnect does not reserve a port the open session never bound.
+    reserved_listen_endpoint: Option<String>,
+    clock: Arc<HLC>,
+}
+
+/// Owns the background reconnect task for one `run_inner` call.
+///
+/// The handle is aborted on drop, so a task can never outlive the event loop
+/// and open a second connection behind the outer loop's back.
+#[derive(Default)]
+struct ReconnectTask {
+    handle: Option<tokio::task::JoinHandle<()>>,
+    /// Set while a reconnect attempt is in flight, so a burst of heartbeat
+    /// intervals cannot spawn a second task.
+    running: bool,
+}
+
+impl ReconnectTask {
+    fn start(&mut self, handle: tokio::task::JoinHandle<()>) {
+        if let Some(previous) = self.handle.take() {
+            previous.abort();
+        }
+        self.handle = Some(handle);
+        self.running = true;
+    }
+
+    fn settled(&mut self) {
+        self.running = false;
+    }
+}
+
+impl Drop for ReconnectTask {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Marks "the coordinator stayed unreachable past the retry window", so the
+/// outer loop does not restart that window. Restarting it would keep the daemon
+/// alive past the bound in dora-rs/dora#1996, which exists so a daemon does not
+/// run on without a coordinator.
+#[derive(Debug)]
+struct CoordinatorGone(#[allow(dead_code)] eyre::Report);
+
+impl std::fmt::Display for CoordinatorGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for CoordinatorGone {}
 
 /// Whether a node-connection event belongs to a superseded incarnation.
 ///
@@ -874,8 +947,22 @@ impl Daemon {
                     // Don't pass ctrlc_events into run_inner — keep it in the
                     // outer loop so Ctrl+C works across reconnect cycles.
                     // (ctrlc::set_handler can only be called once per process)
+                    //
+                    // The reconnect config lets the loop re-establish the
+                    // connection itself, so an outage no longer stops it
+                    // (dora-rs/dora#4123). This outer loop only handles the
+                    // initial connect and a `run_inner` that gave up.
+                    let reconnect_config = ReconnectConfig {
+                        coordinator_ws_addr,
+                        machine_id: machine_id.clone(),
+                        labels: labels.clone(),
+                        zenoh_bind,
+                        bound_listen_endpoint: d.zenoh_listen_endpoint.clone(),
+                        reserved_listen_endpoint: requested_listen_endpoint.clone(),
+                        clock: clock.clone(),
+                    };
                     let result = tokio::select! {
-                        r = d.run_inner(incoming_events, rx, None) => r,
+                        r = d.run_inner(incoming_events, rx, None, Some(reconnect_config)) => r,
                         _ = ctrlc_events.recv() => {
                             tracing::info!("received ctrl-c signal -> stopping daemon");
                             return Ok(());
@@ -884,9 +971,14 @@ impl Daemon {
 
                     match result {
                         Ok(_) => return Ok(()),
+                        // Retrying would restart the reconnect window and keep
+                        // the daemon alive past dora-rs/dora#1996's bound.
+                        Err(e) if e.downcast_ref::<CoordinatorGone>().is_some() => {
+                            return Err(e);
+                        }
                         Err(e) => {
                             tracing::warn!(
-                                "daemon disconnected from coordinator: {e:#}. \
+                                "daemon stopped by an unrecoverable event-loop error: {e:#}. \
                                  Attempting reconnect..."
                             );
                         }
@@ -1252,6 +1344,7 @@ impl Daemon {
                 external_events,
                 &mut dora_events_rx,
                 health_check_interval_duration,
+                None,
             )
             .await?;
         Ok((results, ft_stats))
@@ -1501,6 +1594,117 @@ impl Daemon {
             .wrap_err("failed to report dataflow finish to dora-coordinator")
     }
 
+    /// Send the coordinator what this daemon is running and where it listens.
+    ///
+    /// Sent on the first connection and again after every reconnect: a
+    /// restarted coordinator has no memory of either, and a reconnect is
+    /// assigned a new daemon id.
+    async fn announce_self_to_coordinator(&mut self) {
+        if let Err(err) = self.report_pending_finished_dataflows().await {
+            tracing::warn!("failed to retry pending dataflow finish reports: {err:#}");
+        }
+        let Some(sender) = self.coordinator_sender.clone() else {
+            return;
+        };
+        let running_dataflows: Vec<_> = self
+            .running
+            .iter()
+            .map(
+                |(id, df)| dora_message::daemon_to_coordinator::DataflowStatusEntry {
+                    dataflow_id: *id,
+                    running_nodes: df.running_nodes.keys().cloned().collect(),
+                },
+            )
+            .collect();
+        let event = DaemonEvent::StatusReport { running_dataflows };
+        let stamped = Timestamped {
+            inner: CoordinatorRequest::Event {
+                daemon_id: self.daemon_id.clone(),
+                event,
+            },
+            timestamp: self.clock.new_timestamp(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&stamped)
+            && let Err(err) = sender.send_event(&bytes).await
+        {
+            tracing::warn!("failed to send status report to coordinator: {err}");
+        }
+
+        // Confirm — or withdraw — the endpoint advertised at registration,
+        // now that the session is open and the listener has been checked
+        // against `info().locators()`.
+        //
+        // The announcement itself happened in the register request, because
+        // it has to be on record before the *next* daemon's reply is built;
+        // see `DaemonRegisterRequest::zenoh_listen_endpoint`. This is only
+        // the correction, and it matters most in the failure case: a daemon
+        // that advertised a port and then lost it to another process must
+        // say so, or the coordinator hands that dead endpoint to every
+        // daemon that registers afterwards.
+        //
+        // Re-sent on every reconnect, so a coordinator that restarted and
+        // lost the registry relearns this daemon's endpoint.
+        let stamped = Timestamped {
+            inner: CoordinatorRequest::Event {
+                daemon_id: self.daemon_id.clone(),
+                event: DaemonEvent::zenoh_listen_endpoint(self.zenoh_listen_endpoint.clone()),
+            },
+            timestamp: self.clock.new_timestamp(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&stamped)
+            && let Err(err) = sender.send_event(&bytes).await
+        {
+            tracing::warn!("failed to report zenoh listen endpoint to coordinator: {err}");
+        }
+    }
+
+    /// Drop a dead coordinator connection and start reconnecting beside the
+    /// event loop, so timers, `input_timeout` deadlines and health checks keep
+    /// running through the outage (dora-rs/dora#4123).
+    fn begin_coordinator_reconnect(
+        &mut self,
+        reason: eyre::Report,
+        reconnect: Option<&ReconnectConfig>,
+        task: &mut ReconnectTask,
+    ) -> eyre::Result<()> {
+        self.coordinator_sender = None;
+        if task.running {
+            return Ok(());
+        }
+        let Some(config) = reconnect else {
+            // `dora run`: the coordinator lives in this process, so a lost
+            // connection is final.
+            return Err(reason);
+        };
+        tracing::warn!(
+            "lost connection to dora-coordinator: {reason:#}; reconnecting in the \
+             background, running dataflows keep running"
+        );
+        task.start(spawn_coordinator_reconnect(
+            config.clone(),
+            self.events_tx.clone(),
+            self.clock.clone(),
+        ));
+        Ok(())
+    }
+
+    /// Adopt a connection the background task established.
+    async fn adopt_coordinator_connection(&mut self, handshake: CoordinatorHandshake) {
+        let CoordinatorHandshake { daemon_id, sender } = handshake;
+        self.daemon_id = daemon_id.clone();
+        self.logger.set_daemon_id(daemon_id.clone());
+        self.logger
+            .update_coordinator_target(sender.clone(), daemon_id);
+        self.coordinator_sender = Some(sender);
+        self.last_coordinator_heartbeat = Instant::now();
+        // Watchers registered over the dropped connection keep producing into
+        // its dead channel; the coordinator re-installs the still-active ones.
+        for dataflow in self.running.values_mut() {
+            dataflow.clear_debug_topic_watchers();
+        }
+        self.announce_self_to_coordinator().await;
+    }
+
     /// Run the daemon event loop for one coordinator connection.
     ///
     /// Borrows `&mut self` (rather than consuming) so that returning on a
@@ -1512,13 +1716,28 @@ impl Daemon {
     /// `dora_events_rx` (the receiver half of `self.events_tx`, into which node
     /// listeners push events) is likewise owned by the caller and borrowed for
     /// the connection's lifetime, so buffered node events survive a reconnect.
-    #[tracing::instrument(skip(external_events, dora_events_rx, self), fields(?self.daemon_id))]
+    ///
+    /// `reconnect` is `Some` for the reconnecting daemon binary. It lets the
+    /// loop re-establish the connection without stopping: the reconnect runs in
+    /// a background task and the loop adopts the result between two events, so
+    /// timers, `input_timeout` deadlines and health checks keep running through
+    /// the outage (dora-rs/dora#4123). `None` keeps the old behaviour for the
+    /// single-shot `dora run` path, where the coordinator lives in this process.
+    #[tracing::instrument(
+        skip(external_events, dora_events_rx, reconnect, self),
+        fields(?self.daemon_id)
+    )]
     async fn run_inner(
         &mut self,
         external_events: impl Stream<Item = Timestamped<Event>> + Unpin,
         dora_events_rx: &mut mpsc::Receiver<Timestamped<Event>>,
         health_check_interval_duration: Option<Duration>,
+        reconnect: Option<ReconnectConfig>,
     ) -> eyre::Result<DaemonRunResult> {
+        // Aborted on every exit path, so a reconnect that lands after this
+        // `run_inner` call ends cannot open a second connection.
+        let mut reconnect_task = ReconnectTask::default();
+
         // Borrow the persistent node-event receiver as a stream for this
         // connection. The borrow ends when this function returns, so the
         // caller can re-borrow it on the next reconnect iteration.
@@ -1585,61 +1804,7 @@ impl Daemon {
             .merge();
 
         // Send status report to coordinator so it can reconcile dataflow state.
-        if let Err(err) = self.report_pending_finished_dataflows().await {
-            tracing::warn!("failed to retry pending dataflow finish reports: {err:#}");
-        }
-        if let Some(sender) = &self.coordinator_sender {
-            let running_dataflows: Vec<_> = self
-                .running
-                .iter()
-                .map(
-                    |(id, df)| dora_message::daemon_to_coordinator::DataflowStatusEntry {
-                        dataflow_id: *id,
-                        running_nodes: df.running_nodes.keys().cloned().collect(),
-                    },
-                )
-                .collect();
-            let event = DaemonEvent::StatusReport { running_dataflows };
-            let stamped = Timestamped {
-                inner: CoordinatorRequest::Event {
-                    daemon_id: self.daemon_id.clone(),
-                    event,
-                },
-                timestamp: self.clock.new_timestamp(),
-            };
-            if let Ok(bytes) = serde_json::to_vec(&stamped)
-                && let Err(err) = sender.send_event(&bytes).await
-            {
-                tracing::warn!("failed to send status report to coordinator: {err}");
-            }
-
-            // Confirm — or withdraw — the endpoint advertised at registration,
-            // now that the session is open and the listener has been checked
-            // against `info().locators()`.
-            //
-            // The announcement itself happened in the register request, because
-            // it has to be on record before the *next* daemon's reply is built;
-            // see `DaemonRegisterRequest::zenoh_listen_endpoint`. This is only
-            // the correction, and it matters most in the failure case: a daemon
-            // that advertised a port and then lost it to another process must
-            // say so, or the coordinator hands that dead endpoint to every
-            // daemon that registers afterwards.
-            //
-            // Re-sent on every reconnect, so a coordinator that restarted and
-            // lost the registry relearns this daemon's endpoint.
-            let stamped = Timestamped {
-                inner: CoordinatorRequest::Event {
-                    daemon_id: self.daemon_id.clone(),
-                    event: DaemonEvent::zenoh_listen_endpoint(self.zenoh_listen_endpoint.clone()),
-                },
-                timestamp: self.clock.new_timestamp(),
-            };
-            if let Ok(bytes) = serde_json::to_vec(&stamped)
-                && let Err(err) = sender.send_event(&bytes).await
-            {
-                tracing::warn!("failed to report zenoh listen endpoint to coordinator: {err}");
-            }
-        }
+        self.announce_self_to_coordinator().await;
 
         while let Some(event) = events.next().await {
             let Timestamped { inner, timestamp } = event;
@@ -1728,6 +1893,7 @@ impl Daemon {
                     }
                 }
                 Event::HeartbeatInterval => {
+                    let mut lost = None;
                     if let Some(sender) = &self.coordinator_sender {
                         let msg = serde_json::to_vec(&Timestamped {
                             inner: CoordinatorRequest::Event {
@@ -1743,26 +1909,40 @@ impl Daemon {
                             },
                             timestamp: self.clock.new_timestamp(),
                         })?;
-                        sender
-                            .send_event(&msg)
-                            .await
-                            .wrap_err("failed to send watchdog message to dora-coordinator")?;
-
-                        if self.last_coordinator_heartbeat.elapsed() > COORDINATOR_HEARTBEAT_TIMEOUT
+                        if let Err(err) = sender.send_event(&msg).await {
+                            lost = Some(eyre!(
+                                "failed to send watchdog message to dora-coordinator: {err}"
+                            ));
+                        } else if self.last_coordinator_heartbeat.elapsed()
+                            > COORDINATOR_HEARTBEAT_TIMEOUT
                         {
-                            // Return error to trigger the reconnection loop in
-                            // `run_inner_with_builds`. Because `run_inner` borrows
-                            // `&mut self`, this error does NOT drop the daemon:
-                            // running nodes and their `ProcessHandle`s survive,
-                            // and the next reconnect re-adopts them
-                            // (dora-rs/dora#2029).
-                            bail!(
+                            lost = Some(eyre!(
                                 "coordinator heartbeat timeout ({COORDINATOR_HEARTBEAT_TIMEOUT:?})"
-                            )
+                            ));
+                        } else {
+                            // Only on a connection still known to be alive.
+                            self.confirm_finished_dataflow_reports();
                         }
-                        // Only on a connection still known to be alive.
-                        self.confirm_finished_dataflow_reports();
                     }
+                    if let Some(reason) = lost {
+                        // Keeps the loop running while the reconnect happens in
+                        // the background (dora-rs/dora#4123). The daemon is
+                        // borrowed (`&mut self`), so running nodes and their
+                        // `ProcessHandle`s survive either way
+                        // (dora-rs/dora#2029).
+                        self.begin_coordinator_reconnect(
+                            reason,
+                            reconnect.as_ref(),
+                            &mut reconnect_task,
+                        )?;
+                    }
+                }
+                Event::CoordinatorConnected(handshake) => {
+                    reconnect_task.settled();
+                    self.adopt_coordinator_connection(handshake).await;
+                }
+                Event::CoordinatorReconnectFailed(err) => {
+                    return Err(eyre::Report::new(CoordinatorGone(err)));
                 }
                 Event::MetricsInterval => {
                     self.spawn_metrics_collection();
@@ -2312,6 +2492,51 @@ async fn set_up_event_stream(
         peer_zenoh_endpoints,
         coordinator_sender,
         coordinator_events,
+    ) = register_coordinator(coordinator_ws_addr, machine_id, labels, zenoh, clock).await?;
+    let dynamic_node_events = dynamic_node_events_rx.into_stream().map(|e| Timestamped {
+        inner: Event::DynamicNode(e.inner),
+        timestamp: e.timestamp,
+    });
+    let incoming = (
+        coordinator_events,
+        remote_daemon_events,
+        dynamic_node_events,
+    )
+        .merge();
+    Ok((
+        daemon_id,
+        reserved_listen_endpoint,
+        peer_zenoh_endpoints,
+        coordinator_sender,
+        incoming,
+    ))
+}
+
+/// Register with the coordinator and wrap its inbound events as daemon events.
+///
+/// Split out of [`set_up_event_stream`] so the background reconnect
+/// (dora-rs/dora#4123) can open a connection without also taking over the
+/// remote-daemon and dynamic-node streams, which the original `run_inner` call
+/// keeps delivering across the outage.
+async fn register_coordinator(
+    coordinator_ws_addr: SocketAddr,
+    machine_id: &Option<String>,
+    labels: BTreeMap<String, String>,
+    zenoh: ZenohRegistration,
+    clock: &Arc<HLC>,
+) -> eyre::Result<(
+    DaemonId,
+    Option<String>,
+    Vec<String>,
+    coordinator::CoordinatorSender,
+    impl Stream<Item = Timestamped<Event>> + Send + 'static,
+)> {
+    let (
+        daemon_id,
+        reserved_listen_endpoint,
+        peer_zenoh_endpoints,
+        coordinator_sender,
+        coordinator_events,
     ) = coordinator::register(
         coordinator_ws_addr,
         machine_id.clone(),
@@ -2330,23 +2555,105 @@ async fn set_up_event_stream(
             timestamp,
         },
     );
-    let dynamic_node_events = dynamic_node_events_rx.into_stream().map(|e| Timestamped {
-        inner: Event::DynamicNode(e.inner),
-        timestamp: e.timestamp,
-    });
-    let incoming = (
-        coordinator_events,
-        remote_daemon_events,
-        dynamic_node_events,
-    )
-        .merge();
     Ok((
         daemon_id,
         reserved_listen_endpoint,
         peer_zenoh_endpoints,
         coordinator_sender,
-        incoming,
+        coordinator_events,
     ))
+}
+
+/// Reconnect to the coordinator in the background while the event loop keeps
+/// running (dora-rs/dora#4123).
+///
+/// On success it queues [`Event::CoordinatorConnected`] and then forwards the
+/// new connection's inbound events into the daemon's own event channel, so the
+/// event loop adopts the connection between two ordinary events. If the
+/// coordinator stays unreachable past [`COORDINATOR_RECONNECT_RETRY_WINDOW`],
+/// it queues [`Event::CoordinatorReconnectFailed`] and stops.
+fn spawn_coordinator_reconnect(
+    config: ReconnectConfig,
+    events_tx: mpsc::Sender<Timestamped<Event>>,
+    clock: Arc<HLC>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let started = Instant::now();
+        loop {
+            let zenoh = ZenohRegistration {
+                bind: config.zenoh_bind,
+                advertise: AdvertiseListener::Bound(config.bound_listen_endpoint.clone()),
+                reserved: config.reserved_listen_endpoint.clone(),
+            };
+            let attempt = tokio::time::timeout(
+                COORDINATOR_RECONNECT_TIMEOUT,
+                register_coordinator(
+                    config.coordinator_ws_addr,
+                    &config.machine_id,
+                    config.labels.clone(),
+                    zenoh,
+                    &config.clock,
+                ),
+            )
+            .await;
+            let attempt = match attempt {
+                Ok(result) => result,
+                Err(_elapsed) => Err(eyre!(
+                    "timed out connecting to coordinator after {COORDINATOR_RECONNECT_TIMEOUT:?}"
+                )),
+            };
+
+            let err = match attempt {
+                Ok((
+                    daemon_id,
+                    _reserved_listen_endpoint,
+                    _peer_zenoh_endpoints,
+                    sender,
+                    events,
+                )) => {
+                    tracing::info!("reconnected to dora-coordinator");
+                    let handshake = CoordinatorHandshake { daemon_id, sender };
+                    if events_tx
+                        .send(Timestamped {
+                            inner: Event::CoordinatorConnected(handshake),
+                            timestamp: clock.new_timestamp(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    // The new connection's events join the daemon's own event
+                    // channel, in order after the handshake above.
+                    let mut events = pin!(events);
+                    while let Some(event) = events.next().await {
+                        if events_tx.send(event).await.is_err() {
+                            return;
+                        }
+                    }
+                    // The connection ended again. The daemon notices through its
+                    // heartbeat and starts the next reconnect.
+                    return;
+                }
+                Err(err) => err,
+            };
+            tracing::warn!("failed to reconnect to coordinator: {err:#}");
+
+            if started.elapsed() >= COORDINATOR_RECONNECT_RETRY_WINDOW {
+                let _ = events_tx
+                    .send(Timestamped {
+                        inner: Event::CoordinatorReconnectFailed(eyre!(
+                            "failed to reconnect to coordinator within \
+                             {COORDINATOR_RECONNECT_RETRY_WINDOW:?}: {err:#}; daemon exiting"
+                        )),
+                        timestamp: clock.new_timestamp(),
+                    })
+                    .await;
+                return;
+            }
+            tokio::time::sleep(COORDINATOR_RECONNECT_BACKOFF).await;
+        }
+    })
 }
 
 /// Best-effort stack capture of a stuck node before it is killed, so the

@@ -228,21 +228,28 @@ impl Daemon {
         #[cfg(feature = "tensor-pool")]
         self.pool_cleanup_dataflow(dataflow_id).await;
 
-        if let Some(sender) = &self.coordinator_sender {
-            match self
-                .send_all_nodes_finished(sender, dataflow_id, &result)
-                .await
-            {
-                // Queued, not yet known to be delivered: kept for a resend
-                // should this connection turn out to have lost it.
-                Ok(()) => {
-                    self.unconfirmed_finished_dataflows
-                        .insert(dataflow_id, (result, Instant::now()));
-                }
-                Err(err) => {
-                    self.pending_finished_dataflows.insert(dataflow_id, result);
-                    return Err(err);
-                }
+        // Queue the report even when no connection is live, so a dataflow that
+        // finishes during a coordinator outage is reported after the reconnect
+        // instead of being dropped (dora-rs/dora#4123). With a live connection
+        // it is queued as unconfirmed until the connection has outlived
+        // `FINISH_REPORT_CONFIRM_AFTER`.
+        let Some(sender) = &self.coordinator_sender else {
+            self.pending_finished_dataflows.insert(dataflow_id, result);
+            return Ok(());
+        };
+        match self
+            .send_all_nodes_finished(sender, dataflow_id, &result)
+            .await
+        {
+            // Queued, not yet known to be delivered: kept for a resend
+            // should this connection turn out to have lost it.
+            Ok(()) => {
+                self.unconfirmed_finished_dataflows
+                    .insert(dataflow_id, (result, Instant::now()));
+            }
+            Err(err) => {
+                self.pending_finished_dataflows.insert(dataflow_id, result);
+                return Err(err);
             }
         }
 

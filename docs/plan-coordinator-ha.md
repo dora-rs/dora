@@ -46,6 +46,14 @@ Add `previous_daemon_id: Option<DaemonId>` to `DaemonRegisterRequest` (`#[serde(
 
 Instead of `bail!("lost connection to coordinator")`, set `coordinator_sender = None` and continue the event loop. Skip non-critical sends (logs, metrics, heartbeats). Buffer critical ones (build results, spawn results) for replay on reconnect.
 
+**Done.** The reconnect runs as a background task
+(`spawn_coordinator_reconnect`) and the event loop adopts the new connection
+between two events, so timers, `input_timeout` deadlines and health checks keep
+running through the outage. A dataflow that finishes while disconnected is
+queued and reported by the next connection. The 30 s retry window still applies:
+the daemon exits if the coordinator stays unreachable, rather than run on
+without one.
+
 ## Phase 2: Dataflow State Reconstruction
 
 ### 2.1 Enrich DataflowRecord
