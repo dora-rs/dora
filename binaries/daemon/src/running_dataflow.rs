@@ -700,46 +700,51 @@ impl RunningDataflow {
         matches!(status, DataflowStatus::AllNodesReady) && !self.dataflow_started && !self.stop_sent
     }
 
-    /// Stop the non-cohort nodes a failed startup barrier released with
-    /// `Ok(())` ([`DataflowStatus::StartupFailed`]'s `spared` list).
+    /// Act on a barrier status: start the dataflow on `AllNodesReady` (gated
+    /// by [`Self::should_start_on_barrier_completion`]), or stop the nodes a
+    /// failed barrier spared ([`DataflowStatus::StartupFailed`]). Every
+    /// barrier-completion trigger goes through here, so none can drop either
+    /// half (dora-rs/dora#2967, #4355).
     ///
-    /// A failed barrier never starts the dataflow, and its surviving cohort
-    /// members are exiting on the startup error. A spared node — a
-    /// `dora node add` or a dynamic node that arrived mid-startup — would
-    /// otherwise sit subscribed on a dataflow that never ticks a timer and,
-    /// being alive, keeps a non-dynamic one from ever finishing
-    /// (dora-rs/dora#2967, #4355). Every barrier-completion trigger calls
-    /// this alongside [`Self::should_start_on_barrier_completion`], on both
-    /// single- and multi-daemon dataflows.
-    ///
-    /// Nothing to do once `stop_sent` is set: `stop_all` already stopped
-    /// every node, and `Daemon::subscribe` answers a late subscriber of a
-    /// stopping dataflow with `Stop`.
-    pub(crate) async fn stop_spared_by_failed_startup(
+    /// Only the spared nodes are stopped, not the whole dataflow: the cohort
+    /// survivors are already exiting on the startup error, and `stop_all`
+    /// would mark them as cleanly stopped rather than failed. Once `stop_sent`
+    /// is set nothing is left to do — `stop_all` stopped every node, and
+    /// `Daemon::subscribe` answers a later subscriber with `Stop`.
+    pub(crate) async fn on_barrier_completion(
         &mut self,
-        status: &DataflowStatus,
-        clock: &HLC,
+        status: DataflowStatus,
+        events_tx: &mpsc::Sender<Timestamped<Event>>,
+        clock: &Arc<HLC>,
         logger: &mut crate::log::DataflowLogger<'_>,
-    ) {
-        let DataflowStatus::StartupFailed { spared } = status else {
-            return;
-        };
-        if self.stop_sent {
-            return;
-        }
-        for node_id in spared {
-            logger
-                .log(
-                    LogLevel::Warn,
-                    Some(node_id.clone()),
-                    Some("daemon".into()),
-                    "stopping node: the dataflow failed during startup, so it will never start",
-                )
-                .await;
-            if let Err(err) = self.stop_single_node(node_id, clock, None) {
-                tracing::debug!("could not stop spared node `{node_id}`: {err}");
+        start_message: &str,
+    ) -> eyre::Result<()> {
+        match status {
+            DataflowStatus::AllNodesReady if self.should_start_on_barrier_completion(&status) => {
+                logger
+                    .log(LogLevel::Info, None, Some("daemon".into()), start_message)
+                    .await;
+                self.start(events_tx, clock).await?;
             }
+            DataflowStatus::StartupFailed { spared } if !self.stop_sent => {
+                for node_id in spared {
+                    logger
+                        .log(
+                            LogLevel::Warn,
+                            Some(node_id.clone()),
+                            Some("daemon".into()),
+                            "stopping node: the dataflow failed during startup, \
+                             so it will never start",
+                        )
+                        .await;
+                    if let Err(err) = self.stop_single_node(&node_id, clock, None) {
+                        tracing::debug!("could not stop spared node `{node_id}`: {err}");
+                    }
+                }
+            }
+            _ => {}
         }
+        Ok(())
     }
 
     pub(crate) async fn start(

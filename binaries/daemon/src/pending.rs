@@ -347,20 +347,17 @@ impl PendingNodes {
             // for something it has no relationship to, and (because the
             // node then fails its own `Node()` init) takes down a
             // healthy node (dora-rs/dora#2917).
-            let scoped_result = if self.cohort.contains(&node_id) {
-                result.clone()
-            } else {
-                if result.is_err() {
-                    spared.push(node_id.clone());
-                }
-                Ok(())
-            };
+            let in_cohort = self.cohort.contains(&node_id);
+            let scoped_result = if in_cohort { result.clone() } else { Ok(()) };
             if scoped_result.is_err()
                 && let Some(causing_node) = node_exited_before_subscribe
             {
                 cascading_errors.report_cascading_error(causing_node.clone(), node_id.clone());
             }
             let _ = reply_sender.send(DaemonReply::Result(scoped_result));
+            if !in_cohort && result.is_err() {
+                spared.push(node_id);
+            }
         }
 
         if result.is_ok() {
@@ -753,11 +750,7 @@ mod tests {
     /// The `spared` list of a failed barrier, or a panic naming the status.
     fn spared_of(status: &DataflowStatus) -> Vec<NodeId> {
         match status {
-            DataflowStatus::StartupFailed { spared } => {
-                let mut spared = spared.clone();
-                spared.sort();
-                spared
-            }
+            DataflowStatus::StartupFailed { spared } => spared.clone(),
             other => panic!("expected a failed startup barrier, got {other:?}"),
         }
     }

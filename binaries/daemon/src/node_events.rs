@@ -270,7 +270,7 @@ impl Daemon {
                                 &mut logger,
                             )
                             .await?;
-                        // `should_start_on_barrier_completion` keeps this to a
+                        // `on_barrier_completion` keeps this to a
                         // single spawn (`start()` sets `dataflow_started`) and
                         // suppresses it entirely once `stop_sent` is set. A late
                         // subscribe during teardown is an expected path, not a
@@ -280,20 +280,15 @@ impl Daemon {
                         // its subscription completes the barrier and would
                         // otherwise start the dataflow that is already stopping
                         // (dora-rs/dora#3053).
-                        if dataflow.should_start_on_barrier_completion(&status) {
-                            logger
-                                .log(
-                                    LogLevel::Info,
-                                    None,
-                                    Some("daemon".into()),
-                                    "all nodes are ready, starting dataflow",
-                                )
-                                .await;
-                            dataflow.start(&self.events_tx, &self.clock).await?;
-                        }
                         dataflow
-                            .stop_spared_by_failed_startup(&status, &self.clock, &mut logger)
-                            .await;
+                            .on_barrier_completion(
+                                status,
+                                &self.events_tx,
+                                &self.clock,
+                                &mut logger,
+                                "all nodes are ready, starting dataflow",
+                            )
+                            .await?;
                     }
                 }
             }
@@ -1152,35 +1147,23 @@ impl Daemon {
             )
             .await?;
 
-        // If this death completed the startup barrier (the dying node was the
-        // last cohort member yet to subscribe), the barrier resolves to
-        // `AllNodesReady` just as a final subscribe or a `RemoveNode` would —
-        // and both of those callers start the dataflow here. Do the same, so a
-        // non-cohort survivor that was answered `Ok(())` (since #2933) isn't
-        // left parked on a dataflow that never starts and never tears down
-        // (#2967). `should_start_on_barrier_completion` keeps that idempotent
-        // (it gates on `dataflow_started`) and additionally suppresses the start
-        // once the dataflow is stopping (dora-rs/dora#3053) — the stop ladder
-        // itself kills a still-pending non-dynamic cohort member, so this
-        // trigger is reachable during teardown.
-        if dataflow.should_start_on_barrier_completion(&status) {
-            logger
-                .log(
-                    LogLevel::Info,
-                    None,
-                    Some("daemon".into()),
-                    "startup barrier completed by a node exit, starting dataflow",
-                )
-                .await;
-            dataflow.start(&self.events_tx, &self.clock).await?;
-        }
-        // A death that completes the barrier usually completes it as
-        // `StartupFailed` (the dying node was a cohort member that never
-        // subscribed): nothing starts, so stop the non-cohort survivors it
-        // released rather than strand them (#2967, #4355).
+        // A death can complete the startup barrier just as a final subscribe
+        // or a `RemoveNode` can — usually as `StartupFailed`, since the dying
+        // node was a cohort member that never subscribed. Act on the status
+        // like those callers do, or a non-cohort survivor answered `Ok(())`
+        // (#2933) is left parked on a dataflow that never starts and never
+        // tears down (#2967, #4355). The `stop_sent` gate inside matters here:
+        // the stop ladder itself kills a still-pending cohort member, so this
+        // trigger is reachable during teardown (dora-rs/dora#3053).
         dataflow
-            .stop_spared_by_failed_startup(&status, &self.clock, &mut logger)
-            .await;
+            .on_barrier_completion(
+                status,
+                &self.events_tx,
+                &self.clock,
+                &mut logger,
+                "startup barrier completed by a node exit, starting dataflow",
+            )
+            .await?;
 
         // node only reaches here if it will not be restarted
         let might_restart = false;
