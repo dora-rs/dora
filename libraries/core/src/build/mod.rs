@@ -633,16 +633,26 @@ mod tests {
 
     #[test]
     fn build_info_from_existing_clones_resolves_git_subdir_and_hub_confinement() {
+        use std::collections::BTreeMap;
+
+        use super::GitManager;
         use crate::descriptor::{Descriptor, DescriptorExt};
-        use dora_message::common::{GitSource, HubProvenance};
+        use dora_message::{
+            common::{GitSource, HubProvenance},
+            id::NodeId,
+        };
 
         let base = tempfile::tempdir().unwrap();
         let descriptor = Descriptor::parse(
-            b"nodes:\n  - id: hub-node\n    path: run.py\n    build: pip install -e .\n  - id: plain-node\n    path: ./plain\n"
+            b"nodes:\n  - id: hub-node\n    path: run.py\n    build: pip install -e .\n  - id: git-node\n    path: ./git_bin\n  - id: plain-node\n    path: ./plain\n"
                 .to_vec(),
         )
         .unwrap();
         let resolved_nodes = descriptor.resolve_aliases_and_set_defaults().unwrap();
+
+        let hub_node_id: NodeId = "hub-node".parse().unwrap();
+        let git_node_id: NodeId = "git-node".parse().unwrap();
+        let plain_node_id: NodeId = "plain-node".parse().unwrap();
 
         let repo_url = "https://github.com/example/repo.git";
         let commit_hash = "deadbeef";
@@ -657,40 +667,53 @@ mod tests {
         std::fs::create_dir_all(&subdir_path).unwrap();
         let expected_subdir = super::confine_subdir(&clone_dir, "nodes/hub").unwrap();
         let expected_env_dir =
-            managed_python_env_dir(&resolved_nodes["hub-node"], &expected_subdir).unwrap();
+            managed_python_env_dir(&resolved_nodes[&hub_node_id], &expected_subdir).unwrap();
         std::fs::create_dir_all(&expected_env_dir).unwrap();
 
-        let git_sources = BTreeMap::from([(
-            "hub-node".parse().unwrap(),
-            GitSource {
-                repo: repo_url.to_string(),
-                commit_hash: commit_hash.to_string(),
-                subdir: Some("nodes/hub".to_string()),
-                hub: Some(HubProvenance {
-                    name: "example/hub-node".to_string(),
-                    version: "0.1.0".to_string(),
-                    manifest_digest: None,
-                }),
-            },
-        )]);
+        let git_sources = BTreeMap::from([
+            (
+                hub_node_id.clone(),
+                GitSource {
+                    repo: repo_url.to_string(),
+                    commit_hash: commit_hash.to_string(),
+                    subdir: Some("nodes/hub".to_string()),
+                    hub: Some(HubProvenance {
+                        name: "example/hub-node".to_string(),
+                        version: "0.1.0".to_string(),
+                        manifest_digest: None,
+                    }),
+                },
+            ),
+            (
+                git_node_id.clone(),
+                GitSource {
+                    repo: repo_url.to_string(),
+                    commit_hash: commit_hash.to_string(),
+                    subdir: None,
+                    hub: None,
+                },
+            ),
+        ]);
 
         let info =
             super::build_info_from_existing_clones(&resolved_nodes, &git_sources, base.path())
                 .unwrap();
 
         assert_eq!(
-            info.node_working_dirs.get(&"hub-node".parse().unwrap()),
+            info.node_working_dirs.get(&hub_node_id),
             Some(&expected_subdir)
         );
+        assert_eq!(info.node_working_dirs.get(&git_node_id), Some(&clone_dir));
         assert_eq!(
-            info.node_working_dirs.get(&"plain-node".parse().unwrap()),
+            info.node_working_dirs.get(&plain_node_id),
             Some(&base.path().to_path_buf())
         );
         assert_eq!(
-            info.python_env_dirs.get(&"hub-node".parse().unwrap()),
+            info.python_env_dirs.get(&hub_node_id),
             Some(&expected_env_dir)
         );
-        assert!(info.confined_nodes.contains(&"hub-node".parse().unwrap()));
-        assert!(!info.confined_nodes.contains(&"plain-node".parse().unwrap()));
+        assert!(info.confined_nodes.contains(&hub_node_id));
+        assert!(!info.confined_nodes.contains(&git_node_id));
+        assert!(!info.confined_nodes.contains(&plain_node_id));
     }
 }

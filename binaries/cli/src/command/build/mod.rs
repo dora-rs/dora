@@ -619,6 +619,9 @@ pub fn build(cfg: BuildConfig) -> eyre::Result<()> {
         BuildKind::ThroughCoordinator {
             coordinator_session,
         } => {
+            if parallel {
+                log::warn!("`--parallel` is ignored when building through the coordinator");
+            }
             let inferred_local_working_dir =
                 local_working_dir(&dataflow_path, &dataflow_descriptor, &coordinator_session)?;
             let local_working_dir = select_distributed_working_dir(
