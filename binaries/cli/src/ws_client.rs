@@ -449,6 +449,23 @@ pub(crate) fn topic_channel(limits: TopicBufferLimits) -> (TopicSubscriber, Topi
 /// the CLI runs out of memory (e.g. `dora topic echo` on a large camera
 /// topic). A frame that would overfill the backlog — by count or by bytes —
 /// is dropped instead, before its payload is copied.
+/// The coordinator's `topic_end` event: the subscription's dataflow has
+/// finished, and every frame for it has already been sent. Dropping the
+/// subscriber's sender lets its receiver drain the queued frames and then see
+/// the end, so `dora topic echo` exits instead of waiting forever.
+fn end_topic_subscription(topic_subscribers: &mut TopicSubscribers, payload: &str) {
+    #[derive(serde::Deserialize)]
+    struct TopicEnd {
+        subscription_id: Uuid,
+    }
+    match serde_json::from_str::<TopicEnd>(payload) {
+        Ok(end) => {
+            topic_subscribers.remove(&end.subscription_id);
+        }
+        Err(e) => tracing::warn!("failed to parse topic_end event: {e}"),
+    }
+}
+
 fn dispatch_topic_frame(topic_subscribers: &mut TopicSubscribers, data: &[u8]) {
     let Some((sub_id_bytes, payload)) = data.split_first_chunk::<16>() else {
         tracing::warn!("binary WS frame too short ({} bytes)", data.len());
@@ -594,6 +611,9 @@ async fn session_loop(ws_stream: WsStream, mut cmd_rx: mpsc::UnboundedReceiver<S
                                 && let Some(payload) = &frame.payload {
                                     let bytes = payload.get().as_bytes().to_vec();
                                     log_subscribers.retain(|tx| tx.send(Ok(bytes.clone())).is_ok());
+                                } else if event_name == "topic_end"
+                                && let Some(payload) = &frame.payload {
+                                    end_topic_subscription(&mut topic_subscribers, payload.get());
                                 }
                         } else if let Some(id) = frame.id {
                             handle_response(
