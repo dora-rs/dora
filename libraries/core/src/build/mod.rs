@@ -630,4 +630,67 @@ mod tests {
         let err = super::confine_subdir(clone.path(), "escape").unwrap_err();
         assert!(err.to_string().contains("escapes the repository"), "{err}");
     }
+
+    #[test]
+    fn build_info_from_existing_clones_resolves_git_subdir_and_hub_confinement() {
+        use crate::descriptor::{Descriptor, DescriptorExt};
+        use dora_message::common::{GitSource, HubProvenance};
+
+        let base = tempfile::tempdir().unwrap();
+        let descriptor = Descriptor::parse(
+            b"nodes:\n  - id: hub-node\n    path: run.py\n    build: pip install -e .\n  - id: plain-node\n    path: ./plain\n"
+                .to_vec(),
+        )
+        .unwrap();
+        let resolved_nodes = descriptor.resolve_aliases_and_set_defaults().unwrap();
+
+        let repo_url = "https://github.com/example/repo.git";
+        let commit_hash = "deadbeef";
+        let git_base_dir = base.path().join("git");
+        let clone_dir = GitManager::clone_dir_path(
+            &git_base_dir,
+            &url::Url::parse(repo_url).unwrap(),
+            &commit_hash.to_string(),
+        )
+        .unwrap();
+        let subdir_path = clone_dir.join("nodes/hub");
+        std::fs::create_dir_all(&subdir_path).unwrap();
+        let expected_subdir = super::confine_subdir(&clone_dir, "nodes/hub").unwrap();
+        let expected_env_dir =
+            managed_python_env_dir(&resolved_nodes["hub-node"], &expected_subdir).unwrap();
+        std::fs::create_dir_all(&expected_env_dir).unwrap();
+
+        let git_sources = BTreeMap::from([(
+            "hub-node".parse().unwrap(),
+            GitSource {
+                repo: repo_url.to_string(),
+                commit_hash: commit_hash.to_string(),
+                subdir: Some("nodes/hub".to_string()),
+                hub: Some(HubProvenance {
+                    name: "example/hub-node".to_string(),
+                    version: "0.1.0".to_string(),
+                    manifest_digest: None,
+                }),
+            },
+        )]);
+
+        let info =
+            super::build_info_from_existing_clones(&resolved_nodes, &git_sources, base.path())
+                .unwrap();
+
+        assert_eq!(
+            info.node_working_dirs.get(&"hub-node".parse().unwrap()),
+            Some(&expected_subdir)
+        );
+        assert_eq!(
+            info.node_working_dirs.get(&"plain-node".parse().unwrap()),
+            Some(&base.path().to_path_buf())
+        );
+        assert_eq!(
+            info.python_env_dirs.get(&"hub-node".parse().unwrap()),
+            Some(&expected_env_dir)
+        );
+        assert!(info.confined_nodes.contains(&"hub-node".parse().unwrap()));
+        assert!(!info.confined_nodes.contains(&"plain-node".parse().unwrap()));
+    }
 }
