@@ -419,6 +419,10 @@ pub fn managed_clone_git_command(dir: Option<&Path>) -> Command {
 }
 
 /// Run a git command, returning trimmed stdout.
+///
+/// On failure the error quotes git's stderr through
+/// [`sanitize_lines`](crate::sanitize_lines): it carries the remote's
+/// `remote:` sideband lines, which the index host controls (#4368).
 fn git(dir: Option<&Path>, args: &[&str]) -> eyre::Result<String> {
     let output = managed_clone_git_command(dir)
         .args(args)
@@ -428,7 +432,7 @@ fn git(dir: Option<&Path>, args: &[&str]) -> eyre::Result<String> {
         eyre::bail!(
             "`git {}` failed: {}",
             args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
+            crate::sanitize_lines(String::from_utf8_lossy(&output.stderr).trim())
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -491,6 +495,35 @@ source:
             path: Some("node-index".into()),
             namespaces: vec![],
         }
+    }
+
+    /// A failed git command's error quotes the remote's stderr, which the
+    /// index host controls: terminal escapes and bidi overrides in it must
+    /// not survive into the error (#4368). `--upload-pack` stands in for a
+    /// hostile server writing a raw ESC sequence to its sideband.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_git_command_sanitizes_the_remote_stderr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = tmp.path().join("remote.git");
+        git(None, &["init", "-q", "--bare", remote.to_str().unwrap()]).unwrap();
+        let err = git(
+            None,
+            &[
+                "clone",
+                "--upload-pack",
+                "printf '\\033[31mred\\342\\200\\256rev\\nsecond\\n' >&2; exit 1; :",
+                remote.to_str().unwrap(),
+                tmp.path().join("dst").to_str().unwrap(),
+            ],
+        )
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("[31mredrev"), "{message:?}");
+        assert!(!message.contains('\x1b'), "{message:?}");
+        assert!(!message.contains('\u{202E}'), "{message:?}");
+        // line structure is kept, so a multi-line git error stays readable
+        assert!(message.contains("\nsecond"), "{message:?}");
     }
 
     /// Every repository-locating variable this git knows about is cleared,

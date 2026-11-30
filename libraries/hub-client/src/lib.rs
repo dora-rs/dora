@@ -19,6 +19,40 @@ pub mod transport;
 // re-exported so consumers can name version types without a separate dep
 pub use semver;
 
+/// Strip control and bidirectional/format characters from untrusted text
+/// (index content, a remote's git output) before it reaches a terminal: a
+/// hostile index could otherwise inject terminal escapes or visually reorder
+/// the rendered line.
+///
+/// `char::is_control` only covers Unicode category **Cc** (C0/C1 controls such
+/// as ESC). It does *not* cover the bidi and separator format characters used
+/// in Trojan-Source-style spoofing (CVE-2021-42574) — right-to-left overrides,
+/// isolates, and line/paragraph separators — which can reorder or split a line
+/// on the terminal even after the controls are gone. Drop those too.
+///
+/// Newlines are controls, so they are dropped as well; see
+/// [`sanitize_lines`] for multi-line text.
+pub fn sanitize(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    *c,
+                    '\u{061C}'                // arabic letter mark
+                        | '\u{200E}'..='\u{200F}' // left/right-to-left mark
+                        | '\u{2028}'..='\u{2029}' // line / paragraph separator
+                        | '\u{202A}'..='\u{202E}' // bidi embeddings + overrides
+                        | '\u{2066}'..='\u{2069}' // bidi isolates
+                )
+        })
+        .collect()
+}
+
+/// [`sanitize`] each line of `s`, keeping the line breaks (normalized to `\n`).
+pub fn sanitize_lines(s: &str) -> String {
+    s.lines().map(sanitize).collect::<Vec<_>>().join("\n")
+}
+
 /// The namespace bare package names resolve to (spec §7.2).
 pub const OFFICIAL_NAMESPACE: &str = "dora-rs";
 
@@ -176,6 +210,16 @@ pub const OFFICIAL_INDEX_ALIAS: &str = "official";
 #[cfg(test)]
 mod tests {
     use super::{local_path_to_file_url, validate_git_url, validate_git_url_untrusted};
+
+    #[test]
+    fn sanitize_lines_keeps_line_breaks_only() {
+        use super::sanitize_lines;
+        assert_eq!(
+            sanitize_lines("a\x1b[31mb\r\nc\u{202E}d\n\te"),
+            "a[31mb\ncd\ne"
+        );
+        assert_eq!(sanitize_lines("one line"), "one line");
+    }
 
     #[test]
     fn untrusted_index_sources_reject_local_paths() {
