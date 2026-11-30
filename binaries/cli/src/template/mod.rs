@@ -59,6 +59,49 @@ pub(crate) fn validate_name(kind: &str, name: &str, allow_spaces: bool) -> eyre:
     Ok(())
 }
 
+/// Validates a C/C++ node name: [`validate_name`], plus the names the
+/// generated `CMakeLists.txt` cannot use for the node's `add_executable`
+/// target. Compared case-insensitively, because on the case-insensitive file
+/// systems of macOS and Windows `dora_c` and `Dora_c` share build directories.
+pub(crate) fn validate_cmake_node_name(name: &str) -> eyre::Result<()> {
+    const CMAKE_RESERVED: &[&str] = &[
+        // reserved by CMake (policy CMP0037): a configure error
+        "all",
+        "ALL_BUILD",
+        "clean",
+        "edit_cache",
+        "help",
+        "install",
+        "preinstall",
+        "rebuild_cache",
+        "ZERO_CHECK",
+        // the template's own targets
+        "Dora_c",
+        "Dora_cxx",
+        // libraries the node links: CMake would resolve them to the node itself
+        "dora_node_api_c",
+        "dora_node_api_cxx",
+        "m",
+        "z",
+        "ws2_32",
+        "userenv",
+        "ntdll",
+        "bcrypt",
+        // build-tree directories the executable cannot overwrite (`dora` also
+        // covers the `Dora` target)
+        "dora",
+        "include",
+    ];
+    validate_name("node", name, false)?;
+    if CMAKE_RESERVED
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(name))
+    {
+        bail!("node name `{name}` is reserved by CMake or the node template and cannot be used");
+    }
+    Ok(())
+}
+
 /// Path to the dora workspace root (two levels above the CLI crate
 /// manifest), used by the C/C++ templates to reference dora via path
 /// dependencies when `use_path_deps` is set.
@@ -182,6 +225,77 @@ mod tests {
                 validate_name("node", name, false).is_err(),
                 "expected {name:?} to be rejected"
             );
+        }
+    }
+
+    // Each of these breaks the generated CMakeLists at configure, link or
+    // output time; see `validate_cmake_node_name`.
+    #[test]
+    fn validate_cmake_node_name_rejects_reserved_and_template_names() {
+        for name in [
+            "all",
+            "install",
+            "INSTALL",
+            "ALL_BUILD",
+            "ZERO_CHECK",
+            "Dora",
+            "Dora_c",
+            "dora_c",
+            "Dora_cxx",
+            "dora_node_api_c",
+            "m",
+            "z",
+            "ws2_32",
+            "include",
+        ] {
+            assert!(
+                validate_cmake_node_name(name).is_err(),
+                "expected {name:?} to be rejected"
+            );
+        }
+        for name in ["installer", "my-node", "talker_1", "dora_node"] {
+            assert!(validate_cmake_node_name(name).is_ok(), "{name:?}");
+        }
+    }
+
+    // Every library a node template links must be reserved, or a node named
+    // after it would link against itself.
+    #[test]
+    fn validate_cmake_node_name_covers_every_linked_library() {
+        for template in [
+            include_str!("c/node-cmake-template.txt"),
+            include_str!("cxx/node-cmake-template.txt"),
+        ] {
+            for call in template.split("target_link_libraries(").skip(1) {
+                let args = call.split(')').next().unwrap_or_default();
+                for lib in args.split_whitespace() {
+                    if lib == "___name___" || lib.starts_with('"') || lib.ends_with('"') {
+                        continue;
+                    }
+                    assert!(
+                        validate_cmake_node_name(lib).is_err(),
+                        "linked library {lib:?} is not reserved"
+                    );
+                }
+            }
+        }
+    }
+
+    // The C/C++ node paths must call the CMake check, before any file is
+    // written.
+    #[test]
+    fn create_rejects_cmake_reserved_node_name_for_c_and_cxx() {
+        for lang in [crate::Lang::C, crate::Lang::Cxx] {
+            let dir = tempfile::tempdir().expect("failed to create temp dir");
+            let target = dir.path().join("target");
+            let args = crate::CommandNew {
+                kind: crate::Kind::Node,
+                lang,
+                name: "install".into(),
+                path: Some(target.clone()),
+            };
+            assert!(create(args, false).is_err(), "lang={lang:?}");
+            assert!(!target.exists(), "lang={lang:?} created {target:?}");
         }
     }
 
