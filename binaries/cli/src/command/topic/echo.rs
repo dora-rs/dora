@@ -12,7 +12,7 @@ use eyre::{Context, eyre};
 
 use crate::{
     command::{
-        Executable, default_tracing,
+        Executable, stderr_tracing,
         topic::{
             catch_arrow_panic,
             selector::{TopicSelector, public_topic_output_id},
@@ -74,7 +74,7 @@ pub struct Echo {
 
 impl Executable for Echo {
     fn execute(self) -> eyre::Result<()> {
-        default_tracing()?;
+        stderr_tracing()?;
 
         inspect(
             self.coordinator,

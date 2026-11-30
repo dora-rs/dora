@@ -185,6 +185,12 @@ zenoh, so their data doesn't pass through the coordinator. Their request sets
   links to a single endpoint. It subscribes there to the outputs' data and
   `@schema` keys, and rebuilds each sample into the same frame payload a relayed
   frame carries.
+- That session starts from the deployment's zenoh settings, as the daemons'
+  do: the file named by `ZENOH_CONFIG`, or the `DORA_ZENOH_CONFIG_OVERLAY`
+  overlay. TLS, authentication or a `namespace` set there therefore apply to the
+  CLI too, when it runs with the same variables. Client mode, the one endpoint,
+  no listener and no multicast are set on top of them, and the overlay's
+  endpoint lists are left out.
 - It also subscribes to each output's control key. A message that takes the
   daemon path instead of the node's own zenoh publisher (every message of an
   output pinned there, for example one with a `queue_policy: backpressure`
@@ -202,6 +208,9 @@ The CLI relays instead, on the same receiver, when it can't use the direct path:
 - `DORA_TOPIC_DIRECT=off` is set.
 
 `dora record --proxy` always relays.
+
+`dora topic echo` and `dora topic info` log to stderr, so the warnings zenoh
+prints when an endpoint can't be reached stay out of their output.
 
 If the direct path connects but nothing arrives, for example through an SSH
 tunnel to the coordinator, which both sides see as local, `dora topic echo`'s

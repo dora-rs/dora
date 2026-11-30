@@ -22,8 +22,8 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use dora_core::{
     debug_topic::{DebugSchemaCache, prepare_debug_topic_frame, retain_published_schema},
     topics::{
-        zenoh_daemon_control_topic, zenoh_endpoint_is_loopback, zenoh_output_publish_topic,
-        zenoh_output_schema_topic,
+        client_zenoh_config, zenoh_daemon_control_topic, zenoh_endpoint_is_loopback,
+        zenoh_output_publish_topic, zenoh_output_schema_topic,
     },
     uhlc::HLC,
 };
@@ -137,27 +137,11 @@ async fn open_sources(
 }
 
 /// A zenoh session that links to `endpoint` only: client mode, so it opens no
-/// listener and joins no mesh, and no multicast scouting.
+/// listener and joins no mesh, and no multicast scouting. It honors the
+/// deployment's `ZENOH_CONFIG` or `DORA_ZENOH_CONFIG_OVERLAY` like the daemons
+/// do, so TLS, auth or a namespace set there apply here as well.
 async fn open_client_session(endpoint: &str) -> eyre::Result<zenoh::Session> {
-    let mut config = zenoh::Config::default();
-    let insert = |config: &mut zenoh::Config, key: &str, value: &str| {
-        config
-            .insert_json5(key, value)
-            .map_err(|e| eyre!("invalid zenoh config `{key}`: {e}"))
-    };
-    insert(&mut config, "mode", r#""client""#)?;
-    // Serialized rather than interpolated: the endpoint came over the wire.
-    insert(
-        &mut config,
-        "connect/endpoints",
-        &serde_json::to_string(&[endpoint])?,
-    )?;
-    insert(
-        &mut config,
-        "connect/timeout_ms",
-        &CONNECT_TIMEOUT.as_millis().to_string(),
-    )?;
-    insert(&mut config, "scouting/multicast/enabled", "false")?;
+    let config = client_zenoh_config(endpoint, CONNECT_TIMEOUT)?;
     // zenoh gives up after `connect/timeout_ms`; this only guards against it
     // not doing so.
     tokio::time::timeout(CONNECT_TIMEOUT * 2, zenoh::open(config))
