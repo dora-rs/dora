@@ -274,9 +274,17 @@ fn prepare_descriptor(
         );
     }
     if local_build_misses_daemon_metadata(&dataflow_descriptor, &dataflow_session) {
+        if dataflow_session.has_hub_overrides {
+            eyre::bail!(
+                "this dataflow was built locally with `--hub-override`, so the running daemon \
+                 does not have its local checkout working directories.\n\n  \
+                 use `dora run --hub-override ...` (or `dora daemon --run-dataflow` after `dora build --hub-override ...`) \
+                 instead of `dora start`"
+            );
+        }
         eyre::bail!(
-            "this dataflow was built locally (e.g. with `--local`, `--hub-override`, or before \
-             `dora up`), so the running daemon does not have its git/hub build metadata.\n\n  \
+            "this dataflow was built locally (e.g. with `--local` or before `dora up`), \
+             so the running daemon does not have its git/hub build metadata.\n\n  \
              run `dora build` against the running coordinator (without `--local`) before `dora start`, \
              or use `dora run` for local builds"
         );
