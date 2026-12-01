@@ -314,7 +314,11 @@ pub fn current_crate_version() -> semver::Version {
 /// `1.1.0` would reject each other although they speak the same 1.x protocol,
 /// and a release candidate could not run nodes or wheels from the stable
 /// release.
-pub(crate) fn versions_compatible(
+///
+/// Public only so that dora's own crates apply the same rule outside the
+/// handshakes. It is not part of the supported API.
+#[doc(hidden)]
+pub fn versions_compatible(
     crate_version: &semver::Version,
     specified_version: &semver::Version,
 ) -> Result<bool, String> {
