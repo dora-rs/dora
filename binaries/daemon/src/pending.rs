@@ -9,10 +9,12 @@ use dora_message::{
     daemon_to_coordinator::{CoordinatorRequest, DaemonEvent, LogLevel, Timestamped},
     daemon_to_node::DaemonReply,
 };
-use eyre::{Context, bail};
 use tokio::sync::oneshot;
 
-use crate::{CascadingErrorCauses, coordinator::CoordinatorSender, log::DataflowLogger};
+use crate::{
+    CascadingErrorCauses, coordinator::CoordinatorSender, coordinator_disconnected,
+    log::DataflowLogger,
+};
 
 pub struct PendingNodes {
     dataflow_id: DataflowId,
@@ -280,9 +282,11 @@ impl PendingNodes {
                 // and returning early from the latch below without reporting
                 // would leave this daemon in the coordinator's
                 // `pending_daemons` forever.
-                if !self.reported_init_to_coordinator {
-                    self.report_nodes_ready(coordinator_sender, clock.new_timestamp(), logger)
-                        .await?;
+                if !self.reported_init_to_coordinator
+                    && self
+                        .report_nodes_ready(coordinator_sender, clock.new_timestamp(), logger)
+                        .await?
+                {
                     self.reported_init_to_coordinator = true;
                 }
                 if let Some(exited_before_subscribe) = self.external_ready.clone() {
@@ -372,14 +376,47 @@ impl PendingNodes {
         }
     }
 
+    /// Whether this daemon still owes the coordinator an `AllNodesReady`.
+    ///
+    /// True for a multi-daemon dataflow whose local cohort finished while the
+    /// daemon was disconnected: the report was deferred rather than latched, so
+    /// it must be sent once a connection exists (dora-rs/dora#4123 review).
+    pub fn needs_all_nodes_ready_report(&self) -> bool {
+        self.local_nodes.is_empty() && self.external_nodes && !self.reported_init_to_coordinator
+    }
+
+    /// Send a start-barrier report that was deferred while disconnected.
+    pub async fn report_deferred_nodes_ready(
+        &mut self,
+        coordinator_sender: &mut Option<CoordinatorSender>,
+        timestamp: Timestamp,
+        logger: &mut DataflowLogger<'_>,
+    ) -> eyre::Result<()> {
+        if !self.needs_all_nodes_ready_report() {
+            return Ok(());
+        }
+        if self
+            .report_nodes_ready(coordinator_sender, timestamp, logger)
+            .await?
+        {
+            self.reported_init_to_coordinator = true;
+        }
+        Ok(())
+    }
+
+    /// Report this daemon's local cohort as ready, returning whether a report
+    /// was actually sent.
+    ///
+    /// `false` means there was no connection and the report is deferred; the
+    /// caller must not latch `reported_init_to_coordinator` in that case.
     async fn report_nodes_ready(
         &self,
         coordinator_sender: &mut Option<CoordinatorSender>,
         timestamp: Timestamp,
         logger: &mut DataflowLogger<'_>,
-    ) -> eyre::Result<()> {
-        let Some(sender) = coordinator_sender else {
-            bail!("no coordinator sender to send AllNodesReady");
+    ) -> eyre::Result<bool> {
+        let Some(sender) = coordinator_sender.as_ref() else {
+            return Ok(false);
         };
 
         logger
@@ -408,11 +445,12 @@ impl PendingNodes {
             },
             timestamp,
         })?;
-        sender
-            .send_event(&msg)
-            .await
-            .wrap_err("failed to send AllNodesReady message to dora-coordinator")?;
-        Ok(())
+        sender.send_event(&msg).await.map_err(|err| {
+            coordinator_disconnected(eyre::eyre!(
+                "failed to send AllNodesReady message to dora-coordinator: {err}"
+            ))
+        })?;
+        Ok(true)
     }
 }
 
@@ -842,36 +880,53 @@ mod tests {
     }
 
     /// With external (multi-daemon) nodes the barrier is resolved by the
-    /// coordinator, so a local removal that empties `local_nodes`
-    /// reports readiness upward instead of answering waiters, and does
-    /// so at most once.
+    /// coordinator, so a local removal that empties `local_nodes` reports
+    /// readiness upward at most once. While disconnected the report is
+    /// deferred instead of failing the event loop, and it is sent once a
+    /// connection exists (dora-rs/dora#4123 review).
     #[tokio::test]
-    async fn external_dataflows_report_ready_upward_at_most_once() {
+    async fn external_dataflows_defer_ready_report_until_connected() {
         let member = node("member");
         let mut p = pending();
         p.insert(member.clone());
         p.set_external_nodes(true);
         let mut daemon_logger = test_logger();
+        let mut logger = daemon_logger.for_dataflow(uuid::Uuid::nil());
 
-        // No coordinator sender wired up, so reporting fails loudly
-        // rather than silently claiming the cohort is ready.
         let status = p
             .handle_node_removal(
                 &member,
                 &mut None,
                 &HLC::default(),
                 &mut CascadingErrorCauses::default(),
-                &mut daemon_logger.for_dataflow(uuid::Uuid::nil()),
+                &mut logger,
             )
-            .await;
+            .await
+            .expect("a report with no connection is deferred, not an error");
         assert!(
-            status.is_err(),
-            "reporting readiness with no coordinator sender must surface an error"
+            matches!(status, DataflowStatus::Pending),
+            "the barrier must stay pending until the coordinator is reachable"
         );
         assert!(
             !p.reported_init_to_coordinator,
-            "a failed report must not latch, or the retry is lost"
+            "a deferred report must not latch, or the retry is lost"
         );
+        assert!(p.needs_all_nodes_ready_report());
+
+        let (sender, mut rx) = CoordinatorSender::for_test();
+        p.report_deferred_nodes_ready(
+            &mut Some(sender),
+            HLC::default().new_timestamp(),
+            &mut logger,
+        )
+        .await
+        .expect("the deferred report is sent on the new connection");
+        assert!(
+            rx.try_recv().is_ok(),
+            "the coordinator must receive AllNodesReady"
+        );
+        assert!(p.reported_init_to_coordinator);
+        assert!(!p.needs_all_nodes_ready_report());
     }
 
     /// The external `exited_before_subscribe` list the coordinator sends

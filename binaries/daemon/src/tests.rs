@@ -284,6 +284,33 @@ async fn finish_without_a_coordinator_connection_is_queued_for_reconnect() {
     );
 }
 
+/// A finish report on a connection that is gone but not yet detected must be
+/// recoverable: the error is tagged so the event loop reconnects instead of
+/// returning (dora-rs/dora#4123 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn finish_report_on_a_dead_connection_is_recoverable() {
+    let (coordinator_sender, coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    drop(coordinator_rx);
+
+    let clock = Arc::new(HLC::default());
+    let mut daemon = daemon_reporting_to(coordinator_sender, clock).await;
+    let dataflow_id = Uuid::new_v4();
+    daemon.running.insert(dataflow_id, test_dataflow());
+
+    let err = daemon
+        .finish_dataflow(dataflow_id)
+        .await
+        .expect_err("the send fails on the dead connection");
+    assert!(
+        err.downcast_ref::<CoordinatorDisconnected>().is_some(),
+        "the loop must recognize this as a lost connection, got {err:?}"
+    );
+    assert!(
+        daemon.pending_finished_dataflows.contains_key(&dataflow_id),
+        "the finish report must wait for the next coordinator connection"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn failed_pending_finish_retry_does_not_abort_reconnect_cycle() {
     let (coordinator_sender, coordinator_rx) = coordinator::CoordinatorSender::for_test();
@@ -373,6 +400,85 @@ async fn lost_coordinator_connection_keeps_the_event_loop_running() {
     assert!(
         daemon.coordinator_sender.is_none(),
         "the dead sender must be dropped instead of retried forever"
+    );
+}
+
+/// A start barrier that completes in the seconds after the coordinator dies,
+/// before the next heartbeat notices, must not end the event loop. Its report
+/// fails on the dead connection, the daemon reconnects in the background, and
+/// the report stays pending for the next connection (dora-rs/dora#4123 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_start_barrier_during_an_outage_keeps_the_event_loop_running() {
+    let (coordinator_sender, coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    // Every send now fails, as it does once the coordinator's writer is gone,
+    // while `coordinator_sender` still looks alive to the daemon.
+    drop(coordinator_rx);
+
+    let clock = Arc::new(HLC::default());
+    let mut daemon = daemon_reporting_to(coordinator_sender, clock.clone()).await;
+
+    let dataflow_id = Uuid::new_v4();
+    let node_id = NodeId::from("a".to_string());
+    let mut dataflow = test_dataflow();
+    dataflow.pending_nodes.insert(node_id.clone());
+    dataflow.pending_nodes.set_external_nodes(true);
+    daemon.running.insert(dataflow_id, dataflow);
+
+    let reconnect = ReconnectConfig {
+        coordinator_ws_addr: "127.0.0.1:1".parse().expect("valid address"),
+        machine_id: None,
+        labels: BTreeMap::new(),
+        zenoh_bind: ZenohBind::Derived(LOCALHOST),
+        bound_listen_endpoint: None,
+        reserved_listen_endpoint: None,
+        clock: clock.clone(),
+    };
+
+    let (node_event_tx, _node_event_rx) = mpsc::channel(NODE_EVENT_CHANNEL_CAPACITY);
+    let (param_tx, _param_rx) = oneshot::channel();
+    let (reply_tx, _reply_rx) = oneshot::channel();
+    let external_events = futures::stream::iter([
+        Timestamped {
+            inner: Event::Node {
+                dataflow_id,
+                node_id,
+                generation: 0,
+                event: DaemonNodeEvent::Subscribe {
+                    event_sender: node_event_tx,
+                    pending_counter: Arc::new(AtomicU64::new(0)),
+                    param_replay: param_tx,
+                    drained: Arc::new(crate::local_delivery::DrainSignal::default()),
+                    reply_sender: reply_tx,
+                },
+            },
+            timestamp: clock.new_timestamp(),
+        },
+        Timestamped {
+            inner: Event::SecondCtrlC,
+            timestamp: clock.new_timestamp(),
+        },
+    ]);
+    let (_dora_events_tx, mut dora_events_rx) = mpsc::channel(1);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        daemon.run_inner(external_events, &mut dora_events_rx, None, Some(reconnect)),
+    )
+    .await
+    .expect("the event loop must keep running after the barrier report failed");
+
+    let err = result.expect_err("the second Ctrl-C exits the loop");
+    assert!(
+        format!("{err}").contains("second ctrl-c"),
+        "the loop should reach the next event, not exit on the failed report: {err:?}"
+    );
+    let dataflow = daemon
+        .running
+        .get(&dataflow_id)
+        .expect("the dataflow must survive the outage");
+    assert!(
+        dataflow.pending_nodes.needs_all_nodes_ready_report(),
+        "the deferred report must be sent after the reconnect"
     );
 }
 

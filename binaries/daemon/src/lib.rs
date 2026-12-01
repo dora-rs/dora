@@ -525,15 +525,29 @@ pub(crate) struct ReconnectConfig {
 ///
 /// The handle is aborted on drop, so a task can never outlive the event loop
 /// and open a second connection behind the outer loop's back.
-#[derive(Default)]
 struct ReconnectTask {
     handle: Option<tokio::task::JoinHandle<()>>,
     /// Set while a reconnect attempt is in flight, so a burst of heartbeat
     /// intervals cannot spawn a second task.
     running: bool,
+    /// Endpoint for the events of the connection this task establishes.
+    ///
+    /// The channel is owned by one `run_inner` call, not by the daemon, so a
+    /// handshake or coordinator event queued just before the loop exits is
+    /// dropped with that call instead of being adopted by the next connection
+    /// (dora-rs/dora#4123 review).
+    events_tx: mpsc::Sender<Timestamped<Event>>,
 }
 
 impl ReconnectTask {
+    fn new(events_tx: mpsc::Sender<Timestamped<Event>>) -> Self {
+        Self {
+            handle: None,
+            running: false,
+            events_tx,
+        }
+    }
+
     fn start(&mut self, handle: tokio::task::JoinHandle<()>) {
         if let Some(previous) = self.handle.take() {
             previous.abort();
@@ -569,6 +583,28 @@ impl std::fmt::Display for CoordinatorGone {
 }
 
 impl std::error::Error for CoordinatorGone {}
+
+/// A coordinator-bound send failed because the connection to the coordinator is
+/// gone.
+///
+/// The event loop catches this at the dispatch boundary and reconnects in the
+/// background instead of returning (dora-rs/dora#4123), so a dataflow that
+/// finishes, spawns or reports its start barrier in the seconds before the next
+/// heartbeat cannot stop the loop (dora-rs/dora#4123 review).
+#[derive(Debug)]
+pub(crate) struct CoordinatorDisconnected(eyre::Report);
+
+impl std::fmt::Display for CoordinatorDisconnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for CoordinatorDisconnected {}
+
+pub(crate) fn coordinator_disconnected(err: eyre::Report) -> eyre::Report {
+    eyre::Report::new(CoordinatorDisconnected(err))
+}
 
 /// Whether a node-connection event belongs to a superseded incarnation.
 ///
@@ -1682,10 +1718,29 @@ impl Daemon {
         );
         task.start(spawn_coordinator_reconnect(
             config.clone(),
-            self.events_tx.clone(),
+            task.events_tx.clone(),
             self.clock.clone(),
         ));
         Ok(())
+    }
+
+    /// Keep the event loop running when a coordinator-bound send failed.
+    ///
+    /// A send only fails with a closed channel, which means the connection is
+    /// gone. Handling that here, at the dispatch boundary, covers every send
+    /// path (finish reports, build/spawn results, start-barrier reports), not
+    /// just the heartbeat, so the freeze cannot come back in the seconds before
+    /// the next heartbeat notices (dora-rs/dora#4123 review).
+    fn recover_coordinator_send(
+        &mut self,
+        err: eyre::Report,
+        reconnect: Option<&ReconnectConfig>,
+        task: &mut ReconnectTask,
+    ) -> eyre::Result<()> {
+        if err.downcast_ref::<CoordinatorDisconnected>().is_none() {
+            return Err(err);
+        }
+        self.begin_coordinator_reconnect(err, reconnect, task)
     }
 
     /// Adopt a connection the background task established.
@@ -1703,6 +1758,42 @@ impl Daemon {
             dataflow.clear_debug_topic_watchers();
         }
         self.announce_self_to_coordinator().await;
+        self.report_deferred_all_nodes_ready().await;
+    }
+
+    /// Re-send the start-barrier report of every dataflow that completed its
+    /// local cohort while the daemon was disconnected.
+    ///
+    /// `report_nodes_ready` used to fail with "no coordinator sender". The
+    /// report is deliberately not latched on a failed or deferred send, because
+    /// a restarted coordinator rebuilds the barrier from the reports it
+    /// receives and holds every node until `AllNodesReady` arrives
+    /// (dora-rs/dora#4123 review).
+    async fn report_deferred_all_nodes_ready(&mut self) {
+        let dataflow_ids: Vec<_> = self.running.keys().copied().collect();
+        for dataflow_id in dataflow_ids {
+            let Some(dataflow) = self.running.get_mut(&dataflow_id) else {
+                continue;
+            };
+            if dataflow.stop_sent || !dataflow.pending_nodes.needs_all_nodes_ready_report() {
+                continue;
+            }
+            let mut logger = self.logger.for_dataflow(dataflow_id);
+            if let Err(err) = dataflow
+                .pending_nodes
+                .report_deferred_nodes_ready(
+                    &mut self.coordinator_sender,
+                    self.clock.new_timestamp(),
+                    &mut logger,
+                )
+                .await
+            {
+                tracing::warn!(
+                    %dataflow_id,
+                    "failed to send deferred AllNodesReady after reconnect: {err:#}"
+                );
+            }
+        }
     }
 
     /// Run the daemon event loop for one coordinator connection.
@@ -1735,8 +1826,12 @@ impl Daemon {
         reconnect: Option<ReconnectConfig>,
     ) -> eyre::Result<DaemonRunResult> {
         // Aborted on every exit path, so a reconnect that lands after this
-        // `run_inner` call ends cannot open a second connection.
-        let mut reconnect_task = ReconnectTask::default();
+        // `run_inner` call ends cannot open a second connection. Its event
+        // channel is local to this call, so no handshake or coordinator event
+        // queued by a previous connection survives into the next one.
+        let (reconnect_tx, reconnect_events) = mpsc::channel(NODE_EVENT_CHANNEL_CAPACITY);
+        let reconnect_events = ReceiverStream::new(reconnect_events);
+        let mut reconnect_task = ReconnectTask::new(reconnect_tx);
 
         // Borrow the persistent node-event receiver as a stream for this
         // connection. The borrow ends when this function returns, so the
@@ -1797,6 +1892,7 @@ impl Daemon {
         let mut events = (
             external_events,
             dora_events,
+            reconnect_events,
             watchdog_interval,
             metrics_interval,
             health_check_interval,
@@ -1818,7 +1914,17 @@ impl Daemon {
 
             match inner {
                 Event::Coordinator(CoordinatorEvent { event, reply_tx }) => {
-                    let status = self.handle_coordinator_event(event, reply_tx).await?;
+                    let status = match self.handle_coordinator_event(event, reply_tx).await {
+                        Ok(status) => status,
+                        Err(err) => {
+                            self.recover_coordinator_send(
+                                err,
+                                reconnect.as_ref(),
+                                &mut reconnect_task,
+                            )?;
+                            RunStatus::Continue
+                        }
+                    };
 
                     match status {
                         RunStatus::Continue => {}
@@ -1826,7 +1932,13 @@ impl Daemon {
                     }
                 }
                 Event::Daemon(event) => {
-                    self.handle_inter_daemon_event(event).await?;
+                    if let Err(err) = self.handle_inter_daemon_event(event).await {
+                        self.recover_coordinator_send(
+                            err,
+                            reconnect.as_ref(),
+                            &mut reconnect_task,
+                        )?;
+                    }
                 }
                 Event::DebugTopicData {
                     dataflow_id,
@@ -1834,8 +1946,16 @@ impl Daemon {
                     metadata,
                     data,
                 } => {
-                    self.handle_debug_topic_data(dataflow_id, output_id, metadata, data)
-                        .await?;
+                    if let Err(err) = self
+                        .handle_debug_topic_data(dataflow_id, output_id, metadata, data)
+                        .await
+                    {
+                        self.recover_coordinator_send(
+                            err,
+                            reconnect.as_ref(),
+                            &mut reconnect_task,
+                        )?;
+                    }
                 }
                 Event::Node {
                     dataflow_id: dataflow,
@@ -1881,12 +2001,33 @@ impl Daemon {
                             generation,
                             "dropping node event from superseded incarnation"
                         );
-                    } else {
-                        self.handle_node_event(event, dataflow, node_id).await?
+                    } else if let Err(err) = self.handle_node_event(event, dataflow, node_id).await
+                    {
+                        self.recover_coordinator_send(
+                            err,
+                            reconnect.as_ref(),
+                            &mut reconnect_task,
+                        )?;
                     }
                 }
-                Event::Dora(event) => self.handle_dora_event(event).await?,
-                Event::DynamicNode(event) => self.handle_dynamic_node_event(event).await?,
+                Event::Dora(event) => {
+                    if let Err(err) = self.handle_dora_event(event).await {
+                        self.recover_coordinator_send(
+                            err,
+                            reconnect.as_ref(),
+                            &mut reconnect_task,
+                        )?;
+                    }
+                }
+                Event::DynamicNode(event) => {
+                    if let Err(err) = self.handle_dynamic_node_event(event).await {
+                        self.recover_coordinator_send(
+                            err,
+                            reconnect.as_ref(),
+                            &mut reconnect_task,
+                        )?;
+                    }
+                }
                 Event::DestroyTick => {
                     if self.handle_destroy_tick().await {
                         break;
@@ -1982,7 +2123,14 @@ impl Daemon {
                 }
                 Event::CtrlC => {
                     tracing::info!("received ctrlc signal -> stopping all dataflows");
-                    self.trigger_manual_stop().await?;
+                    match self.trigger_manual_stop().await {
+                        Ok(()) => {}
+                        Err(err) => self.recover_coordinator_send(
+                            err,
+                            reconnect.as_ref(),
+                            &mut reconnect_task,
+                        )?,
+                    }
                     if self.running.is_empty() {
                         break;
                     }
@@ -1993,7 +2141,14 @@ impl Daemon {
                 }
                 Event::StopAfter(duration) => {
                     tracing::info!("stopping after {duration:?} as requested");
-                    self.trigger_manual_stop().await?;
+                    match self.trigger_manual_stop().await {
+                        Ok(()) => {}
+                        Err(err) => self.recover_coordinator_send(
+                            err,
+                            reconnect.as_ref(),
+                            &mut reconnect_task,
+                        )?,
+                    }
                     if self.running.is_empty() {
                         break;
                     }
@@ -2027,8 +2182,16 @@ impl Daemon {
                             .or_default()
                             .insert(node_id.clone(), Err(error));
                         // Error arm: surface as Failed (not Stopped).
-                        self.handle_node_stop(dataflow_id, &node_id, dynamic_node, false)
-                            .await?;
+                        if let Err(err) = self
+                            .handle_node_stop(dataflow_id, &node_id, dynamic_node, false)
+                            .await
+                        {
+                            self.recover_coordinator_send(
+                                err,
+                                reconnect.as_ref(),
+                                &mut reconnect_task,
+                            )?;
+                        }
                     }
                 },
                 Event::BuildDataflowResult {
@@ -2057,9 +2220,12 @@ impl Daemon {
                             },
                             timestamp: self.clock.new_timestamp(),
                         })?;
-                        sender.send_event(&msg).await.wrap_err(
-                            "failed to send BuildDataflowResult message to dora-coordinator",
-                        )?;
+                        sender.send_event(&msg).await.map_err(|err| {
+                            coordinator_disconnected(eyre!(
+                                "failed to send BuildDataflowResult message to \
+                                 dora-coordinator: {err}"
+                            ))
+                        })?;
                     }
                 }
                 Event::SpawnDataflowResult {
@@ -2077,9 +2243,12 @@ impl Daemon {
                             },
                             timestamp: self.clock.new_timestamp(),
                         })?;
-                        sender.send_event(&msg).await.wrap_err(
-                            "failed to send SpawnDataflowResult message to dora-coordinator",
-                        )?;
+                        sender.send_event(&msg).await.map_err(|err| {
+                            coordinator_disconnected(eyre!(
+                                "failed to send SpawnDataflowResult message to \
+                                 dora-coordinator: {err}"
+                            ))
+                        })?;
                     }
                 }
                 Event::NodeStopped {

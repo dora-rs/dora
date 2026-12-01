@@ -2,7 +2,7 @@
 //! log fan-out) and the periodic watchdogs that decide when a node is stuck.
 
 use crate::{
-    Daemon, DoraEvent, ProcessOperation, break_input,
+    Daemon, DoraEvent, ProcessOperation, break_input, coordinator_disconnected,
     extract_err_from_stderr::extract_err_from_stderr, extract_node_results, finish_drain_grace,
     health_check_should_kill, health_check_silence_since, is_sigkill_like_exit,
     is_sigterm_like_exit, node_communication, reclaim_extensions_of_exited_node, running_dataflow,
@@ -249,7 +249,7 @@ impl Daemon {
             }
             Err(err) => {
                 self.pending_finished_dataflows.insert(dataflow_id, result);
-                return Err(err);
+                return Err(coordinator_disconnected(err));
             }
         }
 
