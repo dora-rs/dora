@@ -739,6 +739,7 @@ fn run_zenoh_action_client(
                     if let Ok(mut g) = active_goals.lock() {
                         g.remove(&ros_goal_id.uuid.to_string());
                     }
+                    emit_aborted_result(&mut node, &caller_goal_id, "unserializable Zenoh goal");
                     continue;
                 };
                 let Some(response) = value_or_warn(
