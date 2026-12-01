@@ -8,12 +8,13 @@ use dora_message::{
     config::{Input, InputMapping, LogSubscriptionFilter, UserInputMapping, parse_byte_count},
     descriptor::{CoreNodeKind, DYNAMIC_SOURCE, OperatorSource, ResolvedNode, SHELL_SOURCE},
     id::{DataId, NodeId, OperatorId},
+    versions_compatible,
 };
 use eyre::{Context, bail, eyre};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
 };
 use tracing::info;
 
@@ -722,28 +723,49 @@ fn check_input(
 }
 
 fn check_python_runtime() -> eyre::Result<()> {
-    // Check if python dora-rs is installed and match cli version
-    let reinstall_command =
-        format!("Please reinstall it with: `pip install dora-rs=={VERSION} --force`");
     let mut command = Command::new(get_python_path().context("Could not get python binary")?);
-    command.args([
-        "-c",
-        &format!(
-            "
-import dora;
-assert dora.__version__=='{VERSION}',  'Python dora-rs should be {VERSION}, but current version is %s. {reinstall_command}' % (dora.__version__)
-        "
-        ),
-    ]);
-    let mut result = command
-        .spawn()
-        .wrap_err("Could not spawn python dora-rs command.")?;
-    let status = result
-        .wait()
-        .wrap_err("Could not get exit status when checking python dora-rs")?;
+    command
+        .args(["-c", "import dora; print(dora.__version__)"])
+        // Only the version is captured, so that import errors stay visible.
+        .stderr(Stdio::inherit());
+    let output = command
+        .output()
+        .wrap_err("Could not run python dora-rs command.")?;
 
-    if !status.success() {
-        bail!("Something went wrong with Python dora-rs. {reinstall_command}")
+    if !output.status.success() {
+        bail!(
+            "Something went wrong with Python dora-rs. {}",
+            python_reinstall_hint()
+        )
+    }
+
+    check_python_dora_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn python_reinstall_hint() -> String {
+    format!("Please reinstall it with: `pip install dora-rs=={VERSION} --force`")
+}
+
+/// Check the installed Python `dora-rs` version, as printed on the last line of
+/// `stdout`, with the same rule as the version handshakes. An exact match would
+/// reject wheels that the daemon accepts, e.g. a stable wheel with a release
+/// candidate CLI.
+fn check_python_dora_version(stdout: &str) -> eyre::Result<()> {
+    // Importing a package can print to stdout, so only the last line counts.
+    let installed = stdout.trim().lines().last().unwrap_or_default().trim();
+    let installed = semver::Version::parse(installed).wrap_err_with(|| {
+        format!(
+            "Could not read the Python dora-rs version from `{installed}`. {}",
+            python_reinstall_hint()
+        )
+    })?;
+    let own = semver::Version::parse(VERSION).wrap_err("invalid dora version")?;
+
+    if !versions_compatible(&own, &installed).map_err(|error| eyre!(error))? {
+        bail!(
+            "Python dora-rs {installed} is not compatible with dora {VERSION}. {}",
+            python_reinstall_hint()
+        )
     }
 
     Ok(())
@@ -3863,6 +3885,54 @@ nodes:
         // The upper bound is unchanged.
         assert_eq!(node(100).max_rotated_files().unwrap(), Some(100));
         assert!(node(101).max_rotated_files().is_err());
+    }
+}
+
+#[cfg(test)]
+mod python_version_tests {
+    use super::{VERSION, check_python_dora_version};
+
+    fn own() -> semver::Version {
+        semver::Version::parse(VERSION).unwrap()
+    }
+
+    #[test]
+    fn accepts_the_wheels_that_the_handshake_accepts() {
+        let own = own();
+        let stable = format!("{}.{}.{}", own.major, own.minor, own.patch);
+        for wheel in [
+            VERSION.to_string(),
+            stable.clone(),
+            format!("{stable}-rc.99"),
+            format!("{}.0.0", own.major),
+            format!("{}.{}.0", own.major, own.minor + 1),
+        ] {
+            check_python_dora_version(&format!("{wheel}\n"))
+                .unwrap_or_else(|error| panic!("{wheel} must be accepted: {error}"));
+        }
+    }
+
+    #[test]
+    fn rejects_another_major_version() {
+        for wheel in ["0.4.1".to_string(), format!("{}.0.0", own().major + 1)] {
+            let error = check_python_dora_version(&wheel).unwrap_err().to_string();
+            assert!(error.contains("is not compatible"), "{error}");
+            assert!(error.contains("pip install dora-rs=="), "{error}");
+        }
+    }
+
+    #[test]
+    fn reads_the_last_line_of_the_output() {
+        let output = format!("printed while importing\r\n{VERSION}\r\n");
+        check_python_dora_version(&output).unwrap();
+    }
+
+    #[test]
+    fn rejects_output_without_a_version() {
+        for output in ["", "unknown"] {
+            let error = format!("{:#}", check_python_dora_version(output).unwrap_err());
+            assert!(error.contains("Could not read"), "{error}");
+        }
     }
 }
 
