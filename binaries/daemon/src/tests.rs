@@ -482,6 +482,78 @@ async fn pending_start_barrier_during_an_outage_keeps_the_event_loop_running() {
     );
 }
 
+/// A build or spawn result arrives in the seconds before the heartbeat notices
+/// the coordinator is gone. Its send fails on the dead connection and the
+/// daemon must reconnect in the background instead of ending the loop
+/// (dora-rs/dora#4123 review).
+async fn result_report_on_a_dead_connection_keeps_the_event_loop_running(event: Event) {
+    let (coordinator_sender, coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    // Every send now fails, as it does once the coordinator's writer is gone,
+    // while `coordinator_sender` still looks alive to the daemon.
+    drop(coordinator_rx);
+
+    let clock = Arc::new(HLC::default());
+    let mut daemon = daemon_reporting_to(coordinator_sender, clock.clone()).await;
+
+    // Nothing listens here, so the background reconnect keeps failing and the
+    // test never reaches a real coordinator.
+    let reconnect = ReconnectConfig {
+        coordinator_ws_addr: "127.0.0.1:1".parse().expect("valid address"),
+        machine_id: None,
+        labels: BTreeMap::new(),
+        zenoh_bind: ZenohBind::Derived(LOCALHOST),
+        bound_listen_endpoint: None,
+        reserved_listen_endpoint: None,
+        clock: clock.clone(),
+    };
+
+    // The result's send fails, which starts the reconnect. The Ctrl-C behind
+    // it is only handled if the loop kept running instead of returning.
+    let external_events = futures::stream::iter([
+        Timestamped {
+            inner: event,
+            timestamp: clock.new_timestamp(),
+        },
+        Timestamped {
+            inner: Event::SecondCtrlC,
+            timestamp: clock.new_timestamp(),
+        },
+    ]);
+    let (_dora_events_tx, mut dora_events_rx) = mpsc::channel(1);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        daemon.run_inner(external_events, &mut dora_events_rx, None, Some(reconnect)),
+    )
+    .await
+    .expect("the event loop must keep running after the result send failed");
+
+    let err = result.expect_err("the second Ctrl-C exits the loop");
+    assert!(
+        format!("{err}").contains("second ctrl-c"),
+        "the loop should reach the next event, not exit on the failed report: {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_result_on_a_dead_connection_keeps_the_event_loop_running() {
+    result_report_on_a_dead_connection_keeps_the_event_loop_running(Event::BuildDataflowResult {
+        build_id: BuildId::generate(),
+        session_id: SessionId::generate(),
+        result: Err(eyre::eyre!("build failed")),
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_result_on_a_dead_connection_keeps_the_event_loop_running() {
+    result_report_on_a_dead_connection_keeps_the_event_loop_running(Event::SpawnDataflowResult {
+        dataflow_id: Uuid::new_v4(),
+        result: Ok(()),
+    })
+    .await;
+}
+
 /// A `Spawn` from a coordinator that predates `dora start` validation must
 /// not reach `Duration::from_secs_f64` with a bad timing value, which would
 /// panic the daemon and every dataflow on it.

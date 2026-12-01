@@ -2209,7 +2209,7 @@ impl Daemon {
                             self.builds.remove(&old_build_id);
                         }
                     }
-                    if let Some(sender) = &self.coordinator_sender {
+                    if let Some(sender) = self.coordinator_sender.clone() {
                         let msg = serde_json::to_vec(&Timestamped {
                             inner: CoordinatorRequest::Event {
                                 daemon_id: self.daemon_id.clone(),
@@ -2220,19 +2220,23 @@ impl Daemon {
                             },
                             timestamp: self.clock.new_timestamp(),
                         })?;
-                        sender.send_event(&msg).await.map_err(|err| {
-                            coordinator_disconnected(eyre!(
-                                "failed to send BuildDataflowResult message to \
-                                 dora-coordinator: {err}"
-                            ))
-                        })?;
+                        if let Err(err) = sender.send_event(&msg).await {
+                            self.recover_coordinator_send(
+                                coordinator_disconnected(eyre!(
+                                    "failed to send BuildDataflowResult message to \
+                                     dora-coordinator: {err}"
+                                )),
+                                reconnect.as_ref(),
+                                &mut reconnect_task,
+                            )?;
+                        }
                     }
                 }
                 Event::SpawnDataflowResult {
                     dataflow_id,
                     result,
                 } => {
-                    if let Some(sender) = &self.coordinator_sender {
+                    if let Some(sender) = self.coordinator_sender.clone() {
                         let msg = serde_json::to_vec(&Timestamped {
                             inner: CoordinatorRequest::Event {
                                 daemon_id: self.daemon_id.clone(),
@@ -2243,12 +2247,16 @@ impl Daemon {
                             },
                             timestamp: self.clock.new_timestamp(),
                         })?;
-                        sender.send_event(&msg).await.map_err(|err| {
-                            coordinator_disconnected(eyre!(
-                                "failed to send SpawnDataflowResult message to \
-                                 dora-coordinator: {err}"
-                            ))
-                        })?;
+                        if let Err(err) = sender.send_event(&msg).await {
+                            self.recover_coordinator_send(
+                                coordinator_disconnected(eyre!(
+                                    "failed to send SpawnDataflowResult message to \
+                                     dora-coordinator: {err}"
+                                )),
+                                reconnect.as_ref(),
+                                &mut reconnect_task,
+                            )?;
+                        }
                     }
                 }
                 Event::NodeStopped {
