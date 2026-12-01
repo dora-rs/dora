@@ -91,6 +91,9 @@ pub(crate) fn validate_cmake_node_name(name: &str) -> eyre::Result<()> {
         // covers the `Dora` target)
         "dora",
         "include",
+        // ... and the generator's own entries there
+        "CMakeFiles",
+        "Makefile",
     ];
     validate_name("node", name, false)?;
     if CMAKE_RESERVED
@@ -247,6 +250,8 @@ mod tests {
             "z",
             "ws2_32",
             "include",
+            "CMakeFiles",
+            "makefile",
         ] {
             assert!(
                 validate_cmake_node_name(name).is_err(),
