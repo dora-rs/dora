@@ -231,3 +231,5 @@ yolo.yml
 # upstream PR drafts). Not part of the source.
 .project_notes/
 .idea/
+# Zenoh copies of the YAML-bridge dataflows, made by tests/ros2-zenoh/fixtures/run-yaml-case.sh
+examples/ros2-bridge/**/.zenoh-interop-*.yml
