@@ -165,6 +165,9 @@ pub use uuid;
 pub use serde_json;
 use tokio::sync::oneshot;
 
+/// Plumbing for the dora Python bindings; not part of the 1.x API guarantee.
+#[doc(hidden)]
+pub mod blocking_hook;
 mod daemon_connection;
 mod error;
 /// Asynchronous event stream and daemon communication.

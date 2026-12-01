@@ -110,10 +110,13 @@ impl<T> DelayedCleanup<T> {
 
     /// Run `f` on the value from a thread that holds the GIL.
     ///
-    /// If the value is free, `f` runs right away. If another thread holds
-    /// it, this waits and runs `f` with the GIL released, like `detached`, so
+    /// If the value is free, `f` runs right away, keeping the GIL unless a
+    /// write to the daemon inside `f` has to wait: that wait runs with the
+    /// GIL released (dora-rs/dora#4378). If another thread holds the value,
+    /// this waits and runs `f` with the GIL released, like `detached`, so
     /// the value is never held while waiting for the GIL and other threads
     /// waiting for it (sends, say) need not wait for this one to get the GIL.
+    ///
     pub fn run<R: Send>(&self, py: Python<'_>, f: impl FnOnce(&mut T) -> R + Send) -> R
     where
         T: Send,
@@ -121,7 +124,9 @@ impl<T> DelayedCleanup<T> {
         // Not a `match`: a poisoned `try_lock` error holds the lock until the
         // end of the `match`, and `detached` would wait for it forever.
         if let Ok(mut value) = self.0.try_lock() {
-            return f(&mut value);
+            return dora_node_api::blocking_hook::with_hook(release_gil_while_blocked, || {
+                f(&mut value)
+            });
         }
         self.detached(py, f)
     }
@@ -191,6 +196,27 @@ impl<T> Drop for Locked<'_, T> {
             }
         });
     }
+}
+
+// Not in the limited API that `pyo3::ffi` exposes under abi3, but every
+// CPython the abi3-py311 wheel loads into exports it.
+unsafe extern "C" {
+    fn PyGILState_Check() -> std::ffi::c_int;
+}
+
+/// The daemon-write hook that `DelayedCleanup::run` installs: a daemon that
+/// stops reading must not stop every Python thread of the node with it.
+fn release_gil_while_blocked(blocking: &mut dyn FnMut()) {
+    // `run` installs this hook on a thread that holds the GIL, but `f` could
+    // still release it itself; then there is nothing to release.
+    // SAFETY: `PyGILState_Check` may be called with or without the GIL.
+    if unsafe { PyGILState_Check() } != 1 {
+        return blocking();
+    }
+    // SAFETY: this thread holds the GIL (checked above), and `blocking` is a
+    // socket write that does not call into Python.
+    let _detached = unsafe { Detached::new() };
+    blocking();
 }
 
 /// Releases the GIL until dropped, without running Python code when it takes

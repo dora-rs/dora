@@ -71,7 +71,67 @@ fn receive_reply<T>(
 /// trivial; larger payloads are written header-then-body without copying.
 const COALESCE_THRESHOLD: usize = 16 * 1024;
 
-fn tcp_send(connection: &mut (impl Write + Unpin), message: &[u8]) -> std::io::Result<()> {
+/// A daemon connection that can also try a write without blocking.
+trait DaemonWrite: Write {
+    /// Writes as much of `buf` as the connection takes without blocking and
+    /// returns how much that was. `Ok(0)` for a non-empty `buf` means none of
+    /// it fit.
+    fn write_now(&mut self, buf: &[u8]) -> std::io::Result<usize>;
+}
+
+impl DaemonWrite for TcpStream {
+    fn write_now(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // Switch the socket to non-blocking for this one write. A per-call
+        // `MSG_DONTWAIT` would save the two mode changes, but macOS ignores it
+        // on `send` and blocks anyway. Each channel owns its stream, so no
+        // other thread sees the mode change.
+        self.set_nonblocking(true)?;
+        let result = loop {
+            match self.write(buf) {
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break Ok(0),
+                other => break other,
+            }
+        };
+        if let Err(err) = self.set_nonblocking(false) {
+            // Part of a frame may be on the wire already. Close the connection
+            // rather than let a later request follow it out of step.
+            let _ = self.shutdown(std::net::Shutdown::Both);
+            return Err(err);
+        }
+        result
+    }
+}
+
+impl DaemonWrite for Vec<u8> {
+    fn write_now(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write(buf)
+    }
+}
+
+/// Writes all of `buf`. With a [`crate::blocking_hook`] installed, it first
+/// writes what fits without blocking, and only the rest that has to wait for
+/// the daemon goes through the hook. Without one, it is a plain `write_all`.
+fn write_all(connection: &mut impl DaemonWrite, buf: &[u8]) -> std::io::Result<()> {
+    if !crate::blocking_hook::installed() {
+        return connection.write_all(buf);
+    }
+    let mut written = 0;
+    while written < buf.len() {
+        match connection.write_now(&buf[written..])? {
+            0 => break,
+            n => written += n,
+        }
+    }
+    if written == buf.len() {
+        return Ok(());
+    }
+    let mut result = Ok(());
+    crate::blocking_hook::run_blocking(|| result = connection.write_all(&buf[written..]));
+    result
+}
+
+fn tcp_send(connection: &mut impl DaemonWrite, message: &[u8]) -> std::io::Result<()> {
     if message.len() > dora_message::MAX_MESSAGE_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -100,10 +160,10 @@ fn tcp_send(connection: &mut (impl Write + Unpin), message: &[u8]) -> std::io::R
         let mut buf = Vec::with_capacity(8 + message.len());
         buf.extend_from_slice(&len_raw);
         buf.extend_from_slice(message);
-        connection.write_all(&buf)?;
+        write_all(connection, &buf)?;
     } else {
-        connection.write_all(&len_raw)?;
-        connection.write_all(message)?;
+        write_all(connection, &len_raw)?;
+        write_all(connection, message)?;
     }
     connection.flush()?;
     Ok(())
@@ -142,6 +202,81 @@ mod tests {
     // Length-prefixed framing guards on the node side of the daemon<->node TCP
     // transport (dora-rs/dora#2027 verified test gap). A malformed/hostile frame
     // must error, not over-allocate or hang.
+
+    /// dora-rs/dora#4378: once the daemon stops reading, a write must hand
+    /// its blocking rest to the installed hook instead of blocking inside
+    /// the caller, and the frames must still arrive whole and in order.
+    mod blocking_hook {
+        use super::super::{tcp_receive, tcp_send};
+        use std::{
+            net::{TcpListener, TcpStream},
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+            time::{Duration, Instant},
+        };
+
+        static HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static START_READING: AtomicBool = AtomicBool::new(false);
+
+        /// Lets the reader drain the socket, then runs the blocking write.
+        fn hook(blocking: &mut dyn FnMut()) {
+            HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
+            START_READING.store(true, Ordering::SeqCst);
+            blocking();
+        }
+
+        fn frame(seq: u32) -> Vec<u8> {
+            let mut payload = seq.to_le_bytes().to_vec();
+            payload.resize(1024, (seq % 251) as u8);
+            payload
+        }
+
+        #[test]
+        fn a_write_that_would_block_goes_through_the_hook() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+
+            // The daemon side: reads nothing until the hook runs (or, if the
+            // hook is never called, after 10 s, so the test fails instead of
+            // hanging), then reads every frame until the node side closes.
+            let reader = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !START_READING.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let mut frames = Vec::new();
+                while let Ok(frame) = tcp_receive(&mut server) {
+                    frames.push(frame);
+                }
+                frames
+            });
+
+            let sent = crate::blocking_hook::with_hook(hook, || {
+                // A write that fits does not call the hook.
+                tcp_send(&mut client, &frame(0)).unwrap();
+                assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 0);
+                // Fill the socket buffers until a write has to wait.
+                let mut seq = 1;
+                while HOOK_CALLS.load(Ordering::SeqCst) == 0 && seq < 1_000_000 {
+                    tcp_send(&mut client, &frame(seq)).unwrap();
+                    seq += 1;
+                }
+                seq
+            });
+            drop(client);
+
+            assert_eq!(
+                HOOK_CALLS.load(Ordering::SeqCst),
+                1,
+                "the write that blocked did not go through the hook"
+            );
+            let frames = reader.join().unwrap();
+            assert_eq!(frames.len(), sent as usize);
+            for (seq, got) in frames.iter().enumerate() {
+                assert!(*got == frame(seq as u32), "frame {seq} arrived corrupted");
+            }
+        }
+    }
 
     #[test]
     fn framing_roundtrip() {
