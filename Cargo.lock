@@ -5467,7 +5467,7 @@ dependencies = [
 
 [[package]]
 name = "param-recorder-node"
-version = "1.2.0-rc.1"
+version = "1.2.0-rc.2"
 dependencies = [
  "dora-node-api",
  "eyre",
