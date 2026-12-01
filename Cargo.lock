@@ -2329,6 +2329,7 @@ dependencies = [
  "arrow 59.3.3",
  "mavlink",
  "num-traits",
+ "percent-encoding",
  "thiserror 2.0.21",
  "url",
 ]
