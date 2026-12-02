@@ -2367,9 +2367,18 @@ nodes:
         assert_eq!(long.queue_size, Some(2));
         assert_eq!(long.input_timeout, Some(1.5));
         assert!(long.queue_policy.is_some());
-        // The allowed set is exactly what `Input` serializes for a fully
-        // specified long form, so the two can't drift apart.
-        let serialized = serde_yaml::to_value(long).unwrap();
+        // The allowed set must be exactly the long form's fields. The literal
+        // below names every field of `InputDef::WithOptions` with a value
+        // set, so adding an option there stops this test from compiling until
+        // it is added here, and then fails until `INPUT_OPTION_KEYS` has it
+        // too: a new option can't be silently rejected in users' files.
+        let fully_specified = dora_message::config::InputDef::WithOptions {
+            source: "dora/timer/millis/10".parse().unwrap(),
+            queue_size: Some(2),
+            input_timeout: Some(1.5),
+            queue_policy: Some(dora_message::config::QueuePolicy::DropOldest),
+        };
+        let serialized = serde_yaml::to_value(&fully_specified).unwrap();
         let mut keys: Vec<&str> = serialized
             .as_mapping()
             .unwrap()
