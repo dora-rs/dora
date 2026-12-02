@@ -11,10 +11,7 @@ use dora_message::{
 };
 use tokio::sync::oneshot;
 
-use crate::{
-    CascadingErrorCauses, coordinator::CoordinatorSender, coordinator_disconnected,
-    log::DataflowLogger,
-};
+use crate::{CascadingErrorCauses, coordinator::CoordinatorSender, log::DataflowLogger};
 
 pub struct PendingNodes {
     dataflow_id: DataflowId,
@@ -445,11 +442,26 @@ impl PendingNodes {
             },
             timestamp,
         })?;
-        sender.send_event(&msg).await.map_err(|err| {
-            coordinator_disconnected(eyre::eyre!(
-                "failed to send AllNodesReady message to dora-coordinator: {err}"
-            ))
-        })?;
+        if let Err(err) = sender.send_event(&msg).await {
+            // A send failure means the connection is gone, not that the
+            // barrier failed. Treat it like the `None` case: defer the report
+            // and let the heartbeat start the reconnect, because returning an
+            // error here skips the rest of `update_dataflow_status` (late
+            // subscribers stay parked) and `handle_node_stop` (the exiting
+            // node is never removed from `running_nodes`) for a connection
+            // that is already being replaced (dora-rs/dora#4123 review).
+            logger
+                .log(
+                    LogLevel::Warn,
+                    None,
+                    Some("daemon".into()),
+                    format!(
+                        "failed to report all local nodes as ready, deferring until reconnected: {err}"
+                    ),
+                )
+                .await;
+            return Ok(false);
+        }
         Ok(true)
     }
 }
@@ -927,6 +939,59 @@ mod tests {
         );
         assert!(p.reported_init_to_coordinator);
         assert!(!p.needs_all_nodes_ready_report());
+    }
+
+    /// A send that fails because the connection is gone but not yet detected
+    /// must be treated like a missing connection, not as a barrier failure:
+    /// the rest of `update_dataflow_status` still runs, so a subscriber
+    /// waiting on an already released barrier is answered, and the report is
+    /// retried on the next connection (dora-rs/dora#4123 review).
+    #[tokio::test]
+    async fn dead_connection_defers_ready_report_and_answers_late_subscribers() {
+        let (dead_sender, dead_rx) = CoordinatorSender::for_test();
+        drop(dead_rx);
+
+        let mut p = pending();
+        p.set_external_nodes(true);
+        p.external_ready = Some(Vec::new());
+
+        let latecomer = node("latecomer");
+        let mut rx = park(&mut p, &latecomer);
+        let mut daemon_logger = test_logger();
+        let mut logger = daemon_logger.for_dataflow(uuid::Uuid::nil());
+        let status = p
+            .update_dataflow_status(
+                &mut Some(dead_sender),
+                &HLC::default(),
+                &mut CascadingErrorCauses::default(),
+                &mut logger,
+            )
+            .await
+            .expect("a dead connection must defer the report, not fail the update");
+
+        assert!(
+            matches!(status, DataflowStatus::AllNodesReady),
+            "the released barrier must still report ready, got {status:?}"
+        );
+        reply_of(&mut rx).expect("a dead connection must not strand the subscriber");
+        assert!(
+            !p.reported_init_to_coordinator,
+            "a deferred report must not latch, or the retry is lost"
+        );
+        assert!(p.needs_all_nodes_ready_report());
+
+        let (sender, mut sent) = CoordinatorSender::for_test();
+        p.report_deferred_nodes_ready(
+            &mut Some(sender),
+            HLC::default().new_timestamp(),
+            &mut logger,
+        )
+        .await
+        .expect("the deferred report is sent on the new connection");
+        assert!(
+            sent.try_recv().is_ok(),
+            "the coordinator must receive AllNodesReady after reconnecting"
+        );
     }
 
     /// The external `exited_before_subscribe` list the coordinator sends

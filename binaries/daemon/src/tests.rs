@@ -482,6 +482,78 @@ async fn pending_start_barrier_during_an_outage_keeps_the_event_loop_running() {
     );
 }
 
+/// The last pending local node of a multi-daemon dataflow exits in the seconds
+/// after the coordinator dies. The ready report fails on the dead connection,
+/// which used to abort `handle_node_stop` halfway: the node stayed in
+/// `running_nodes` and its downstream inputs stayed open forever
+/// (dora-rs/dora#4123 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn node_exit_before_subscribe_on_a_dead_connection_is_fully_processed() {
+    let (coordinator_sender, coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    // Every send now fails, as it does once the coordinator's writer is gone,
+    // while `coordinator_sender` still looks alive to the daemon.
+    drop(coordinator_rx);
+
+    let clock = Arc::new(HLC::default());
+    let mut daemon = daemon_reporting_to(coordinator_sender, clock).await;
+
+    let dataflow_id = Uuid::new_v4();
+    let dying = NodeId::from("dying".to_string());
+    let receiver = NodeId::from("receiver".to_string());
+    let input = DataId::from("in".to_string());
+    let output = DataId::from("out".to_string());
+
+    let mut dataflow = test_dataflow();
+    dataflow.pending_nodes.insert(dying.clone());
+    dataflow.pending_nodes.set_external_nodes(true);
+    let mut dying_node = test_running_node();
+    dying_node.node_config.node_id = dying.clone();
+    dataflow.running_nodes.insert(dying.clone(), dying_node);
+    let mut receiver_node = test_running_node();
+    receiver_node.node_config.node_id = receiver.clone();
+    dataflow
+        .running_nodes
+        .insert(receiver.clone(), receiver_node);
+    dataflow
+        .open_inputs
+        .insert(receiver.clone(), BTreeSet::from([input.clone()]));
+    dataflow.mappings.insert(
+        OutputId(dying.clone(), output),
+        BTreeSet::from([(receiver.clone(), input.clone())]),
+    );
+    let (receiver_tx, mut receiver_rx) = mpsc::channel(8);
+    dataflow
+        .subscribe_channels
+        .insert(receiver.clone(), receiver_tx);
+    daemon.running.insert(dataflow_id, dataflow);
+
+    daemon
+        .handle_node_stop(dataflow_id, &dying, false, true)
+        .await
+        .expect("a dead connection must not abort the node stop");
+
+    let dataflow = daemon
+        .running
+        .get(&dataflow_id)
+        .expect("the dataflow must survive the outage");
+    assert!(
+        !dataflow.running_nodes.contains_key(&dying),
+        "the exited node must be removed from running_nodes"
+    );
+    assert!(
+        dataflow.pending_nodes.needs_all_nodes_ready_report(),
+        "the ready report must be retried on the next connection"
+    );
+    let event = receiver_rx
+        .try_recv()
+        .expect("the downstream input must be closed");
+    assert!(
+        matches!(event.inner, NodeEvent::InputClosed { ref id } if *id == input),
+        "unexpected event: {:?}",
+        event.inner
+    );
+}
+
 /// A build or spawn result arrives in the seconds before the heartbeat notices
 /// the coordinator is gone. Its send fails on the dead connection and the
 /// daemon must reconnect in the background instead of ending the loop
