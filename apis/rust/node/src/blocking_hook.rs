@@ -12,12 +12,23 @@
 //! which runs it, for example after releasing its lock. A write that does not
 //! block never calls the hook.
 //!
+//! With a hook installed, each daemon write first tries to write without
+//! blocking, which switches the socket to non-blocking mode and back: two
+//! extra system calls per write. They took about 0.25 µs together on Linux
+//! and the whole write about 0.5 µs longer on macOS, against about 75 µs for
+//! a Python `send_output`. Without a hook, nothing changes.
+//!
 //! This exists for the dora Python bindings. It is `#[doc(hidden)]` and not
 //! part of the 1.x API guarantee, so it may change in a minor release.
 
 use std::cell::Cell;
 
-/// Runs the blocking part of a daemon write that it is given, exactly once.
+/// The signature of a hook for [`with_hook`].
+///
+/// The node calls the hook with the blocking rest of a daemon write, and the
+/// hook must call it, for example after releasing a lock of its own. This
+/// type cannot enforce that: [`run_blocking`] panics if the hook returns
+/// without calling it, and ignores any call after the first.
 pub type Hook = fn(&mut dyn FnMut());
 
 thread_local! {
@@ -26,6 +37,10 @@ thread_local! {
 
 /// Runs `f` with `hook` installed for the current thread, then restores the
 /// hook that was installed before, also when `f` panics.
+///
+/// The standard library has no scoped thread-local: no `LocalKey` method
+/// sets a value for the length of a closure. So this is `LocalKey::replace`
+/// with a guard that puts the old value back.
 pub fn with_hook<R>(hook: Hook, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<Hook>);
     impl Drop for Restore {

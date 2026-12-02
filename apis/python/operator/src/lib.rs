@@ -199,31 +199,16 @@ impl<T> Drop for Locked<'_, T> {
 
 /// The daemon-write hook that `DelayedCleanup::run` installs: a daemon that
 /// stops reading must not stop every Python thread of the node with it.
+///
+/// This releases the GIL through `Detached`, not PyO3's safe `py.detach`:
+/// when PyO3 attaches again (in `detach`, and in `Python::attach` too), it
+/// drops the references that were released without the GIL, which can run a
+/// `__del__`. `run` still holds the node's lock here, so a `__del__` that
+/// calls the node would wait for this thread's own lock forever. `lock`
+/// avoids PyO3 for the same reason.
 fn release_gil_while_blocked(blocking: &mut dyn FnMut()) {
-    // `run` installs this hook on a thread that holds the GIL, but `f` could
-    // still release it itself; then there is nothing to release.
-    //
-    // `PyGILState_Check` would answer that directly, but it is not in the
-    // stable ABI: on Windows the abi3 wheel links against `python3.dll`,
-    // which does not export it (dora-rs/dora#4379). `PyGILState_Ensure` is
-    // in the stable ABI and reports whether this thread already held the
-    // GIL. If it did not, `Ensure` takes the GIL for this check; that is
-    // safe here, because no thread waits for the node's lock while holding
-    // the GIL (see `run` and `lock`), and this only runs once a write has
-    // to wait anyway.
-    //
-    // SAFETY: `run` is called on a thread with a Python thread state, so
-    // `Ensure` either finds the GIL held or takes it back with that state.
-    // `Release` undoes `Ensure` either way: it gives the GIL back only if
-    // `Ensure` took it.
-    let state = unsafe { pyo3::ffi::PyGILState_Ensure() };
-    unsafe { pyo3::ffi::PyGILState_Release(state) };
-    if state != pyo3::ffi::PyGILState_STATE::PyGILState_LOCKED {
-        return blocking();
-    }
-    // SAFETY: this thread holds the GIL (checked above), and `blocking` is a
-    // socket write that does not call into Python.
-    let _detached = unsafe { Detached::new() };
+    // SAFETY: `blocking` is a socket write that does not call into Python.
+    let _detached = unsafe { Detached::if_held() };
     blocking();
 }
 
@@ -238,6 +223,36 @@ impl Detached {
     /// PyO3 until this is dropped.
     unsafe fn new() -> Self {
         Self(unsafe { pyo3::ffi::PyEval_SaveThread() })
+    }
+
+    /// Like `new`, but returns `None` instead when the calling thread does
+    /// not hold the GIL, so there is nothing to release.
+    ///
+    /// # Safety
+    ///
+    /// The calling thread must have a Python thread state, and must not call
+    /// into Python or PyO3 until this is dropped.
+    unsafe fn if_held() -> Option<Self> {
+        // `PyGILState_Check` would answer this directly, but it is not in the
+        // stable ABI: on Windows the abi3 wheel links against `python3.dll`,
+        // which does not export it. `PyGILState_Ensure` is, and it reports
+        // whether this thread already held the GIL; `Release` undoes it,
+        // giving the GIL back only if `Ensure` took it. When the thread did
+        // not hold the GIL, `Ensure` takes it for this check. The hook only
+        // calls this once a write has to wait anyway, and no thread waits for
+        // the node's lock while it holds the GIL (see `run` and `lock`), so
+        // that cannot deadlock.
+        //
+        // SAFETY: the thread has a Python thread state (the caller's
+        // promise), so `Ensure` either finds the GIL held or takes it back
+        // with that state.
+        let state = unsafe { pyo3::ffi::PyGILState_Ensure() };
+        // SAFETY: `state` comes from the `Ensure` call above.
+        unsafe { pyo3::ffi::PyGILState_Release(state) };
+        let held = state == pyo3::ffi::PyGILState_STATE::PyGILState_LOCKED;
+        // SAFETY: this thread holds the GIL (checked above); the rest is the
+        // caller's promise.
+        held.then(|| unsafe { Self::new() })
     }
 }
 

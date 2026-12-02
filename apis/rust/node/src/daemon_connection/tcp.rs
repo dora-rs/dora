@@ -84,7 +84,8 @@ impl DaemonWrite for TcpStream {
         // Switch the socket to non-blocking for this one write. A per-call
         // `MSG_DONTWAIT` would save the two mode changes, but macOS ignores it
         // on `send` and blocks anyway. Each channel owns its stream, so no
-        // other thread sees the mode change.
+        // other thread sees the mode change. The cost is in the
+        // `blocking_hook` module docs.
         self.set_nonblocking(true)?;
         let result = loop {
             match self.write(buf) {
