@@ -214,8 +214,11 @@ impl Context {
         options: ros2_client::NodeOptions,
     ) -> Result<Node, TransportError> {
         let type_hashes = self.type_hashes.clone();
-        let options =
-            options.type_hash_resolver(move |dds_type_name| type_hashes.get(dds_type_name));
+        let options = options
+            .type_hash_resolver(move |dds_type_name| type_hashes.get(dds_type_name))
+            // Serve the parameter services with the mapping of the RMW the
+            // peers use, so CycloneDDS clients reach them (#4215).
+            .parameter_service_mapping(detect_service_mapping());
         self.inner
             .new_node(node_name.clone(), options)
             .map(|inner| Node {

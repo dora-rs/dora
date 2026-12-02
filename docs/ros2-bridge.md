@@ -1321,15 +1321,6 @@ DDS only the status stream shows `Aborted`.
   `RMW_IMPLEMENTATION` (at codegen time for native, runtime for the YAML bridge).
   A mismatch makes calls hang. Set `RMW_IMPLEMENTATION` consistently on both sides;
   on DDS the bridge warns when it sees a peer whose RMW does not fit (see below).
-- **A Dora node's own parameters are out of reach of CycloneDDS peers.** On
-  DDS, `ros2-client` serves a node's six parameter services with the Fast-DDS
-  (`Enhanced`) mapping whatever `RMW_IMPLEMENTATION` says, so
-  `ros2 param list/get/set` and other clients on `rmw_cyclonedds_cpp` time out
-  on a Dora node's parameters, and so does a Dora parameter client under
-  CycloneDDS ([#4215](https://github.com/dora-rs/dora/issues/4215)). Peers on
-  Fast-DDS, Dora's native Zenoh transport, and Dora parameter clients of
-  `rclcpp`/`rclpy` nodes are not affected. The fix waits on a `ros2-client`
-  release with [Atostek/ros2-client#86](https://github.com/Atostek/ros2-client/pull/86).
 - **Clients wait for their server** before the first request: service clients
   and action clients, up to 20 s. On DDS they also wait until the server has
   matched them on its side: discovery is asymmetric, and a request sent earlier
