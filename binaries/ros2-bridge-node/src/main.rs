@@ -171,6 +171,9 @@ fn run_zenoh_mode(
     config: Ros2BridgeConfig,
     messages: Arc<HashMap<String, HashMap<String, Message>>>,
 ) -> eyre::Result<()> {
+    if config.security.is_some() {
+        return Err(eyre!("DDS Security is only supported on the DDS transport"));
+    }
     let Ros2TransportConfig::Zenoh {
         compatibility,
         config_uri,
@@ -4122,5 +4125,23 @@ mod domain_and_qos_tests {
 
         assert_eq!(qos.history, History::KeepLast { depth: 3 });
         assert_eq!(qos.durability, Durability::TransientLocal);
+    }
+
+    #[test]
+    fn run_zenoh_mode_rejects_security_config() {
+        let mut config = Ros2BridgeConfig::default();
+        config.transport = super::Ros2TransportConfig::Zenoh {
+            compatibility: dora_message::descriptor::RmwZenohCompatibility::Humble,
+            config_uri: None,
+        };
+        config.security = Some(std::path::PathBuf::from("/etc/ros/security"));
+
+        let err =
+            super::run_zenoh_mode(config, super::Arc::new(super::HashMap::new())).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("DDS Security is only supported on the DDS transport"),
+            "{err}"
+        );
     }
 }
