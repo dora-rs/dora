@@ -1372,6 +1372,25 @@ jobs:
       - name: Run proof harnesses
         run: scripts/qa/kani.sh
 
+  miri:
+    # Undefined-behavior check: run the curated unsafe-hotspot tests under
+    # Miri (scripts/qa/miri.sh lists them). Miri needs nightly Rust; the
+    # toolchain is pinned so a new nightly can't turn this job red on its own.
+    # Bump the date deliberately.
+    name: Miri UB check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: nightly-2026-12-02
+          components: miri
+      - name: Run Miri on the unsafe hotspots
+        env:
+          MIRI_TOOLCHAIN: nightly-2026-12-02
+        run: scripts/qa/miri.sh
+
   # ===== Moved from ci.yml (#1716) =====
   # Cross-platform Test + Examples + CLI Tests + Bench + Cross-check
   # + ROS2 bridge + MSRV. Run once daily; use qa-test locally for
@@ -2391,6 +2410,7 @@ jobs:
       - multi-daemon-late-subscriber
       - repeated-start-stop-routing
       - kani-proofs
+      - miri
       - test-cross-platform
       - examples
       - cli-tests
@@ -2507,6 +2527,10 @@ jobs:
                 # Needs Kani installed: make qa-kani-install
                 echo 'make qa-kani'
                 ;;
+              miri)
+                # Needs nightly + miri: make qa-miri-install
+                echo 'make qa-miri'
+                ;;
               test-cross-platform)
                 echo 'scripts/qa/ci-nightly-jobs.sh test-cross-platform'
                 ;;
@@ -2559,6 +2583,7 @@ jobs:
               multi-daemon-late-subscriber) echo '^multi-daemon late subscriber end-to-end$' ;;
               repeated-start-stop-routing) echo '^repeated start/stop routing end-to-end$' ;;
               kani-proofs) echo '^Kani formal-verification proofs$' ;;
+              miri) echo '^Miri UB check$' ;;
               test-cross-platform) echo '^Test \(.+\) \[nightly\]$' ;;
               examples) echo '^Examples \(.+\)$' ;;
               cli-tests) echo '^CLI Tests \(.+\)$' ;;
@@ -2968,6 +2993,7 @@ jobs:
       - multi-daemon-late-subscriber
       - repeated-start-stop-routing
       - kani-proofs
+      - miri
       - test-cross-platform
       - examples
       - cli-tests
