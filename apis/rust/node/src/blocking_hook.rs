@@ -49,7 +49,12 @@ thread_local! {
 /// The standard library has no scoped thread-local: no `LocalKey` method
 /// sets a value for the length of a closure. So this is `LocalKey::replace`
 /// with a guard that puts the old value back.
-pub fn with_hook<R>(hook: Hook, f: impl FnOnce() -> R) -> R {
+///
+/// # Safety
+///
+/// Calling `hook` must be sound whenever the caller of [`run_blocking`] keeps
+/// the [`Hook`] contract, on this thread, at any point while `f` runs.
+pub unsafe fn with_hook<R>(hook: Hook, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<Hook>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -115,7 +120,9 @@ mod tests {
         CALLS.store(0, Ordering::SeqCst);
         let mut ran = 0;
         // SAFETY: the closure only counts.
-        with_hook(counting_hook, || unsafe { run_blocking(|| ran += 1) });
+        // SAFETY: `counting_hook` has no requirements beyond the `Hook`
+        // contract, and the closure only counts.
+        unsafe { with_hook(counting_hook, || run_blocking(|| ran += 1)) };
         assert_eq!((ran, CALLS.load(Ordering::SeqCst)), (1, 1));
 
         assert!(!installed());
@@ -126,7 +133,10 @@ mod tests {
 
     #[test]
     fn the_previous_hook_is_restored_after_a_panic() {
-        let result = std::panic::catch_unwind(|| with_hook(counting_hook, || panic!("in f")));
+        // SAFETY: `counting_hook` has no requirements beyond the `Hook`
+        // contract.
+        let result =
+            std::panic::catch_unwind(|| unsafe { with_hook(counting_hook, || panic!("in f")) });
         assert!(result.is_err());
         assert!(!installed());
     }

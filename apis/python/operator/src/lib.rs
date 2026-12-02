@@ -123,9 +123,14 @@ impl<T> DelayedCleanup<T> {
         // Not a `match`: a poisoned `try_lock` error holds the lock until the
         // end of the `match`, and `detached` would wait for it forever.
         if let Ok(mut value) = self.0.try_lock() {
-            return dora_node_api::blocking_hook::with_hook(release_gil_while_blocked, || {
-                f(&mut value)
-            });
+            // SAFETY: `release_gil_while_blocked` needs the `Hook` contract,
+            // which `run_blocking`'s caller keeps, and what `py` shows for as
+            // long as `f` runs on this thread: the interpreter is initialized,
+            // and this thread attached through `PyGILState_Ensure`, as PyO3
+            // and the `threading` module always do.
+            return unsafe {
+                dora_node_api::blocking_hook::with_hook(release_gil_while_blocked, || f(&mut value))
+            };
         }
         self.detached(py, f)
     }
@@ -211,11 +216,12 @@ impl<T> Drop for Locked<'_, T> {
 ///
 /// `blocking` must not call into Python or PyO3: it may run without the GIL
 /// while PyO3 still counts this thread as attached. This is the contract of
-/// `dora_node_api::blocking_hook::Hook`, whose callers promise it.
+/// `dora_node_api::blocking_hook::Hook`, which `run_blocking`'s callers keep.
+/// Beyond that, the requirements of `Detached::if_held` on the interpreter
+/// and the thread's state, which `run` states where it installs this hook.
 unsafe fn release_gil_while_blocked(blocking: &mut dyn FnMut()) {
-    // SAFETY: `blocking` does not call into Python (this function's own
-    // contract), and this thread has a Python thread state: `run`, which
-    // installs this hook, takes a `Python` token.
+    // SAFETY: `blocking` does not call into Python, and the interpreter and
+    // thread state are as `if_held` needs (this function's own contract).
     let _detached = unsafe { Detached::if_held() };
     blocking();
 }
@@ -238,8 +244,10 @@ impl Detached {
     ///
     /// # Safety
     ///
-    /// The calling thread must have a Python thread state, and must not call
-    /// into Python or PyO3 until this is dropped.
+    /// The interpreter must be initialized, a thread state this thread has
+    /// attached must be its `PyGILState` one (no sub-interpreter or hand-made
+    /// thread state), and the thread must not call into Python or PyO3 until
+    /// this is dropped.
     unsafe fn if_held() -> Option<Self> {
         // `PyGILState_Check` would answer this directly, but it is not in the
         // stable ABI: on Windows the abi3 wheel links against `python3.dll`,
@@ -251,9 +259,14 @@ impl Detached {
         // the node's lock while it holds the GIL (see `run` and `lock`), so
         // that cannot deadlock.
         //
-        // SAFETY: the thread has a Python thread state (the caller's
-        // promise), so `Ensure` either finds the GIL held or takes it back
-        // with that state.
+        // `Ensure` returns `LOCKED` only when the thread's `PyGILState`
+        // thread state is the current one. With the GIL held through another
+        // thread state, it would wait for a GIL this thread holds, which is
+        // why the caller must rule that out.
+        //
+        // SAFETY: the interpreter is initialized, and any thread state this
+        // thread has attached is its `PyGILState` one (the caller's promise),
+        // so `Ensure` either finds it current or attaches it.
         let state = unsafe { pyo3::ffi::PyGILState_Ensure() };
         // SAFETY: `state` comes from the `Ensure` call above.
         unsafe { pyo3::ffi::PyGILState_Release(state) };
