@@ -41,29 +41,25 @@ const NODE_PARAM_TOMBSTONES: TableDefinition<&str, u128> =
 const SCHEMA_VERSION: u32 = 5; // v5: record encoding moved from bincode to postcard
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 
-/// Run `f` with umask set to `0o077` (owner-only) on Unix, restoring afterwards.
-/// This ensures files/dirs created inside `f` have restrictive permissions from
-/// the start, closing the TOCTOU window between creation and `set_permissions`.
+/// Create `path` with owner-only permissions (`0o600`) on Unix if it does not
+/// exist yet, so that the following [`Database::create`] opens an existing
+/// file instead of creating one with the process umask. This closes the
+/// window between creation and `set_permissions` without changing the
+/// process-wide umask, which would also affect files that other threads create
+/// at the same time.
+///
+/// An existing file is left untouched (no truncation); [`Database::create`]
+/// initializes an empty file as a new database.
 #[cfg(unix)]
-fn with_restrictive_umask<T>(f: impl FnOnce() -> T) -> T {
-    /// Restores the umask on drop, so a panic inside `f` (redb can panic on a
-    /// damaged file, see [`RedbStore::open`]) does not leave the process with
-    /// the restrictive one.
-    struct Restore(libc::mode_t);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            // SAFETY: umask is always safe to call and has no undefined behavior.
-            unsafe { libc::umask(self.0) };
-        }
-    }
-    // SAFETY: as above.
-    let _restore = Restore(unsafe { libc::umask(0o077) });
-    f()
-}
-
-#[cfg(not(unix))]
-fn with_restrictive_umask<T>(f: impl FnOnce() -> T) -> T {
-    f()
+fn create_owner_only_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .map(drop)
 }
 
 /// Persistent [`CoordinatorStore`] backed by [redb](https://docs.rs/redb).
@@ -91,8 +87,11 @@ impl RedbStore {
     /// repair by falling back to the previous commit: the store then opens
     /// without its last write, and a warning is logged.
     pub fn open(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        create_owner_only_file(path)
+            .wrap_err_with(|| format!("failed to create coordinator store `{}`", path.display()))?;
         let db = open_verified(path, || {
-            let mut db = with_restrictive_umask(|| Database::create(path))?;
+            let mut db = Database::create(path)?;
             let intact = db.check_integrity()?;
             Ok((db, intact))
         })?;
@@ -628,6 +627,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = RedbStore::open(&dir.path().join("test.redb")).unwrap();
         (store, dir)
+    }
+
+    /// The store file is created owner-only from the start (not just after the
+    /// later `set_permissions`), and an existing file is not truncated.
+    #[cfg(unix)]
+    #[test]
+    fn create_owner_only_file_sets_mode_and_keeps_contents() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.redb");
+        create_owner_only_file(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "mode was {mode:o}");
+
+        std::fs::write(&path, b"existing").unwrap();
+        create_owner_only_file(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
     }
 
     /// A record that serializes beyond `MAX_RECORD_BYTES` is rejected at write

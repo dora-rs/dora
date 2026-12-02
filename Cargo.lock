@@ -2149,7 +2149,6 @@ version = "1.2.0-rc.3"
 dependencies = [
  "dora-message",
  "eyre",
- "libc",
  "redb",
  "serde",
  "tempfile",
