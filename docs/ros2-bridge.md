@@ -332,7 +332,7 @@ For each Arrow goal input:
 2. Sends the goal to the action server (30-second timeout)
 3. If accepted, spawns background threads for feedback and result
 4. Feedback messages arrive on the `feedback` output as they stream in
-5. The final result arrives on the `result` output (5-minute timeout)
+5. The final result arrives on the `result` output
 
 ### Feedback and Result Streams
 
@@ -345,12 +345,12 @@ The action bridge sends feedback and results on separate outputs:
 
 When sending a goal to the action bridge, the caller can attach a `goal_id` in the input's metadata parameters (`dora_node_api::GOAL_ID`). The bridge preserves this `goal_id` on all corresponding `feedback` and `result` messages so callers can correlate asynchronous responses when multiple goals are in flight (e.g., via `recv_action_result(&goal_id, …)`). If no `goal_id` is set on the goal input, the bridge falls back to the assigned ROS UUID.
 
-The `result` output carries the `goal_status` metadata parameter (`dora_node_api::GOAL_STATUS`). Terminal statuses are `succeeded`, `aborted`, and `canceled` — these are the values that `EventStream::recv_action_result` and the Python action helpers treat as final. The bridge emits `aborted` for all client-side failure cases (goal rejected by server, concurrency limit reached, send-goal timeout, result timed out, undecodable response) so that callers waiting with `recv_action_result` are unblocked immediately rather than hanging until their timeout. Note that on DDS, `async_send_goal` returns no goal ID if the send-goal call itself times out, so `aborted` after a DDS send-goal timeout does not guarantee the goal never ran on the server (on Zenoh, the bridge sends a best-effort cancel for the locally generated goal ID before emitting `aborted`):
+The `result` output carries the `goal_status` metadata parameter (`dora_node_api::GOAL_STATUS`). Terminal statuses are `succeeded`, `aborted`, and `canceled` — these are the values that `EventStream::recv_action_result` and the Python action helpers treat as final. The bridge emits `aborted` for all client-side failure cases (goal rejected by server, concurrency limit reached, send-goal timeout, undecodable response) so that callers waiting with `recv_action_result` are unblocked immediately rather than hanging until their timeout. On both DDS and Zenoh, if the send-goal call itself times out, the bridge sends a best-effort cancel for the locally generated goal ID before emitting `aborted`:
 
 | `goal_status` | Meaning |
 |---|---|
 | `succeeded` | Goal completed successfully |
-| `aborted` | Goal was aborted by the server, returned a non-terminal/`Unknown` result status, or encountered a client-side failure (rejected goal, concurrency limit reached, send-goal timeout, result timed out, undecodable response) |
+| `aborted` | Goal was aborted by the server, returned a non-terminal/`Unknown` result status, or encountered a client-side failure (rejected goal, concurrency limit reached, send-goal timeout, undecodable response) |
 | `canceled` | Goal was canceled |
 
 ### Concurrent Goals
@@ -362,7 +362,7 @@ The bridge supports up to 8 concurrent in-flight goals (`MAX_CONCURRENT_GOALS`).
 | Behavior | Value |
 |----------|-------|
 | Goal send timeout | 30 seconds |
-| Result retrieval timeout | 5 minutes |
+| Result retrieval timeout | No timeout (waits until action completes) |
 | Feedback | No timeout (streams until action completes) |
 
 ### Action Server

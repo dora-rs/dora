@@ -2173,47 +2173,53 @@ fn run_action_client(
 
                 let array_data = data.as_array().to_data();
 
-                // Fix 3: resolve the caller-supplied goal_id from metadata BEFORE the
-                // DDS send-goal call so that a timeout/failure can still emit a result.
-                // `async_send_goal` returns a ROS-generated goal UUID; if the caller did
-                // not supply a custom goal_id we fall back to that UUID after the call.
-                // Retrieve the caller-supplied id now (may be None).
-                let caller_supplied_id =
-                    get_string_param(&metadata.parameters, GOAL_ID).map(str::to_owned);
+                let goal_id = ros2_client::action::GoalId::new_random();
+                let caller_goal_id = resolve_action_goal_id(&metadata.parameters, &goal_id);
 
                 // Send goal with timeout (guard clears thread-local on drop)
-                let _guard = TypeInfoGuard::serialize(goal_type_info.clone());
+                let serialize_guard = TypeInfoGuard::serialize(goal_type_info.clone());
                 // As for service calls, a goal the server does not answer in
                 // time fails only that goal, not the whole action bridge.
-                let Some((goal_id, send_goal_response)) = dds_call_or_warn(
-                    futures::executor::block_on(async {
-                        let send = client.async_send_goal(BridgeMessage(Some(array_data)));
-                        futures::pin_mut!(send);
-                        let timeout = futures_timer::Delay::new(ACTION_GOAL_TIMEOUT);
-                        match futures::future::select(send, timeout).await {
-                            futures::future::Either::Left((result, _)) => {
-                                result.map_err(DdsCallFailure::from)
-                            }
-                            futures::future::Either::Right(_) => {
-                                Err(DdsCallFailure::TimedOut(ACTION_GOAL_TIMEOUT))
-                            }
+                let send_result = futures::executor::block_on(async {
+                    let send = client.goal_client().async_call_service(
+                        ros2_client::action::SendGoalRequest {
+                            goal_id,
+                            goal: BridgeMessage(Some(array_data)),
+                        },
+                    );
+                    futures::pin_mut!(send);
+                    let timeout = futures_timer::Delay::new(ACTION_GOAL_TIMEOUT);
+                    match futures::future::select(send, timeout).await {
+                        futures::future::Either::Left((result, _)) => {
+                            result.map_err(DdsCallFailure::from)
                         }
-                    }),
-                    "failed to send ROS2 action goal",
-                )?
+                        futures::future::Either::Right(_) => {
+                            Err(DdsCallFailure::TimedOut(ACTION_GOAL_TIMEOUT))
+                        }
+                    }
+                });
+                drop(serialize_guard);
+                let timed_out = matches!(send_result, Err(DdsCallFailure::TimedOut(_)));
+                let Some(send_goal_response) =
+                    dds_call_or_warn(send_result, "failed to send ROS2 action goal")?
                 else {
-                    // Emit directly via node.send_output (avoids deadlock on bounded tx)
-                    // and fall back to a random UUID if caller supplied no goal_id (matching Zenoh).
-                    let emit_id = caller_supplied_id.unwrap_or_else(|| {
-                        ros2_client::action::GoalId::new_random().uuid.to_string()
-                    });
-                    emit_aborted_result(&mut node, &emit_id, "DDS send-goal failure");
+                    if timed_out {
+                        // Best-effort cancel: a send-goal timeout does not guarantee the
+                        // server never accepted the goal.
+                        futures::executor::block_on(async {
+                            let cancel = client.async_cancel_goal(
+                                goal_id,
+                                ros2_client::builtin_interfaces::Time::ZERO,
+                            );
+                            futures::pin_mut!(cancel);
+                            let cancel_timeout = futures_timer::Delay::new(Duration::from_secs(5));
+                            let _ = futures::future::select(cancel, cancel_timeout).await;
+                        });
+                    }
+                    // Emit directly via node.send_output (avoids deadlock on bounded tx).
+                    emit_aborted_result(&mut node, &caller_goal_id, "DDS send-goal failure");
                     continue;
                 };
-
-                // On the success path, resolve normally — this handles the
-                // caller_supplied_id fallback to the ROS UUID internally.
-                let caller_goal_id = resolve_action_goal_id(&metadata.parameters, &goal_id);
 
                 if !send_goal_response.accepted {
                     tracing::warn!("action goal was rejected by server");
@@ -2264,42 +2270,23 @@ fn run_action_client(
                 std::thread::spawn(move || {
                     let _permit = permit;
                     let _guard = TypeInfoGuard::deserialize(res_type_info);
-                    let result = futures::executor::block_on(async {
-                        let recv = client_ref.async_request_result(goal_id);
-                        futures::pin_mut!(recv);
-                        let timeout = futures_timer::Delay::new(ACTION_RESULT_TIMEOUT);
-                        match futures::future::select(recv, timeout).await {
-                            futures::future::Either::Left((result, _)) => Some(result),
-                            futures::future::Either::Right(_) => {
-                                tracing::warn!("action result timed out; sending cancel request");
-                                let cancel = client_ref.async_cancel_goal(
-                                    goal_id,
-                                    ros2_client::builtin_interfaces::Time::ZERO,
-                                );
-                                futures::pin_mut!(cancel);
-                                let cancel_timeout =
-                                    futures_timer::Delay::new(Duration::from_secs(5));
-                                let _ = futures::future::select(cancel, cancel_timeout).await;
-                                None
-                            }
+                    match futures::executor::block_on(client_ref.async_request_result(goal_id)) {
+                        Ok((status, msg)) => {
+                            let status = goal_status_to_str(status);
+                            let _ = result_tx.send(ActionEvent::Result {
+                                goal_id: res_goal_id,
+                                status,
+                                data: msg.0,
+                            });
                         }
-                    });
-                    if let Some(Ok((status, msg))) = result {
-                        let status = goal_status_to_str(status);
-                        let _ = result_tx.send(ActionEvent::Result {
-                            goal_id: res_goal_id,
-                            status,
-                            data: msg.0,
-                        });
-                    } else {
-                        if let Some(Err(e)) = result {
+                        Err(e) => {
                             tracing::warn!("action result error: {e:?}");
+                            let _ = result_tx.send(ActionEvent::Result {
+                                goal_id: res_goal_id,
+                                status: GOAL_STATUS_ABORTED,
+                                data: None,
+                            });
                         }
-                        let _ = result_tx.send(ActionEvent::Result {
-                            goal_id: res_goal_id,
-                            status: GOAL_STATUS_ABORTED,
-                            data: None,
-                        });
                     }
                 });
             }
