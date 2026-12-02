@@ -561,6 +561,7 @@ mod tests {
             let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
             let mut ca_params = CertificateParams::default();
             ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            ca_params.distinguished_name = rcgen::DistinguishedName::new();
             ca_params
                 .distinguished_name
                 .push(DnType::OrganizationName, "Dora");
@@ -572,11 +573,10 @@ mod tests {
             let part_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
             let mut part_params = CertificateParams::default();
             part_params.is_ca = IsCa::NoCa;
-            // In X.500 DER encoding, the sequence of RelativeDistinguishedNames starts
-            // with the most general attribute (O=Dora) and ends with the most specific (CN=dora_test_node).
-            // RFC 4514 string representation reverses this sequence ("CN=dora_test_node,O=Dora").
-            // Pushing OrganizationName first ensures the DER RDNSequence matches what
-            // x509-cert parses from the permissions document subject_name string.
+            // Clear the default CommonName entry so OrganizationName is first in the DER
+            // RDNSequence and CommonName is second, matching `CN=dora_test_node,O=Dora`
+            // parsed by x509-cert from the permissions document.
+            part_params.distinguished_name = rcgen::DistinguishedName::new();
             part_params
                 .distinguished_name
                 .push(DnType::OrganizationName, "Dora");
@@ -636,17 +636,25 @@ mod tests {
 
     #[test]
     #[cfg(feature = "security")]
-    fn secure_context_fails_on_mismatched_key() {
+    fn secure_context_fails_on_untrusted_ca() {
         let (fixture_dir, _cleaner) = setup_test_security_enclave();
 
-        // Generate an unrelated throwaway key that does not match the participant certificate.
-        let other_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        std::fs::write(fixture_dir.join("key.pem"), other_key.serialize_pem()).unwrap();
+        // Replace identity_ca.cert.pem with an unrelated self-signed CA so the
+        // participant certificate is not signed by the configured Identity CA.
+        let other_ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut other_ca_params = rcgen::CertificateParams::default();
+        other_ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let other_ca_cert = other_ca_params.self_signed(&other_ca_key).unwrap();
+        std::fs::write(
+            fixture_dir.join("identity_ca.cert.pem"),
+            other_ca_cert.pem().as_bytes(),
+        )
+        .unwrap();
 
         let err = Context::new_with_security(DOMAIN_ID, Some(&fixture_dir));
         assert!(
             err.is_err(),
-            "Context::new_with_security must fail when private key does not match certificate"
+            "Context::new_with_security must fail when certificate is not signed by identity_ca"
         );
     }
 }
