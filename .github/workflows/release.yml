@@ -217,7 +217,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin,      runner: macos-14     }
+          - { target: aarch64-apple-darwin,      runner: macos-15     }
           - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04 }
           - { target: x86_64-unknown-linux-gnu,  runner: ubuntu-22.04 }
           - { target: x86_64-pc-windows-msvc,    runner: windows-2022 }
@@ -310,11 +310,16 @@ jobs:
         with:
           config: cliff.toml
           args: --latest --strip header
+      # A tag with a pre-release part (`v1.2.0-rc.2`) is a pre-release and
+      # must not become "Latest": install.sh, install.ps1 and the
+      # `releases/latest/download/...` URLs in the docs all follow Latest.
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ github.ref_name }}
           body: ${{ steps.cliff.outputs.content }}
           files: release-assets/*
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
 
   # ── 6. Fail the release if anything is missing ────────────────────────────
   # The jobs above write to three different places, and nothing previously
