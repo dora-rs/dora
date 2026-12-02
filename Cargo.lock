@@ -2569,6 +2569,7 @@ dependencies = [
  "dora-cli",
  "dora-message",
  "dora-ros2-bridge-msg-gen",
+ "dora-ros2-client",
  "dunce",
  "eyre",
  "flume 0.12.0",
@@ -2576,7 +2577,6 @@ dependencies = [
  "futures-timer",
  "netdev",
  "process-wrap",
- "ros2-client",
  "serde",
  "serde-big-array",
  "thiserror 2.0.21",
@@ -2595,8 +2595,8 @@ dependencies = [
  "byteorder",
  "cdr-encoding",
  "dora-ros2-bridge-msg-gen",
+ "dora-ros2-client",
  "eyre",
- "ros2-client",
  "serde",
  "serde_assert",
 ]
@@ -2630,12 +2630,12 @@ dependencies = [
  "dora-ros2-bridge",
  "dora-ros2-bridge-arrow",
  "dora-ros2-bridge-msg-gen",
+ "dora-ros2-client",
  "eyre",
  "flume 0.12.0",
  "futures",
  "futures-timer",
  "mio",
- "ros2-client",
  "serde",
  "serde_json",
  "tracing",
@@ -2659,6 +2659,31 @@ dependencies = [
  "pyo3-build-config",
  "serde",
  "serde_assert",
+]
+
+[[package]]
+name = "dora-ros2-client"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b73ffda22f26b2340da2f70ea10237e68ce7ce5e95b38bbb2d9b2ca7074b129"
+dependencies = [
+ "async-channel",
+ "cdr-encoding-size",
+ "chrono",
+ "clap",
+ "dora-rustdds",
+ "futures",
+ "futures-timer",
+ "itertools 0.15.0",
+ "lazy_static",
+ "log",
+ "nom 8.0.0",
+ "rustix",
+ "serde",
+ "serde_repr",
+ "tracing",
+ "uuid",
+ "widestring",
 ]
 
 [[package]]
@@ -2723,6 +2748,38 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-opentelemetry",
+]
+
+[[package]]
+name = "dora-rustdds"
+version = "0.15.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77046734d09e668e06e38cc98bcf76275c16144adf4e121f54b124d58a211117"
+dependencies = [
+ "bit-vec 0.10.2",
+ "byteorder",
+ "bytes",
+ "cdr-encoding",
+ "cdr-encoding-size",
+ "chrono",
+ "enumflags2",
+ "futures",
+ "log",
+ "md5",
+ "mio",
+ "netdev",
+ "nix 0.31.4",
+ "num-derive 0.5.1",
+ "num-traits",
+ "pastey",
+ "rand 0.10.4",
+ "serde",
+ "serde_repr",
+ "socket2 0.6.5",
+ "socketpair",
+ "speedy",
+ "static_assertions",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6629,30 +6686,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ros2-client"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fe08f96d441e37bffbfa487f3feebbdc5952ee6db2edc7861592913328f7031"
-dependencies = [
- "async-channel",
- "cdr-encoding-size",
- "chrono",
- "clap",
- "futures",
- "itertools 0.15.0",
- "lazy_static",
- "log",
- "nom 8.0.0",
- "rustdds",
- "rustix",
- "serde",
- "serde_repr",
- "tracing",
- "uuid",
- "widestring",
-]
-
-[[package]]
 name = "rust-dataflow-example-node"
 version = "1.2.0-rc.2"
 dependencies = [
@@ -6759,38 +6792,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
-]
-
-[[package]]
-name = "rustdds"
-version = "0.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42683a88b9dc025d7d45771b88d20846443b4901ec4b045ca78b8dd316ab616f"
-dependencies = [
- "bit-vec 0.10.2",
- "byteorder",
- "bytes",
- "cdr-encoding",
- "cdr-encoding-size",
- "chrono",
- "enumflags2",
- "futures",
- "log",
- "md5",
- "mio",
- "netdev",
- "nix 0.31.4",
- "num-derive 0.5.1",
- "num-traits",
- "pastey",
- "rand 0.10.4",
- "serde",
- "serde_repr",
- "socket2 0.6.5",
- "socketpair",
- "speedy",
- "static_assertions",
- "thiserror 2.0.21",
 ]
 
 [[package]]
