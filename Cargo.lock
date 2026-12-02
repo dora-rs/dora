@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "action-example-client"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "action-example-server"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -87,7 +87,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "always-crash-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -792,7 +792,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "benchmark-example-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "benchmark-example-sink"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -981,7 +981,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "burst-source-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -1204,7 +1204,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clean-exit-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -1479,7 +1479,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "cpu-affinity-probe"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -1537,7 +1537,7 @@ checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
 
 [[package]]
 name = "cross-language-rust-receiver"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -1545,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "cross-language-rust-sender"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -1855,7 +1855,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "delayed-crash-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -2026,7 +2026,7 @@ dependencies = [
 
 [[package]]
 name = "dora-arrow-convert"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 58.4.2",
  "arrow 59.3.3",
@@ -2039,7 +2039,7 @@ dependencies = [
 
 [[package]]
 name = "dora-cli"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "aligned-vec",
  "arrow 59.3.3",
@@ -2102,7 +2102,7 @@ dependencies = [
 
 [[package]]
 name = "dora-cli-api-python"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-cli",
  "dora-runtime-python",
@@ -2114,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "dora-coordinator"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "axum",
@@ -2145,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "dora-coordinator-store"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-message",
  "eyre",
@@ -2159,7 +2159,7 @@ dependencies = [
 
 [[package]]
 name = "dora-core"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow-schema 59.3.3",
  "dora-message",
@@ -2190,7 +2190,7 @@ dependencies = [
 
 [[package]]
 name = "dora-daemon"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "aligned-vec",
  "chrono",
@@ -2235,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "dora-download"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "eyre",
  "percent-encoding",
@@ -2276,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "dora-hub-client"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dirs 6.0.0",
  "dora-core",
@@ -2291,7 +2291,7 @@ dependencies = [
 
 [[package]]
 name = "dora-log-utils"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "chrono",
  "dora-arrow-convert",
@@ -2302,7 +2302,7 @@ dependencies = [
 
 [[package]]
 name = "dora-mavlink2-bridge"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "mavlink",
@@ -2313,7 +2313,7 @@ dependencies = [
 
 [[package]]
 name = "dora-mavlink2-bridge-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-mavlink2-bridge",
@@ -2330,7 +2330,7 @@ dependencies = [
 
 [[package]]
 name = "dora-message"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "aligned-vec",
  "arrow-data 59.3.3",
@@ -2359,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "dora-metrics"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "eyre",
  "opentelemetry",
@@ -2370,7 +2370,7 @@ dependencies = [
 
 [[package]]
 name = "dora-node-api"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "aligned-vec",
  "arrow 58.4.2",
@@ -2408,7 +2408,7 @@ dependencies = [
 
 [[package]]
 name = "dora-node-api-c"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow-array 59.3.3",
  "dora-node-api",
@@ -2418,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "dora-node-api-cxx"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "chrono",
@@ -2438,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "dora-node-api-python"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "chrono",
@@ -2466,7 +2466,7 @@ dependencies = [
 
 [[package]]
 name = "dora-operator-api"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-arrow-convert",
  "dora-operator-api-macros",
@@ -2475,14 +2475,14 @@ dependencies = [
 
 [[package]]
 name = "dora-operator-api-c"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-operator-api-types",
 ]
 
 [[package]]
 name = "dora-operator-api-cxx"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "cxx",
  "cxx-build",
@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "dora-operator-api-macros"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2500,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "dora-operator-api-python"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "aligned-vec",
  "arrow 59.3.3",
@@ -2519,7 +2519,7 @@ dependencies = [
 
 [[package]]
 name = "dora-operator-api-types"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-arrow-convert",
@@ -2528,7 +2528,7 @@ dependencies = [
 
 [[package]]
 name = "dora-record-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "aligned-vec",
  "base64 0.22.1",
@@ -2543,7 +2543,7 @@ dependencies = [
 
 [[package]]
 name = "dora-recording"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "eyre",
  "uuid",
@@ -2551,7 +2551,7 @@ dependencies = [
 
 [[package]]
 name = "dora-replay-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-message",
  "dora-node-api",
@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "dora-ros2-bridge"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "array-init",
  "byteorder",
@@ -2589,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "dora-ros2-bridge-arrow"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "byteorder",
@@ -2603,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "dora-ros2-bridge-msg-gen"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "anyhow",
  "glob",
@@ -2622,7 +2622,7 @@ dependencies = [
 
 [[package]]
 name = "dora-ros2-bridge-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-message",
@@ -2644,7 +2644,7 @@ dependencies = [
 
 [[package]]
 name = "dora-ros2-bridge-python"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-message",
@@ -2688,7 +2688,7 @@ dependencies = [
 
 [[package]]
 name = "dora-runtime-api"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-core",
@@ -2708,7 +2708,7 @@ dependencies = [
 
 [[package]]
 name = "dora-runtime-python"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-core",
@@ -2732,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "dora-runtime-shared-lib"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-core",
@@ -2784,7 +2784,7 @@ dependencies = [
 
 [[package]]
 name = "dora-tensor-pool"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-core",
  "dora-message",
@@ -2801,7 +2801,7 @@ dependencies = [
 
 [[package]]
 name = "dora-tensor-pool-python"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-message",
@@ -2817,7 +2817,7 @@ dependencies = [
 
 [[package]]
 name = "dora-tracing"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "eyre",
  "opentelemetry",
@@ -2832,7 +2832,7 @@ dependencies = [
 
 [[package]]
 name = "drain-recording-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -2913,7 +2913,7 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "emit-then-exit-source-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -3087,7 +3087,7 @@ dependencies = [
 
 [[package]]
 name = "event-log-observer-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -3211,7 +3211,7 @@ checksum = "09ded33109e99472f809cb7495544506eea45e366725dacf2a383e184f660456"
 
 [[package]]
 name = "fire-and-forget-source-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -3572,7 +3572,7 @@ dependencies = [
 
 [[package]]
 name = "hang-after-init-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -3580,7 +3580,7 @@ dependencies = [
 
 [[package]]
 name = "hang-before-init-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "eyre",
 ]
@@ -4005,7 +4005,7 @@ dependencies = [
 
 [[package]]
 name = "input-closed-observer-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -4394,7 +4394,7 @@ checksum = "bf36173d4167ed999940f804952e6b08197cae5ad5d572eb4db150ce8ad5d58f"
 
 [[package]]
 name = "late-dynamic-sender"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -4616,7 +4616,7 @@ dependencies = [
 
 [[package]]
 name = "log-sink-alert"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-arrow-convert",
  "dora-log-utils",
@@ -4627,7 +4627,7 @@ dependencies = [
 
 [[package]]
 name = "log-sink-file"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-log-utils",
  "dora-node-api",
@@ -4636,7 +4636,7 @@ dependencies = [
 
 [[package]]
 name = "log-sink-tcp"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-log-utils",
  "dora-node-api",
@@ -4776,7 +4776,7 @@ dependencies = [
 
 [[package]]
 name = "mavlink2-bridge-example-heartbeat-emitter"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-mavlink2-bridge",
@@ -4787,7 +4787,7 @@ dependencies = [
 
 [[package]]
 name = "mavlink2-bridge-example-mavlink-sim"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -4798,7 +4798,7 @@ dependencies = [
 
 [[package]]
 name = "mavlink2-bridge-example-telemetry-printer-rust"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-mavlink2-bridge",
@@ -4887,7 +4887,7 @@ dependencies = [
 
 [[package]]
 name = "multiple-daemons-example-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -4896,14 +4896,14 @@ dependencies = [
 
 [[package]]
 name = "multiple-daemons-example-operator"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-operator-api",
 ]
 
 [[package]]
 name = "multiple-daemons-example-sink"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -6497,7 +6497,7 @@ dependencies = [
 
 [[package]]
 name = "receive_data"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -6505,7 +6505,7 @@ dependencies = [
 
 [[package]]
 name = "reconnect-survivor-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -6687,7 +6687,7 @@ dependencies = [
 
 [[package]]
 name = "rust-dataflow-example-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -6699,7 +6699,7 @@ dependencies = [
 
 [[package]]
 name = "rust-dataflow-example-sink"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -6707,7 +6707,7 @@ dependencies = [
 
 [[package]]
 name = "rust-dataflow-example-sink-dynamic"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -6715,7 +6715,7 @@ dependencies = [
 
 [[package]]
 name = "rust-dataflow-example-status-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -6724,7 +6724,7 @@ dependencies = [
 
 [[package]]
 name = "rust-dynamic-add-remove-filter"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -6732,7 +6732,7 @@ dependencies = [
 
 [[package]]
 name = "rust-dynamic-add-remove-receiver"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -6740,7 +6740,7 @@ dependencies = [
 
 [[package]]
 name = "rust-dynamic-add-remove-sender"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -6748,14 +6748,14 @@ dependencies = [
 
 [[package]]
 name = "rust-operator-teardown-example-operator"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-operator-api",
 ]
 
 [[package]]
 name = "rust-ros2-example-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "dora-ros2-bridge",
@@ -7306,7 +7306,7 @@ dependencies = [
 
 [[package]]
 name = "service-example-client"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-node-api",
@@ -7315,7 +7315,7 @@ dependencies = [
 
 [[package]]
 name = "service-example-server"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-node-api",
@@ -7459,7 +7459,7 @@ dependencies = [
 
 [[package]]
 name = "sigterm-ignoring-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -7468,7 +7468,7 @@ dependencies = [
 
 [[package]]
 name = "silent-source-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -7510,7 +7510,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slow-sequence-sink-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -7731,7 +7731,7 @@ dependencies = [
 
 [[package]]
 name = "stop-delay-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -8101,7 +8101,7 @@ dependencies = [
 
 [[package]]
 name = "timed-burst-source-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -8109,7 +8109,7 @@ dependencies = [
 
 [[package]]
 name = "timer-tick-recorder-node"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -8767,7 +8767,7 @@ dependencies = [
 
 [[package]]
 name = "validated-pipeline-sink"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -8775,7 +8775,7 @@ dependencies = [
 
 [[package]]
 name = "validated-pipeline-source"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -8783,7 +8783,7 @@ dependencies = [
 
 [[package]]
 name = "validated-pipeline-transform"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -9552,7 +9552,7 @@ dependencies = [
 
 [[package]]
 name = "yaml-bridge-action-goal"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-node-api",
@@ -9561,7 +9561,7 @@ dependencies = [
 
 [[package]]
 name = "yaml-bridge-action-server-handler"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-node-api",
@@ -9570,7 +9570,7 @@ dependencies = [
 
 [[package]]
 name = "yaml-bridge-service-handler"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-node-api",
@@ -9579,7 +9579,7 @@ dependencies = [
 
 [[package]]
 name = "yaml-bridge-service-requester"
-version = "1.2.0-rc.2"
+version = "1.2.0-rc.3"
 dependencies = [
  "arrow 59.3.3",
  "dora-node-api",
