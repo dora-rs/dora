@@ -116,7 +116,6 @@ impl<T> DelayedCleanup<T> {
     /// this waits and runs `f` with the GIL released, like `detached`, so
     /// the value is never held while waiting for the GIL and other threads
     /// waiting for it (sends, say) need not wait for this one to get the GIL.
-    ///
     pub fn run<R: Send>(&self, py: Python<'_>, f: impl FnOnce(&mut T) -> R + Send) -> R
     where
         T: Send,
@@ -198,19 +197,28 @@ impl<T> Drop for Locked<'_, T> {
     }
 }
 
-// Not in the limited API that `pyo3::ffi` exposes under abi3, but every
-// CPython the abi3-py311 wheel loads into exports it.
-unsafe extern "C" {
-    fn PyGILState_Check() -> std::ffi::c_int;
-}
-
 /// The daemon-write hook that `DelayedCleanup::run` installs: a daemon that
 /// stops reading must not stop every Python thread of the node with it.
 fn release_gil_while_blocked(blocking: &mut dyn FnMut()) {
     // `run` installs this hook on a thread that holds the GIL, but `f` could
     // still release it itself; then there is nothing to release.
-    // SAFETY: `PyGILState_Check` may be called with or without the GIL.
-    if unsafe { PyGILState_Check() } != 1 {
+    //
+    // `PyGILState_Check` would answer that directly, but it is not in the
+    // stable ABI: on Windows the abi3 wheel links against `python3.dll`,
+    // which does not export it (dora-rs/dora#4379). `PyGILState_Ensure` is
+    // in the stable ABI and reports whether this thread already held the
+    // GIL. If it did not, `Ensure` takes the GIL for this check; that is
+    // safe here, because no thread waits for the node's lock while holding
+    // the GIL (see `run` and `lock`), and this only runs once a write has
+    // to wait anyway.
+    //
+    // SAFETY: `run` is called on a thread with a Python thread state, so
+    // `Ensure` either finds the GIL held or takes it back with that state.
+    // `Release` undoes `Ensure` either way: it gives the GIL back only if
+    // `Ensure` took it.
+    let state = unsafe { pyo3::ffi::PyGILState_Ensure() };
+    unsafe { pyo3::ffi::PyGILState_Release(state) };
+    if state != pyo3::ffi::PyGILState_STATE::PyGILState_LOCKED {
         return blocking();
     }
     // SAFETY: this thread holds the GIL (checked above), and `blocking` is a
