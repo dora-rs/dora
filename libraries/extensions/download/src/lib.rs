@@ -47,8 +47,33 @@ fn build_client(
     reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
+        .redirect(redirect_policy())
         .build()
         .wrap_err("failed to build HTTP client")
+}
+
+/// reqwest's default redirect policy (at most 10 hops), except that a chain
+/// which has been on `https` may not continue over plain `http`.
+///
+/// reqwest follows such a downgrade by default. What this crate downloads is
+/// code, often without a `sha256` pin, so the cleartext leg could swap it. A
+/// plain `http://` URL the user gave is still accepted as is.
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if is_scheme_downgrade(attempt.previous(), attempt.url()) {
+            let to = redact_url(attempt.url().as_str());
+            attempt.error(format!("refusing to follow a redirect from https to {to}"))
+        } else {
+            reqwest::redirect::Policy::default().redirect(attempt)
+        }
+    })
+}
+
+/// Whether following a redirect to `next` would leave `https` after an
+/// earlier hop of the chain (`previous`, starting with the requested URL)
+/// used it.
+fn is_scheme_downgrade(previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
+    next.scheme() != "https" && previous.iter().any(|url| url.scheme() == "https")
 }
 
 /// Extract the `filename` parameter from a `Content-Disposition` header value.
@@ -843,6 +868,25 @@ mod tests {
 
     // --- Content-Disposition over HTTP ---
 
+    /// Answer one request on a loopback port with the raw `response` bytes,
+    /// and return the port's address.
+    async fn serve(response: impl Into<Vec<u8>>) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let response = response.into();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            socket.write_all(&response).await.unwrap();
+            socket.flush().await.unwrap();
+        });
+        addr
+    }
+
     /// Serve one response with `headers` and a short body on a loopback port,
     /// and return the URL to fetch.
     async fn serve_once(headers: &'static [u8], path: &str) -> String {
@@ -887,6 +931,51 @@ mod tests {
         );
     }
 
+    // --- Redirect policy ---
+
+    #[test]
+    fn redirect_from_https_to_http_is_a_downgrade() {
+        use super::is_scheme_downgrade;
+        let url = |s: &str| reqwest::Url::parse(s).unwrap();
+        let https = url("https://example.com/op.so");
+        let http = url("http://cdn.example.com/op.so");
+
+        assert!(is_scheme_downgrade(std::slice::from_ref(&https), &http));
+        // Once any hop was https, a later http hop is still a downgrade.
+        assert!(is_scheme_downgrade(
+            &[url("http://example.com/a"), https.clone()],
+            &http
+        ));
+        // Staying on https, upgrading, or never leaving http is fine.
+        assert!(!is_scheme_downgrade(std::slice::from_ref(&https), &https));
+        assert!(!is_scheme_downgrade(std::slice::from_ref(&http), &https));
+        assert!(!is_scheme_downgrade(std::slice::from_ref(&http), &http));
+    }
+
+    /// The redirect policy still follows a redirect that stays on plain http,
+    /// so the downgrade check does not break ordinary redirects.
+    #[tokio::test]
+    async fn redirect_policy_follows_a_same_scheme_redirect() {
+        let target = serve_once(b"", "/flow.yml").await;
+        let addr = serve(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n"
+        ))
+        .await;
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(super::redirect_policy())
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("http://{addr}/start"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert!(response.url().path().ends_with("/flow.yml"));
+    }
+
     // --- URL redaction ---
 
     #[test]
@@ -917,22 +1006,6 @@ mod tests {
     /// carry its credentials, including through the wrapped `reqwest::Error`.
     #[tokio::test]
     async fn download_errors_do_not_leak_url_credentials() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        async fn serve(response: &'static [u8]) -> std::net::SocketAddr {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 1024];
-                let _ = socket.read(&mut buf).await;
-                socket.write_all(response).await.unwrap();
-                socket.flush().await.unwrap();
-            });
-            addr
-        }
-
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let target_dir =
             std::env::temp_dir().join(format!("dora-download-redact-{}", std::process::id()));
