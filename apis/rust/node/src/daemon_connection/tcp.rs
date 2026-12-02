@@ -128,7 +128,10 @@ fn write_all(connection: &mut impl DaemonWrite, buf: &[u8]) -> std::io::Result<(
         return Ok(());
     }
     let mut result = Ok(());
-    crate::blocking_hook::run_blocking(|| result = connection.write_all(&buf[written..]));
+    // SAFETY: the closure only writes to the daemon connection.
+    unsafe {
+        crate::blocking_hook::run_blocking(|| result = connection.write_all(&buf[written..]))
+    };
     result
 }
 

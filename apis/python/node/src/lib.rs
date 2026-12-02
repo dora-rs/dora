@@ -2045,7 +2045,8 @@ mod tests {
                 // What `tcp_send` does with the rest of a write once the
                 // daemon's socket buffer is full.
                 node.borrow(py).node.run(py, move |_node| {
-                    dora_node_api::blocking_hook::run_blocking(|| gate.wait())
+                    // SAFETY: `wait` only waits on a channel.
+                    unsafe { dora_node_api::blocking_hook::run_blocking(|| gate.wait()) }
                 });
             });
             assert!(thread_ran);
@@ -2060,7 +2061,8 @@ mod tests {
                 let node = Py::new(py, testing_node()).unwrap();
                 node.borrow(py).node.run(py, |_node| {
                     Python::attach(|py| {
-                        py.detach(|| dora_node_api::blocking_hook::run_blocking(|| ()))
+                        // SAFETY: the closure does nothing.
+                        py.detach(|| unsafe { dora_node_api::blocking_hook::run_blocking(|| ()) })
                     })
                 });
             });

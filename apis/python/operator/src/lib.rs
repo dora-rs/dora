@@ -206,8 +206,16 @@ impl<T> Drop for Locked<'_, T> {
 /// `__del__`. `run` still holds the node's lock here, so a `__del__` that
 /// calls the node would wait for this thread's own lock forever. `lock`
 /// avoids PyO3 for the same reason.
-fn release_gil_while_blocked(blocking: &mut dyn FnMut()) {
-    // SAFETY: `blocking` is a socket write that does not call into Python.
+///
+/// # Safety
+///
+/// `blocking` must not call into Python or PyO3: it may run without the GIL
+/// while PyO3 still counts this thread as attached. This is the contract of
+/// `dora_node_api::blocking_hook::Hook`, whose callers promise it.
+unsafe fn release_gil_while_blocked(blocking: &mut dyn FnMut()) {
+    // SAFETY: `blocking` does not call into Python (this function's own
+    // contract), and this thread has a Python thread state: `run`, which
+    // installs this hook, takes a `Python` token.
     let _detached = unsafe { Detached::if_held() };
     blocking();
 }

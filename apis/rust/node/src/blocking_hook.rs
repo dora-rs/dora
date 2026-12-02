@@ -29,7 +29,15 @@ use std::cell::Cell;
 /// hook must call it, for example after releasing a lock of its own. This
 /// type cannot enforce that: [`run_blocking`] panics if the hook returns
 /// without calling it, and ignores any call after the first.
-pub type Hook = fn(&mut dyn FnMut());
+///
+/// # Safety
+///
+/// A hook is `unsafe` to call because it may rely on what it is given: the
+/// caller promises that the closure only waits on the daemon connection and
+/// does not call back into code that needs what a hook releases (the Python
+/// bindings' hook releases the GIL, so the closure must not call into
+/// Python). [`run_blocking`] passes that promise on to its own caller.
+pub type Hook = unsafe fn(&mut dyn FnMut());
 
 thread_local! {
     static HOOK: Cell<Option<Hook>> = const { Cell::new(None) };
@@ -62,16 +70,25 @@ pub(crate) fn installed() -> bool {
 ///
 /// The node calls this for a daemon write that would block. It is public so
 /// that a caller can test its hook with a write that blocks on purpose.
-pub fn run_blocking(mut blocking: impl FnMut()) {
+///
+/// # Safety
+///
+/// `blocking` must only wait on I/O, such as the daemon connection, and must
+/// not call into Python or other code whose locks a [`Hook`] may release
+/// while it runs.
+pub unsafe fn run_blocking(mut blocking: impl FnMut()) {
     match HOOK.get() {
         Some(hook) => {
             let mut ran = false;
-            hook(&mut || {
+            let mut once = || {
                 if !ran {
                     ran = true;
                     blocking();
                 }
-            });
+            };
+            // SAFETY: `once` only runs `blocking`, which keeps the promise
+            // `Hook` asks for (this function's own contract).
+            unsafe { hook(&mut once) };
             assert!(
                 ran,
                 "a blocking hook must run the blocking part it is given"
@@ -97,11 +114,13 @@ mod tests {
     fn the_hook_runs_the_blocking_part_and_is_removed_afterwards() {
         CALLS.store(0, Ordering::SeqCst);
         let mut ran = 0;
-        with_hook(counting_hook, || run_blocking(|| ran += 1));
+        // SAFETY: the closure only counts.
+        with_hook(counting_hook, || unsafe { run_blocking(|| ran += 1) });
         assert_eq!((ran, CALLS.load(Ordering::SeqCst)), (1, 1));
 
         assert!(!installed());
-        run_blocking(|| ran += 1);
+        // SAFETY: the closure only counts.
+        unsafe { run_blocking(|| ran += 1) };
         assert_eq!((ran, CALLS.load(Ordering::SeqCst)), (2, 1));
     }
 
