@@ -2210,6 +2210,18 @@ fn zenoh_payload_to_buffer(payload: zenoh::bytes::ZBytes) -> arrow::buffer::Buff
     }
 }
 
+/// Copy an `@schema` sample's payload into a buffer the decoder can retain.
+///
+/// Unlike [`zenoh_payload_to_buffer`], this never borrows: the decoder keeps
+/// schemas for as long as the input lives (up to its retained-set size), and
+/// a view of a heap-`put` sample points into one of zenoh's receive batch
+/// buffers. Retaining that view would keep the whole batch buffer (up to the
+/// link MTU) out of zenoh's pool per schema, for a payload of a few hundred
+/// bytes. `prime_in_band` copies for the same reason.
+fn schema_sample_to_buffer(payload: &zenoh::bytes::ZBytes) -> arrow::buffer::Buffer {
+    arrow::buffer::Buffer::from_vec(payload.to_bytes().into_owned())
+}
+
 /// Declare the `@schema` AdvancedSubscriber for an input: its callback primes
 /// `decoder` from the schema published on the output's schema subtopic. The
 /// history query fetches the cached schema on join; `detect_late_publishers`
@@ -2254,7 +2266,7 @@ fn declare_schema_subscriber(
         .callback(move |sample| {
             // catch_unwind: a panic must not unwind through zenoh's IO worker.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let buffer = zenoh_payload_to_buffer(sample.payload().clone());
+                let buffer = schema_sample_to_buffer(sample.payload());
                 let hash = crate::node::fnv1a(buffer.as_slice());
                 let mut decoder = decoder.lock().unwrap_or_else(|poison| {
                     let mut guard = poison.into_inner();
@@ -2705,6 +2717,25 @@ mod tests {
 
     mod param_state;
     mod param_state_cost;
+
+    /// The `@schema` callback must hand the decoder its own copy: the
+    /// zero-copy view `zenoh_payload_to_buffer` makes would keep the sample's
+    /// backing allocation (a zenoh receive batch buffer) alive for as long as
+    /// the decoder retains the schema.
+    #[test]
+    fn a_schema_sample_is_copied_out_of_the_zenoh_payload() {
+        let schema = vec![7u8; 300];
+        let payload = zenoh::bytes::ZBytes::from(schema.clone());
+        let backing = payload.to_bytes().as_ptr();
+
+        // The data path's conversion borrows; that is what makes the copy
+        // necessary here.
+        assert_eq!(zenoh_payload_to_buffer(payload.clone()).as_ptr(), backing);
+
+        let buffer = schema_sample_to_buffer(&payload);
+        assert_eq!(buffer.as_slice(), schema.as_slice());
+        assert_ne!(buffer.as_ptr(), backing);
+    }
 
     fn input_with_queue_size(queue_size: usize) -> Input {
         serde_yaml::from_str(&format!("source: a/out\nqueue_size: {queue_size}\n"))
