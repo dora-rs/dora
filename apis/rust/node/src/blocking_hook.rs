@@ -55,6 +55,8 @@ thread_local! {
 /// Calling `hook` must be sound whenever the caller of [`run_blocking`] keeps
 /// the [`Hook`] contract, on this thread, at any point while `f` runs.
 pub unsafe fn with_hook<R>(hook: Hook, f: impl FnOnce() -> R) -> R {
+    // TODO: once the MSRV reaches 1.100, replace `Restore` with
+    // `std::mem::DropGuard::new(HOOK.replace(Some(hook)), |old| HOOK.set(old))`.
     struct Restore(Option<Hook>);
     impl Drop for Restore {
         fn drop(&mut self) {
