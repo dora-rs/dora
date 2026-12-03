@@ -462,9 +462,17 @@ mod tests {
     fn numpy_array_through_dlpack() {
         Python::initialize();
         Python::attach(|py| {
-            let Ok(np) = py.import("numpy") else {
-                eprintln!("numpy not installed; skipping");
-                return;
+            let np = match py.import("numpy") {
+                Ok(np) => np,
+                // The only test of the `unsafe` capsule reads; CI installs
+                // numpy, so never let it pass vacuously there.
+                Err(e) if std::env::var_os("CI").is_some() => {
+                    panic!("numpy is required under CI: {e}")
+                }
+                Err(_) => {
+                    eprintln!("numpy not installed; skipping");
+                    return;
+                }
             };
             let array = np
                 .call_method1("ones", (6,))
