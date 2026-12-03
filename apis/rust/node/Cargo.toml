@@ -87,3 +87,6 @@ proptest = { workspace = true }
 [[bench]]
 name = "arrow_framing"
 harness = false
+
+[lints]
+workspace = true

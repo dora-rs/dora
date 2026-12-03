@@ -23,3 +23,6 @@ cxx-build = "1.0.194"
 # the Rust Semantic Review page shows its breaking changes as allowed.
 [package.metadata.rust-semantic-review]
 allow-breaking-changes = true
+
+[lints]
+workspace = true
