@@ -2,9 +2,8 @@
 //! watchers (`dora topic echo`/`hz`). The `@schema` cache that lets a late
 //! watcher decode Arrow IPC frames is in `dora_core::debug_topic`.
 
-use crate::{Daemon, InterDaemonEvent, OutputId};
-use aligned_vec::AVec;
-use dora_message::{DataflowId, node_to_daemon::Timestamped};
+use crate::{Daemon, OutputId, node_events::serialize_output_event};
+use dora_message::DataflowId;
 use eyre::Context;
 
 impl Daemon {
@@ -32,18 +31,13 @@ impl Daemon {
             return Ok(());
         }
 
-        let event = InterDaemonEvent::Output {
+        let serialized_event = serialize_output_event(
             dataflow_id,
-            node_id: output_id.0.clone(),
-            output_id: output_id.1.clone(),
-            metadata,
-            data: data.map(|d| AVec::from_slice(128, &d)),
-        };
-        let serialized_event = Timestamped {
-            inner: event,
-            timestamp: self.clock.new_timestamp(),
-        }
-        .serialize()
+            &output_id,
+            &metadata,
+            data.as_deref(),
+            self.clock.new_timestamp(),
+        )
         .wrap_err("failed to serialize debug topic event")?;
 
         self.send_topic_debug_frames(dataflow_id, &output_id, serialized_event)

@@ -669,19 +669,19 @@ impl Daemon {
         }
 
         let output_id = output_id_key;
-        let event = InterDaemonEvent::Output {
+        let serialized_event = serialize_output_event(
             dataflow_id,
-            node_id: output_id.0.clone(),
-            output_id: output_id.1.clone(),
-            metadata,
-            data: data_bytes,
-        };
-        let serialized_event = Timestamped {
-            inner: event,
-            timestamp: self.clock.new_timestamp(),
-        }
-        .serialize()
+            &output_id,
+            &metadata,
+            data_bytes
+                .as_deref()
+                .map(|DataMessage::Vec(v)| v.as_slice()),
+            self.clock.new_timestamp(),
+        )
         .wrap_err("failed to serialize inter-daemon event")?;
+        // The encoded frame owns its copy; let the payload go now rather than
+        // keep it alive across the sends below.
+        drop(data_bytes);
 
         if has_debug_watchers {
             if remote_receivers {
@@ -1251,5 +1251,108 @@ impl Daemon {
         }
 
         Ok(())
+    }
+}
+
+/// Encode an [`InterDaemonEvent::Output`] from borrowed parts.
+///
+/// `send_out` and the debug-topic relay only need the encoded bytes, and the payload is usually still
+/// shared with local receivers' queued `NodeEvent::Input`s, so building the
+/// owned event would first copy the whole payload just to have the encoder
+/// copy it a second time. These mirror types serialize exactly like
+/// `Timestamped<InterDaemonEvent>` (`Output` is variant 0, and the payload goes
+/// through `serialize_bytes` as `bulk_bytes` does);
+/// `borrowed_output_encoding_matches_the_owned_event` pins that.
+pub(crate) fn serialize_output_event(
+    dataflow_id: DataflowId,
+    output_id: &OutputId,
+    metadata: &dora_message::metadata::Metadata,
+    data: Option<&[u8]>,
+    timestamp: dora_core::uhlc::Timestamp,
+) -> eyre::Result<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    struct Bytes<'a>(
+        #[serde(serialize_with = "dora_message::bulk_bytes::vec::serialize")] &'a [u8],
+    );
+    #[derive(serde::Serialize)]
+    enum InterDaemonEventRef<'a> {
+        Output {
+            dataflow_id: DataflowId,
+            node_id: &'a NodeId,
+            output_id: &'a DataId,
+            metadata: &'a dora_message::metadata::Metadata,
+            data: Option<Bytes<'a>>,
+        },
+    }
+    #[derive(serde::Serialize)]
+    struct TimestampedRef<'a> {
+        inner: InterDaemonEventRef<'a>,
+        timestamp: dora_core::uhlc::Timestamp,
+    }
+
+    dora_message::encode_presized(
+        &TimestampedRef {
+            inner: InterDaemonEventRef::Output {
+                dataflow_id,
+                node_id: &output_id.0,
+                output_id: &output_id.1,
+                metadata,
+                data: data.map(Bytes),
+            },
+            timestamp,
+        },
+        data.map_or(0, <[u8]>::len),
+    )
+    .wrap_err("failed to serialize timestamped message")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aligned_vec::AVec;
+    use dora_message::metadata::{Metadata, Parameter};
+
+    #[test]
+    fn borrowed_output_encoding_matches_the_owned_event() {
+        let clock = HLC::default();
+        let dataflow_id = Uuid::new_v4();
+        let output_id = OutputId("sender".to_string().into(), "out".to_string().into());
+        let mut metadata = Metadata::new(clock.new_timestamp());
+        metadata
+            .parameters
+            .insert("key".into(), Parameter::String("value".into()));
+
+        // Around postcard's varint length-prefix boundaries, plus no payload.
+        let payloads = [0usize, 1, 127, 128, 16_383, 16_384]
+            .map(|len| Some((0..len).map(|i| i as u8).collect::<Vec<_>>()));
+        for payload in payloads.into_iter().chain([None]) {
+            let timestamp = clock.new_timestamp();
+            let owned = Timestamped {
+                inner: InterDaemonEvent::Output {
+                    dataflow_id,
+                    node_id: output_id.0.clone(),
+                    output_id: output_id.1.clone(),
+                    metadata: metadata.clone(),
+                    data: payload.as_deref().map(|p| AVec::from_slice(128, p)),
+                },
+                timestamp,
+            }
+            .serialize()
+            .unwrap();
+            let borrowed = serialize_output_event(
+                dataflow_id,
+                &output_id,
+                &metadata,
+                payload.as_deref(),
+                timestamp,
+            )
+            .unwrap();
+            assert_eq!(
+                borrowed,
+                owned,
+                "payload of {:?} bytes",
+                payload.as_ref().map(Vec::len)
+            );
+        }
     }
 }
