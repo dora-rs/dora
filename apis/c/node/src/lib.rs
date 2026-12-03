@@ -1,4 +1,5 @@
 #![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use dora_node_api::{DoraNode, Event, EventStream};
 use eyre::Context;
@@ -48,7 +49,8 @@ pub extern "C" fn init_dora_context_from_env() -> *mut c_void {
 ///
 /// Only pointers created through [`init_dora_context_from_env`] are allowed
 /// as arguments. Each context pointer must be freed exactly once. After
-/// freeing, the pointer must not be used anymore.
+/// freeing, the pointer must not be used anymore. No other thread may be
+/// using the context while it is freed.
 ///
 /// Like `free(NULL)`, passing a null pointer (e.g. the result of a failed
 /// [`init_dora_context_from_env`]) is a no-op.
@@ -57,9 +59,10 @@ pub unsafe extern "C" fn free_dora_context(context: *mut c_void) {
     if context.is_null() {
         return;
     }
-    // SAFETY: the caller guarantees that `context` was returned by
-    // `init_dora_context_from_env` (which created it via `Box::into_raw` of a
-    // `Box<DoraContext>`) and has not been freed yet, so we own it here.
+    // SAFETY: `context` is non-null (checked above), and per this function's
+    // `# Safety` contract it came from `Box::into_raw(Box<DoraContext>)` in
+    // `init_dora_context_from_env`, is freed exactly once, and is not in use
+    // by another thread, so we own it here.
     drop(unsafe { Box::from_raw(context.cast::<DoraContext>()) });
 }
 
@@ -79,12 +82,15 @@ pub unsafe extern "C" fn free_dora_context(context: *mut c_void) {
 ///
 /// The `context` argument must be null or a dora context created through
 /// [`init_dora_context_from_env`]. The context must be still valid, i.e., not
-/// freed yet.
+/// freed yet, and must not be used concurrently by another thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dora_next_event(context: *mut c_void) -> *mut c_void {
     if context.is_null() {
         return ptr::null_mut();
     }
+    // SAFETY: `context` is non-null (checked above) and, per the `# Safety`
+    // contract, points to a live `DoraContext` from `init_dora_context_from_env`
+    // that no other thread is using, so a unique reference is valid.
     let context: &mut DoraContext = unsafe { &mut *context.cast() };
     match context.events.recv() {
         Some(event) => Box::into_raw(Box::new(event)).cast(),
@@ -96,11 +102,14 @@ pub unsafe extern "C" fn dora_next_event(context: *mut c_void) -> *mut c_void {
 ///
 /// ## Safety
 ///
-/// The `event` argument must be a dora event received through
+/// The `event` argument must be a non-null dora event received through
 /// [`dora_next_event`]. The event must be still valid, i.e., not
 /// freed yet.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn read_dora_event_type(event: *const ()) -> EventType {
+    // SAFETY: per the `# Safety` contract, `event` is a non-null pointer to a
+    // live boxed `Event` from `dora_next_event`. The event is only read here,
+    // and `Event: Sync`, so concurrent reads from other threads are fine.
     let event: &Event = unsafe { &*event.cast() };
     match event {
         Event::Stop(_) => EventType::Stop,
@@ -129,11 +138,15 @@ pub enum EventType {
 ///
 /// ## Safety
 ///
-/// - The `event` argument must be a dora event received through
+/// - The `event` argument must be a non-null dora event received through
 ///   [`dora_next_event`]. The event must be still valid, i.e., not
 ///   freed yet. The returned `out_ptr` must not be used after
 ///   freeing the `event`, since it points directly into the event's
 ///   memory.
+///
+/// - `out_ptr` and `out_len` must be non-null, properly aligned, and valid
+///   for writes of one `*const u8` and one `usize` respectively. They are
+///   written on every path.
 ///
 /// - Note: `Out_ptr` is not a null-terminated string. The length of the string
 ///   is given by `out_len`.
@@ -143,17 +156,25 @@ pub unsafe extern "C" fn read_dora_input_id(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) {
+    // SAFETY: per the `# Safety` contract, `event` is a non-null pointer to a
+    // live boxed `Event` from `dora_next_event`; it is only read here.
     let event: &Event = unsafe { &*event.cast() };
     match event {
         Event::Input { id, .. } => {
             let id = id.as_str().as_bytes();
             let ptr = id.as_ptr();
             let len = id.len();
+            // SAFETY: per the `# Safety` contract, `out_ptr` and `out_len` are
+            // non-null, aligned and valid for writes. The stored pointer
+            // borrows the id string owned by the boxed event, which stays put
+            // until `free_dora_event`.
             unsafe {
                 *out_ptr = ptr;
                 *out_len = len;
             }
         }
+        // SAFETY: `out_ptr` and `out_len` are non-null, aligned and valid for
+        // writes per the `# Safety` contract.
         _ => unsafe {
             *out_ptr = ptr::null();
             *out_len = 0;
@@ -180,17 +201,23 @@ pub unsafe extern "C" fn read_dora_input_id(
 ///
 /// ## Safety
 ///
-/// The `event` argument must be a dora event received through
-/// [`dora_next_event`]. The event must be still valid, i.e., not
-/// freed yet. The returned `out_ptr` must not be used after
-/// freeing the `event`, since it points directly into the event's
-/// memory.
+/// - The `event` argument must be a non-null dora event received through
+///   [`dora_next_event`]. The event must be still valid, i.e., not
+///   freed yet. The returned `out_ptr` must not be used after
+///   freeing the `event`, since it points directly into the event's
+///   memory.
+///
+/// - `out_ptr` and `out_len` must be non-null, properly aligned, and valid
+///   for writes of one `*const u8` and one `usize` respectively. They are
+///   written on every path.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn read_dora_input_data(
     event: *const (),
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) {
+    // SAFETY: per the `# Safety` contract, `event` is a non-null pointer to a
+    // live boxed `Event` from `dora_next_event`; it is only read here.
     let event: &Event = unsafe { &*event.cast() };
     match event {
         // The payload is decoded from a self-describing Arrow IPC stream, so the
@@ -216,11 +243,17 @@ pub unsafe extern "C" fn read_dora_input_data(
                         (ptr::null(), 0)
                     }
                 };
+                // SAFETY: per the `# Safety` contract, `out_ptr` and `out_len`
+                // are non-null, aligned and valid for writes. A non-null `ptr`
+                // borrows the input's Arrow buffer, which the boxed event keeps
+                // alive (via its `Arc` owner) until `free_dora_event`.
                 unsafe {
                     *out_ptr = ptr;
                     *out_len = len;
                 }
             }
+            // SAFETY: `out_ptr` and `out_len` are non-null, aligned and valid
+            // for writes per the `# Safety` contract.
             dora_node_api::arrow_v59::datatypes::DataType::Null => unsafe {
                 *out_ptr = ptr::null();
                 *out_len = 0;
@@ -236,12 +269,16 @@ pub unsafe extern "C" fn read_dora_input_data(
                     "read_dora_input_data: unsupported input arrow type {other:?}; \
                      only UInt8 is supported by the raw-byte C API"
                 );
+                // SAFETY: `out_ptr` and `out_len` are non-null, aligned and
+                // valid for writes per the `# Safety` contract.
                 unsafe {
                     *out_ptr = ptr::null();
                     *out_len = 0;
                 }
             }
         },
+        // SAFETY: `out_ptr` and `out_len` are non-null, aligned and valid for
+        // writes per the `# Safety` contract.
         _ => unsafe {
             *out_ptr = ptr::null();
             *out_len = 0;
@@ -261,11 +298,13 @@ pub unsafe extern "C" fn read_dora_input_data(
 ///
 /// ## Safety
 ///
-/// The `event` argument must be a dora event received through
+/// The `event` argument must be a non-null dora event received through
 /// [`dora_next_event`]. The event must be still valid, i.e., not
 /// freed yet.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn read_dora_input_timestamp(event: *const ()) -> core::ffi::c_ulonglong {
+    // SAFETY: per the `# Safety` contract, `event` is a non-null pointer to a
+    // live boxed `Event` from `dora_next_event`; it is only read here.
     let event: &Event = unsafe { &*event.cast() };
     match event {
         Event::Input { metadata, .. } => metadata.timestamp().get_time().as_u64(),
@@ -278,7 +317,8 @@ pub unsafe extern "C" fn read_dora_input_timestamp(event: *const ()) -> core::ff
 /// ## Safety
 ///
 /// Only pointers created through [`dora_next_event`] are allowed
-/// as arguments. Each context pointer must be freed exactly once. After
+/// as arguments. Each event pointer must be freed exactly once, and no other
+/// thread may be reading the event while it is freed. After
 /// freeing, the pointer and all derived pointers must not be used anymore.
 /// This also applies to the `read_dora_event_*` functions, which return
 /// pointers into the original event structure.
@@ -289,13 +329,16 @@ pub unsafe extern "C" fn free_dora_event(event: *mut c_void) {
     if event.is_null() {
         return;
     }
+    // SAFETY: `event` is non-null (checked above) and, per the `# Safety`
+    // contract, came from `Box::into_raw(Box<Event>)` in `dora_next_event`,
+    // is freed exactly once, and is not in use elsewhere.
     let _: Box<Event> = unsafe { Box::from_raw(event.cast()) };
 }
 
 /// Sends the given output to subscribed dora nodes/operators.
 ///
-/// The `id_ptr` and `id_len` fields must be the start pointer and length of an
-/// UTF8-encoded string. The ID string must correspond to one of the node's
+/// The `id_ptr` and `id_len` fields should be the start pointer and length of an
+/// UTF8-encoded string (invalid UTF-8 is rejected with `-1`). The ID string must correspond to one of the node's
 /// outputs specified in the dataflow YAML file.
 ///
 /// The `data_ptr` and `data_len` fields must be the start pointer and length
@@ -303,10 +346,18 @@ pub unsafe extern "C" fn free_dora_event(event: *mut c_void) {
 ///
 /// ## Safety
 ///
-/// - The `id_ptr` and `id_len` fields must be the start pointer and length of an
-///   UTF8-encoded string.
-/// - The `data_ptr` and `data_len` fields must be the start pointer and length
-///   a byte array.
+/// - The `context` argument must be a dora context created through
+///   [`init_dora_context_from_env`] that has not been freed yet, and must not
+///   be used concurrently by another thread. A null `context` is rejected
+///   with a `-1` return.
+/// - `id_ptr` must be non-null (a null `id_ptr` is rejected with `-1`) and
+///   valid for reads of `id_len` bytes. Invalid UTF-8 is not UB; it is
+///   rejected with `-1`.
+/// - If `data_len > 0`, `data_ptr` must be valid for reads of `data_len`
+///   initialized bytes (a null `data_ptr` with a non-zero length is rejected
+///   with `-1`). `(NULL, 0)` is accepted as an empty payload.
+/// - The memory behind both pointer/length pairs must not be mutated for the
+///   duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dora_send_output(
     context: *mut c_void,
@@ -315,6 +366,9 @@ pub unsafe extern "C" fn dora_send_output(
     data_ptr: *const u8,
     data_len: usize,
 ) -> c_int {
+    // SAFETY: the arguments are forwarded unchanged, and `try_send_output`
+    // has the same `# Safety` contract as this function, which the caller
+    // upholds.
     match unsafe { try_send_output(context, id_ptr, id_len, data_ptr, data_len) } {
         Ok(()) => 0,
         Err(err) => {
@@ -324,6 +378,11 @@ pub unsafe extern "C" fn dora_send_output(
     }
 }
 
+/// Implementation of [`dora_send_output`].
+///
+/// # Safety
+///
+/// Same contract as [`dora_send_output`].
 unsafe fn try_send_output(
     context: *mut c_void,
     id_ptr: *const u8,
@@ -334,7 +393,12 @@ unsafe fn try_send_output(
     if context.is_null() || id_ptr.is_null() {
         eyre::bail!("null pointer passed to dora_send_output");
     }
+    // SAFETY: `context` is non-null (checked above) and, per the `# Safety`
+    // contract, points to a live `DoraContext` that no other thread is using.
     let context: &mut DoraContext = unsafe { &mut *context.cast() };
+    // SAFETY: `id_ptr` is non-null (checked above) and, per the `# Safety`
+    // contract, valid for reads of `id_len` bytes that are not mutated during
+    // the call. `u8` has alignment 1.
     let id = std::str::from_utf8(unsafe { slice::from_raw_parts(id_ptr, id_len) })?;
     // Parse via `FromStr` instead of the panicking `From<String>`: an invalid
     // id (e.g. a typo containing a space) must surface as a `-1` return, not
@@ -344,6 +408,9 @@ unsafe fn try_send_output(
     let output_id = id
         .parse::<dora_node_api::dora_core::config::DataId>()
         .map_err(|e| eyre::eyre!("invalid output id `{id}`: {e}"))?;
+    // SAFETY: per the `# Safety` contract, `data_ptr` is valid for reads of
+    // `data_len` initialized bytes whenever `data_len > 0`, and the borrow
+    // ends before this function returns.
     let data = unsafe { data_slice(data_ptr, data_len) }?;
     Ok(context
         .node
@@ -372,25 +439,34 @@ unsafe fn data_slice<'a>(data_ptr: *const u8, data_len: usize) -> eyre::Result<&
     } else if data_ptr.is_null() {
         eyre::bail!("dora_send_output: data_ptr is null with non-zero data_len");
     } else {
+        // SAFETY: `data_ptr` is non-null and `data_len > 0` (checked above),
+        // and the `# Safety` contract guarantees it points to `data_len`
+        // initialized bytes valid for the returned borrow. `u8` has
+        // alignment 1.
         Ok(unsafe { slice::from_raw_parts(data_ptr, data_len) })
     }
 }
 
 /// Sends a structured log message from a C node.
 ///
-/// The `level_ptr`/`level_len` fields must point to a UTF-8 string containing
+/// The `level_ptr`/`level_len` fields should point to a UTF-8 string containing
 /// one of: "error", "warn", "info", "debug", "trace".
 ///
-/// The `msg_ptr`/`msg_len` fields must point to a UTF-8 string with the log
+/// The `msg_ptr`/`msg_len` fields should point to a UTF-8 string with the log
 /// message.
 ///
-/// Returns 0 on success, -1 on error.
+/// Returns 0 on success, -1 on error (including null pointers and invalid
+/// UTF-8).
 ///
 /// ## Safety
 ///
 /// - The `context` argument must be a valid dora context from
-///   [`init_dora_context_from_env`].
-/// - The pointer/length pairs must describe valid UTF-8 byte slices.
+///   [`init_dora_context_from_env`] that has not been freed yet, and must not
+///   be used concurrently by another thread. A null `context` is rejected
+///   with a `-1` return.
+/// - `level_ptr` and `msg_ptr` must each be valid for reads of `level_len` /
+///   `msg_len` bytes that are not mutated during the call. Null pointers are
+///   rejected with `-1`; invalid UTF-8 is not UB and is rejected with `-1`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dora_log(
     context: *mut c_void,
@@ -399,6 +475,8 @@ pub unsafe extern "C" fn dora_log(
     msg_ptr: *const u8,
     msg_len: usize,
 ) -> c_int {
+    // SAFETY: the arguments are forwarded unchanged, and `try_log` has the
+    // same `# Safety` contract as this function, which the caller upholds.
     match unsafe { try_log(context, level_ptr, level_len, msg_ptr, msg_len) } {
         Ok(()) => 0,
         Err(err) => {
@@ -408,6 +486,11 @@ pub unsafe extern "C" fn dora_log(
     }
 }
 
+/// Implementation of [`dora_log`].
+///
+/// # Safety
+///
+/// Same contract as [`dora_log`].
 unsafe fn try_log(
     context: *mut c_void,
     level_ptr: *const u8,
@@ -418,8 +501,14 @@ unsafe fn try_log(
     if context.is_null() || level_ptr.is_null() || msg_ptr.is_null() {
         eyre::bail!("null pointer passed to dora_log");
     }
+    // SAFETY: `context` is non-null (checked above) and, per the `# Safety`
+    // contract, points to a live `DoraContext` that no other thread is using.
     let context: &mut DoraContext = unsafe { &mut *context.cast() };
+    // SAFETY: `level_ptr` is non-null (checked above) and valid for reads of
+    // `level_len` unmutated bytes per the `# Safety` contract.
     let level = std::str::from_utf8(unsafe { slice::from_raw_parts(level_ptr, level_len) })?;
+    // SAFETY: `msg_ptr` is non-null (checked above) and valid for reads of
+    // `msg_len` unmutated bytes per the `# Safety` contract.
     let message = std::str::from_utf8(unsafe { slice::from_raw_parts(msg_ptr, msg_len) })?;
     context.node.log(level, message, None);
     Ok(())
@@ -446,6 +535,7 @@ mod tests {
             metadata: Metadata::new(timestamp),
             data: DoraArray::from(Arc::new(UInt8Array::from(vec![1u8])) as ArrayRef),
         };
+        // SAFETY: the pointer refers to the live local `event`.
         let ts = unsafe { read_dora_input_timestamp((&event as *const Event).cast()) };
 
         let nanos = (ts >> 32) * 1_000_000_000 + (((ts & 0xFFFF_FFFF) * 1_000_000_000) >> 32);
@@ -465,6 +555,7 @@ mod tests {
     /// not a null dereference.
     #[test]
     fn null_context_and_event_are_tolerated() {
+        // SAFETY: all three functions document null as an accepted argument.
         unsafe {
             assert!(dora_next_event(ptr::null_mut()).is_null());
             free_dora_event(ptr::null_mut());
@@ -490,6 +581,8 @@ mod tests {
         let sentinel: u8 = 0;
         let mut out_ptr: *const u8 = &sentinel;
         let mut out_len: usize = 42;
+        // SAFETY: `event_ptr` points to the live local `event`, and the out
+        // pointers are references to live locals.
         unsafe {
             read_dora_input_data(event_ptr, &mut out_ptr, &mut out_len);
         }
@@ -517,6 +610,8 @@ mod tests {
         let sentinel: u8 = 0;
         let mut out_ptr: *const u8 = &sentinel;
         let mut out_len: usize = 42;
+        // SAFETY: `event_ptr` points to the live local `event`, and the out
+        // pointers are references to live locals.
         unsafe {
             read_dora_input_data(event_ptr, &mut out_ptr, &mut out_len);
         }
@@ -551,6 +646,8 @@ mod tests {
         let sentinel: u8 = 0;
         let mut out_ptr: *const u8 = &sentinel;
         let mut out_len: usize = 42;
+        // SAFETY: `event_ptr` points to the live local `event`, and the out
+        // pointers are references to live locals.
         unsafe {
             read_dora_input_data(event_ptr, &mut out_ptr, &mut out_len);
         }
@@ -569,12 +666,14 @@ mod tests {
     fn data_slice_accepts_null_zero_idiom() {
         // A C node sending an empty output: `dora_send_output(.., NULL, 0)`.
         let data =
+            // SAFETY: `data_len == 0`, so `data_ptr` is never read.
             unsafe { data_slice(std::ptr::null(), 0) }.expect("(NULL, 0) is a valid empty payload");
         assert!(data.is_empty());
     }
 
     #[test]
     fn data_slice_rejects_null_with_nonzero_len() {
+        // SAFETY: a null `data_ptr` is checked and rejected before any read.
         let err = unsafe { data_slice(std::ptr::null(), 4) }
             .expect_err("null pointer with a non-zero length must be rejected");
         assert!(err.to_string().contains("null"), "got: {err}");
@@ -584,6 +683,7 @@ mod tests {
     fn data_slice_reads_valid_pointer() {
         let buf = [1u8, 2, 3, 4];
         let data =
+            // SAFETY: `buf` is a live local array of `buf.len()` bytes.
             unsafe { data_slice(buf.as_ptr(), buf.len()) }.expect("valid pointer yields a slice");
         assert_eq!(data, &buf);
     }
