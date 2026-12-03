@@ -33,10 +33,11 @@ use std::cell::Cell;
 /// # Safety
 ///
 /// A hook is `unsafe` to call because it may rely on what it is given: the
-/// caller promises that the closure only waits on the daemon connection and
-/// does not call back into code that needs what a hook releases (the Python
-/// bindings' hook releases the GIL, so the closure must not call into
-/// Python). [`run_blocking`] passes that promise on to its own caller.
+/// closure must not need anything a hook may release while it runs. For the
+/// Python bindings' hook, which releases the GIL while PyO3 still counts the
+/// thread as attached, that means no Python and no PyO3, including
+/// `Python::attach` and dropping a `Py<T>`. [`run_blocking`] passes this
+/// contract on to its own caller.
 pub type Hook = unsafe fn(&mut dyn FnMut());
 
 thread_local! {
@@ -80,9 +81,7 @@ pub(crate) fn installed() -> bool {
 ///
 /// # Safety
 ///
-/// `blocking` must only wait on I/O, such as the daemon connection, and must
-/// not call into Python or other code whose locks a [`Hook`] may release
-/// while it runs.
+/// `blocking` must keep the [`Hook`] contract.
 pub unsafe fn run_blocking(mut blocking: impl FnMut()) {
     match HOOK.get() {
         Some(hook) => {
@@ -121,7 +120,6 @@ mod tests {
     fn the_hook_runs_the_blocking_part_and_is_removed_afterwards() {
         CALLS.store(0, Ordering::SeqCst);
         let mut ran = 0;
-        // SAFETY: the closure only counts.
         // SAFETY: `counting_hook` has no requirements beyond the `Hook`
         // contract, and the closure only counts.
         unsafe { with_hook(counting_hook, || run_blocking(|| ran += 1)) };
