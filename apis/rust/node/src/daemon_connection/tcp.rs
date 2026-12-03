@@ -255,21 +255,20 @@ mod tests {
                 frames
             });
 
-            // SAFETY: `hook` has no requirements beyond the `Hook` contract.
-            let sent = unsafe {
-                crate::blocking_hook::with_hook(hook, || {
-                    // A write that fits does not call the hook.
-                    tcp_send(&mut client, &frame(0)).unwrap();
-                    assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 0);
-                    // Fill the socket buffers until a write has to wait.
-                    let mut seq = 1;
-                    while HOOK_CALLS.load(Ordering::SeqCst) == 0 && seq < 1_000_000 {
-                        tcp_send(&mut client, &frame(seq)).unwrap();
-                        seq += 1;
-                    }
-                    seq
-                })
-            };
+            // SAFETY: `hook` is a safe function.
+            let hook = unsafe { crate::blocking_hook::Hook::new(hook) };
+            let sent = crate::blocking_hook::with_hook(hook, || {
+                // A write that fits does not call the hook.
+                tcp_send(&mut client, &frame(0)).unwrap();
+                assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 0);
+                // Fill the socket buffers until a write has to wait.
+                let mut seq = 1;
+                while HOOK_CALLS.load(Ordering::SeqCst) == 0 && seq < 1_000_000 {
+                    tcp_send(&mut client, &frame(seq)).unwrap();
+                    seq += 1;
+                }
+                seq
+            });
             drop(client);
 
             assert_eq!(

@@ -137,16 +137,11 @@ impl<T> DelayedCleanup<T> {
             if !gilstate_is_current {
                 return f(&mut value);
             }
-            // SAFETY: `release_gil_while_blocked` needs the `Hook` contract,
-            // which `run_blocking`'s caller keeps, and what `if_held` needs
-            // for as long as `f` runs on this thread: `py` shows that the
-            // interpreter is initialized, and the check above that the
-            // current thread state is the `PyGILState` one. `f` is `Send`, so
-            // it cannot hold a `Python` token to switch thread states; at
-            // most it releases the GIL and attaches the same state again.
-            return unsafe {
-                dora_node_api::blocking_hook::with_hook(release_gil_while_blocked, || f(&mut value))
-            };
+            // `RELEASE_GIL_WHILE_BLOCKED` relies on this being the only place
+            // that installs it, after the check above.
+            return dora_node_api::blocking_hook::with_hook(RELEASE_GIL_WHILE_BLOCKED, || {
+                f(&mut value)
+            });
         }
         self.detached(py, f)
     }
@@ -218,6 +213,19 @@ impl<T> Drop for Locked<'_, T> {
     }
 }
 
+/// The hook that `DelayedCleanup::run` installs, and nothing else may.
+//
+// SAFETY: `run` is the only place that installs this, and only for as long
+// as its `f` runs on the thread that checked `gilstate_is_current`. There,
+// `if_held`'s preconditions hold: `run`'s `py` shows the interpreter is
+// initialized, the check shows the current thread state is the thread's
+// `PyGILState` one, and `f` is `Send`, so it cannot hold a `Python` token to
+// switch thread states; at most it releases the GIL and attaches the same
+// state again. The closure keeps `run_blocking`'s contract, so it does not
+// touch Python or PyO3.
+const RELEASE_GIL_WHILE_BLOCKED: dora_node_api::blocking_hook::Hook =
+    unsafe { dora_node_api::blocking_hook::Hook::new(release_gil_while_blocked) };
+
 /// The daemon-write hook that `DelayedCleanup::run` installs: a daemon that
 /// stops reading must not stop every Python thread of the node with it.
 ///
@@ -230,13 +238,14 @@ impl<T> Drop for Locked<'_, T> {
 ///
 /// # Safety
 ///
-/// `blocking` must keep the contract of `dora_node_api::blocking_hook::Hook`,
-/// and the interpreter and the thread's state must be as `Detached::if_held`
-/// requires, which `run` checks where it installs this hook.
+/// `blocking` must keep the contract of
+/// `dora_node_api::blocking_hook::run_blocking`, and the interpreter and the
+/// thread's state must be as `Detached::if_held` requires, which `run` checks
+/// where it installs this hook.
 unsafe fn release_gil_while_blocked(blocking: &mut dyn FnMut()) {
-    // SAFETY: `blocking` keeps the `Hook` contract, so it does not touch
-    // Python or PyO3, and the interpreter and thread state are as `if_held`
-    // needs (this function's own contract).
+    // SAFETY: `blocking` keeps `run_blocking`'s contract, so it does not
+    // touch Python or PyO3, and the interpreter and thread state are as
+    // `if_held` needs (this function's own contract).
     let _detached = unsafe { Detached::if_held() };
     blocking();
 }

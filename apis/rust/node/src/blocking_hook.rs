@@ -23,22 +23,33 @@
 
 use std::cell::Cell;
 
-/// The signature of a hook for [`with_hook`].
+/// A hook for [`with_hook`].
 ///
 /// The node calls the hook with the blocking rest of a daemon write, and the
 /// hook must call it, for example after releasing a lock of its own. This
 /// type cannot enforce that: [`run_blocking`] panics if the hook returns
 /// without calling it, and ignores any call after the first.
 ///
-/// # Safety
-///
-/// A hook is `unsafe` to call because it may rely on what it is given: the
-/// closure must not need anything a hook may release while it runs. For the
-/// Python bindings' hook, which releases the GIL while PyO3 still counts the
-/// thread as attached, that means no Python and no PyO3, including
-/// `Python::attach` and dropping a `Py<T>`. [`run_blocking`] passes this
-/// contract on to its own caller.
-pub type Hook = unsafe fn(&mut dyn FnMut());
+/// The closure a hook is given keeps the contract of [`run_blocking`]: it
+/// does not need anything a hook may release. What else a hook relies on is
+/// promised by whoever creates it, in [`Hook::new`].
+#[derive(Clone, Copy)]
+pub struct Hook(unsafe fn(&mut dyn FnMut()));
+
+impl Hook {
+    /// Makes a hook that calls `f`.
+    ///
+    /// # Safety
+    ///
+    /// Calling `f` with a closure that keeps the contract of [`run_blocking`]
+    /// must be sound on every thread, and at every point, where the returned
+    /// `Hook` is installed with [`with_hook`]. The creator controls where
+    /// that is, for example by keeping the `Hook` private and installing it
+    /// only where `f`'s own preconditions hold.
+    pub const unsafe fn new(f: unsafe fn(&mut dyn FnMut())) -> Self {
+        Self(f)
+    }
+}
 
 thread_local! {
     static HOOK: Cell<Option<Hook>> = const { Cell::new(None) };
@@ -50,12 +61,7 @@ thread_local! {
 /// The standard library has no scoped thread-local: no `LocalKey` method
 /// sets a value for the length of a closure. So this is `LocalKey::replace`
 /// with a guard that puts the old value back.
-///
-/// # Safety
-///
-/// Calling `hook` must be sound whenever the caller of [`run_blocking`] keeps
-/// the [`Hook`] contract, on this thread, at any point while `f` runs.
-pub unsafe fn with_hook<R>(hook: Hook, f: impl FnOnce() -> R) -> R {
+pub fn with_hook<R>(hook: Hook, f: impl FnOnce() -> R) -> R {
     // TODO: once the MSRV reaches 1.100, replace `Restore` with
     // `std::mem::DropGuard::new(HOOK.replace(Some(hook)), |old| HOOK.set(old))`.
     struct Restore(Option<Hook>);
@@ -81,7 +87,10 @@ pub(crate) fn installed() -> bool {
 ///
 /// # Safety
 ///
-/// `blocking` must keep the [`Hook`] contract.
+/// `blocking` must not need anything a hook may release while it runs. For
+/// the Python bindings' hook, which releases the GIL while PyO3 still counts
+/// the thread as attached, that means no Python and no PyO3, including
+/// `Python::attach` and dropping a `Py<T>`.
 pub unsafe fn run_blocking(mut blocking: impl FnMut()) {
     match HOOK.get() {
         Some(hook) => {
@@ -92,9 +101,10 @@ pub unsafe fn run_blocking(mut blocking: impl FnMut()) {
                     blocking();
                 }
             };
-            // SAFETY: `once` only runs `blocking`, which keeps the promise
-            // `Hook` asks for (this function's own contract).
-            unsafe { hook(&mut once) };
+            // SAFETY: `once` only runs `blocking`, which keeps this
+            // function's contract, and `hook` is installed on this thread:
+            // that is what its creator promised in `Hook::new`.
+            unsafe { (hook.0)(&mut once) };
             assert!(
                 ran,
                 "a blocking hook must run the blocking part it is given"
@@ -116,13 +126,15 @@ mod tests {
         blocking();
     }
 
+    // SAFETY: `counting_hook` is a safe function.
+    const COUNTING: Hook = unsafe { Hook::new(counting_hook) };
+
     #[test]
     fn the_hook_runs_the_blocking_part_and_is_removed_afterwards() {
         CALLS.store(0, Ordering::SeqCst);
         let mut ran = 0;
-        // SAFETY: `counting_hook` has no requirements beyond the `Hook`
-        // contract, and the closure only counts.
-        unsafe { with_hook(counting_hook, || run_blocking(|| ran += 1)) };
+        // SAFETY: the closure only counts.
+        with_hook(COUNTING, || unsafe { run_blocking(|| ran += 1) });
         assert_eq!((ran, CALLS.load(Ordering::SeqCst)), (1, 1));
 
         assert!(!installed());
@@ -133,10 +145,7 @@ mod tests {
 
     #[test]
     fn the_previous_hook_is_restored_after_a_panic() {
-        // SAFETY: `counting_hook` has no requirements beyond the `Hook`
-        // contract.
-        let result =
-            std::panic::catch_unwind(|| unsafe { with_hook(counting_hook, || panic!("in f")) });
+        let result = std::panic::catch_unwind(|| with_hook(COUNTING, || panic!("in f")));
         assert!(result.is_err());
         assert!(!installed());
     }
