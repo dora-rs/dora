@@ -7,6 +7,10 @@ on:
       # Pre-release tags (e.g. v1.0.0-rc.2). The bare pattern above does not
       # match a `-rc.N` suffix, which silently skipped the v1.0.0 rc releases.
       - "v[0-9]+.[0-9]+.[0-9]+-*"
+  # Also how `release-tag.yml` starts a release after it creates the tag:
+  # a tag pushed with GITHUB_TOKEN does not fire the `push: tags` trigger
+  # above, but a dispatch does.
+  #
   # Manual re-run of a release that died partway. Select the release *tag*
   # as the ref — `check-version` refuses anything else. This replaces
   # cargo-release.yml, which carried a second copy of the publish list and
