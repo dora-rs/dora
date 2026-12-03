@@ -208,6 +208,7 @@ Extensions, downloads and security:
 - Nightly CI runs a ROS 2 DDS interop matrix against real rclpy peers over Fast-DDS and CycloneDDS ([#4217](https://github.com/dora-rs/dora/pull/4217)).
 - The release workflow builds the macOS CLI on `macos-15`, since GitHub retired the `macos-14` image that left the v1.2.0-rc.1 run without a GitHub Release ([#4344](https://github.com/dora-rs/dora/pull/4344)).
 - Pre-release tags are published as GitHub pre-releases and are not made Latest, so `install.sh` and `install.ps1` keep installing the latest stable release ([#4377](https://github.com/dora-rs/dora/pull/4377)).
+- A version bump merged to `main` tags the release and starts the release workflow, so no tag has to be pushed by hand ([#4409](https://github.com/dora-rs/dora/pull/4409)). The workflow creates the GitHub Release as a draft and publishes it after uploading its files, since files cannot be added to a published release on a repository with immutable releases; this left v1.2.0-rc.3 without files ([#4412](https://github.com/dora-rs/dora/pull/4412)).
 - `pin-project-lite` moves off the yanked 0.2.18 ([#4390](https://github.com/dora-rs/dora/pull/4390)); two ROS 2 bridge tests no longer depend on runner timing ([#4338](https://github.com/dora-rs/dora/pull/4338), [#4290](https://github.com/dora-rs/dora/pull/4290)).
 
 ## v1.1.0 (2026-10-07)
