@@ -21,11 +21,12 @@ pub(super) async fn path_spawn_command(
     logger: &mut NodeLogger<'_>,
     node: &dora_core::descriptor::CustomNode,
     permit_url: bool,
+    allow_shell_nodes: bool,
 ) -> eyre::Result<Option<Command>> {
     let cmd = match node.path.as_str() {
         DYNAMIC_SOURCE => return Ok(None),
         SHELL_SOURCE => {
-            if std::env::var("DORA_ALLOW_SHELL_NODES").as_deref() != Ok("true") {
+            if !shell_nodes_allowed(allow_shell_nodes) {
                 eyre::bail!(
                     "Shell nodes are disabled by default (security risk). \
                      Set DORA_ALLOW_SHELL_NODES=true to enable."
@@ -233,6 +234,12 @@ fn shell_command(script: &str) -> Command {
     }
 }
 
+/// Whether shell nodes may run: enabled through [`crate::EnvOptions`] (the
+/// `--allow-shell-nodes` flag) or by `DORA_ALLOW_SHELL_NODES=true`.
+fn shell_nodes_allowed(allow_shell_nodes: bool) -> bool {
+    allow_shell_nodes || std::env::var("DORA_ALLOW_SHELL_NODES").as_deref() == Ok("true")
+}
+
 /// The script of a Windows shell node, i.e. a `cmd /S /C <script>` command.
 #[cfg(any(windows, test))]
 fn windows_shell_script(command: &Command) -> Option<&std::ffi::OsStr> {
@@ -270,6 +277,60 @@ pub(super) fn to_std_command(command: &Command) -> std::process::Command {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    /// `--allow-shell-nodes` reaches the spawner as configuration, not as a
+    /// `set_var`ed `DORA_ALLOW_SHELL_NODES` (unsound once other threads may
+    /// read the environment), so the flag alone must enable shell nodes.
+    #[tokio::test]
+    async fn shell_nodes_run_when_allowed_by_config_without_the_env_var() {
+        let logger = crate::log::Logger {
+            destination: crate::log::LogDestination::Tracing,
+            daemon_id: dora_message::common::DaemonId::new(None),
+            clock: std::sync::Arc::new(dora_core::uhlc::HLC::default()),
+        };
+        let mut daemon_logger = logger.for_daemon(dora_message::common::DaemonId::new(None));
+        let mut logger = daemon_logger
+            .for_dataflow(uuid::Uuid::nil())
+            .try_clone()
+            .await
+            .expect("clone dataflow logger")
+            .for_node(dora_core::config::NodeId::from("shell".to_string()));
+        let mut node = dora_core::descriptor::CustomNode::new(SHELL_SOURCE.to_string());
+        node.args = Some("echo hi".into());
+        let working_dir = std::env::temp_dir();
+
+        let command = path_spawn_command(
+            &working_dir,
+            false,
+            None,
+            false,
+            &mut logger,
+            &node,
+            true,
+            true,
+        )
+        .await
+        .expect("config flag allows shell nodes");
+        assert!(command.is_some(), "a shell node must yield a command");
+
+        // The env var is still honoured on its own, so only check the
+        // default-deny half when the environment running the tests does not enable it.
+        if !shell_nodes_allowed(false) {
+            let err = path_spawn_command(
+                &working_dir,
+                false,
+                None,
+                false,
+                &mut logger,
+                &node,
+                true,
+                false,
+            )
+            .await
+            .expect_err("denied without flag or env var");
+            assert!(err.to_string().contains("DORA_ALLOW_SHELL_NODES"), "{err}");
+        }
+    }
 
     #[test]
     fn windows_shell_script_recognizes_only_the_shell_node_form() {
