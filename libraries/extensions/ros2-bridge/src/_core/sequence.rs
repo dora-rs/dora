@@ -1,7 +1,15 @@
-use std::{mem::ManuallyDrop, ops::Deref};
+use std::{marker::PhantomData, mem::ManuallyDrop, ops::Deref};
 
 use super::traits::{FFIFromRust, FFIToRust};
 
+/// A view of a rosidl sequence (`data`/`size`/`capacity`) owned by C.
+///
+/// The fields are private and there is no constructor, so a value of this
+/// type only exists where unsafe code reinterpreted memory produced by the C
+/// typesupport layer as an `FFISeq<T>`. That code must guarantee the type's
+/// invariant for as long as the value is used: either `size == 0`, or `data`
+/// is non-null, aligned, and points to `size` initialized values of `T` that
+/// are valid for reads and not mutated while borrowed.
 #[repr(C)]
 #[derive(Debug)]
 pub struct FFISeq<T> {
@@ -33,7 +41,12 @@ where
 {
     type Target = Vec<T::Target>;
 
+    /// # Safety
+    ///
+    /// Every element must satisfy the safety contract of `T::to_rust`.
     unsafe fn to_rust(&self) -> Self::Target {
+        // SAFETY: the caller guarantees each element meets `T::to_rust`'s
+        // contract (see this method's `# Safety`).
         self.iter().map(|v| unsafe { v.to_rust() }).collect()
     }
 }
@@ -69,6 +82,9 @@ impl<T> Deref for FFISeq<T> {
         if self.size == 0 {
             return &[];
         }
+        // SAFETY: `size != 0`, so by the type invariant (see `FFISeq`'s docs)
+        // `data` is non-null, aligned, and points to `size` initialized `T`s
+        // that stay valid and unmutated while `self` is borrowed.
         unsafe { std::slice::from_raw_parts(self.data, self.len()) }
     }
 }
@@ -79,6 +95,13 @@ impl<T> AsRef<[T]> for FFISeq<T> {
     }
 }
 
+/// A rosidl sequence that owns a Rust-allocated buffer.
+///
+/// Invariant: either `data` is null and `size == capacity == 0`, or `data`,
+/// `size` and `capacity` are the pointer, length and capacity of a leaked
+/// `Vec<T>` (with `size == capacity`) that this value owns. The fields are
+/// private and `from_rust` is the only constructor, so the invariant holds as
+/// long as C code handed this struct does not change or free its buffer.
 #[repr(C)]
 #[derive(Debug)]
 pub struct OwnedFFISeq<T> {
@@ -96,6 +119,9 @@ impl<T> OwnedFFISeq<T> {
         if self.size == 0 {
             return &[];
         }
+        // SAFETY: `size != 0`, so by the type invariant `data` is the pointer
+        // of a live `Vec<T>` that `self` owns, holding `size` initialized
+        // elements; it cannot be freed or mutated while `self` is borrowed.
         unsafe { std::slice::from_raw_parts(self.data, self.len()) }
     }
 
@@ -116,6 +142,11 @@ where
 {
     type From = Vec<T::From>;
 
+    /// # Safety
+    ///
+    /// Converts each element with `T::from_rust`, so the caller must uphold
+    /// that function's contract for every element of `vec`. This
+    /// function adds no precondition of its own.
     unsafe fn from_rust(vec: &Self::From) -> Self {
         if vec.is_empty() {
             Self {
@@ -126,6 +157,8 @@ where
         } else {
             let mut new_vec = vec
                 .iter()
+                // SAFETY: the caller upholds `T::from_rust`'s contract for
+                // every element (see this method's `# Safety`).
                 .map(|v| unsafe { FFIFromRust::from_rust(v) })
                 .collect::<Vec<_>>();
             new_vec.shrink_to_fit();
@@ -150,28 +183,73 @@ impl<T> Drop for OwnedFFISeq<T> {
         if self.data.is_null() {
             return;
         }
+        // SAFETY: `data` is non-null, so by the type invariant `data`, `size`
+        // and `capacity` are exactly the parts of the `Vec<T>` that
+        // `from_rust` leaked, owned by `self` and not freed before.
         unsafe { Vec::from_raw_parts(self.data, self.size, self.capacity) };
     }
 }
 
-/// Temporally borrowed buffer from `Vec<T>`
+/// A rosidl sequence that borrows the buffer of a Rust slice.
+///
+/// The lifetime `'a` ties the sequence to the slice it was built from, so the
+/// borrow checker rejects dropping or mutating the source while the sequence
+/// (and therefore [`RefFFISeq::as_slice`]) is still usable:
+///
+/// ```compile_fail,E0505
+/// use dora_ros2_bridge::_core::RefFFISeq;
+///
+/// let data = vec![1_i32, 2, 3];
+/// let seq = RefFFISeq::new(&data);
+/// drop(data); // error[E0505]: cannot move out of `data` because it is borrowed
+/// assert_eq!(seq.as_slice(), &[1, 2, 3]);
+/// ```
+///
+/// Invariant: either `data` is null and `size == capacity == 0`, or `data`
+/// points to `size` initialized values of `T` that stay valid and unmutated
+/// for `'a`.
 #[repr(C)]
 #[derive(Debug)]
-pub struct RefFFISeq<T> {
+pub struct RefFFISeq<'a, T> {
     data: *mut T,
     size: usize,
     capacity: usize,
+    _borrow: PhantomData<&'a [T]>,
 }
 
-impl<T> RefFFISeq<T> {
+impl<'a, T> RefFFISeq<'a, T> {
+    /// Borrows `slice` as a rosidl sequence. An empty slice gives a null
+    /// `data` pointer, as rosidl expects.
+    pub fn new(slice: &'a [T]) -> Self {
+        if slice.is_empty() {
+            Self {
+                data: std::ptr::null_mut(),
+                size: 0,
+                capacity: 0,
+                _borrow: PhantomData,
+            }
+        } else {
+            Self {
+                // `*mut` only to match the rosidl layout; nothing writes
+                // through it from Rust.
+                data: slice.as_ptr().cast_mut(),
+                size: slice.len(),
+                capacity: slice.len(),
+                _borrow: PhantomData,
+            }
+        }
+    }
+
     /// Extracts a slice.
-    pub fn as_slice(&self) -> &[T] {
-        // `from_rust` stores a null `data` pointer for an empty sequence, and
+    pub fn as_slice(&self) -> &'a [T] {
+        // `new` stores a null `data` pointer for an empty sequence, and
         // `slice::from_raw_parts` is UB with a null pointer even for length 0.
         // Guard the empty case, mirroring `FFISeq::deref`.
         if self.size == 0 {
             return &[];
         }
+        // SAFETY: `size != 0`, so by the type invariant `data` points to
+        // `size` initialized `T`s borrowed (shared) for `'a`.
         unsafe { std::slice::from_raw_parts(self.data, self.len()) }
     }
 
@@ -186,23 +264,23 @@ impl<T> RefFFISeq<T> {
     }
 }
 
-impl<T> FFIFromRust for RefFFISeq<T> {
+impl<'a, T> FFIFromRust for RefFFISeq<'a, T> {
     type From = Vec<T>;
 
+    /// Prefer the safe [`RefFFISeq::new`], which ties `'a` to the borrow.
+    ///
+    /// # Safety
+    ///
+    /// The trait signature cannot link `'a` to the borrow of `vec`, so `'a`
+    /// is unbounded here. The caller must make sure `vec` outlives every use
+    /// of the result and is not mutated or moved from while the result is in
+    /// use.
     unsafe fn from_rust(vec: &Self::From) -> Self {
-        if vec.is_empty() {
-            Self {
-                data: std::ptr::null_mut(),
-                size: 0,
-                capacity: 0,
-            }
-        } else {
-            Self {
-                data: vec.as_ptr() as *mut _,
-                size: vec.len(),
-                capacity: vec.len(),
-            }
-        }
+        // SAFETY: the pointer comes from a live `&[T]`, so dereferencing it
+        // is valid now. The reborrow gets the unbounded lifetime `'a`; the
+        // caller guarantees `vec` stays alive and unmutated for as long as
+        // the result is used (see `# Safety`).
+        Self::new(unsafe { &*std::ptr::from_ref::<[T]>(vec.as_slice()) })
     }
 }
 
@@ -218,13 +296,17 @@ mod tests {
     // as `FFISeq::deref` already does. These tests exercise the empty and
     // non-empty paths of that guard.
     //
-    // `RefFFISeq` is used because it borrows (no `Drop`) and its `from_rust`
-    // is unconstrained in `T`, so the empty case can be built safely.
+    // `RefFFISeq` is used because it borrows (no `Drop`) and `new` is
+    // unconstrained in `T`, so the empty case can be built safely.
+    //
+    // The use-after-free that `RefFFISeq` once allowed (drop the source
+    // `Vec`, then call the safe `as_slice`) is now a compile error; the
+    // `compile_fail` doctest on `RefFFISeq` is the regression test for it.
 
     #[test]
     fn ref_seq_as_slice_empty_is_safe() {
         let empty: Vec<i32> = Vec::new();
-        let seq = unsafe { RefFFISeq::from_rust(&empty) };
+        let seq = RefFFISeq::new(&empty);
         assert!(seq.is_empty());
         assert_eq!(seq.as_slice(), &[] as &[i32]);
     }
@@ -232,8 +314,20 @@ mod tests {
     #[test]
     fn ref_seq_as_slice_non_empty_roundtrips() {
         let data = vec![1_i32, 2, 3];
-        let seq = unsafe { RefFFISeq::from_rust(&data) };
+        let seq = RefFFISeq::new(&data);
         assert_eq!(seq.as_slice(), data.as_slice());
+    }
+
+    #[test]
+    fn ref_seq_from_rust_matches_new() {
+        let data = vec![1_i32, 2, 3];
+        // SAFETY: `data` outlives `seq` and is not mutated while it is used.
+        let seq: RefFFISeq<'_, i32> = unsafe { FFIFromRust::from_rust(&data) };
+        assert_eq!(seq.as_slice(), data.as_slice());
+        let empty: Vec<i32> = Vec::new();
+        // SAFETY: as above, for `empty`.
+        let seq: RefFFISeq<'_, i32> = unsafe { FFIFromRust::from_rust(&empty) };
+        assert!(seq.as_slice().is_empty());
     }
 
     #[test]
