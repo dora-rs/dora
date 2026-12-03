@@ -166,9 +166,15 @@ mod test_services {
         let guard = CROSS_MACHINE_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // SAFETY (env mutation in tests): every test that sets these holds
-        // `CROSS_MACHINE_ENV_LOCK`, and no other test depends on them
-        // being unset.
+        // NOT SOUND, known test-only gap: `set_var` races with a `getenv`
+        // of *any* variable on another thread, and tests that do not take
+        // `CROSS_MACHINE_ENV_LOCK` read the environment concurrently
+        // (`zenoh::open`, the auth token lookup, the data-listener
+        // settings). The lock only orders the tests that set these against
+        // each other. The real fix is to pass the cross-machine settings
+        // into the extension instead of reading them from the
+        // environment; the `DORA_MEMORY_POOL_AUTH_TOKEN` tests in this
+        // file share the same gap.
         unsafe {
             std::env::set_var(CROSS_MACHINE_ENV, "1");
             std::env::set_var(CROSS_DATA_PORT_ENV, "0");
