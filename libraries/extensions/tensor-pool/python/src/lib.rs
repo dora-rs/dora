@@ -8,6 +8,7 @@
 //! (`docs/extensions.md`) — dora has no knowledge of pools, CUDA or the
 //! DORADMA segment layout.
 
+mod dlpack;
 pub mod seam;
 pub mod transport;
 
