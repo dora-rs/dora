@@ -4999,6 +4999,9 @@ mod operator_boundary_tests {
             released: released.clone(),
             _backing: backing,
         });
+        // SAFETY: `ptr` points to `len` initialized bytes of `backing`, which
+        // `owner` keeps alive (see the comment on `ptr` above), and the bytes
+        // are never written while the buffer exists.
         let buffer = unsafe { Buffer::from_custom_allocation(ptr, len, owner) };
         let array = ArrayData::builder(arrow::datatypes::DataType::UInt8)
             .len(len)

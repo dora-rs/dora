@@ -9,6 +9,7 @@
 //! section of `docs/api-rust.md`.
 //!
 #![warn(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use dora_core::{
     config::{DataId, OperatorId},
