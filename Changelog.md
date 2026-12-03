@@ -89,6 +89,7 @@ Dataflow lifecycle and daemon:
 - A zenoh endpoint on `LOCALHOST` or `localhost.` counts as loopback, so it is no longer advertised to daemons on other machines ([#4113](https://github.com/dora-rs/dora/pull/4113)).
 - Missing-link diagnostics name the zenoh ids and the routers a daemon is linked to ([#3952](https://github.com/dora-rs/dora/pull/3952), [#3955](https://github.com/dora-rs/dora/pull/3955)).
 - `dora daemon` runs on an 8 MiB thread on Windows, where a debug build overflowed the main thread's stack ([#4014](https://github.com/dora-rs/dora/pull/4014)).
+- `dora node connect` on a running dataflow refuses an output that already publishes directly over Zenoh ([#4250](https://github.com/dora-rs/dora/pull/4250), [#4063](https://github.com/dora-rs/dora/issues/4063)). The daemon used to report success although the target never subscribed, so the CLI exited 0 and nothing was delivered.
 
 Coordinator:
 
@@ -121,6 +122,7 @@ CLI:
 - `dora cluster` quotes zenoh endpoints in the daemon command ([#3808](https://github.com/dora-rs/dora/pull/3808)), and `dora cluster upgrade` stages the binary before installing it ([#3842](https://github.com/dora-rs/dora/pull/3842)).
 - `--local` combines `--hub-override` with a coordinator environment variable ([#3930](https://github.com/dora-rs/dora/pull/3930)). A locked fallback-git pin is no longer flagged as a rewritten index ([#3856](https://github.com/dora-rs/dora/pull/3856)).
 - `dora recording export --topics` with a repeated topic no longer warns that it matched nothing ([#3793](https://github.com/dora-rs/dora/pull/3793)). The `dora record --proxy` eviction message matches current behavior ([#4069](https://github.com/dora-rs/dora/pull/4069)).
+- `dora self update` also replaces the `dora-record-node` and `dora-replay-node` binaries next to `dora` ([#4340](https://github.com/dora-rs/dora/pull/4340), [#4337](https://github.com/dora-rs/dora/issues/4337)). An updated CLI used to keep running the previous version's record and replay nodes, which ignored newer options such as `DORA_REPLAY_START_AT`.
 
 Hub:
 
@@ -142,6 +144,7 @@ Python:
 
 - The Python operator runtime releases the GIL while an operator runs, so threads an operator starts make progress ([#3823](https://github.com/dora-rs/dora/pull/3823)).
 - `drain`, `try_recv` and `is_empty` work after `merge_external_events` ([#3754](https://github.com/dora-rs/dora/pull/3754)) and no longer block on a pending `recv_async` ([#3920](https://github.com/dora-rs/dora/pull/3920)). The `dora` type stub matches the module ([#3774](https://github.com/dora-rs/dora/pull/3774)).
+- `dora run` accepts any `dora-rs` wheel the version handshake accepts for Python operators (same major version, pre-release part ignored), instead of only the CLI's exact version ([#4357](https://github.com/dora-rs/dora/pull/4357), [#4356](https://github.com/dora-rs/dora/issues/4356)). A `1.2.0-rc` CLI used to reject a stable wheel.
 
 C and C++:
 
@@ -177,6 +180,8 @@ Extensions, downloads and security:
 - Downloads refuse a dotfile name picked by the server ([#3953](https://github.com/dora-rs/dora/pull/3953)), keep a raw UTF-8 `Content-Disposition` filename ([#4021](https://github.com/dora-rs/dora/pull/4021)), and remove the `.partial` file when cancelled ([#4099](https://github.com/dora-rs/dora/pull/4099)).
 - Dependencies are bumped for security advisories: `url` to 2.5.9 for RUSTSEC-2026-0592 ([#4274](https://github.com/dora-rs/dora/pull/4274)), `cookie` to 0.18.3 for RUSTSEC-2026-0594 ([#4283](https://github.com/dora-rs/dora/pull/4283)), `libz-sys` to 1.1.31 for RUSTSEC-2026-0418 ([#3981](https://github.com/dora-rs/dora/pull/3981)), `tokio` to 1.53.3 for RUSTSEC-2026-0386 ([#3928](https://github.com/dora-rs/dora/pull/3928)), `rustls` to 0.23.46 for RUSTSEC-2026-0346 to 0349 ([#3849](https://github.com/dora-rs/dora/pull/3849)), `rustls-webpki` to 0.103.16 and `webpki-roots` to 1.0.10 for RUSTSEC-2026-0381 to 0383 ([#3898](https://github.com/dora-rs/dora/pull/3898)), and `self_update` to 1.3.3, which moves `zip` to 9 for RUSTSEC-2026-0429 ([#4013](https://github.com/dora-rs/dora/pull/4013)).
 - Examples: `hub-dataflow` ships its camera node ([#4088](https://github.com/dora-rs/dora/pull/4088)), the rust-dataflow status node forwards values queued behind `InputClosed` ([#4120](https://github.com/dora-rs/dora/pull/4120)), and `python-operator-dataflow` requires NumPy 2 ([#3762](https://github.com/dora-rs/dora/pull/3762)). Docs, smoke tests and scripts use valid CLI flags ([#3664](https://github.com/dora-rs/dora/pull/3664)).
+- Downloads of nodes and operators no longer follow a redirect from `https` to plain `http` ([#4365](https://github.com/dora-rs/dora/pull/4365)).
+- Tensor-pool direct TCP: a connection takes a `DORA_MEMORY_POOL_MAX_DATA_CONNECTIONS` permit only after the auth handshake, so unauthenticated peers can no longer hold every permit ([#4086](https://github.com/dora-rs/dora/pull/4086), [#4065](https://github.com/dora-rs/dora/issues/4065)), and an origin whose auth token does not match the mirror's is kept on the Zenoh relay instead of timing out on every write ([#4218](https://github.com/dora-rs/dora/pull/4218), [#4211](https://github.com/dora-rs/dora/issues/4211)).
 
 ### Performance
 
@@ -195,6 +200,8 @@ Extensions, downloads and security:
 - Refactors without a behavior change: [#3745](https://github.com/dora-rs/dora/pull/3745), [#3956](https://github.com/dora-rs/dora/pull/3956), [#4004](https://github.com/dora-rs/dora/pull/4004), [#4046](https://github.com/dora-rs/dora/pull/4046), [#4051](https://github.com/dora-rs/dora/pull/4051), [#3769](https://github.com/dora-rs/dora/pull/3769).
 - Nightly CI runs a ROS 2 DDS interop matrix against real rclpy peers over Fast-DDS and CycloneDDS ([#4217](https://github.com/dora-rs/dora/pull/4217)).
 - The release workflow builds the macOS CLI on `macos-15`, since GitHub retired the `macos-14` image that left the v1.2.0-rc.1 run without a GitHub Release ([#4344](https://github.com/dora-rs/dora/pull/4344)).
+- Pre-release tags are published as GitHub pre-releases and are not made Latest, so `install.sh` and `install.ps1` keep installing the latest stable release ([#4377](https://github.com/dora-rs/dora/pull/4377)).
+- `pin-project-lite` moves off the yanked 0.2.18 ([#4390](https://github.com/dora-rs/dora/pull/4390)); two ROS 2 bridge tests no longer depend on runner timing ([#4338](https://github.com/dora-rs/dora/pull/4338), [#4290](https://github.com/dora-rs/dora/pull/4290)).
 
 ## v1.1.0 (2026-10-07)
 
