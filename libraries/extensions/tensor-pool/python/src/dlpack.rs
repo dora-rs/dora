@@ -467,7 +467,7 @@ mod tests {
                 return;
             };
             let array = np
-                .call_method1("arange", (6,))
+                .call_method1("ones", (6,))
                 .unwrap()
                 .call_method1("astype", ("float32",))
                 .unwrap()
@@ -504,11 +504,9 @@ mod tests {
             assert_ne!(source.ptr, data_ptr);
 
             // A read-only array exports through a versioned capsule.
-            array
-                .getattr("flags")
-                .unwrap()
-                .setattr("writeable", false)
-                .unwrap();
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("write", false).unwrap();
+            array.call_method("setflags", (), Some(&kwargs)).unwrap();
             let source = tensor_source(&array).unwrap();
             assert_eq!((source.ptr, source.size), (data_ptr, 24));
         });
