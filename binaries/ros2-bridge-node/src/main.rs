@@ -1890,7 +1890,8 @@ const SERVICE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Timeout for action goal sends (30 seconds).
 const ACTION_GOAL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Timeout for action result retrieval (5 minutes, actions can be long-running).
+/// Timeout for action result retrieval (5 minutes; used as an inactivity timeout
+/// on the DDS action client and as a send timeout on the action server).
 const ACTION_RESULT_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn run_service_client(
@@ -2227,11 +2228,14 @@ fn run_action_client(
                     continue;
                 }
 
+                let activity = Arc::new(ActivityTracker::new());
+
                 // Spawn feedback reader thread
                 let feedback_tx = tx.clone();
                 let fb_type_info = feedback_type_info.clone();
                 let client_ref = client.clone();
                 let fb_goal_id = caller_goal_id.clone();
+                let fb_activity = activity.clone();
                 std::thread::spawn(move || {
                     let _guard = TypeInfoGuard::deserialize(fb_type_info);
                     let stream = client_ref.feedback_stream(goal_id);
@@ -2240,6 +2244,7 @@ fn run_action_client(
                         while let Some(item) = stream.next().await {
                             match item {
                                 Ok(msg) => {
+                                    fb_activity.touch();
                                     if let Some(data) = msg.0 {
                                         if feedback_tx
                                             .send(ActionEvent::Feedback {
@@ -2270,8 +2275,12 @@ fn run_action_client(
                 std::thread::spawn(move || {
                     let _permit = permit;
                     let _guard = TypeInfoGuard::deserialize(res_type_info);
-                    match futures::executor::block_on(client_ref.async_request_result(goal_id)) {
-                        Ok((status, msg)) => {
+                    match futures::executor::block_on(wait_with_inactivity_timeout(
+                        client_ref.async_request_result(goal_id),
+                        &activity,
+                        ACTION_RESULT_TIMEOUT,
+                    )) {
+                        Some(Ok((status, msg))) => {
                             let status = goal_status_to_str(status);
                             let _ = result_tx.send(ActionEvent::Result {
                                 goal_id: res_goal_id,
@@ -2279,8 +2288,19 @@ fn run_action_client(
                                 data: msg.0,
                             });
                         }
-                        Err(e) => {
+                        Some(Err(e)) => {
                             tracing::warn!("action result error: {e:?}");
+                            let _ = result_tx.send(ActionEvent::Result {
+                                goal_id: res_goal_id,
+                                status: GOAL_STATUS_ABORTED,
+                                data: None,
+                            });
+                        }
+                        None => {
+                            tracing::warn!(
+                                "action result timed out after {:?} of inactivity",
+                                ACTION_RESULT_TIMEOUT
+                            );
                             let _ = result_tx.send(ActionEvent::Result {
                                 goal_id: res_goal_id,
                                 status: GOAL_STATUS_ABORTED,
@@ -2808,6 +2828,59 @@ fn block_on_result_timeout<F: std::future::Future>(send: F) -> Option<F::Output>
             futures::future::Either::Right(_) => None,
         }
     })
+}
+
+/// Tracks the last-activity timestamp for an in-flight action goal so that
+/// [`wait_with_inactivity_timeout`] only times out after `timeout` elapses
+/// with no recorded activity (e.g. feedback messages).
+struct ActivityTracker {
+    origin: std::time::Instant,
+    last_activity_ms: std::sync::atomic::AtomicU64,
+}
+
+impl ActivityTracker {
+    fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let elapsed_ms = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_activity_ms
+            .store(elapsed_ms, std::sync::atomic::Ordering::Release);
+    }
+
+    fn idle_duration(&self) -> Duration {
+        let last_ms = self
+            .last_activity_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        let now_ms = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
+}
+
+/// Awaits `future` until it resolves or `timeout` elapses without any
+/// [`ActivityTracker::touch`] calls. Returns `None` on inactivity timeout.
+async fn wait_with_inactivity_timeout<F: std::future::Future>(
+    future: F,
+    activity: &ActivityTracker,
+    timeout: Duration,
+) -> Option<F::Output> {
+    futures::pin_mut!(future);
+    loop {
+        let remaining = timeout.checked_sub(activity.idle_duration())?;
+        let delay = futures_timer::Delay::new(remaining);
+        match futures::future::select(future.as_mut(), delay).await {
+            futures::future::Either::Left((output, _)) => return Some(output),
+            futures::future::Either::Right(_) => {
+                if activity.idle_duration() >= timeout {
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 /// The Zenoh `GetResult` reply for a goal the server doesn't know:
@@ -4013,6 +4086,50 @@ mod action_client_metadata_tests {
             get_string_param(&feedback_params, GOAL_ID),
             Some(expected_uuid.as_str())
         );
+    }
+
+    #[test]
+    fn inactivity_timeout_returns_immediately_when_future_is_ready() {
+        let activity = super::ActivityTracker::new();
+        let result = futures::executor::block_on(super::wait_with_inactivity_timeout(
+            futures::future::ready(7),
+            &activity,
+            std::time::Duration::from_millis(50),
+        ));
+        assert_eq!(result, Some(7));
+    }
+
+    #[test]
+    fn inactivity_timeout_returns_none_when_idle() {
+        let activity = super::ActivityTracker::new();
+        let result = futures::executor::block_on(super::wait_with_inactivity_timeout(
+            futures::future::pending::<()>(),
+            &activity,
+            std::time::Duration::from_millis(30),
+        ));
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn inactivity_timeout_resets_on_activity() {
+        let activity = std::sync::Arc::new(super::ActivityTracker::new());
+        let activity_bg = activity.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                activity_bg.touch();
+            }
+        });
+        let result = futures::executor::block_on(super::wait_with_inactivity_timeout(
+            async {
+                futures_timer::Delay::new(std::time::Duration::from_millis(90)).await;
+                42
+            },
+            &activity,
+            std::time::Duration::from_millis(55),
+        ));
+        handle.join().expect("touch thread panicked");
+        assert_eq!(result, Some(42));
     }
 }
 
