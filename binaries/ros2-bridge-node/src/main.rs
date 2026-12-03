@@ -24,6 +24,7 @@ use dora_ros2_bridge::transport::action::zenoh::{
     CancelableGoal, goal_accept_stamp, process_cancel_request,
 };
 use dora_ros2_bridge::transport::action::{ConcurrentGoalLimit, GoalSlots, MAX_CONCURRENT_GOALS};
+use dora_ros2_bridge::transport::dds;
 use dora_ros2_bridge::transport::diagnostics::{DdsDiagnostics, Role};
 use dora_ros2_bridge::transport::zenoh::{
     Context as ZenohContext, ContextOptions as ZenohContextOptions,
@@ -1918,13 +1919,16 @@ fn run_action_mode(
             let _watch =
                 diagnostics.watch_action_client(&node_name, &action_ros2_name, &action_qos());
 
-            // NOTE: ros2_client does not provide a wait_for_action_server API.
-            // The first goal send will time out (ACTION_GOAL_TIMEOUT) if the
-            // action server is not yet available. Start the action server
-            // before this dataflow for reliable operation.
             tracing::info!("action client created, waiting for goals from Dora inputs");
 
-            run_action_client(client, goal_type_info, result_type_info, feedback_type_info)
+            run_action_client(
+                client,
+                &ros_node,
+                &action_ros2_name,
+                goal_type_info,
+                result_type_info,
+                feedback_type_info,
+            )
         }
         Ros2Role::Server => {
             // Not `Clone`: built once for ros2-client and once for the diagnostics.
@@ -1962,6 +1966,8 @@ fn run_action_mode(
 
 fn run_action_client(
     client: ros2_client::action::ActionClient<BridgeMessage, BridgeMessage, BridgeMessage>,
+    ros_node: &ros2_client::Node,
+    action_name: &ros2_client::Name,
     goal_type_info: TypeInfo<'static>,
     result_type_info: TypeInfo<'static>,
     feedback_type_info: TypeInfo<'static>,
@@ -1979,6 +1985,7 @@ fn run_action_client(
 
     let rx_stream = rx.into_stream();
     let merged = dora_events.merge_external(Box::pin(rx_stream));
+    let mut waited_for_server = false;
 
     for event in futures::executor::block_on_stream(merged) {
         match event {
@@ -1987,6 +1994,27 @@ fn run_action_client(
                 metadata: _,
                 data,
             }) => {
+                // Before the first goal, wait for the server, on both sides of
+                // every match, so the goal is neither dropped nor its response
+                // lost (#4213). The node is registered by now, so the dataflow
+                // is not held up. Without a server the client still runs, as
+                // before: each goal then times out (ACTION_GOAL_TIMEOUT).
+                if !waited_for_server {
+                    waited_for_server = true;
+                    let ready = futures::executor::block_on(dds::wait_until_ready(
+                        dds::SERVER_WAIT_TRIES,
+                        dds::SERVER_WAIT_PERIOD,
+                        || client.wait_for_action_server(ros_node),
+                    ));
+                    if !ready {
+                        tracing::warn!(
+                            "action server `{action_name}` not available after {} s; goals \
+                             will time out until it is",
+                            dds::SERVER_WAIT_TRIES as u64 * dds::SERVER_WAIT_PERIOD.as_secs()
+                        );
+                    }
+                }
+
                 // Cap concurrent in-flight goals
                 let permit = match goal_limit.try_acquire() {
                     Ok(permit) => permit,
@@ -2902,24 +2930,19 @@ fn wait_for_service(
     client: &ros2_client::Client<BridgeMessage, BridgeMessage>,
     ros_node: &ros2_client::Node,
 ) -> eyre::Result<()> {
-    let service_ready = async {
-        for _ in 0..10 {
-            let ready = client.wait_for_service(ros_node);
-            futures::pin_mut!(ready);
-            let timeout = futures_timer::Delay::new(Duration::from_secs(2));
-            match futures::future::select(ready, timeout).await {
-                futures::future::Either::Left(((), _)) => {
-                    tracing::info!("service is ready");
-                    return Ok(());
-                }
-                futures::future::Either::Right(_) => {
-                    tracing::info!("timeout waiting for service, retrying");
-                }
-            }
-        }
-        eyre::bail!("service not available after 10 retries");
-    };
-    futures::executor::block_on(service_ready)
+    let ready = futures::executor::block_on(dds::wait_until_ready(
+        dds::SERVER_WAIT_TRIES,
+        dds::SERVER_WAIT_PERIOD,
+        || client.wait_for_service(ros_node),
+    ));
+    if !ready {
+        eyre::bail!(
+            "service not available after {} s",
+            dds::SERVER_WAIT_TRIES as u64 * dds::SERVER_WAIT_PERIOD.as_secs()
+        );
+    }
+    tracing::info!("service is ready");
+    Ok(())
 }
 
 fn load_messages() -> eyre::Result<Arc<HashMap<String, HashMap<String, Message>>>> {
