@@ -112,8 +112,10 @@ impl<T> DelayedCleanup<T> {
 
     /// Run `f` on the value from a thread that holds the GIL.
     ///
-    /// If the value is free, `f` runs right away. If another thread holds
-    /// it, this waits and runs `f` with the GIL released, like `detached`, so
+    /// If the value is free, `f` runs right away, keeping the GIL unless a
+    /// write to the daemon inside `f` has to wait: that wait runs with the
+    /// GIL released (dora-rs/dora#4378). If another thread holds the value,
+    /// this waits and runs `f` with the GIL released, like `detached`, so
     /// the value is never held while waiting for the GIL and other threads
     /// waiting for it (sends, say) need not wait for this one to get the GIL.
     pub fn run<R: Send>(&self, py: Python<'_>, f: impl FnOnce(&mut T) -> R + Send) -> R
@@ -123,7 +125,25 @@ impl<T> DelayedCleanup<T> {
         // Not a `match`: a poisoned `try_lock` error holds the lock until the
         // end of the `match`, and `detached` would wait for it forever.
         if let Ok(mut value) = self.0.try_lock() {
-            return f(&mut value);
+            // The hook relies on the thread's current thread state being its
+            // `PyGILState` one (see `Detached::if_held`). That is not so in a
+            // legacy sub-interpreter, where the thread holds the GIL through
+            // that interpreter's thread state. There, run `f` without the
+            // hook, keeping the GIL as before.
+            //
+            // SAFETY: `py` shows this thread holds the GIL, so it has a
+            // current thread state.
+            let gilstate_is_current = unsafe {
+                pyo3::ffi::PyThreadState_Get() == pyo3::ffi::PyGILState_GetThisThreadState()
+            };
+            if !gilstate_is_current {
+                return f(&mut value);
+            }
+            // `RELEASE_GIL_WHILE_BLOCKED` relies on this being the only place
+            // that installs it, after the check above.
+            return dora_node_api::blocking_hook::with_hook(RELEASE_GIL_WHILE_BLOCKED, || {
+                f(&mut value)
+            });
         }
         self.detached(py, f)
     }
@@ -195,8 +215,55 @@ impl<T> Drop for Locked<'_, T> {
     }
 }
 
+/// The hook that `DelayedCleanup::run` installs, and nothing else may.
+//
+// SAFETY: `run` is the only place that installs this, and only for as long
+// as its `f` runs on the thread that checked `gilstate_is_current`. There,
+// `if_held`'s preconditions hold: `run`'s `py` shows the interpreter is
+// initialized, the check shows the current thread state is the thread's
+// `PyGILState` one, and `f` is `Send`, so it cannot hold a `Python` token to
+// switch thread states; at most it releases the GIL and attaches the same
+// state again. The closure keeps `run_blocking`'s contract, so it does not
+// touch Python or PyO3.
+const RELEASE_GIL_WHILE_BLOCKED: dora_node_api::blocking_hook::Hook =
+    unsafe { dora_node_api::blocking_hook::Hook::new(release_gil_while_blocked) };
+
+/// The daemon-write hook that `DelayedCleanup::run` installs: a daemon that
+/// stops reading must not stop every Python thread of the node with it.
+///
+/// This releases the GIL through `Detached`, not PyO3's safe `py.detach`:
+/// when PyO3 attaches again (in `detach`, and in `Python::attach` too), it
+/// drops the references that were released without the GIL, which can run a
+/// `__del__`. `run` still holds the node's lock here, so a `__del__` that
+/// calls the node would wait for this thread's own lock forever. `lock`
+/// avoids PyO3 for the same reason.
+///
+/// # Safety
+///
+/// `blocking` must keep the contract of
+/// `dora_node_api::blocking_hook::run_blocking`, and the interpreter and the
+/// thread's state must be as `Detached::if_held` requires, which `run` checks
+/// where it installs this hook.
+unsafe fn release_gil_while_blocked(blocking: &mut dyn FnMut()) {
+    // SAFETY: `blocking` keeps `run_blocking`'s contract, so it does not
+    // touch Python or PyO3, and the interpreter and thread state are as
+    // `if_held` needs (this function's own contract).
+    let _detached = unsafe { Detached::if_held() };
+    blocking();
+}
+
 /// Releases the GIL until dropped, without running Python code when it takes
 /// the GIL back.
+///
+/// Not handled: interpreter shutdown. On Python 3.11, 3.12 and 3.13.0 to
+/// 3.13.7, a thread other than the finalizing one that takes the GIL back
+/// after finalization started is ended with `PyThread_exit_thread`, which on
+/// glibc is `pthread_exit`, a forced unwind through the Rust frames above
+/// (holding, say, the node's `MutexGuard`). That is undefined behavior.
+/// Python 3.13.8 and later hang such a thread instead. PyO3's `py.detach`
+/// has the same exposure. Since dora-rs/dora#4378 a small send that waits
+/// for the daemon can reach it too, for example on a `daemon=True` thread
+/// still blocked in a send when the main thread exits.
 struct Detached(*mut pyo3::ffi::PyThreadState);
 
 impl Detached {
@@ -209,6 +276,43 @@ impl Detached {
         // GIL, which this function's caller guarantees (see `# Safety`). The
         // returned thread state is restored exactly once, in `Drop`.
         Self(unsafe { pyo3::ffi::PyEval_SaveThread() })
+    }
+
+    /// Like `new`, but returns `None` instead when the calling thread does
+    /// not hold the GIL, so there is nothing to release.
+    ///
+    /// # Safety
+    ///
+    /// The interpreter must be initialized, a thread state this thread has
+    /// attached must be its `PyGILState` one (no sub-interpreter or hand-made
+    /// thread state), and the thread must not call into Python or PyO3 until
+    /// this is dropped.
+    unsafe fn if_held() -> Option<Self> {
+        // `PyGILState_Check` would answer this directly, but it is not in the
+        // stable ABI: on Windows the abi3 wheel links against `python3.dll`,
+        // which does not export it. `PyGILState_Ensure` is, and it reports
+        // whether this thread already held the GIL; `Release` undoes it,
+        // giving the GIL back only if `Ensure` took it. When the thread did
+        // not hold the GIL, `Ensure` takes it for this check. The hook only
+        // calls this once a write has to wait anyway, and no thread waits for
+        // the node's lock while it holds the GIL (see `run` and `lock`), so
+        // that cannot deadlock.
+        //
+        // `Ensure` returns `LOCKED` only when the thread's `PyGILState`
+        // thread state is the current one. With the GIL held through another
+        // thread state, it would wait for a GIL this thread holds, which is
+        // why the caller must rule that out.
+        //
+        // SAFETY: the interpreter is initialized, and any thread state this
+        // thread has attached is its `PyGILState` one (the caller's promise),
+        // so `Ensure` either finds it current or attaches it.
+        let state = unsafe { pyo3::ffi::PyGILState_Ensure() };
+        // SAFETY: `state` comes from the `Ensure` call above.
+        unsafe { pyo3::ffi::PyGILState_Release(state) };
+        let held = state == pyo3::ffi::PyGILState_STATE::PyGILState_LOCKED;
+        // SAFETY: this thread holds the GIL (checked above); the rest is the
+        // caller's promise.
+        held.then(|| unsafe { Self::new() })
     }
 }
 

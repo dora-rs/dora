@@ -12,9 +12,9 @@ use dora_core::{
     config::{Input, InputMapping, NodeId},
     descriptor::{CoreNodeKind, Descriptor, ResolvedNode, without_path_fallback},
     topics::{
-        DORA_RUN_PARENT_PID_ENV, DORA_ZENOH_CONFIG_OVERLAY_ENV, DORA_ZENOH_CONNECT_ENV,
-        DORA_ZENOH_LISTEN_ENV, DORA_ZENOH_LISTEN_EXTRA_ENV, DORA_ZENOH_MULTICAST_ENV,
-        DORA_ZENOH_OPEN_TIMEOUT_MS_ENV, ZENOH_CONFIG_PATH_ENV,
+        DORA_DAEMON_LOCAL_LISTEN_PORT_ENV, DORA_RUN_PARENT_PID_ENV, DORA_ZENOH_CONFIG_OVERLAY_ENV,
+        DORA_ZENOH_CONNECT_ENV, DORA_ZENOH_LISTEN_ENV, DORA_ZENOH_LISTEN_EXTRA_ENV,
+        DORA_ZENOH_MULTICAST_ENV, DORA_ZENOH_OPEN_TIMEOUT_MS_ENV, ZENOH_CONFIG_PATH_ENV,
     },
     uhlc::HLC,
 };
@@ -656,6 +656,9 @@ pub struct Spawner {
     /// dataflow; see [`DORA_RUN_PARENT_PID_ENV`] for why the `dora up` +
     /// `dora start` path must not.
     pub bind_nodes_to_parent: bool,
+    /// Settings passed in place of environment variables. The ones nodes
+    /// used to inherit from the daemon's environment are exported to them.
+    pub env_options: crate::EnvOptions,
 }
 
 impl Spawner {
@@ -753,6 +756,15 @@ impl Spawner {
         config_yaml: String,
     ) -> Command {
         command = deny_inherited_env(command);
+        // What nodes used to inherit when the CLI exported these into the
+        // daemon's environment. Set before the descriptor env, which could
+        // override an inherited port too (the overlay it refuses).
+        if let Some(port) = self.env_options.local_listen_port {
+            command = command.env(DORA_DAEMON_LOCAL_LISTEN_PORT_ENV, port.to_string());
+        }
+        if let Some(overlay) = &self.env_options.zenoh_config_overlay {
+            command = command.env(DORA_ZENOH_CONFIG_OVERLAY_ENV, overlay);
+        }
         for envs in descriptor_envs {
             command = apply_descriptor_env(command, *envs);
         }
@@ -894,6 +906,7 @@ impl Spawner {
                     logger,
                     n,
                     true,
+                    self.env_options.allow_shell_nodes,
                 )
                 .await?;
 
@@ -1034,6 +1047,7 @@ mod tests {
             // The `dora up` shape: a long-lived daemon whose nodes outlive it.
             // The `dora run` shape is covered by its own test below.
             bind_nodes_to_parent: false,
+            env_options: Default::default(),
         }
     }
 
@@ -1472,6 +1486,51 @@ mod tests {
                  by inheritance"
             );
         }
+    }
+
+    /// The CLI's `--local-listen-port` and `--zenoh-config-overlay` arrive as
+    /// [`crate::EnvOptions`] instead of being `set_var`ed into the daemon's
+    /// environment (unsound off the main thread), so the spawner must hand
+    /// them to nodes under the names they used to inherit. The port stays
+    /// overridable by the descriptor, as an inherited variable was.
+    #[test]
+    fn configured_port_and_overlay_reach_the_node_like_inherited_env() {
+        let mut spawner = spawner_for(None, false);
+        spawner.env_options = crate::EnvOptions::default()
+            .local_listen_port(4242)
+            .zenoh_config_overlay(Some(PathBuf::from("/etc/dora/overlay.json5")));
+        let command = spawner.compose_node_env(
+            Command::new("true"),
+            &node("sink"),
+            &[None],
+            "DORA_NODE_CONFIG",
+            "real-config".into(),
+        );
+        assert_eq!(
+            env_of(&command, DORA_DAEMON_LOCAL_LISTEN_PORT_ENV),
+            Some(Some(OsString::from("4242")))
+        );
+        assert_eq!(
+            env_of(&command, DORA_ZENOH_CONFIG_OVERLAY_ENV),
+            Some(Some(OsString::from("/etc/dora/overlay.json5")))
+        );
+
+        let descriptor_port: BTreeMap<String, EnvValue> = [(
+            DORA_DAEMON_LOCAL_LISTEN_PORT_ENV.to_string(),
+            EnvValue::String("5555".into()),
+        )]
+        .into();
+        let command = spawner.compose_node_env(
+            Command::new("true"),
+            &node("sink"),
+            &[Some(&descriptor_port)],
+            "DORA_NODE_CONFIG",
+            "real-config".into(),
+        );
+        assert_eq!(
+            env_of(&command, DORA_DAEMON_LOCAL_LISTEN_PORT_ENV),
+            Some(Some(OsString::from("5555")))
+        );
     }
 
     /// dora-rs/dora#2856: under `dora run` the daemon *is* the CLI process, so

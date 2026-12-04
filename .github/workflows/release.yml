@@ -7,6 +7,10 @@ on:
       # Pre-release tags (e.g. v1.0.0-rc.2). The bare pattern above does not
       # match a `-rc.N` suffix, which silently skipped the v1.0.0 rc releases.
       - "v[0-9]+.[0-9]+.[0-9]+-*"
+  # Also how `release-tag.yml` starts a release after it creates the tag:
+  # a tag pushed with GITHUB_TOKEN does not fire the `push: tags` trigger
+  # above, but a dispatch does.
+  #
   # Manual re-run of a release that died partway. Select the release *tag*
   # as the ref — `check-version` refuses anything else. This replaces
   # cargo-release.yml, which carried a second copy of the publish list and
@@ -313,13 +317,29 @@ jobs:
       # A tag with a pre-release part (`v1.2.0-rc.2`) is a pre-release and
       # must not become "Latest": install.sh, install.ps1 and the
       # `releases/latest/download/...` URLs in the docs all follow Latest.
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      #
+      # The repository has immutable releases enabled, so files can only be
+      # attached before a release is published. The action publishes a
+      # pre-release *before* uploading its files unless `draft: true` is set,
+      # which left v1.2.0-rc.3 with no files at all. So always create (or
+      # reuse) a draft, upload everything, and publish it in the next step.
+      - id: release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ github.ref_name }}
           body: ${{ steps.cliff.outputs.content }}
           files: release-assets/*
+          draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
-          make_latest: ${{ !contains(github.ref_name, '-') }}
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+          MAKE_LATEST: ${{ !contains(github.ref_name, '-') }}
+        run: |
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            -F draft=false -f make_latest="$MAKE_LATEST" \
+            --jq '"published \(.tag_name): \(.html_url)"'
 
   # ── 6. Fail the release if anything is missing ────────────────────────────
   # The jobs above write to three different places, and nothing previously

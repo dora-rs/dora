@@ -22,7 +22,7 @@ use crate::{
 };
 use dora_core::build::LogLevelOrStdout;
 use dora_core::descriptor::{Descriptor, DescriptorExt};
-use dora_daemon::{Daemon, LogDestination, RunDataflowOptions, flume};
+use dora_daemon::{Daemon, EnvOptions, LogDestination, RunDataflowOptions, flume};
 use eyre::Context;
 use std::{path::PathBuf, time::Duration};
 use tokio::runtime::Builder;
@@ -227,12 +227,6 @@ impl Run {
     /// input exits non-zero instead of merely warning (`dora replay`,
     /// dora-rs/dora#3397). Crate-internal so the public `Run` type is unchanged.
     pub(crate) fn execute_with(self, fail_on_lost_backpressure_messages: bool) -> eyre::Result<()> {
-        if self.allow_shell_nodes {
-            // SAFETY: Called before spawning any threads (tokio runtime not yet built),
-            // so there are no concurrent reads of environment variables.
-            unsafe { std::env::set_var("DORA_ALLOW_SHELL_NODES", "true") };
-        }
-
         let rt = Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -334,6 +328,7 @@ impl Run {
         let debug = self.debug;
         let working_dir_override = self.working_dir.clone();
         let exit_when_nodes_finish = self.exit_when_nodes_finish;
+        let allow_shell_nodes = self.allow_shell_nodes;
         let handle = rt.spawn(async move {
             Daemon::run_dataflow_with(
                 None,
@@ -354,7 +349,10 @@ impl Run {
                     Some(v) => RunDataflowOptions::default().exit_when_nodes_finish(v),
                     None => RunDataflowOptions::default(),
                 }
-                .fail_on_lost_backpressure_messages(fail_on_lost_backpressure_messages),
+                .fail_on_lost_backpressure_messages(fail_on_lost_backpressure_messages)
+                // Passed down, not `set_var`ed: `Run` is public library API, so
+                // other threads may be reading the environment.
+                .env(EnvOptions::default().allow_shell_nodes(allow_shell_nodes)),
             )
             .await
         });

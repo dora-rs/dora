@@ -25,3 +25,6 @@ path = "src/sender.rs"
 [dependencies]
 dora-node-api = { workspace = true, default-features = false }
 eyre = { workspace = true }
+
+[lints]
+workspace = true

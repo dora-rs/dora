@@ -2860,7 +2860,6 @@ fn create_ros_node(
         dora_ros2_bridge::transport::dds::Context::new(domain_id).map_err(|e| eyre!("{e}"))?;
     // Reports QoS and RMW-mapping mismatches of the endpoints registered with it.
     let diagnostics = context.diagnostics().clone();
-    let ros_context = context.into_inner();
     let node_name = config
         .node_name
         .clone()
@@ -2868,12 +2867,14 @@ fn create_ros_node(
     let namespace = &config.namespace;
     let node_name = ros2_client::NodeName::new(namespace, &node_name)
         .map_err(|e| eyre!("failed to create ROS2 node name: {e}"))?;
-    let mut ros_node = ros_context
+    // Through the adapter, so the node's endpoints announce their type hash.
+    let mut ros_node = context
         .new_node(
             node_name.clone(),
             ros2_client::NodeOptions::new().enable_rosout(true),
         )
-        .map_err(|e| eyre!("failed to create ROS2 node: {e:?}"))?;
+        .map_err(|e| eyre!("failed to create ROS2 node: {e}"))?
+        .into_inner();
 
     let pool = futures::executor::ThreadPool::new()?;
     let spinner = ros_node
