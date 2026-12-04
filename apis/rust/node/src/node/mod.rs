@@ -42,7 +42,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -3697,9 +3697,9 @@ fn is_output_type_mismatch(
 pub fn init_tracing(
     node_id: &NodeId,
     dataflow_id: &DataflowId,
-) -> NodeResult<Arc<Mutex<Option<OtelGuard>>>> {
+) -> NodeResult<Arc<std::sync::Mutex<Option<OtelGuard>>>> {
     let node_id_str = node_id.to_string();
-    let guard: Arc<Mutex<Option<OtelGuard>>> = Arc::new(Mutex::new(None));
+    let guard: Arc<std::sync::Mutex<Option<OtelGuard>>> = Arc::new(std::sync::Mutex::new(None));
     let clone = guard.clone();
     let tracing_monitor = async move {
         let mut builder = TracingBuilder::new(node_id_str.clone());
