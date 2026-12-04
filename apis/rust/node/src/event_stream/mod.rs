@@ -2222,6 +2222,17 @@ fn schema_sample_to_buffer(payload: &zenoh::bytes::ZBytes) -> arrow::buffer::Buf
     arrow::buffer::Buffer::from_vec(payload.to_bytes().into_owned())
 }
 
+/// The `@schema` subscriber callback's work: install the schema carried by
+/// `payload` into `decoder`, keyed by the hash of its bytes.
+fn prime_from_schema_sample(
+    decoder: &mut crate::arrow_utils::ipc_encode::InputDecoder,
+    payload: &zenoh::bytes::ZBytes,
+) -> eyre::Result<()> {
+    let buffer = schema_sample_to_buffer(payload);
+    let hash = crate::node::fnv1a(buffer.as_slice());
+    decoder.set_schema_raw(hash, buffer)
+}
+
 /// Declare the `@schema` AdvancedSubscriber for an input: its callback primes
 /// `decoder` from the schema published on the output's schema subtopic. The
 /// history query fetches the cached schema on join; `detect_late_publishers`
@@ -2266,14 +2277,12 @@ fn declare_schema_subscriber(
         .callback(move |sample| {
             // catch_unwind: a panic must not unwind through zenoh's IO worker.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let buffer = schema_sample_to_buffer(sample.payload());
-                let hash = crate::node::fnv1a(buffer.as_slice());
                 let mut decoder = decoder.lock().unwrap_or_else(|poison| {
                     let mut guard = poison.into_inner();
                     guard.reset();
                     guard
                 });
-                if let Err(e) = decoder.set_schema_raw(hash, buffer) {
+                if let Err(e) = prime_from_schema_sample(&mut decoder, sample.payload()) {
                     tracing::warn!(input = %input_id_cb, "failed to prime decoder from @schema sample: {e}");
                 }
             }));
@@ -2723,18 +2732,34 @@ mod tests {
     /// backing allocation (a zenoh receive batch buffer) alive for as long as
     /// the decoder retains the schema.
     #[test]
-    fn a_schema_sample_is_copied_out_of_the_zenoh_payload() {
-        let schema = vec![7u8; 300];
-        let payload = zenoh::bytes::ZBytes::from(schema.clone());
-        let backing = payload.to_bytes().as_ptr();
+    fn a_schema_sample_is_retained_as_a_copy_of_the_zenoh_payload() {
+        use crate::arrow_utils::ipc_encode::{
+            InputDecoder, encode_ipc_into_data, ipc_fast_path_len_data, schema_block_and_hash,
+        };
 
+        let data = arrow::array::Array::into_data(arrow::array::Int32Array::from(vec![1, 2, 3]));
+        let mut stream = vec![0u8; ipc_fast_path_len_data(&data).expect("fast-path eligible")];
+        encode_ipc_into_data(&data, &mut stream).unwrap();
+        let (_, schema) = schema_block_and_hash(&stream).expect("full stream has a schema block");
+        let hash = crate::node::fnv1a(schema);
+
+        let payload = zenoh::bytes::ZBytes::from(schema.to_vec());
+        let backing = payload.to_bytes().as_ptr();
         // The data path's conversion borrows; that is what makes the copy
         // necessary here.
         assert_eq!(zenoh_payload_to_buffer(payload.clone()).as_ptr(), backing);
 
-        let buffer = schema_sample_to_buffer(&payload);
-        assert_eq!(buffer.as_slice(), schema.as_slice());
-        assert_ne!(buffer.as_ptr(), backing);
+        let mut decoder = InputDecoder::new();
+        prime_from_schema_sample(&mut decoder, &payload).unwrap();
+        let retained = decoder
+            .retained_schema(hash)
+            .expect("the sample's schema is retained under its hash");
+        assert_eq!(retained.as_slice(), schema);
+        assert_ne!(
+            retained.as_ptr(),
+            backing,
+            "the decoder must not retain a view of the zenoh payload"
+        );
     }
 
     fn input_with_queue_size(queue_size: usize) -> Input {
