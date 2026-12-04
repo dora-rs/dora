@@ -103,6 +103,28 @@ async fn send_log_line(
         .map_err(|_| ())
 }
 
+/// Tell the CLI that a topic subscription has ended because its dataflow
+/// finished, so `dora topic echo` and friends can exit.
+///
+/// The frames already queued are sent first. The subscriber was closed before
+/// the end was signalled and the event loop queues nothing for a closed
+/// subscriber, so this delivers every frame it was owed before the end.
+async fn send_topic_end(
+    ws_tx: &mut futures::stream::SplitSink<WebSocket, Message>,
+    binary_rx: &mut mpsc::Receiver<crate::topic_subscriber::TopicFrame>,
+    subscription_id: Uuid,
+) -> Result<(), ()> {
+    while let Ok(frame) = binary_rx.try_recv() {
+        send_topic_frame(ws_tx, frame).await?;
+    }
+    let event = dora_message::ws_protocol::WsEvent {
+        event: "topic_end".to_owned(),
+        payload: serde_json::json!({ "subscription_id": subscription_id }),
+    };
+    let json = serde_json::to_string(&event).map_err(|_| ())?;
+    ws_tx.send(Message::Text(json.into())).await.map_err(|_| ())
+}
+
 /// Push one topic data frame to the CLI as `subscription_id ++ payload`.
 async fn send_topic_frame(
     ws_tx: &mut futures::stream::SplitSink<WebSocket, Message>,
@@ -197,7 +219,7 @@ pub(crate) async fn handle_control_ws(
     // cap are dropped and reported to the reader.
     let (log_tx, mut log_rx) = crate::log_subscriber::log_queue();
     // Channel for binary topic data frames
-    let (binary_tx, mut binary_rx) = crate::topic_subscriber::topic_frame_channel(64);
+    let (binary_tx, mut binary_rx, mut ended_rx) = crate::topic_subscriber::topic_frame_channel(64);
     let mut topic_subscriptions: Vec<Uuid> = Vec::new();
     let mut publish_session: Option<zenoh::Session> = None;
 
@@ -526,6 +548,12 @@ pub(crate) async fn handle_control_ws(
             // Binary topic data to push to CLI
             Some(frame) = binary_rx.recv() => {
                 if send_topic_frame(&mut ws_tx, frame).await.is_err() {
+                    break;
+                }
+            }
+            // A subscription whose dataflow has finished
+            Some(subscription_id) = ended_rx.recv() => {
+                if send_topic_end(&mut ws_tx, &mut binary_rx, subscription_id).await.is_err() {
                     break;
                 }
             }

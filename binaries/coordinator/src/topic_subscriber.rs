@@ -36,13 +36,19 @@ const DROP_WARNING_INTERVAL: Duration = Duration::from_secs(5);
 pub struct TopicFrameSender {
     tx: mpsc::Sender<TopicFrame>,
     stalled_since: Arc<Mutex<Option<Instant>>>,
+    /// Subscriptions whose dataflow has finished, so the connection can tell
+    /// the CLI after flushing their queued frames. See [`TopicSubscriber::end`].
+    ended: mpsc::UnboundedSender<uuid::Uuid>,
 }
 
 impl From<mpsc::Sender<TopicFrame>> for TopicFrameSender {
+    /// A sender whose end notices go nowhere, for tests that only look at
+    /// frames.
     fn from(tx: mpsc::Sender<TopicFrame>) -> Self {
         Self {
             tx,
             stalled_since: Arc::default(),
+            ended: mpsc::unbounded_channel().0,
         }
     }
 }
@@ -57,11 +63,24 @@ impl TopicFrameSender {
 
 /// A CLI connection's topic-frame channel: one sender, cloned for each of the
 /// connection's subscriptions.
+///
+/// The third value receives the IDs of subscriptions that have ended; it is
+/// unbounded because each subscription ends at most once.
 pub(crate) fn topic_frame_channel(
     capacity: usize,
-) -> (TopicFrameSender, mpsc::Receiver<TopicFrame>) {
+) -> (
+    TopicFrameSender,
+    mpsc::Receiver<TopicFrame>,
+    mpsc::UnboundedReceiver<uuid::Uuid>,
+) {
     let (tx, rx) = mpsc::channel(capacity);
-    (tx.into(), rx)
+    let (ended, ended_rx) = mpsc::unbounded_channel();
+    let sender = TopicFrameSender {
+        tx,
+        stalled_since: Arc::default(),
+        ended,
+    };
+    (sender, rx, ended_rx)
 }
 
 /// What became of a frame offered to a subscriber.
@@ -167,6 +186,20 @@ impl TopicSubscriber {
 
     pub(crate) fn close(&mut self) {
         self.sender = None;
+    }
+
+    /// Close the subscriber because its dataflow has finished, and tell the
+    /// CLI connection so it can end the subscription for the CLI.
+    ///
+    /// [`Self::close`] alone only drops this subscriber's clone of the
+    /// connection's sender. The connection keeps its own, and its other
+    /// subscriptions share the channel, so the CLI never saw the end and
+    /// `dora topic echo` kept waiting after the dataflow had finished.
+    pub(crate) fn end(&mut self, subscription_id: uuid::Uuid) {
+        if let Some(sender) = self.sender.take() {
+            // The connection may already be gone; then nobody is listening.
+            let _ = sender.ended.send(subscription_id);
+        }
     }
 }
 

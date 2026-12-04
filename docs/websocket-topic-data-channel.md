@@ -119,6 +119,24 @@ After the handshake, the coordinator pushes binary WS frames. Each frame has a f
 
 The 16-byte UUID prefix allows multiplexing multiple subscriptions on a single WS connection without additional framing overhead.
 
+### End of a subscription
+
+When the subscription's dataflow finishes, the coordinator sends a JSON text
+event on the same connection:
+
+```json
+{ "event": "topic_end", "payload": { "subscription_id": "7f1b3a00-..." } }
+```
+
+It comes after every binary frame for that subscription, so the CLI can end
+the subscription on receipt: `dora topic echo` then exits instead of waiting.
+The subscriptions share the connection, which stays open for the others, so
+the connection closing cannot carry this signal.
+
+Clients that don't know the event ignore it, as they ignore any unknown
+`event`; coordinators that predate it never send it, and the subscription
+then only ends with the connection.
+
 ### Protocol version
 
 The frames above carry no envelope and no self-describing encoding, so a peer
@@ -330,6 +348,7 @@ For high-throughput topics (camera images, point clouds), the binary frame chann
 | Zenoh subscriber failure | Per-topic task | Warning log, task exits |
 | Binary frame too short (<16 bytes) | CLI session_loop | Warning log, frame dropped |
 | Unknown subscription UUID | CLI session_loop | Frame dropped silently |
+| Dataflow finished | Coordinator | `topic_end` event after the subscription's last frame; the CLI ends the subscription |
 | WS connection closed | Either side | All tasks aborted, pending acks get error |
 
 ---

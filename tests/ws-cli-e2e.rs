@@ -224,12 +224,15 @@ impl CoordinatorStore for FailingListStore {
 }
 
 /// Start a minimal control websocket server that acks `TopicSubscribe` and
-/// later pushes a binary frame on the same connection.
-fn start_mock_topic_server(subscription_id: Uuid, payload: Vec<u8>) -> u16 {
+/// later pushes a binary frame on the same connection. With `end`, it then
+/// sends the `topic_end` event a finished dataflow produces and keeps the
+/// connection open.
+fn start_mock_topic_server(subscription_id: Uuid, payload: Vec<u8>, end: bool) -> u16 {
     async fn handle_mock_control_ws<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         socket: tokio_tungstenite::WebSocketStream<S>,
         subscription_id: Uuid,
         payload: Vec<u8>,
+        end: bool,
     ) {
         use tokio_tungstenite::tungstenite::Message;
 
@@ -276,7 +279,18 @@ fn start_mock_topic_server(subscription_id: Uuid, payload: Vec<u8>) -> u16 {
                         .send(Message::Binary(frame.into()))
                         .await
                         .expect("send binary frame");
-                    break;
+                    if !end {
+                        break;
+                    }
+                    let event = serde_json::json!({
+                        "event": "topic_end",
+                        "payload": { "subscription_id": subscription_id },
+                    });
+                    ws_tx
+                        .send(Message::Text(event.to_string().into()))
+                        .await
+                        .expect("send topic_end");
+                    // Stay connected: only the event may end the subscription.
                 }
                 other => panic!("unexpected control request: {other:?}"),
             }
@@ -301,7 +315,7 @@ fn start_mock_topic_server(subscription_id: Uuid, payload: Vec<u8>) -> u16 {
                 let payload = payload.clone();
                 tokio::spawn(async move {
                     let ws_stream = accept_async(stream).await.expect("accept websocket");
-                    handle_mock_control_ws(ws_stream, subscription_id, payload).await;
+                    handle_mock_control_ws(ws_stream, subscription_id, payload, end).await;
                 });
             }
         });
@@ -531,7 +545,7 @@ fn cli_multiple_requests_same_session() {
 fn cli_topic_subscription_receives_binary_frames_immediately_after_subscribe_ack() {
     let subscription_id = Uuid::new_v4();
     let expected_payload = b"topic-payload".to_vec();
-    let port = start_mock_topic_server(subscription_id, expected_payload.clone());
+    let port = start_mock_topic_server(subscription_id, expected_payload.clone(), false);
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let session = WsSession::connect(addr).expect("failed to connect WsSession");
 
@@ -549,6 +563,37 @@ fn cli_topic_subscription_receives_binary_frames_immediately_after_subscribe_ack
         .expect("receive topic payload")
         .expect("topic payload should be ok");
     assert_eq!(payload, expected_payload);
+}
+
+/// When the dataflow finishes, the coordinator sends `topic_end` after the
+/// subscription's last frame. The CLI must deliver that frame and then end
+/// the subscription, so `dora topic echo` exits, even though the connection
+/// stays open.
+#[test]
+fn cli_topic_subscription_ends_on_topic_end_event() {
+    let subscription_id = Uuid::new_v4();
+    let expected_payload = b"last-frame".to_vec();
+    let port = start_mock_topic_server(subscription_id, expected_payload.clone(), true);
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let session = WsSession::connect(addr).expect("failed to connect WsSession");
+
+    let (_, data_rx) = session
+        .subscribe_topics(
+            Uuid::new_v4(),
+            vec![("node".to_string().into(), "output".to_string().into())],
+            dora_cli::TopicBufferLimits::LIVE,
+        )
+        .expect("subscribe topics");
+
+    let payload = data_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the frame before the end is delivered")
+        .expect("topic payload should be ok");
+    assert_eq!(payload, expected_payload);
+    match data_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+        other => panic!("the subscription must end after topic_end, got {other:?}"),
+    }
 }
 
 // -- Phase 2: Node control error paths via WsSession --
