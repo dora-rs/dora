@@ -84,6 +84,15 @@ dora-arrow-convert = { workspace = true, features = ["arrow-v59"] }
 # re-runs every `proptest`-named test at 1000 cases (`scripts/qa/all.sh`).
 proptest = { workspace = true }
 
+# Randomized concurrency tests of the lock-and-atomic code (`src/sync.rs`).
+# Only the build with `--cfg dora_shuttle` uses it (`make qa-shuttle`), so no
+# other build compiles it.
+[target.'cfg(dora_shuttle)'.dev-dependencies]
+shuttle = "0.9.11"
+
+[lints]
+workspace = true
+
 [[bench]]
 name = "arrow_framing"
 harness = false

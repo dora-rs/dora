@@ -6,16 +6,13 @@ use dora_message::{
 use eyre::eyre;
 use flume::RecvTimeoutError;
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tokio::sync::mpsc;
 
 use super::arrival_bound::ZenohPayload;
-use crate::daemon_connection::DaemonChannel;
+use crate::{daemon_connection::DaemonChannel, sync::AtomicBool};
 
 pub fn init(
     node_id: NodeId,

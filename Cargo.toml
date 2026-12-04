@@ -227,9 +227,10 @@ percent-encoding = "2.3"
 
 # Opt in per crate via `[lints] workspace = true`. `cfg(kani)` gates the
 # formal-verification proof harnesses (`make qa-kani`,
-# docs/formal-verification.md).
+# docs/formal-verification.md). `cfg(dora_shuttle)` swaps in Shuttle's locks and
+# atomics for the randomized concurrency tests (`make qa-shuttle`).
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(dora_shuttle)"] }
 
 [package]
 name = "dora-examples"
