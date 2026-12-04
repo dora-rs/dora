@@ -64,7 +64,9 @@ jobs:
               -d "{\"body\":\"Hello @$COMMENT_AUTHOR, you have been unassigned from this issue.\"}"
 
           # Command to help maintainers to unassign 
-          elif [[ "$COMMENT_BODY" =~ @dora-bot\ unassign\ [@]?([a-zA-Z0-9_-]+) ]]; then
+          # Anchored to the whole comment, so that quoting a command (e.g. when
+          # replying to a dora-bot check-in) doesn't trigger it.
+          elif [[ "$COMMENT_BODY" =~ ^@dora-bot\ unassign\ @?([a-zA-Z0-9_-]+)$ && "${BASH_REMATCH[1]}" != "me" ]]; then
             TARGET_USER="${BASH_REMATCH[1]}"
 
             # Checking that the comment author has proper permissions
