@@ -1,10 +1,16 @@
 use crate::{
-    DaemonCommunicationWrapper, EventStream, NodeError, NodeResult,
+    DaemonCommunicationWrapper,
+    EventStream,
+    NodeError,
+    NodeResult,
     daemon_connection::{DaemonChannel, IntegrationTestingEvents},
     integration_testing::{
         TestingCommunication, TestingInput, TestingOptions, TestingOutput,
         take_testing_communication,
     },
+    // The handshake state takes its locks and atomics from here, so the Shuttle
+    // tests see them; everything else in this module uses `std` directly.
+    sync,
 };
 
 use self::{arrow_utils::ipc_encode, control_channel::ControlChannel};
@@ -36,7 +42,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -253,7 +259,7 @@ struct DirectOutput {
     /// Settled by [`wait_for_grace`] before `init` returns and immutable from
     /// then on, so every send of a given output takes the same path: direct
     /// zenoh when `true`, the reliable daemon path when `false`.
-    ready: Arc<AtomicBool>,
+    ready: Arc<sync::AtomicBool>,
 }
 
 type ZenohPublishers = HashMap<DataId, DirectOutput>;
@@ -325,7 +331,9 @@ fn declare_output_publishers(
             .wait()
         {
             Ok(publisher) => {
-                let ready = Arc::new(AtomicBool::new(output_routing.required_ackers.is_empty()));
+                let ready = Arc::new(sync::AtomicBool::new(
+                    output_routing.required_ackers.is_empty(),
+                ));
                 if !output_routing.required_ackers.is_empty() {
                     ack_states.push(Arc::new(AckState::new(
                         output_id.clone(),
@@ -355,21 +363,21 @@ struct AckState {
     /// derived from actual placement (local static consumers only).
     required: BTreeSet<(String, String)>,
     /// Identities that have acked so far.
-    received: Mutex<BTreeSet<(String, String)>>,
+    received: sync::Mutex<BTreeSet<(String, String)>>,
     /// The same flag as the output's [`DirectOutput::ready`]; flipped exactly
     /// once, when `received` covers `required` before the freeze.
-    ready: Arc<AtomicBool>,
+    ready: Arc<sync::AtomicBool>,
     /// Set once the grace boundary passed with this output still un-acked: the
     /// output is pinned to the daemon path and can never upgrade (see
     /// [`Self::freeze`]).
-    frozen: AtomicBool,
+    frozen: sync::AtomicBool,
 }
 
 impl AckState {
     fn new(
         output_id: DataId,
         required: &BTreeSet<dora_message::daemon_to_node::RequiredAcker>,
-        ready: Arc<AtomicBool>,
+        ready: Arc<sync::AtomicBool>,
     ) -> Self {
         Self {
             output_id,
@@ -377,9 +385,9 @@ impl AckState {
                 .iter()
                 .map(|acker| (acker.node_id.to_string(), acker.input_id.to_string()))
                 .collect(),
-            received: Mutex::new(BTreeSet::new()),
+            received: sync::Mutex::new(BTreeSet::new()),
             ready,
-            frozen: AtomicBool::new(false),
+            frozen: sync::AtomicBool::new(false),
         }
     }
 
@@ -389,7 +397,7 @@ impl AckState {
     /// Holding this guard is what makes [`Self::record`] and [`Self::freeze`]
     /// atomic against each other, so every method that touches `received` or
     /// `frozen` goes through here.
-    fn received(&self) -> std::sync::MutexGuard<'_, BTreeSet<(String, String)>> {
+    fn received(&self) -> sync::MutexGuard<'_, BTreeSet<(String, String)>> {
         self.received
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3059,7 +3067,7 @@ pub struct SampleAllocator {
     /// [`DirectOutput::ready`]), when this allocator came from
     /// [`DoraNode::sample_allocator`]. `None` means the delivery path is
     /// unknown and every output is assumed direct.
-    direct_outputs: Option<Arc<HashMap<DataId, Arc<AtomicBool>>>>,
+    direct_outputs: Option<Arc<HashMap<DataId, Arc<sync::AtomicBool>>>>,
 }
 
 impl SampleAllocator {
@@ -3689,9 +3697,9 @@ fn is_output_type_mismatch(
 pub fn init_tracing(
     node_id: &NodeId,
     dataflow_id: &DataflowId,
-) -> NodeResult<Arc<Mutex<Option<OtelGuard>>>> {
+) -> NodeResult<Arc<std::sync::Mutex<Option<OtelGuard>>>> {
     let node_id_str = node_id.to_string();
-    let guard: Arc<Mutex<Option<OtelGuard>>> = Arc::new(Mutex::new(None));
+    let guard: Arc<std::sync::Mutex<Option<OtelGuard>>> = Arc::new(std::sync::Mutex::new(None));
     let clone = guard.clone();
     let tracing_monitor = async move {
         let mut builder = TracingBuilder::new(node_id_str.clone());
@@ -3931,8 +3939,57 @@ mod tests {
         Arc::new(AckState::new(
             DataId::from(output.to_string()),
             &BTreeSet::from([required_acker(acker.0, acker.1)]),
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(sync::AtomicBool::new(false)),
         ))
+    }
+
+    /// Interleavings of the ack callback, which records acks, and the
+    /// handshake thread, which freezes the output at the grace boundary. Run
+    /// with `make qa-shuttle` (see `crate::sync`).
+    #[cfg(dora_shuttle)]
+    mod shuttle_tests {
+        use super::*;
+
+        /// The last two required acks arrive on their own threads while the
+        /// grace boundary freezes the output. Whichever wins, the output ends
+        /// up on exactly one path: frozen on the daemon path with `ready` never
+        /// set, or upgraded and not frozen (dora-rs/dora#2891).
+        fn race_acks_against_freeze() {
+            let ready = Arc::new(sync::AtomicBool::new(false));
+            let state = Arc::new(AckState::new(
+                DataId::from("image".to_string()),
+                &BTreeSet::from([
+                    required_acker("sink-a", "camera"),
+                    required_acker("sink-b", "camera"),
+                ]),
+                ready.clone(),
+            ));
+            let acks: Vec<_> = ["sink-a", "sink-b"]
+                .into_iter()
+                .map(|node| {
+                    let state = state.clone();
+                    shuttle::thread::spawn(move || state.record(node, "camera"))
+                })
+                .collect();
+
+            let frozen = state.freeze();
+            for ack in acks {
+                ack.join().unwrap();
+            }
+
+            assert_eq!(state.is_frozen(), frozen);
+            assert_eq!(
+                ready.load(Ordering::SeqCst),
+                !frozen,
+                "a frozen output must never become ready, and one that wasn't \
+                 frozen had all its acks"
+            );
+        }
+
+        #[test]
+        fn shuttle_acks_race_freeze() {
+            sync::check(race_acks_against_freeze);
+        }
     }
 
     #[test]
@@ -3959,7 +4016,7 @@ mod tests {
 
     #[test]
     fn ack_state_completes_only_when_required_set_is_covered() {
-        let ready = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(sync::AtomicBool::new(false));
         let required = BTreeSet::from([
             required_acker("sink-a", "camera"),
             required_acker("sink-b", "cam"),
@@ -3987,7 +4044,7 @@ mod tests {
     fn ack_state_requires_exact_identity_match() {
         // (node, input) is one identity: the right node acking the wrong input
         // (or vice versa) must not count.
-        let ready = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(sync::AtomicBool::new(false));
         let required = BTreeSet::from([required_acker("sink", "camera")]);
         let state = AckState::new(DataId::from("image".to_string()), &required, ready.clone());
 
@@ -5126,11 +5183,11 @@ mod operator_boundary_tests {
             direct_outputs: Some(Arc::new(HashMap::from([
                 (
                     DataId::from("op/direct".to_owned()),
-                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(sync::AtomicBool::new(true)),
                 ),
                 (
                     DataId::from("op/frozen".to_owned()),
-                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(sync::AtomicBool::new(false)),
                 ),
             ]))),
             ..allocator.clone()
@@ -5155,8 +5212,8 @@ mod operator_boundary_tests {
         let id = |s: &str| DataId::from(s.to_owned());
         let allocator = SampleAllocator {
             direct_outputs: Some(Arc::new(HashMap::from([
-                (id("op/direct"), Arc::new(AtomicBool::new(true))),
-                (id("op/frozen"), Arc::new(AtomicBool::new(false))),
+                (id("op/direct"), Arc::new(sync::AtomicBool::new(true))),
+                (id("op/frozen"), Arc::new(sync::AtomicBool::new(false))),
             ]))),
             ..SampleAllocator::heap()
         };

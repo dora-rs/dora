@@ -4,7 +4,7 @@ use std::{
     pin::pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -23,6 +23,7 @@ use futures::{
 use futures_timer::Delay;
 use scheduler::{KeyedQueue, NON_INPUT_EVENT_QUEUE_SIZE, ParamKeyed, Scheduler};
 
+#[cfg(test)]
 use self::arrival_bound::ZenohPayload;
 use self::thread::{EventItem, EventStreamThreadHandle};
 use crate::{
@@ -32,6 +33,7 @@ use crate::{
         node_integration_testing::{convert_arrow_input_to_json, convert_output_to_json},
     },
     node::{ZENOH_TEARDOWN_TIMEOUT, teardown_with_timeout},
+    sync::AtomicU64,
 };
 use dora_core::{
     config::{Input, NodeId},
@@ -125,20 +127,14 @@ fn deliver_zenoh_input(
     data: arrow::array::ArrayData,
     dropped: &AtomicU64,
 ) {
-    let (data, waiting) = match bound {
-        Some(bound) => bound.wrap(data, &metadata),
-        None => (ZenohPayload::Settled(data), None),
-    };
-    let item = EventItem::ZenohInput {
-        id: input_id.clone(),
-        metadata: Arc::new(metadata),
-        data,
-    };
-    if send_or_count_ingress_drop(tx, item, input_id, dropped)
-        && let (Some(bound), Some(waiting)) = (bound, waiting)
-    {
-        bound.admit(waiting);
-    }
+    arrival_bound::send_and_admit(bound, data, metadata, |data, metadata| {
+        let item = EventItem::ZenohInput {
+            id: input_id.clone(),
+            metadata: Arc::new(metadata),
+            data,
+        };
+        send_or_count_ingress_drop(tx, item, input_id, dropped)
+    });
 }
 
 /// Whether a dropped event that brings the running drop count to `count`
@@ -583,7 +579,7 @@ impl EventStream {
         // Populated per subscribed input below and moved into `EventStream`, so
         // `drain_drop_counts` can read what the zenoh IO workers recorded.
         let mut ingress_drops: HashMap<DataId, Arc<AtomicU64>> = HashMap::new();
-        let stop_enqueued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_enqueued = Arc::new(crate::sync::AtomicBool::new(false));
         if let Some(session) = zenoh_session {
             use zenoh::Wait;
             use zenoh::qos::CongestionControl;
@@ -4895,8 +4891,10 @@ mod tests {
         bound: &arrival_bound::ArrivalBound,
         event: NodeEvent,
     ) {
-        thread::note_stream_end(&event, bound.stop_enqueued());
-        tx.try_send(EventItem::NodeEvent { event }).unwrap();
+        tx.try_send(EventItem::NodeEvent {
+            event: thread::note_stream_end(event, bound.stop_enqueued()),
+        })
+        .unwrap();
     }
 
     /// The `Int32` value of each event `received` on `input`, `None` for any
