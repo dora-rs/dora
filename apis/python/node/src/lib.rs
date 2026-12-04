@@ -87,10 +87,10 @@ fn host_log<'py>(record: Bound<'py, PyAny>) -> PyResult<()> {
 /// - A new builtin function `logging.host_log` transcodes `logging.LogRecord`s to `tracing::Event`s. This function
 ///   is not exported in `logging.__all__`, as it is not intended to be called directly.
 /// - A new class `logging.HostHandler` provides a `logging.Handler` that delivers all records to `host_log`.
-/// - `logging.basicConfig` is changed to use `logging.HostHandler` by default.
+/// - `logging.basicConfig` is changed to use `logging.HostHandler` by default, unless a file or stream is selected.
 ///
-/// Since any call like `logging.warn(...)` sets up logging via `logging.basicConfig`, all log messages are now
-/// delivered to `crate::host_log`, which will send them to `tracing::event!`.
+/// Since calls like `logging.warn(...)` set up logging via `logging.basicConfig`, log messages are delivered
+/// to `crate::host_log` by default, which will send them to `tracing::event!`.
 pub fn setup_logging(py: Python) -> PyResult<()> {
     let logging = py.import("logging")?;
     // `setup_logging` runs on every `Node` construction. Installing the
@@ -115,6 +115,8 @@ class HostHandler(Handler):
 oldBasicConfig = basicConfig
 
 def basicConfig(*pargs, **kwargs):
+	if "filename" in kwargs or "stream" in kwargs:
+		return oldBasicConfig(*pargs, **kwargs)
 	if "handlers" not in kwargs:
 		kwargs["handlers"] = [HostHandler()]
 	else:
