@@ -2,7 +2,7 @@
 //! log fan-out) and the periodic watchdogs that decide when a node is stuck.
 
 use crate::{
-    Daemon, DoraEvent, ProcessOperation, break_input,
+    Daemon, DoraEvent, ProcessOperation, break_input, coordinator_disconnected,
     extract_err_from_stderr::extract_err_from_stderr, extract_node_results, finish_drain_grace,
     health_check_should_kill, health_check_silence_since, is_sigkill_like_exit,
     is_sigterm_like_exit, node_communication, reclaim_extensions_of_exited_node, running_dataflow,
@@ -228,21 +228,28 @@ impl Daemon {
         #[cfg(feature = "tensor-pool")]
         self.pool_cleanup_dataflow(dataflow_id).await;
 
-        if let Some(sender) = &self.coordinator_sender {
-            match self
-                .send_all_nodes_finished(sender, dataflow_id, &result)
-                .await
-            {
-                // Queued, not yet known to be delivered: kept for a resend
-                // should this connection turn out to have lost it.
-                Ok(()) => {
-                    self.unconfirmed_finished_dataflows
-                        .insert(dataflow_id, (result, Instant::now()));
-                }
-                Err(err) => {
-                    self.pending_finished_dataflows.insert(dataflow_id, result);
-                    return Err(err);
-                }
+        // Queue the report even when no connection is live, so a dataflow that
+        // finishes during a coordinator outage is reported after the reconnect
+        // instead of being dropped (dora-rs/dora#4123). With a live connection
+        // it is queued as unconfirmed until the connection has outlived
+        // `FINISH_REPORT_CONFIRM_AFTER`.
+        let Some(sender) = &self.coordinator_sender else {
+            self.pending_finished_dataflows.insert(dataflow_id, result);
+            return Ok(());
+        };
+        match self
+            .send_all_nodes_finished(sender, dataflow_id, &result)
+            .await
+        {
+            // Queued, not yet known to be delivered: kept for a resend
+            // should this connection turn out to have lost it.
+            Ok(()) => {
+                self.unconfirmed_finished_dataflows
+                    .insert(dataflow_id, (result, Instant::now()));
+            }
+            Err(err) => {
+                self.pending_finished_dataflows.insert(dataflow_id, result);
+                return Err(coordinator_disconnected(err));
             }
         }
 

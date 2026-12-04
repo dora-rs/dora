@@ -41,7 +41,7 @@ const TOPIC_DEBUG_CHANNEL_CAPACITY: usize = 64;
 pub(crate) const MAX_COORDINATOR_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// Wraps the WS send channels for fire-and-forget daemon events to the coordinator.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct CoordinatorSender {
     sender: mpsc::Sender<String>,
     /// Topic debug frames, kept off `sender` so they can never delay a control
