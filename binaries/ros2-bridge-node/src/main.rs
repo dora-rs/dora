@@ -2137,11 +2137,65 @@ fn run_action_client(
     let goal_limit = ConcurrentGoalLimit::new(MAX_CONCURRENT_GOALS);
 
     // Channel for feedback and result from background threads.
-    // Bounded at 16 per concurrent goal to provide backpressure — if the main
-    // loop can't keep up, feedback threads will block rather than consume
-    // unbounded memory. `tx` is cloned per-goal; when the loop breaks on Stop,
+    // Bounded at 2 * MAX_CONCURRENT_GOALS to provide backpressure — if the main
+    // loop can't keep up, background threads will block rather than consume
+    // unbounded memory. `tx` is cloned per-task; when the loop breaks on Stop,
     // background threads detect the closed channel and exit.
     let (tx, rx) = flume::bounded::<ActionEvent>(MAX_CONCURRENT_GOALS * 2);
+
+    struct ActiveDdsGoal {
+        caller_goal_id: String,
+        activity: Arc<ActivityTracker>,
+    }
+
+    let active_goals: Arc<
+        std::sync::Mutex<std::collections::BTreeMap<ros2_client::action::GoalId, ActiveDdsGoal>>,
+    > = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+
+    // Single shared feedback reader thread: `feedback_subscription()` is a
+    // shared DDS DataReader, so spawning one reader per goal would cause
+    // earlier threads (which never exit) to steal samples from newer goals.
+    let feedback_tx = tx.clone();
+    let fb_type_info = feedback_type_info;
+    let fb_client = client.clone();
+    let active_goals_fb = active_goals.clone();
+    std::thread::spawn(move || {
+        let _guard = TypeInfoGuard::deserialize(fb_type_info);
+        let stream = fb_client.feedback_subscription().async_stream();
+        futures::pin_mut!(stream);
+        futures::executor::block_on(async {
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok((ros2_client::action::FeedbackMessage { goal_id, feedback }, _)) => {
+                        let target = active_goals_fb.lock().ok().and_then(|g| {
+                            g.get(&goal_id)
+                                .map(|entry| (entry.caller_goal_id.clone(), entry.activity.clone()))
+                        });
+                        let Some((caller_goal_id, activity)) = target else {
+                            continue;
+                        };
+                        activity.touch();
+                        if let Some(data) = feedback.0 {
+                            if feedback_tx
+                                .send(ActionEvent::Feedback {
+                                    goal_id: caller_goal_id,
+                                    data,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        } else {
+                            tracing::warn!("action feedback contained no data");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("action feedback error: {e:?}");
+                    }
+                }
+            }
+        });
+    });
 
     let rx_stream = rx.into_stream();
     let merged = dora_events.merge_external(Box::pin(rx_stream));
@@ -2176,6 +2230,19 @@ fn run_action_client(
 
                 let goal_id = ros2_client::action::GoalId::new_random();
                 let caller_goal_id = resolve_action_goal_id(&metadata.parameters, &goal_id);
+                let activity = Arc::new(ActivityTracker::new());
+
+                // Register before send_goal so early feedback arriving before the
+                // response still resets the inactivity timer and carries caller_goal_id.
+                if let Ok(mut g) = active_goals.lock() {
+                    g.insert(
+                        goal_id,
+                        ActiveDdsGoal {
+                            caller_goal_id: caller_goal_id.clone(),
+                            activity: activity.clone(),
+                        },
+                    );
+                }
 
                 // Send goal with timeout (guard clears thread-local on drop)
                 let serialize_guard = TypeInfoGuard::serialize(goal_type_info.clone());
@@ -2204,6 +2271,9 @@ fn run_action_client(
                 let Some(send_goal_response) =
                     dds_call_or_warn(send_result, "failed to send ROS2 action goal")?
                 else {
+                    if let Ok(mut g) = active_goals.lock() {
+                        g.remove(&goal_id);
+                    }
                     if timed_out {
                         // Best-effort cancel: a send-goal timeout does not guarantee the
                         // server never accepted the goal.
@@ -2223,57 +2293,44 @@ fn run_action_client(
                 };
 
                 if !send_goal_response.accepted {
+                    if let Ok(mut g) = active_goals.lock() {
+                        g.remove(&goal_id);
+                    }
                     tracing::warn!("action goal was rejected by server");
                     emit_aborted_result(&mut node, &caller_goal_id, "rejected DDS goal");
                     continue;
                 }
-
-                let activity = Arc::new(ActivityTracker::new());
-
-                // Spawn feedback reader thread
-                let feedback_tx = tx.clone();
-                let fb_type_info = feedback_type_info.clone();
-                let client_ref = client.clone();
-                let fb_goal_id = caller_goal_id.clone();
-                let fb_activity = activity.clone();
-                std::thread::spawn(move || {
-                    let _guard = TypeInfoGuard::deserialize(fb_type_info);
-                    let stream = client_ref.feedback_stream(goal_id);
-                    futures::pin_mut!(stream);
-                    futures::executor::block_on(async {
-                        while let Some(item) = stream.next().await {
-                            match item {
-                                Ok(msg) => {
-                                    fb_activity.touch();
-                                    if let Some(data) = msg.0 {
-                                        if feedback_tx
-                                            .send(ActionEvent::Feedback {
-                                                goal_id: fb_goal_id.clone(),
-                                                data,
-                                            })
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                    } else {
-                                        tracing::warn!("action feedback contained no data");
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("action feedback error: {e:?}");
-                                }
-                            }
-                        }
-                    });
-                });
 
                 // Spawn result reader thread
                 let result_tx = tx.clone();
                 let res_type_info = result_type_info.clone();
                 let client_ref = client.clone();
                 let res_goal_id = caller_goal_id;
+                let active_goals_res = active_goals.clone();
                 std::thread::spawn(move || {
                     let _permit = permit;
+                    struct ActiveDdsGoalGuard {
+                        goals: Arc<
+                            std::sync::Mutex<
+                                std::collections::BTreeMap<
+                                    ros2_client::action::GoalId,
+                                    ActiveDdsGoal,
+                                >,
+                            >,
+                        >,
+                        id: ros2_client::action::GoalId,
+                    }
+                    impl Drop for ActiveDdsGoalGuard {
+                        fn drop(&mut self) {
+                            if let Ok(mut g) = self.goals.lock() {
+                                g.remove(&self.id);
+                            }
+                        }
+                    }
+                    let _active_guard = ActiveDdsGoalGuard {
+                        goals: active_goals_res,
+                        id: goal_id,
+                    };
                     let _guard = TypeInfoGuard::deserialize(res_type_info);
                     match futures::executor::block_on(wait_with_inactivity_timeout(
                         client_ref.async_request_result(goal_id),
