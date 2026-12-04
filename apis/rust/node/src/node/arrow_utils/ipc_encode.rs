@@ -946,6 +946,14 @@ impl InputDecoder {
         self.schema_hash == Some(hash) || self.schemas.iter().any(|(h, _)| *h == hash)
     }
 
+    /// The schema bytes retained for `hash`, if any.
+    #[cfg(test)]
+    pub(crate) fn retained_schema(&self, hash: u64) -> Option<&ArrowBuffer> {
+        self.schemas
+            .iter()
+            .find_map(|(h, schema)| (*h == hash).then_some(schema))
+    }
+
     /// Install the schema for `hash` from a framed IPC **schema message** (the
     /// payload published on the `@schema` subtopic, or the schema block of a
     /// full stream received in-band): prime a fresh decoder with it and retain
