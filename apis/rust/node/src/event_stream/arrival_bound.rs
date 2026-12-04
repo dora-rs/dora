@@ -77,6 +77,28 @@ impl ZenohPayload {
 /// Lets an [`ArrivalBound`] release a payload after its message is sent.
 pub(crate) struct Waiting(Weak<Slot>);
 
+/// Sends one zenoh input with `send`, which returns whether the message went
+/// into the channel, and admits it to its input's `bound` only then: after the
+/// send, so that a message the full channel turned away doesn't push out one
+/// that is already waiting, and a message behind `Stop` sees the flag the
+/// event thread set before sending `Stop`.
+pub(crate) fn send_and_admit(
+    bound: Option<&ArrivalBound>,
+    data: ArrayData,
+    metadata: Metadata,
+    send: impl FnOnce(ZenohPayload, Metadata) -> bool,
+) {
+    let (payload, waiting) = match bound {
+        Some(bound) => bound.wrap(data, &metadata),
+        None => (ZenohPayload::Settled(data), None),
+    };
+    if send(payload, metadata)
+        && let (Some(bound), Some(waiting)) = (bound, waiting)
+    {
+        bound.admit(waiting);
+    }
+}
+
 /// Keeps at most `queue_size` payloads of one `drop_oldest` input waiting in
 /// the node.
 pub(crate) struct ArrivalBound {
@@ -274,7 +296,11 @@ mod tests {
         use shuttle::{sync::mpsc, thread};
 
         /// One run: the callback sends `inputs` messages while the event thread
-        /// sends `Stop` (`None`), and the node reads up to `Stop`.
+        /// sends `Stop` (`None`), and the node reads up to `Stop`. Both go
+        /// through what their production call sites use: `send_and_admit`
+        /// (`deliver_zenoh_input`), which fixes the order of send and admit,
+        /// and `note_stream_end`, which hands back the event to send so the
+        /// flag can only be set before the send.
         ///
         /// A release is only allowed for a message that is ahead of `Stop`, so
         /// the node must find every released payload among the messages it
@@ -298,16 +324,18 @@ mod tests {
                 let tx = tx.clone();
                 thread::spawn(move || {
                     for v in 0..inputs {
-                        let (payload, waiting) =
-                            bound.wrap(sample(v), &metadata(MetadataParameters::new()));
-                        if tx.send(Some(payload)).is_ok() {
-                            bound.admit(waiting.unwrap());
-                        }
+                        send_and_admit(
+                            Some(&bound),
+                            sample(v),
+                            metadata(MetadataParameters::new()),
+                            |payload, _| tx.send(Some(payload)).is_ok(),
+                        );
                     }
                 })
             };
             let event_thread = thread::spawn(move || {
-                note_stream_end(&NodeEvent::Stop, &stop_enqueued);
+                // Sends `None` where the event thread sends the returned event.
+                let _stop = note_stream_end(NodeEvent::Stop, &stop_enqueued);
                 tx.send(None).unwrap();
             });
 

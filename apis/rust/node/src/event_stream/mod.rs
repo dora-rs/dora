@@ -23,6 +23,7 @@ use futures::{
 use futures_timer::Delay;
 use scheduler::{KeyedQueue, NON_INPUT_EVENT_QUEUE_SIZE, ParamKeyed, Scheduler};
 
+#[cfg(test)]
 use self::arrival_bound::ZenohPayload;
 use self::thread::{EventItem, EventStreamThreadHandle};
 use crate::{
@@ -126,20 +127,14 @@ fn deliver_zenoh_input(
     data: arrow::array::ArrayData,
     dropped: &AtomicU64,
 ) {
-    let (data, waiting) = match bound {
-        Some(bound) => bound.wrap(data, &metadata),
-        None => (ZenohPayload::Settled(data), None),
-    };
-    let item = EventItem::ZenohInput {
-        id: input_id.clone(),
-        metadata: Arc::new(metadata),
-        data,
-    };
-    if send_or_count_ingress_drop(tx, item, input_id, dropped)
-        && let (Some(bound), Some(waiting)) = (bound, waiting)
-    {
-        bound.admit(waiting);
-    }
+    arrival_bound::send_and_admit(bound, data, metadata, |data, metadata| {
+        let item = EventItem::ZenohInput {
+            id: input_id.clone(),
+            metadata: Arc::new(metadata),
+            data,
+        };
+        send_or_count_ingress_drop(tx, item, input_id, dropped)
+    });
 }
 
 /// Whether a dropped event that brings the running drop count to `count`
@@ -4896,8 +4891,10 @@ mod tests {
         bound: &arrival_bound::ArrivalBound,
         event: NodeEvent,
     ) {
-        thread::note_stream_end(&event, bound.stop_enqueued());
-        tx.try_send(EventItem::NodeEvent { event }).unwrap();
+        tx.try_send(EventItem::NodeEvent {
+            event: thread::note_stream_end(event, bound.stop_enqueued()),
+        })
+        .unwrap();
     }
 
     /// The `Int32` value of each event `received` on `input`, `None` for any
