@@ -210,6 +210,22 @@ fn default_tracing() -> eyre::Result<()> {
     Ok(())
 }
 
+/// [`default_tracing`] for commands whose stdout is data, such as `topic echo`.
+/// Their logs go to stderr instead, including zenoh's own warnings when a
+/// direct topic subscription can't reach a daemon and falls back to the relay.
+fn stderr_tracing() -> eyre::Result<()> {
+    #[cfg(feature = "tracing")]
+    {
+        use dora_tracing::TracingBuilder;
+
+        TracingBuilder::new("dora-cli")
+            .with_stderr("warn", false)
+            .build()
+            .wrap_err("failed to set up tracing subscriber")?;
+    }
+    Ok(())
+}
+
 pub trait Executable {
     fn execute(self) -> eyre::Result<()>;
 }

@@ -205,13 +205,26 @@ impl TracingBuilder {
     /// **DO NOT** use this in `DoraNode` implementations,
     /// it uses [std::io::stdout] which is synchronous
     /// and might block the logging thread.
-    pub fn with_stdout(mut self, filter: impl AsRef<str>, json: bool) -> Self {
+    pub fn with_stdout(self, filter: impl AsRef<str>, json: bool) -> Self {
+        self.with_console(filter.as_ref(), json, std::io::stdout)
+    }
+
+    /// Like [`Self::with_stdout`], but to [std::io::stderr], for commands whose
+    /// stdout is data that a log line would corrupt (e.g. `dora topic echo`).
+    pub fn with_stderr(self, filter: impl AsRef<str>, json: bool) -> Self {
+        self.with_console(filter.as_ref(), json, std::io::stderr)
+    }
+
+    fn with_console<W>(mut self, filter: &str, json: bool, writer: W) -> Self
+    where
+        W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+    {
         let env_log = std::env::var("RUST_LOG").unwrap_or_default();
-        let parsed = stdout_filter(filter.as_ref(), &env_log);
+        let parsed = stdout_filter(filter, &env_log);
         let env_filter = EnvFilter::from_default_env().or(parsed);
         let layer = tracing_subscriber::fmt::layer()
             .compact()
-            .with_writer(std::io::stdout);
+            .with_writer(writer);
 
         if json {
             let layer = layer.json().with_filter(env_filter);
