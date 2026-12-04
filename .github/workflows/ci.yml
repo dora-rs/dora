@@ -159,6 +159,12 @@ jobs:
         run: >
           cargo clippy -p dora-tensor-pool --features daemon --all-targets -- -D warnings
           && cargo clippy -p dora-daemon --features tensor-pool --all-targets -- -D warnings
+      # The workspace run above excludes the PyO3 crates, so a lint one of
+      # them denies in source would never run. Lint each crate that opts in
+      # to a ratchet: dora-operator-api-python denies
+      # `clippy::undocumented_unsafe_blocks`.
+      - name: Clippy (PyO3 crates with lint ratchets)
+        run: cargo clippy -p dora-operator-api-python --all-targets -- -D warnings
 
   # Cheap compile gate on every PR. `cargo check` skips codegen/link,
   # so it's much faster than the full `test` job below. Exposed as the
