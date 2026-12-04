@@ -94,9 +94,9 @@ cargo release minor              # dry-run: review what will happen
 cargo release minor --execute    # bumps workspace version, tags v0.5.0, pushes
 ```
 
-If `main` is protected, `cargo release --execute` cannot push the bump commit to it. Land the version bump as a normal PR instead, then tag the merge commit by hand — `release.yml` verifies the tag against `[workspace.package].version` and fails fast on skew.
+If `main` is protected, `cargo release --execute` cannot push the bump commit to it. Land the version bump as a normal PR instead. You don't need to tag it: when it merges, `release-tag.yml` tags the merge commit `vX.Y.Z` (or `vX.Y.Z-rc.N`) and starts `release.yml` on it. Tagging by hand still works, as a version whose tag already exists is skipped. `release.yml` verifies the tag against `[workspace.package].version` and fails fast on skew.
 
-`release.yml` takes over from the tag push and does the whole release in one run:
+`release.yml` takes over from the tag and does the whole release in one run:
 - Publishes all crates to crates.io, in dependency order
 - Builds and publishes **both** wheels to PyPI — `dora-rs` and `dora-rs-cli` — across the full platform matrix plus sdists, by calling `pip-release.yml`
 - Builds the C/C++ libraries for 4 targets, by calling `publish-c-cpp-libraries.yml`
