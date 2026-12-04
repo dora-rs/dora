@@ -178,21 +178,20 @@ pub struct OtelGuard {
 ///
 /// # OTLP export
 ///
-/// [`with_otlp_tracing`](Self::with_otlp_tracing) stores an [`OtelGuard`] in
-/// [`guard`](Self::guard). `build` consumes the builder, so a guard still in
-/// that field is dropped when `build` returns, which shuts the exporters down
-/// before anything is exported. Take the guard out first and keep it alive:
+/// After [`with_otlp_tracing`](Self::with_otlp_tracing), [`build`](Self::build)
+/// returns the [`OtelGuard`] that keeps the OTLP exporters up. Bind it for as
+/// long as telemetry should be exported: dropping it, including with `let _ =`,
+/// shuts the exporters down.
 ///
 /// ```no_run
 /// use dora_tracing::TracingBuilder;
 ///
 /// # fn main() -> eyre::Result<()> {
 /// // OTLP export needs a tokio runtime context (`runtime.enter()`).
-/// let mut builder = TracingBuilder::new("my-node")
+/// let _otel_guard = TracingBuilder::new("my-node")
 ///     .with_stdout("info", false)
-///     .with_otlp_tracing()?;
-/// let _otel_guard = builder.guard.take();
-/// builder.build()?;
+///     .with_otlp_tracing()?
+///     .build()?;
 /// # Ok(())
 /// # }
 /// ```
@@ -201,11 +200,9 @@ pub struct TracingBuilder {
     name: String,
     layers: Vec<Box<dyn Layer<Registry> + Send + Sync>>,
     /// The OTLP providers set up by
-    /// [`with_otlp_tracing`](Self::with_otlp_tracing), if any.
-    ///
-    /// Take it before calling [`build`](Self::build): `build` drops the
-    /// builder, and dropping the guard shuts the OTLP exporters down.
-    pub guard: Option<OtelGuard>,
+    /// [`with_otlp_tracing`](Self::with_otlp_tracing), handed back by
+    /// [`build`](Self::build).
+    guard: Option<OtelGuard>,
 }
 
 impl TracingBuilder {
@@ -291,9 +288,9 @@ impl TracingBuilder {
     ///
     /// The endpoint should be in the format: "http://localhost:4317"
     ///
-    /// The exporters stay up only while the [`OtelGuard`] this stores in
-    /// [`guard`](Self::guard) is alive; take it before calling
-    /// [`build`](Self::build). See the [type-level docs](Self#otlp-export).
+    /// The exporters stay up only while the [`OtelGuard`] that
+    /// [`build`](Self::build) returns is alive. See the
+    /// [type-level docs](Self#otlp-export).
     pub fn with_otlp_tracing(self) -> eyre::Result<Self> {
         let endpoint = otlp_endpoint_from_env().ok_or_else(|| {
             eyre::eyre!("DORA_OTLP_ENDPOINT or DORA_JAEGER_TRACING environment variable not set")
@@ -358,17 +355,21 @@ impl TracingBuilder {
 
     /// Install the collected layers as the global tracing subscriber.
     ///
-    /// Fails if a global subscriber is already set. Any [`OtelGuard`] still
-    /// in [`guard`](Self::guard) is dropped here, shutting OTLP export down;
-    /// take it first.
-    pub fn build(self) -> eyre::Result<()> {
+    /// Returns the [`OtelGuard`] if [`with_otlp_tracing`](Self::with_otlp_tracing)
+    /// was called, `None` otherwise. Keep it alive while telemetry should be
+    /// exported; dropping it shuts the OTLP exporters down.
+    ///
+    /// Fails if a global subscriber is already set.
+    #[must_use = "dropping the returned OtelGuard shuts OTLP export down"]
+    pub fn build(self) -> eyre::Result<Option<OtelGuard>> {
         let registry = Registry::default().with(self.layers);
 
         // TODO: Maybe this needs to be removed in favor of application level global.
         tracing::subscriber::set_global_default(registry).context(format!(
             "failed to set tracing global subscriber for {}",
             self.name
-        ))
+        ))?;
+        Ok(self.guard)
     }
 }
 
@@ -416,18 +417,15 @@ pub fn init_tracing_subscriber(
     file_filter: LevelFilter,
 ) -> eyre::Result<Option<OtelGuard>> {
     let otlp_endpoint = otlp_endpoint_from_env();
-    let (builder, guard) = subscriber_builder(
+    subscriber_builder(
         name,
         otlp_endpoint.as_deref(),
         stdout_filter,
         file_name,
         file_filter,
-    )?;
-    builder
-        .build()
-        .wrap_err("failed to set up tracing subscriber")?;
-
-    Ok(guard)
+    )?
+    .build()
+    .wrap_err("failed to set up tracing subscriber")
 }
 
 /// The OTLP endpoint from `DORA_OTLP_ENDPOINT`, falling back to the legacy
@@ -446,17 +444,14 @@ fn subscriber_builder(
     stdout_filter: Option<&str>,
     file_name: Option<&str>,
     file_filter: LevelFilter,
-) -> eyre::Result<(TracingBuilder, Option<OtelGuard>)> {
+) -> eyre::Result<TracingBuilder> {
     let mut builder = TracingBuilder::new(name);
 
-    let guard: Option<OtelGuard> = if let Some(endpoint) = otlp_endpoint {
+    if let Some(endpoint) = otlp_endpoint {
         builder = builder
             .with_otlp_tracing_to(endpoint)
             .wrap_err("failed to set up OTLP tracing")?;
-        builder.guard.take()
-    } else {
-        None
-    };
+    }
 
     // Console output is independent of OTLP export: exporting spans must not
     // silence the daemon's and CLI's own warnings and errors. Callers opt out
@@ -469,7 +464,7 @@ fn subscriber_builder(
         builder = builder.with_file(filename, file_filter)?;
     }
 
-    Ok((builder, guard))
+    Ok(builder)
 }
 
 /// `<out_dir>/<file_name>.txt`.
@@ -580,12 +575,12 @@ mod tests {
             .unwrap();
         let _enter = rt.enter();
 
-        let (without_stdout, _guard_a) =
+        let without_stdout =
             subscriber_builder("test", endpoint, None, None, LevelFilter::INFO).unwrap();
-        let (with_stdout, guard_b) =
+        let with_stdout =
             subscriber_builder("test", endpoint, Some("info"), None, LevelFilter::INFO).unwrap();
 
-        assert!(guard_b.is_some(), "OTLP export should be set up");
+        assert!(with_stdout.guard.is_some(), "OTLP export should be set up");
         assert_eq!(
             with_stdout.layers.len(),
             without_stdout.layers.len() + 1,
