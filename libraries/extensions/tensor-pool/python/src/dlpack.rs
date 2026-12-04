@@ -235,8 +235,10 @@ fn export<'py>(
         // SAFETY: a capsule named "dltensor_versioned" holds a
         // `DLManagedTensorVersioned*` (DLPack spec), valid while the capsule
         // lives. Only `version` is read before the major version is checked,
-        // as the spec requires: its layout is the same in every version.
-        let major = unsafe { versioned.as_ref().version.major };
+        // as the spec requires: its layout is the same in every version. The
+        // read goes through a place projection, not `as_ref()`, so it claims
+        // only that field and not the whole 1.x struct.
+        let major = unsafe { (*versioned.as_ptr()).version.major };
         eyre::ensure!(
             major == 1,
             "unsupported DLPack major version {major} (need 1)"
