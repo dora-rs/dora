@@ -1378,6 +1378,10 @@ fn stream_logs_from_coordinator(
     // channel), so ask whether the dataflow is still running when it is quiet.
     // The coordinator flushes queued lines ahead of a reply, so once `Check`
     // says stopped every line it will forward is already in `log_rx`.
+    // `Check` also says stopped while a dataflow whose daemons all
+    // disconnected waits for one to come back (Recovering). The coordinator
+    // drops its log subscribers then, after logging that it is waiting, so
+    // this follow would receive nothing more either way.
     let mut dataflow_finished = || -> Result<bool> {
         let reply = send_control_request(
             session,
