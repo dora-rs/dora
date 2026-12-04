@@ -2178,12 +2178,12 @@ pub enum TryRecvError {
 /// back an Arrow `Buffer` via `Buffer::from_custom_allocation`. Keeping the
 /// `ZBytes` alive keeps the underlying SHM mapping (or heap buffer) valid for
 /// the lifetime of the zero-copy Arrow buffer.
+///
+/// `ZBytes` is `Send + Sync` on its own, so this type is too (as Arrow's
+/// `Allocation` requires); no `unsafe impl` is needed, and the compiler keeps
+/// checking it if zenoh ever changes.
 #[allow(dead_code)] // field kept alive to own the zenoh buffer
 struct ZBytesAllocation(zenoh::bytes::ZBytes);
-// SAFETY: the wrapped `ZBytes` is only used to keep the backing allocation
-// alive; the bytes are treated as immutable for the Buffer's lifetime.
-unsafe impl Sync for ZBytesAllocation {}
-unsafe impl Send for ZBytesAllocation {}
 impl std::panic::RefUnwindSafe for ZBytesAllocation {}
 
 /// Wrap a zenoh payload as an Arrow `Buffer` — aliasing the zenoh SHM mapping
