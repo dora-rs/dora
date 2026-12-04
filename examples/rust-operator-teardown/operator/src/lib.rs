@@ -5,7 +5,6 @@
 //! sending those in-flight arrays — whose Arrow FFI `release` callbacks live in
 //! the `.so`. Freeing them after `dlclose` jumped into unmapped code (SIGSEGV).
 //! Driven by `tests/example-smoke.rs::local_rust_operator_teardown_no_segfault`.
-#![warn(unsafe_op_in_unsafe_fn)]
 
 use dora_operator_api::{
     DoraOperator, DoraOutputSender, DoraStatus, Event, IntoArrow, register_operator,

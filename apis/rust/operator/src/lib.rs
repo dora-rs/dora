@@ -15,7 +15,6 @@
 //! ```
 //!
 
-#![warn(unsafe_op_in_unsafe_fn)]
 #![allow(clippy::missing_safety_doc)]
 
 use dora_arrow_convert::internal::array_ref;

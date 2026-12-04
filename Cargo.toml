@@ -225,12 +225,16 @@ mavlink = { version = "0.18", default-features = false, features = ["std", "serd
 url = "2.5"
 percent-encoding = "2.3"
 
-# Opt in per crate via `[lints] workspace = true`. `cfg(kani)` gates the
+# Every crate opts in via `[lints] workspace = true`. `cfg(kani)` gates the
 # formal-verification proof harnesses (`make qa-kani`,
 # docs/formal-verification.md). `cfg(dora_shuttle)` swaps in Shuttle's locks and
 # atomics for the randomized concurrency tests (`make qa-shuttle`).
+# `unsafe_op_in_unsafe_fn` requires each unsafe operation inside an `unsafe fn`
+# to sit in its own `unsafe {}` block, so the block can carry a SAFETY comment
+# for that operation.
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(dora_shuttle)"] }
+unsafe_op_in_unsafe_fn = "deny"
 
 [package]
 name = "dora-examples"
@@ -360,3 +364,6 @@ lto = "thin"
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+
+[lints]
+workspace = true

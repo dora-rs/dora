@@ -90,9 +90,9 @@ proptest = { workspace = true }
 [target.'cfg(dora_shuttle)'.dev-dependencies]
 shuttle = "0.9.11"
 
-[lints]
-workspace = true
-
 [[bench]]
 name = "arrow_framing"
 harness = false
+
+[lints]
+workspace = true
