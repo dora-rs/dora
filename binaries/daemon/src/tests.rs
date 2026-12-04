@@ -2985,9 +2985,8 @@ async fn data_bytes_returned_with_and_without_local_receivers() {
     let sender: NodeId = "sender".to_string().into();
     let output: DataId = "output".to_string().into();
 
-    // Without local receivers the data Arc is uniquely owned; the payload
-    // is moved out (no copy) but must still be returned for the remote
-    // forwarding path.
+    // Without local receivers the payload must still be returned for the
+    // remote forwarding path.
     let mut df = test_dataflow();
     let metadata = metadata::Metadata::new(clock.new_timestamp());
     let data = DataMessage::Vec(AVec::from_slice(128, &payload));
@@ -3004,10 +3003,10 @@ async fn data_bytes_returned_with_and_without_local_receivers() {
     )
     .await
     .unwrap();
-    assert_eq!(result.as_deref(), Some(&payload[..]));
+    assert_eq!(payload_bytes(result.as_deref()), Some(&payload[..]));
 
-    // With a local receiver holding a reference, the bytes are cloned and
-    // must match the payload delivered to the receiver.
+    // With a local receiver holding a reference, the remote path gets the
+    // very payload the receiver was handed, not a copy of it.
     let mut df = test_dataflow();
     let receiver: NodeId = "receiver".to_string().into();
     let input: DataId = "input".to_string().into();
@@ -3032,10 +3031,21 @@ async fn data_bytes_returned_with_and_without_local_receivers() {
     )
     .await
     .unwrap();
-    assert_eq!(result.as_deref(), Some(&payload[..]));
+    assert_eq!(payload_bytes(result.as_deref()), Some(&payload[..]));
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1);
-    assert!(matches_event(&events[0], "Input"));
+    let NodeEvent::Input {
+        data: Some(delivered),
+        ..
+    } = &events[0]
+    else {
+        panic!("expected an Input with data, got {:?}", events[0]);
+    };
+    assert!(Arc::ptr_eq(delivered, result.as_ref().unwrap()));
+}
+
+fn payload_bytes(data: Option<&DataMessage>) -> Option<&[u8]> {
+    data.map(|DataMessage::Vec(v)| v.as_slice())
 }
 
 /// A `--debug` dataflow, as `send_out` sees it: a daemon running one
