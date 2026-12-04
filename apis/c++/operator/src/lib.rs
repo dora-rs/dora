@@ -1,4 +1,3 @@
-#![warn(unsafe_op_in_unsafe_fn)]
 // The operator itself is `cfg(not(test))`: a test binary cannot link the C++
 // operator functions (`new_operator`, `on_input`, …), which only exist in a
 // real operator library. The input conversion below stays testable; the
@@ -12,7 +11,6 @@ use dora_operator_api::{DoraOperator, DoraStatus, Event, register_operator};
 use ffi::DoraSendOutputResult;
 
 #[cxx::bridge]
-#[allow(unsafe_op_in_unsafe_fn)]
 mod ffi {
     struct DoraOnInputResult {
         error: String,

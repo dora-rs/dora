@@ -21,3 +21,6 @@ dora-node-api = { workspace = true, default-features = false, features = ["arrow
 dora-recording = { workspace = true }
 dora-message = { workspace = true }
 eyre = { workspace = true }
+
+[lints]
+workspace = true

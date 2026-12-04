@@ -8,7 +8,6 @@
 //! Depend on it directly at your own risk. See the "Stability scope at 1.0"
 //! section of `docs/api-rust.md`.
 //!
-#![warn(unsafe_op_in_unsafe_fn)]
 
 use dora_core::{
     config::{DataId, OperatorId},

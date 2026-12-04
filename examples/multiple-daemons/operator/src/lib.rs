@@ -1,5 +1,3 @@
-#![warn(unsafe_op_in_unsafe_fn)]
-
 use dora_operator_api::{
     DoraOperator, DoraOutputSender, DoraStatus, Event, IntoArrow, register_operator,
 };
