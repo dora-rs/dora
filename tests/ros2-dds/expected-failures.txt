@@ -9,4 +9,3 @@
 # Unknown distros, RMWs or case names are rejected, so a typo cannot hide a
 # cell.
 
-* rmw_cyclonedds_cpp parameters #4215  # [19.09] ros2-client serves parameter services with ServiceMapping::Enhanced only
