@@ -1818,7 +1818,8 @@ impl Daemon {
                             "dropping node event from superseded incarnation"
                         );
                     } else {
-                        self.handle_node_event(event, dataflow, node_id).await?
+                        self.handle_node_event(event, dataflow, node_id, generation)
+                            .await?
                     }
                 }
                 Event::Dora(event) => self.handle_dora_event(event).await?,
