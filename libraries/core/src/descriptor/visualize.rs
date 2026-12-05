@@ -343,12 +343,17 @@ fn visualize_inputs(
             InputMapping::Logs(filter) => {
                 // `dora/logs/{level}/{node}` names a user node, which may
                 // contain `--` or `-.`: escape that last segment like any id.
+                // The source is never declared on its own, so Mermaid would
+                // show the escaped id as its text; give it the real text as an
+                // inline label instead.
                 let source = input.mapping.to_string();
                 let source = match &filter.node_filter {
                     Some(node) => match source.strip_suffix(node.as_ref()) {
-                        Some(prefix) => {
-                            format!("{prefix}{}", escape_mermaid_id(node.as_ref(), false))
-                        }
+                        Some(prefix) => format!(
+                            "{prefix}{}[\"{}\"]",
+                            escape_mermaid_id(node.as_ref(), false),
+                            escape_mermaid_label(&source)
+                        ),
                         None => source,
                     },
                     None => source,
@@ -630,7 +635,7 @@ nodes:
             r#"  n_end -- "o--x as i" --> n_style_htransfer"#,
             r#"  n_graph.x/stage1 -- "mid as arm" --> n_style_htransfer"#,
             r#"  dora/timer/millis/100 -- "tick" --> n_graph.x/stage1"#,
-            r#"  dora/logs/info/cam_h.raw -- "l" --> n_style_htransfer"#,
+            r#"  dora/logs/info/cam_h.raw["dora/logs/info/cam-.raw"] -- "l" --> n_style_htransfer"#,
         ] {
             assert!(
                 flowchart.lines().any(|l| l == expected),
