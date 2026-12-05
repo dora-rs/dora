@@ -84,7 +84,7 @@ pub struct Run {
     /// Allow shell nodes to execute arbitrary commands.
     ///
     /// Shell nodes are disabled by default for security reasons. This flag
-    /// sets the DORA_ALLOW_SHELL_NODES environment variable.
+    /// allows `path: shell` nodes, like setting `DORA_ALLOW_SHELL_NODES=true`.
     #[clap(long)]
     pub allow_shell_nodes: bool,
     /// Enable debug mode (publishes all messages to Zenoh for topic echo/hz/info)
