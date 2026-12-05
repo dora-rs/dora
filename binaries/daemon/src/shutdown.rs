@@ -58,6 +58,11 @@ pub(crate) struct DestroyWait {
     /// Observed start times of confirmed leaders, used on Windows to bound
     /// descendant walks so stale parent links are not treated as children.
     confirmed_start_times: std::collections::HashMap<u32, u64>,
+    /// Pids whose leader the last [`Self::live_children`] call saw alive as
+    /// this daemon's child. Only these may be signalled by pid alone: a pid
+    /// kept for its group outlived its leader and may since have been
+    /// recycled into an unrelated process.
+    leaders_alive: std::collections::HashSet<u32>,
     system: System,
     own_pid: u32,
 }
@@ -82,6 +87,7 @@ impl DestroyWait {
             killed_pids: Vec::new(),
             confirmed: std::collections::HashSet::new(),
             confirmed_start_times: std::collections::HashMap::new(),
+            leaders_alive: std::collections::HashSet::new(),
             system: System::new(),
             own_pid: std::process::id(),
         }
@@ -106,7 +112,8 @@ impl DestroyWait {
 
         for pid in &alive {
             let start_time = self.confirmed_start_times.get(pid).copied().unwrap_or(0);
-            if kill_process_group(*pid, start_time, self.own_pid) {
+            let leader_alive = self.leaders_alive.contains(pid);
+            if kill_process_group(*pid, start_time, self.own_pid, leader_alive) {
                 self.killed_pids.push(*pid);
             }
         }
@@ -137,6 +144,7 @@ impl DestroyWait {
     /// [`pid_recycled_into_stranger`] for what separates that from the
     /// legitimate remnant (#3067).
     fn live_children(&mut self, pids: &[u32]) -> Vec<u32> {
+        self.leaders_alive.clear();
         if pids.is_empty() {
             return Vec::new();
         }
@@ -159,6 +167,7 @@ impl DestroyWait {
                 let start_time = process.map(|p| p.start_time()).unwrap_or(0);
                 self.confirmed.insert(pid);
                 self.confirmed_start_times.insert(pid, start_time);
+                self.leaders_alive.insert(pid);
                 alive.push(pid);
             } else if self.confirmed.contains(&pid) && !recycled {
                 #[cfg(unix)]
@@ -217,10 +226,15 @@ fn process_group_has_members(pid: u32) -> bool {
 /// frequently a wrapper — `uv run python script.py`, `sh -c ...` — so
 /// signalling it alone would leave the real node behind: the same orphan, one
 /// level down.
+///
+/// `leader_alive` says whether `pid` itself was last seen alive as this
+/// daemon's child. When it was not, only the group is ours to signal: the pid
+/// may since have been recycled into an unrelated process.
 fn kill_process_group(
     pid: u32,
     #[allow(unused)] start_time: u64,
     #[allow(unused)] own_pid: u32,
+    #[allow(unused)] leader_alive: bool,
 ) -> bool {
     #[cfg(unix)]
     {
@@ -235,7 +249,17 @@ fn kill_process_group(
             return true;
         }
         // Not a group leader after all (the node called `setsid`), or the
-        // group is already gone: fall back to the process itself.
+        // group is already gone: fall back to the process itself, but only if
+        // it is still known to be our child. On the group-fallback path of
+        // `live_children` the leader has exited, and the recycled-stranger
+        // guard there keeps a pid the OS gave to a non-child that does not
+        // lead group `pid`; signalling that pid would hit the stranger.
+        if !leader_alive {
+            return false;
+        }
+        // SAFETY: `kill` has no memory-safety preconditions. `leader_alive`
+        // means the pid was this process's live child at the last poll, a
+        // few milliseconds ago.
         unsafe { libc::kill(pid as i32, libc::SIGKILL) == 0 }
     }
     #[cfg(not(unix))]
@@ -859,6 +883,39 @@ mod tests {
         );
 
         let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// When `killpg` fails and the leader was not seen alive as our child,
+    /// the pid alone must not be signalled: on the group-fallback path it may
+    /// have been recycled into an unrelated process. A child that is not a
+    /// group leader stands in for that process here, since `killpg` fails on
+    /// it the same way.
+    #[cfg(unix)]
+    #[test]
+    fn the_kill_fallback_spares_a_pid_whose_leader_was_not_seen_alive() {
+        let mut child = Command::new("sleep")
+            .arg("300")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn sleeper");
+        let pid = child.id();
+        let own_pid = std::process::id();
+
+        assert!(
+            !kill_process_group(pid, 0, own_pid, false),
+            "a pid not confirmed as a live child must not be killed by pid"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the process must still be running"
+        );
+
+        assert!(
+            kill_process_group(pid, 0, own_pid, true),
+            "a confirmed live child is killed by pid when killpg fails"
+        );
         let _ = child.wait();
     }
 
