@@ -1787,9 +1787,10 @@ Operators run in-process inside a shared runtime, avoiding process spawn overhea
 ### Rust Operator
 
 ```rust
-use dora_operator_api::{register_operator, DoraOperator, DoraOutputSender, DoraStatus, Event};
+use dora_operator_api::{
+    DoraOperator, DoraOutputSender, DoraStatus, Event, IntoArrow, register_operator,
+};
 
-#[register_operator]
 #[derive(Default)]
 pub struct MyOperator {
     counter: u32,
@@ -1802,12 +1803,9 @@ impl DoraOperator for MyOperator {
         output_sender: &mut DoraOutputSender,
     ) -> Result<DoraStatus, String> {
         match event {
-            Event::Input { id, data } => {
+            Event::Input { .. } => {
                 self.counter += 1;
-                output_sender.send(
-                    "count".to_string(),
-                    arrow::array::UInt32Array::from(vec![self.counter]),
-                )?;
+                output_sender.send("count", self.counter.into_arrow())?;
                 Ok(DoraStatus::Continue)
             }
             Event::Stop => Ok(DoraStatus::Stop),
@@ -1815,6 +1813,8 @@ impl DoraOperator for MyOperator {
         }
     }
 }
+
+register_operator!(MyOperator);
 ```
 
 **Cargo.toml:**
@@ -1825,7 +1825,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 dora-operator-api = { workspace = true }
-arrow = "53"
 ```
 
 ### Python Operator
