@@ -258,9 +258,17 @@ class Node:
         which `metadata` must include."""
 
     def register_tensor_pool(
-        self, tensor_info: dict, device: str = "cpu"
+        self,
+        tensor: typing.Any,
+        device: str = "cpu",
+        machine: typing.Optional[str] = None,
+        name: typing.Optional[str] = None,
     ) -> pyarrow.Array:
         """Register a tensor's memory as a shared pool for zero-copy transfer.
+
+        `tensor` is any CPU or CUDA tensor supporting DLPack (`__dlpack__`),
+        such as a torch tensor or numpy array; its address and size are read
+        from the DLPack export.
 
         Only present when the wheel was built with the `tensor-pool` feature.
         NOT covered by dora's 1.0 compatibility guarantees — see
@@ -268,7 +276,7 @@ class Node:
         """
 
     def write_tensor_pool(
-        self, tensor_pool_id: pyarrow.Array, tensor_info: dict
+        self, tensor_pool_id: pyarrow.Array, tensor: typing.Any
     ) -> None:
         """Write tensor data into an existing tensor pool.
 

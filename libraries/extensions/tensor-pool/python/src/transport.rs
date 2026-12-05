@@ -1784,6 +1784,13 @@ impl Pool<'_> {
     /// torn data at the consumer.
     /// Register a tensor pool.
     ///
+    /// `tensor`: the source, as any DLPack-capable object (a torch tensor or
+    /// numpy array, CPU or CUDA), or a legacy `get_tensor_info`
+    /// dict, of which only the `"tensor"` entry is used. Its address and size
+    /// come from the object's DLPack export (see [`crate::dlpack`]), never
+    /// from the caller, so no argument can make this read memory the tensor
+    /// does not own.
+    ///
     /// `machine`: target machine id for a cross-machine pool — the daemon
     /// mirrors the pool there (coordinator resolves the machine; sync
     /// confirm). `None` registers a local pool with no mirror. `name`:
@@ -1792,32 +1799,20 @@ impl Pool<'_> {
     /// `DORA_MACHINE_ID` when set.
     pub fn register_tensor_pool(
         &mut self,
-        tensor_info: &Bound<'_, PyDict>,
+        tensor: &Bound<'_, PyAny>,
         device: String,
         machine: Option<String>,
         name: Option<String>,
         py: Python,
     ) -> eyre::Result<Py<PyAny>> {
-        let ptr_val: u64 = tensor_info
-            .get_item("ptr")?
-            .ok_or_else(|| eyre::eyre!("missing ptr"))?
-            .extract()?;
-        let size: usize = tensor_info
-            .get_item("size")?
-            .ok_or_else(|| eyre::eyre!("missing size"))?
-            .extract()?;
-        let dtype: String = tensor_info
-            .get_item("dtype")?
-            .ok_or_else(|| eyre::eyre!("missing dtype"))?
-            .extract()?;
-        let shape_list: Vec<i64> = tensor_info
-            .get_item("shape")?
-            .ok_or_else(|| eyre::eyre!("missing shape"))?
-            .extract()?;
-        let tensor_device: String = tensor_info
-            .get_item("device")?
-            .ok_or_else(|| eyre::eyre!("missing device"))?
-            .extract()?;
+        // Keeps the source memory alive until this function returns, so
+        // `ptr_val` stays valid for every copy below.
+        let source = crate::dlpack::tensor_source(tensor)?;
+        let ptr_val = source.ptr;
+        let size = source.size;
+        let dtype = source.dtype.clone();
+        let shape_list = source.shape.clone();
+        let tensor_device = source.device.clone();
 
         let is_cuda = tensor_device.starts_with("cuda");
         let receiver_is_cuda = device.starts_with("cuda");
@@ -1833,12 +1828,6 @@ impl Pool<'_> {
         let is_pinned = should_pin(is_cuda, size);
         let pinned_type = if cpu_mode { "cpu" } else { "cuda" };
 
-        if ptr_val == 0 {
-            eyre::bail!("Invalid source pointer (NULL)");
-        }
-        if size == 0 || size > 1024 * 1024 * 1024 {
-            eyre::bail!("Invalid size: {} bytes", size);
-        }
         if cfg!(not(target_os = "linux")) {
             eyre::bail!(
                 "tensor-pool transport requires Linux (uses /dev/shm). \
@@ -2568,7 +2557,8 @@ impl Pool<'_> {
     /// Write tensor data to an existing tensor pool.
     ///
     /// Overwrites the data region of a previously-registered pool without
-    /// re-registering, enabling memory reuse across iterations.
+    /// re-registering, enabling memory reuse across iterations. `tensor` is
+    /// taken as in [`Self::register_tensor_pool`].
     ///
     /// # Concurrency / safety
     ///
@@ -2589,24 +2579,10 @@ impl Pool<'_> {
     pub fn write_tensor_pool(
         &mut self,
         tensor_pool_id: Py<PyAny>,
-        tensor_info: &Bound<'_, PyDict>,
+        tensor: &Bound<'_, PyAny>,
         py: Python,
     ) -> eyre::Result<()> {
         let buffer_id = parse_tensor_pool_id(tensor_pool_id, py)?;
-
-        let ptr_val: u64 = tensor_info
-            .get_item("ptr")?
-            .ok_or_else(|| eyre::eyre!("missing ptr"))?
-            .extract()?;
-        let size: usize = tensor_info
-            .get_item("size")?
-            .ok_or_else(|| eyre::eyre!("missing size"))?
-            .extract()?;
-        let tensor_device: String = tensor_info
-            .get_item("device")?
-            .ok_or_else(|| eyre::eyre!("missing device"))?
-            .extract()?;
-        let is_cuda = tensor_device.starts_with("cuda");
 
         {
             let freed = FREED_POOL_IDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2615,6 +2591,14 @@ impl Pool<'_> {
                 return Ok(());
             }
         }
+
+        // Keeps the source memory alive until this function returns, so
+        // `ptr_val` stays valid for every copy below.
+        let source = crate::dlpack::tensor_source(tensor)?;
+        let ptr_val = source.ptr;
+        let size = source.size;
+        let tensor_device = source.device.clone();
+        let is_cuda = tensor_device.starts_with("cuda");
 
         // Auto-select pinning based on tensor size (25 MiB threshold).
         // Shared by cache-miss PoolSlot construction and slow-path dma_copy;
