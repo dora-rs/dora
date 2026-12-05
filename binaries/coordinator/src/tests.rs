@@ -7981,11 +7981,15 @@ async fn resent_failed_finish_report_caps_the_persisted_error() {
         .expect("store lookup")
         .expect("record present");
     match record.status {
-        StoreDataflowStatus::Failed { error, .. } => assert!(
-            error.len() <= crate::state::MAX_ERROR_BYTES,
-            "the persisted error must be capped at MAX_ERROR_BYTES, got {}",
-            error.len()
-        ),
+        StoreDataflowStatus::Failed { error, .. } => {
+            assert!(
+                error.len() <= crate::state::MAX_ERROR_BYTES,
+                "the persisted error must be capped at MAX_ERROR_BYTES, got {}",
+                error.len()
+            );
+            // The cap keeps the prefix, which names the failing node.
+            assert!(error.starts_with("sender: "), "got {error:?}");
+        }
         other => panic!("expected Failed, got {other:?}"),
     }
 }
