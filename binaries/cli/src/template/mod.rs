@@ -90,6 +90,9 @@ pub(crate) fn validate_cmake_node_name(name: &str) -> eyre::Result<()> {
         // build-tree directories the executable cannot overwrite (`dora` also
         // covers the `Dora` target)
         "dora",
+        // the default prefix of `ExternalProject_Add(Dora ...)` when
+        // `DORA_ROOT_DIR` is set (no explicit `PREFIX`)
+        "Dora-prefix",
         "include",
         // ... and the generator's own entries there
         "CMakeFiles",
@@ -250,6 +253,7 @@ mod tests {
             "z",
             "ws2_32",
             "include",
+            "dora-prefix",
             "CMakeFiles",
             "makefile",
         ] {
