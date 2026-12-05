@@ -1108,6 +1108,19 @@ fn decode_one_batch(
     super::catch_arrow_panic(|| decode_one_batch_unguarded(decoder, buffer))
 }
 
+/// 8-byte Arrow IPC end-of-stream marker (`CONTINUATION_MARKER` followed by
+/// metadata length `0`).
+const EOS_MARKER: [u8; 8] = [
+    CONTINUATION_MARKER[0],
+    CONTINUATION_MARKER[1],
+    CONTINUATION_MARKER[2],
+    CONTINUATION_MARKER[3],
+    0,
+    0,
+    0,
+    0,
+];
+
 fn decode_one_batch_unguarded(
     decoder: &mut arrow::ipc::reader::StreamDecoder,
     mut buffer: ArrowBuffer,
@@ -1124,7 +1137,32 @@ fn decode_one_batch_unguarded(
                     batch.num_columns()
                 );
             }
-            return Ok(batch.column(0).to_data());
+            // Fast path: allow only an empty remainder or the exact 8-byte EOS
+            // marker without feeding the marker into the persistent decoder
+            // (which would advance it into Arrow's terminal state).
+            let rest = buffer.as_slice();
+            if rest.is_empty() || rest == EOS_MARKER {
+                return Ok(batch.column(0).to_data());
+            }
+
+            // Error path (`decode_batch_raw` soft-resets the live decoder on
+            // any `Err`): bytes after a complete EOS marker are trailing
+            // garbage (matching `decode_single_batch`); otherwise check whether
+            // a second batch decodes so multi-batch payloads report
+            // `MULTI_BATCH_ERROR`.
+            if rest.starts_with(&EOS_MARKER) {
+                bail!(super::TRAILING_BYTES_ERROR);
+            }
+            while !buffer.is_empty() {
+                let before_extra = buffer.len();
+                match decoder.decode(&mut buffer) {
+                    Ok(Some(_)) => bail!(super::MULTI_BATCH_ERROR),
+                    Ok(None) if buffer.len() == before_extra => break,
+                    Ok(None) => {}
+                    Err(e) => return Err(eyre!(e)).context(super::TRAILING_BYTES_ERROR),
+                }
+            }
+            bail!(super::TRAILING_BYTES_ERROR);
         }
         // Guard against a crafted/truncated payload that decodes to no batch
         // without consuming bytes — otherwise this loop spins forever.
@@ -1762,6 +1800,299 @@ mod tests {
             assert_eq!(d.len(), vals.len());
             assert_eq!(d.data_type(), &DataType::UInt8);
         }
+    }
+
+    /// #4374: schema-once `InputDecoder` must reject multi-batch payloads with
+    /// `MULTI_BATCH_ERROR` (matching the full-stream decoders) and recover on
+    /// the next valid batch via soft-reset.
+    #[test]
+    fn schema_once_rejects_multi_batch_and_recovers() {
+        let schema = Buffer::from_vec(encode_schema_message_for(&DataType::UInt8).unwrap());
+        let encode_batch = |vals: &[u8]| {
+            let a = UInt8Array::from(vals.to_vec()).into_data();
+            let len = batch_fast_path_len_data(&a).unwrap();
+            let mut b = vec![0u8; len];
+            encode_batch_into_data(&a, &mut b).unwrap();
+            b
+        };
+
+        let mut dec = InputDecoder::new();
+        dec.set_schema_raw(1, schema).unwrap();
+
+        // Full 2x2 matrix: (non-empty | 0-row) x (non-empty | 0-row) with first EOS stripped.
+        for (first, second, label) in [
+            (
+                &[1u8, 2, 3][..],
+                &[4u8, 5, 6, 7][..],
+                "non-empty + non-empty",
+            ),
+            (&[1u8, 2, 3][..], &[][..], "non-empty + 0-row"),
+            (&[][..], &[][..], "0-row + 0-row"),
+            (&[][..], &[9u8, 8][..], "0-row + non-empty"),
+        ] {
+            let mut combined = encode_batch(first);
+            combined.truncate(combined.len() - 8); // strip first EOS marker
+            combined.extend_from_slice(&encode_batch(second));
+
+            let err = dec
+                .decode_batch_raw(Buffer::from_vec(combined), 1)
+                .expect_err(&format!("multi-batch ({label}) must be rejected"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(super::super::MULTI_BATCH_ERROR),
+                "expected MULTI_BATCH_ERROR for {label}, got: {msg}"
+            );
+            assert_eq!(
+                dec.schema_hash, None,
+                "rejected multi-batch ({label}) must trigger soft-reset"
+            );
+
+            // Soft-reset keeps the retained schema so the next valid batch decodes.
+            let recovered = dec
+                .decode_batch_raw(Buffer::from_vec(encode_batch(&[42, 43])), 1)
+                .unwrap()
+                .expect("valid batch after multi-batch rejection must decode");
+            assert_eq!(recovered, UInt8Array::from(vec![42u8, 43]).into_data());
+            assert_eq!(dec.schema_hash, Some(1));
+        }
+    }
+
+    /// #4374: multi-message fallback streams (dictionary + record batch) also
+    /// reject a concatenated second batch with `MULTI_BATCH_ERROR`, exercising
+    /// multi-iteration draining (`Ok(None)` for `DictionaryBatch` followed by
+    /// `Ok(Some)` for the second `RecordBatch`).
+    #[test]
+    fn schema_once_rejects_dictionary_multi_batch_and_recovers() {
+        use arrow::array::DictionaryArray;
+        use arrow::datatypes::Int32Type;
+
+        let make_dict = |words: &[&str]| {
+            DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from((0..words.len() as i32).collect::<Vec<_>>()),
+                Arc::new(StringArray::from(words.to_vec())),
+            )
+            .unwrap()
+            .into_data()
+        };
+
+        let d1 = make_dict(&["alpha", "beta"]);
+        let d2 = make_dict(&["gamma", "delta"]);
+        let full1 = encode_ipc_to_vec_data(&d1).unwrap();
+        let full2 = encode_ipc_to_vec_data(&d2).unwrap();
+        let sblock = schema_block_len(&full1).unwrap();
+
+        let mut dec = InputDecoder::new();
+        dec.set_schema_raw(9, Buffer::from(&full1[..sblock]))
+            .unwrap();
+
+        let b1 = batch_slice(&full1).unwrap();
+        let b2 = batch_slice(&full2).unwrap();
+        let mut combined = b1[..b1.len() - 8].to_vec();
+        combined.extend_from_slice(b2);
+
+        let err = dec
+            .decode_batch_raw(Buffer::from_vec(combined), 9)
+            .expect_err("dictionary multi-batch must be rejected");
+        assert!(
+            format!("{err:#}").contains(super::super::MULTI_BATCH_ERROR),
+            "expected MULTI_BATCH_ERROR, got: {err:#}"
+        );
+        assert_eq!(dec.schema_hash, None);
+
+        // Next valid dictionary batch recovers cleanly.
+        let recovered = dec
+            .decode_batch_raw(Buffer::from(b2), 9)
+            .unwrap()
+            .expect("valid dictionary batch after rejection must decode");
+        assert_eq!(recovered, d2);
+        assert_eq!(dec.schema_hash, Some(9));
+    }
+
+    /// #4374: schema-once `InputDecoder` must reject trailing garbage, double
+    /// EOS, truncated EOS, EOS + second batch, and truncated/unterminated extra
+    /// batches with `TRAILING_BYTES_ERROR`, while accepting a valid single
+    /// batch with or without the 8-byte EOS and preserving fast-path reuse.
+    #[test]
+    fn schema_once_rejects_trailing_garbage_and_recovers() {
+        let schema = Buffer::from_vec(encode_schema_message_for(&DataType::UInt8).unwrap());
+        let encode_batch = |vals: &[u8]| {
+            let a = UInt8Array::from(vals.to_vec()).into_data();
+            let len = batch_fast_path_len_data(&a).unwrap();
+            let mut b = vec![0u8; len];
+            encode_batch_into_data(&a, &mut b).unwrap();
+            b
+        };
+
+        let mut dec = InputDecoder::new();
+        dec.set_schema_raw(1, schema).unwrap();
+
+        // A non-empty batch with no trailing EOS marker is still valid and
+        // keeps the primed decoder alive for the next batch.
+        let mut no_eos = encode_batch(&[1, 2, 3]);
+        no_eos.truncate(no_eos.len() - 8);
+        let decoded = dec
+            .decode_batch_raw(Buffer::from_vec(no_eos), 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded, UInt8Array::from(vec![1u8, 2, 3]).into_data());
+        assert_eq!(dec.schema_hash, Some(1));
+        let next_valid = dec
+            .decode_batch_raw(Buffer::from_vec(encode_batch(&[4, 5])), 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_valid, UInt8Array::from(vec![4u8, 5]).into_data());
+        assert_eq!(dec.schema_hash, Some(1));
+
+        // 1. Trailing garbage after the 8-byte EOS marker (32 bytes and 1-byte boundary).
+        let mut garbage_after_eos = encode_batch(&[1, 2, 3]);
+        garbage_after_eos.extend_from_slice(&[0xAB; 32]);
+
+        let mut eos_plus_one = encode_batch(&[1, 2, 3]);
+        eos_plus_one.push(0x01);
+
+        // 2. Complete EOS followed by a second valid batch (matches decode_single_batch).
+        let mut eos_then_second_batch = encode_batch(&[1, 2, 3]);
+        eos_then_second_batch.extend_from_slice(&encode_batch(&[4, 5]));
+
+        // 3. Trailing garbage directly after batch body (no EOS marker: 32 bytes & 1 byte).
+        let mut garbage_no_eos = encode_batch(&[1, 2, 3]);
+        garbage_no_eos.truncate(garbage_no_eos.len() - 8);
+        garbage_no_eos.extend_from_slice(&[0xAB; 32]);
+
+        let mut one_byte_no_eos = encode_batch(&[1, 2, 3]);
+        one_byte_no_eos.truncate(one_byte_no_eos.len() - 8);
+        one_byte_no_eos.push(0x01);
+
+        // 4. Double EOS marker (16 trailing bytes) and truncated EOS markers (4 & 7 bytes).
+        let mut double_eos = encode_batch(&[1, 2, 3]);
+        double_eos.extend_from_slice(&EOS_MARKER);
+
+        let mut truncated_eos_4 = encode_batch(&[1, 2, 3]);
+        truncated_eos_4.truncate(truncated_eos_4.len() - 4);
+
+        let mut truncated_eos_7 = encode_batch(&[1, 2, 3]);
+        truncated_eos_7.truncate(truncated_eos_7.len() - 1);
+
+        // 5. Truncated second batch (poisons StreamDecoder mid-message; tests genuine soft-reset).
+        let second = encode_batch(&[9, 10, 11, 12]);
+        let mut truncated_second_batch = encode_batch(&[1, 2, 3]);
+        truncated_second_batch.truncate(truncated_second_batch.len() - 8);
+        truncated_second_batch.extend_from_slice(&second[..second.len() - 16]);
+
+        // 6. Unterminated 0-row second batch (no trailing EOS): rejected and soft-resets.
+        let zero_batch = encode_batch(&[]);
+        let mut nonempty_plus_unterminated_zero = encode_batch(&[1, 2, 3]);
+        nonempty_plus_unterminated_zero.truncate(nonempty_plus_unterminated_zero.len() - 8);
+        nonempty_plus_unterminated_zero.extend_from_slice(&zero_batch[..zero_batch.len() - 8]);
+
+        // 7. 0-row batch with EOS + trailing garbage, and 0-row batch with non-EOS trailing bytes.
+        let mut zero_len_after_eos = encode_batch(&[]);
+        zero_len_after_eos.extend_from_slice(&[0xCD; 16]);
+
+        let mut zero_len_no_eos_garbage = encode_batch(&[]);
+        zero_len_no_eos_garbage.truncate(zero_len_no_eos_garbage.len() - 8);
+        zero_len_no_eos_garbage.extend_from_slice(&[0xCD; 16]);
+
+        let mut zero_len_truncated_eos = encode_batch(&[]);
+        zero_len_truncated_eos.truncate(zero_len_truncated_eos.len() - 4);
+
+        for (payload, label) in [
+            (garbage_after_eos, "garbage after EOS"),
+            (eos_plus_one, "EOS + 1 trailing byte"),
+            (eos_then_second_batch, "EOS + second valid batch"),
+            (garbage_no_eos, "garbage without EOS"),
+            (one_byte_no_eos, "1 trailing byte without EOS"),
+            (double_eos, "double EOS"),
+            (truncated_eos_4, "4-byte truncated EOS"),
+            (truncated_eos_7, "7-byte truncated EOS"),
+            (truncated_second_batch, "truncated second batch"),
+            (
+                nonempty_plus_unterminated_zero,
+                "non-empty + unterminated 0-row batch",
+            ),
+            (zero_len_after_eos, "0-row batch with garbage after EOS"),
+            (
+                zero_len_no_eos_garbage,
+                "0-row batch with non-EOS trailing garbage",
+            ),
+            (zero_len_truncated_eos, "0-row batch with truncated EOS"),
+        ] {
+            let err = dec
+                .decode_batch_raw(Buffer::from_vec(payload), 1)
+                .expect_err(&format!("{label} must be rejected"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(super::super::TRAILING_BYTES_ERROR),
+                "expected TRAILING_BYTES_ERROR for {label}, got: {msg}"
+            );
+            assert_eq!(
+                dec.schema_hash, None,
+                "rejected payload ({label}) must trigger soft-reset"
+            );
+
+            // Soft-reset recovers cleanly for the next valid batch.
+            let recovered = dec
+                .decode_batch_raw(Buffer::from_vec(encode_batch(&[7, 8])), 1)
+                .unwrap()
+                .expect("valid batch after trailing-bytes rejection must decode");
+            assert_eq!(recovered, UInt8Array::from(vec![7u8, 8]).into_data());
+            assert_eq!(dec.schema_hash, Some(1));
+        }
+    }
+
+    /// #4374: verify the public `InputDecoder::set_schema` / `decode_batch`
+    /// surface rejects multi-batch and trailing-bytes `IpcPayload`s and recovers.
+    #[test]
+    fn schema_once_public_decode_batch_rejects_malformed_and_recovers() {
+        let schema_bytes = encode_schema_message_for(&DataType::UInt8).unwrap();
+        let encode_batch = |vals: &[u8]| {
+            let a = UInt8Array::from(vals.to_vec()).into_data();
+            let len = batch_fast_path_len_data(&a).unwrap();
+            let mut b = vec![0u8; len];
+            encode_batch_into_data(&a, &mut b).unwrap();
+            b
+        };
+
+        let mut dec = InputDecoder::new();
+        dec.set_schema(5, IpcPayload::from_vec(schema_bytes))
+            .unwrap();
+
+        // Valid batch decodes.
+        let ok = dec
+            .decode_batch(IpcPayload::from_vec(encode_batch(&[1, 2])), 5)
+            .unwrap()
+            .expect("valid public decode_batch payload must decode");
+        assert_eq!(
+            dora_arrow_convert::internal::array_ref(&ok).to_data(),
+            UInt8Array::from(vec![1u8, 2]).into_data()
+        );
+
+        // Multi-batch fails with MULTI_BATCH_ERROR.
+        let mut multi = encode_batch(&[1]);
+        multi.truncate(multi.len() - 8);
+        multi.extend_from_slice(&encode_batch(&[2]));
+        let err = dec
+            .decode_batch(IpcPayload::from_vec(multi), 5)
+            .expect_err("public decode_batch must reject multi-batch");
+        assert!(format!("{err:#}").contains(super::super::MULTI_BATCH_ERROR));
+
+        // Trailing garbage fails with TRAILING_BYTES_ERROR.
+        let mut trailing = encode_batch(&[1]);
+        trailing.extend_from_slice(&[0xEE; 8]);
+        let err = dec
+            .decode_batch(IpcPayload::from_vec(trailing), 5)
+            .expect_err("public decode_batch must reject trailing bytes");
+        assert!(format!("{err:#}").contains(super::super::TRAILING_BYTES_ERROR));
+
+        // Recovery succeeds.
+        let recovered = dec
+            .decode_batch(IpcPayload::from_vec(encode_batch(&[9])), 5)
+            .unwrap()
+            .expect("public decode_batch must recover after rejection");
+        assert_eq!(
+            dora_arrow_convert::internal::array_ref(&recovered).to_data(),
+            UInt8Array::from(vec![9u8]).into_data()
+        );
     }
 
     /// Same regression, but exercising the exact production producer path: the
