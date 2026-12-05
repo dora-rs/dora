@@ -513,6 +513,25 @@ mod tests {
             assert_eq!(source.shape, vec![3, 2]);
             assert_ne!(source.ptr, data_ptr);
 
+            // A producer whose `__dlpack__` rejects `max_version` (as older
+            // torch releases do) is retried without it and returns a legacy
+            // "dltensor" capsule.
+            let legacy = pyo3::types::PyModule::from_code(
+                py,
+                c"class Legacy:\n    def __init__(self, a):\n        self.a = a\n    def __dlpack__(self, stream=None):\n        return self.a.__dlpack__(stream=stream)\n    def __dlpack_device__(self):\n        return self.a.__dlpack_device__()\n",
+                c"legacy.py",
+                c"legacy",
+            )
+            .unwrap()
+            .getattr("Legacy")
+            .unwrap()
+            .call1((&array,))
+            .unwrap();
+            let source = tensor_source(&legacy).unwrap();
+            assert_eq!((source.ptr, source.size), (data_ptr, 24));
+            assert_eq!(source.shape, vec![2, 3]);
+            assert_eq!(source.dtype, "torch.float32");
+
             // A read-only array exports through a versioned capsule.
             let kwargs = PyDict::new(py);
             kwargs.set_item("write", false).unwrap();
