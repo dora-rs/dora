@@ -1288,8 +1288,9 @@ const FOLLOW_FINISH_POLL: std::time::Duration = std::time::Duration::from_secs(1
 /// Ends a followed log stream once its dataflow has finished.
 ///
 /// Yields items as they arrive. After `poll` without one, it asks `finished`;
-/// once that says yes, it yields what is already queued and ends. A failed
-/// check counts as "still running". It also ends if the stream closes.
+/// once that says yes, it keeps yielding until the stream has been quiet for
+/// another `poll`, then ends. A failed check counts as "still running". It
+/// also ends if the stream closes.
 struct FollowUntilFinished {
     poll: std::time::Duration,
     finished: bool,
@@ -1310,12 +1311,10 @@ impl FollowUntilFinished {
     ) -> Option<T> {
         use std::sync::mpsc::RecvTimeoutError;
         loop {
-            if self.finished {
-                return rx.try_recv().ok();
-            }
             match rx.recv_timeout(self.poll) {
                 Ok(item) => return Some(item),
                 Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) if self.finished => return None,
                 Err(RecvTimeoutError::Timeout) => match finished() {
                     Ok(finished) => self.finished = finished,
                     Err(err) => tracing::debug!("{err:?}"),
@@ -1376,8 +1375,9 @@ fn stream_logs_from_coordinator(
 
     // The coordinator can't close this stream (it shares the connection's log
     // channel), so ask whether the dataflow is still running when it is quiet.
-    // The coordinator flushes queued lines ahead of a reply, so once `Check`
-    // says stopped every line it will forward is already in `log_rx`.
+    // Once `Check` says stopped, lines still on their way are printed until the
+    // stream has been quiet for another poll. A 1.2+ coordinator sends queued
+    // lines ahead of the reply; 1.0 and 1.1 send them just after it.
     // `Check` also says stopped while a dataflow whose daemons all
     // disconnected waits for one to come back (Recovering). The coordinator
     // drops its log subscribers then, after logging that it is waiting, so
@@ -2568,6 +2568,29 @@ mod tests {
         assert_eq!(follow.next(&rx, &mut finished), Some(1));
         assert_eq!(follow.next(&rx, &mut finished), Some(2));
         assert_eq!(follow.next(&rx, &mut finished), None);
+    }
+
+    /// A coordinator before 1.2 sends the reply to `Check` ahead of lines
+    /// it had already queued, so a line arriving shortly after the finish is
+    /// reported must still be delivered.
+    #[test]
+    fn follow_delivers_a_line_that_arrives_just_after_the_finish() {
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        let mut tx = Some(tx);
+        let mut late_sender = None;
+        let mut finished = || {
+            let tx = tx.take().expect("the finish is checked once");
+            late_sender = Some(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                tx.send(9).unwrap();
+                tx
+            }));
+            Ok(true)
+        };
+        let mut follow = short_follow();
+        assert_eq!(follow.next(&rx, &mut finished), Some(9));
+        assert_eq!(follow.next(&rx, &mut finished), None);
+        drop(late_sender);
     }
 
     #[test]
