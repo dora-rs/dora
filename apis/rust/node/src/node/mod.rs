@@ -211,6 +211,17 @@ fn parse_shm_pool_size(raw: Option<&str>) -> Option<usize> {
 /// healthy run's logs clean.
 const LARGE_SEND_DIAG_LIMIT: u32 = 3;
 
+/// Minimum time between two `OutputSent` reports for the same output when the
+/// payload itself goes over the direct zenoh path (dora-rs/dora#3984).
+///
+/// The daemon only needs the report to refresh `input_timeout` deadlines,
+/// reopen a circuit-broken input and stamp liveness; one report per output per
+/// millisecond covers all three. Reporting every message instead costs the
+/// daemon about 10 us and one event-loop turn per sent message, which dominated
+/// the CPU time of a fast producer. A report can therefore be up to one
+/// millisecond stale, and a send inside a throttled interval is not reported.
+const OUTPUT_SENT_REPORT_INTERVAL: Duration = Duration::from_millis(1);
+
 /// How often a starting node re-publishes its startup route-probe markers.
 ///
 /// See [`StartupHandshake`]. Markers stop per output as soon as that output's
@@ -845,6 +856,12 @@ pub struct DoraNode {
     /// first few large sends pins the stuck hop without spamming a healthy run.
     /// Remove together with the runtime's stall watchdog once #2742 is closed.
     large_send_diag_count: u32,
+    /// When each output last sent an `OutputSent` report to the daemon.
+    ///
+    /// Only direct zenoh sends report at all, and they are throttled to one per
+    /// [`OUTPUT_SENT_REPORT_INTERVAL`] per output (dora-rs/dora#3984). An absent
+    /// entry means "never reported", so the first send always reports.
+    last_output_sent_report: HashMap<DataId, Instant>,
 
     dataflow_descriptor: serde_yaml::Result<Descriptor>,
     warned_unknown_output: BTreeSet<DataId>,
@@ -1501,6 +1518,7 @@ impl DoraNode {
                 direct_outputs: Some(direct_outputs),
             },
             large_send_diag_count: 0,
+            last_output_sent_report: HashMap::new(),
             dataflow_descriptor: serde_yaml::from_value(dataflow_descriptor),
             warned_unknown_output: BTreeSet::new(),
             closed_interactive_outputs: BTreeSet::new(),
@@ -1961,15 +1979,13 @@ impl DoraNode {
                 // Keep the daemon's control-plane state in sync (input
                 // deadlines, circuit-breaker recovery) without duplicating the
                 // data payload that zenoh already delivered.
-                if diag {
-                    warn!(
-                        "output `{output_id}`: entering report_output_sent \
-                         (dora-rs/dora#2742 diagnostic)"
-                    );
-                }
-                self.control_channel
-                    .report_output_sent(output_id.clone(), metadata)
-                    .wrap_err_with(|| format!("failed to report output {output_id}"))?;
+                //
+                // One report per output per millisecond covers both uses, and
+                // reporting every message made the daemon spend about 10 us and
+                // one event-loop turn per sent message (dora-rs/dora#3984). The
+                // first send of an output always reports, and so does any send
+                // after a quiet interval.
+                self.report_output_sent_throttled(output_id, metadata, Instant::now(), diag)?;
             }
             Delivery::Daemon(data) => {
                 // The daemon/TCP path serializes the whole message; an oversized
@@ -2054,6 +2070,49 @@ impl DoraNode {
         self.zenoh_publishers
             .get(output_id)
             .is_some_and(|output| output.ready.load(Ordering::Relaxed))
+    }
+
+    /// Report `OutputSent` to the daemon for a direct zenoh send, throttled per
+    /// output to one report per [`OUTPUT_SENT_REPORT_INTERVAL`]
+    /// (dora-rs/dora#3984).
+    ///
+    /// The daemon only uses the report to refresh `input_timeout` deadlines,
+    /// reopen a circuit-broken input and stamp liveness, so one report per output
+    /// per millisecond covers all three. Reporting every message instead cost
+    /// the daemon about 10 us and one event-loop turn per sent message, which
+    /// dominated the CPU time of a fast producer.
+    ///
+    /// The first send of an output always reports, and so does any send after a
+    /// quiet interval, so [`last_output_sent_report`](Self::last_output_sent_report)
+    /// is only written when a report actually goes out. A send inside the
+    /// interval is not reported at all: the daemon then keeps the deadline from
+    /// the last report it accepted, which is the trailing-send gap described in
+    /// dora-rs/dora#3984.
+    fn report_output_sent_throttled(
+        &mut self,
+        output_id: DataId,
+        metadata: Metadata,
+        now: Instant,
+        diag: bool,
+    ) -> eyre::Result<()> {
+        let due = self
+            .last_output_sent_report
+            .get(&output_id)
+            .is_none_or(|last| now.saturating_duration_since(*last) >= OUTPUT_SENT_REPORT_INTERVAL);
+        if !due {
+            return Ok(());
+        }
+        if diag {
+            warn!(
+                "output `{output_id}`: entering report_output_sent \
+                 (dora-rs/dora#2742 diagnostic)"
+            );
+        }
+        self.control_channel
+            .report_output_sent(output_id.clone(), metadata)
+            .wrap_err_with(|| format!("failed to report output {output_id}"))?;
+        self.last_output_sent_report.insert(output_id, now);
+        Ok(())
     }
 
     /// Publish data directly via zenoh (node-to-node, bypassing daemon for data).
@@ -3896,6 +3955,75 @@ mod tests {
         assert_eq!(parse_shm_pool_size(Some("64 KB")), Some(64 << 10));
         assert_eq!(parse_shm_pool_size(Some("junk")), None);
         assert_eq!(parse_shm_pool_size(Some("-1MB")), None);
+    }
+
+    /// The direct-send arm of `send_output_sample_unchecked` reports
+    /// `OutputSent` through [`DoraNode::report_output_sent_throttled`]. Its
+    /// first send must report, a burst inside the interval must not, a send
+    /// after a quiet interval must, and each output has its own interval
+    /// (dora-rs/dora#3984). The test asserts on the node state the method
+    /// writes, so it fails if the throttle is dropped or the interval is not
+    /// recorded.
+    #[test]
+    fn direct_send_reports_output_sent_at_most_once_per_interval() {
+        let (mut node, events, _rx) = test_node();
+        let out: DataId = "out".into();
+        let other: DataId = "other".into();
+        let start = Instant::now();
+        let metadata = || Metadata::new(uhlc::HLC::default().new_timestamp());
+
+        node.report_output_sent_throttled(out.clone(), metadata(), start, false)
+            .unwrap();
+        assert_eq!(
+            node.last_output_sent_report.get(&out),
+            Some(&start),
+            "the first send must report"
+        );
+
+        // Sends inside the interval must not overwrite the report time, so the
+        // next report is still measured from `start`.
+        node.report_output_sent_throttled(
+            out.clone(),
+            metadata(),
+            start + Duration::from_micros(100),
+            false,
+        )
+        .unwrap();
+        node.report_output_sent_throttled(
+            out.clone(),
+            metadata(),
+            start + Duration::from_micros(999),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            node.last_output_sent_report.get(&out),
+            Some(&start),
+            "sends inside the interval must not report"
+        );
+
+        // The throttle is per output.
+        let other_reported = start + Duration::from_micros(999);
+        node.report_output_sent_throttled(other.clone(), metadata(), other_reported, false)
+            .unwrap();
+        assert_eq!(
+            node.last_output_sent_report.get(&other),
+            Some(&other_reported),
+            "a different output has its own interval"
+        );
+
+        // The interval itself reports.
+        let report_due = start + OUTPUT_SENT_REPORT_INTERVAL;
+        node.report_output_sent_throttled(out.clone(), metadata(), report_due, false)
+            .unwrap();
+        assert_eq!(
+            node.last_output_sent_report.get(&out),
+            Some(&report_due),
+            "a send after a quiet interval must report"
+        );
+
+        drop(node);
+        drop(events);
     }
 
     #[test]
