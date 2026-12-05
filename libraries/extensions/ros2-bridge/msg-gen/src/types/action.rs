@@ -671,15 +671,9 @@ impl Action {
                     let dds_node = node.dds_node()?;
                     let server_ready = async {
                         for _ in 0..10 {
-                            let ready = async {
-                                futures::join!(
-                                    client.goal_client().wait_for_service(dds_node),
-                                    client.result_client().wait_for_service(dds_node),
-                                    client.cancel_client().wait_for_service(dds_node),
-                                    client.feedback_subscription().wait_for_publisher(dds_node),
-                                    client.status_subscription().wait_for_publisher(dds_node),
-                                )
-                            };
+                            // Also waits for the server's side of every match
+                            // (#4213), see `ActionClient::wait_for_action_server`.
+                            let ready = client.wait_for_action_server(dds_node);
                             futures::pin_mut!(ready);
                             let timeout = futures_timer::Delay::new(std::time::Duration::from_secs(2));
                             match futures::future::select(ready, timeout).await {
@@ -1291,7 +1285,8 @@ mod codegen_tests {
     /// The `wait_for_service` / `wait_for_publisher` calls a function makes on
     /// the parts of an action server, as `(accessor, wait)` pairs, e.g.
     /// `("goal_client", "wait_for_service")` for
-    /// `client.goal_client().wait_for_service(node)`. Read from the syntax
+    /// `client.goal_client().wait_for_service(node)`, and its
+    /// `wait_for_action_server` calls, as `(receiver, "wait_for_action_server")`. Read from the syntax
     /// tree, so it doesn't depend on formatting, and it follows `let`
     /// bindings (also through parentheses and the tail of a block or
     /// `unsafe` block) and the arguments of macros like `futures::join!`. A wait whose future is thrown away
@@ -1380,6 +1375,14 @@ mod codegen_tests {
             {
                 self.waits.insert((accessor, call.method.to_string()));
             }
+            if call.method == "wait_for_action_server"
+                && !self.thrown_away.contains(&std::ptr::from_ref(call))
+                && let syn::Expr::Path(receiver) = Self::unwrap(&call.receiver)
+                && let Some(receiver) = receiver.path.get_ident()
+            {
+                self.waits
+                    .insert((receiver.to_string(), call.method.to_string()));
+            }
         }
 
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
@@ -1394,7 +1397,9 @@ mod codegen_tests {
     /// A `request_result` sent before the result service is matched is lost on
     /// DDS: the client never gets a result and the server waits in `send_result`.
     /// So `wait_for_action` has to wait for every part of the action server, like
-    /// `rcl_action_server_is_available`, not only for the goal service.
+    /// `rcl_action_server_is_available`, not only for the goal service, and on
+    /// both sides of each match (#4213). ros2-client's
+    /// `ActionClient::wait_for_action_server` does both.
     #[test]
     fn wait_for_action_waits_for_every_action_endpoint() {
         use syn::visit::Visit as _;
@@ -1422,14 +1427,7 @@ mod codegen_tests {
             .expect("generated wait_for_action");
         let mut found = EndpointWaits::default();
         found.visit_impl_item_fn(wait_for_action);
-        let expected = [
-            ("goal_client", "wait_for_service"),
-            ("result_client", "wait_for_service"),
-            ("cancel_client", "wait_for_service"),
-            ("feedback_subscription", "wait_for_publisher"),
-            ("status_subscription", "wait_for_publisher"),
-        ]
-        .map(|(accessor, wait)| (accessor.to_string(), wait.to_string()));
+        let expected = [("client".to_string(), "wait_for_action_server".to_string())];
         assert_eq!(found.waits, expected.into());
     }
 

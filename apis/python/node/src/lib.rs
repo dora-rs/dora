@@ -1325,9 +1325,9 @@ impl Node {
 ///
 /// A payload of at least `ZERO_COPY_THRESHOLD` bytes is sent without the GIL,
 /// so other Python threads keep running while it is copied. A smaller send
-/// takes microseconds and keeps the GIL unless it has to wait for the node
-/// (see `DelayedCleanup::run`): getting the GIL back can take a switch
-/// interval (5 ms) per busy Python thread.
+/// takes microseconds and keeps the GIL unless it has to wait for the node or
+/// for a daemon that stops reading (see `DelayedCleanup::run`): getting the
+/// GIL back can take a switch interval (5 ms) per busy Python thread.
 pub(crate) fn send_on<R: Send>(
     node: &DelayedCleanup<DoraNode>,
     py: Python<'_>,
@@ -2029,6 +2029,43 @@ mod tests {
                 let thread_ran = gate.run_with_python_thread(|py| send(py, &node));
                 assert!(!thread_ran, "a small {name} send released the GIL");
             }
+        }
+
+        /// dora-rs/dora#4378: a call on the node keeps the GIL only while the
+        /// daemon reads. A write that has to wait for a daemon that stopped
+        /// reading must let the other Python threads (a signal handler, say)
+        /// run meanwhile.
+        #[test]
+        fn a_call_blocked_on_the_daemon_lets_other_python_threads_run() {
+            let _serial = one_at_a_time();
+            let gate = Gate::new();
+            let node = Python::attach(|py| Py::new(py, testing_node()).unwrap());
+            let thread_ran = gate.run_with_python_thread(|py| {
+                let gate = gate.clone();
+                // What `tcp_send` does with the rest of a write once the
+                // daemon's socket buffer is full.
+                node.borrow(py).node.run(py, move |_node| {
+                    // SAFETY: `wait` only waits on a channel.
+                    unsafe { dora_node_api::blocking_hook::run_blocking(|| gate.wait()) }
+                });
+            });
+            assert!(thread_ran);
+        }
+
+        /// The hook must only release a GIL this thread holds: a call that
+        /// already released it and then blocks on the daemon must not abort.
+        #[test]
+        fn a_blocked_write_after_the_call_released_the_gil_does_not_abort() {
+            let _serial = one_at_a_time();
+            Python::attach(|py| {
+                let node = Py::new(py, testing_node()).unwrap();
+                node.borrow(py).node.run(py, |_node| {
+                    Python::attach(|py| {
+                        // SAFETY: the closure does nothing.
+                        py.detach(|| unsafe { dora_node_api::blocking_hook::run_blocking(|| ()) })
+                    })
+                });
+            });
         }
 
         /// A send runs without the GIL while it holds a shared borrow of the

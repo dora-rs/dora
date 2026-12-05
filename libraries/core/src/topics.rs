@@ -282,13 +282,17 @@ impl ZenohOverlay {
     /// the kind of "runs but talks to nobody" outcome that takes hours to
     /// diagnose.
     pub fn from_env() -> eyre::Result<Option<Self>> {
-        use eyre::Context;
-
         let Some(path) = std::env::var_os(DORA_ZENOH_CONFIG_OVERLAY_ENV) else {
             return Ok(None);
         };
-        let path = std::path::PathBuf::from(path);
-        let contents = std::fs::read_to_string(&path).wrap_err_with(|| {
+        Self::from_path(std::path::Path::new(&path)).map(Some)
+    }
+
+    /// Read the overlay file at `path`, with the same errors as [`Self::from_env`].
+    pub fn from_path(path: &std::path::Path) -> eyre::Result<Self> {
+        use eyre::Context;
+
+        let contents = std::fs::read_to_string(path).wrap_err_with(|| {
             format!(
                 "failed to read the zenoh config overlay at `{}` named by {}",
                 path.display(),
@@ -297,7 +301,6 @@ impl ZenohOverlay {
         })?;
         Self::parse(&contents)
             .wrap_err_with(|| format!("invalid zenoh config overlay at `{}`", path.display()))
-            .map(Some)
     }
 
     /// Parse an overlay from JSON5 — zenoh's own config dialect, so an operator
@@ -450,6 +453,10 @@ pub struct ZenohSessionParams<'a> {
     /// Whether this session may scout by multicast. A request, not a command —
     /// see the `#1856` guard below.
     pub multicast: MulticastScouting,
+    /// Overlay file to apply, taking the place of
+    /// [`DORA_ZENOH_CONFIG_OVERLAY_ENV`]; `None` reads that variable. Lets a
+    /// caller configure the overlay without mutating the process environment.
+    pub config_overlay: Option<&'a std::path::Path>,
 }
 
 /// Computed Zenoh configuration and endpoint metadata built from session parameters and environment.
@@ -478,6 +485,7 @@ pub(crate) fn build_zenoh_config(
         connect_endpoints,
         discovered_connect_endpoints,
         multicast,
+        config_overlay: _,
     } = *params;
 
     let mut zenoh_config = zenoh::Config::default();
@@ -829,7 +837,10 @@ pub async fn open_zenoh_session_with_listen(
     // (not their requested endpoint) to advertise the listener to peers.
     let mut effective_listen_endpoint: Option<String> = None;
 
-    let overlay = ZenohOverlay::from_env()?;
+    let overlay = match params.config_overlay {
+        Some(path) => Some(ZenohOverlay::from_path(path)?),
+        None => ZenohOverlay::from_env()?,
+    };
 
     let zenoh_session = match std::env::var(zenoh::Config::DEFAULT_CONFIG_PATH_ENV) {
         Ok(path) => {
