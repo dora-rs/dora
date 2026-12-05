@@ -2587,7 +2587,9 @@ mod tests {
             }));
             Ok(true)
         };
-        let mut follow = short_follow();
+        // A poll long enough that a late-scheduled sender still beats it on a
+        // loaded runner; the line itself arrives after about 5 ms.
+        let mut follow = FollowUntilFinished::new(std::time::Duration::from_millis(500));
         assert_eq!(follow.next(&rx, &mut finished), Some(9));
         assert_eq!(follow.next(&rx, &mut finished), None);
         drop(late_sender);
