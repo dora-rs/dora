@@ -111,16 +111,53 @@ fn collect_dora_nodes(
 /// user id therefore gets an `n_` prefix: no keyword starts with it, and a
 /// fixed prefix is one-to-one by construction and can't collide with the
 /// built-in `___dora___` / `dora/timer/...` ids. Labels keep the real id.
+///
+/// Inside the id, Mermaid also ends a node name at `--` or `-.` (the start of
+/// a link), so the id is escaped too, see [`escape_mermaid_id`].
+///
 /// Every declaration and edge must go through this so they match.
-fn mermaid_id(id: &str) -> String {
-    format!("n_{id}")
+fn mermaid_id(node_id: &str) -> String {
+    format!("n_{}", escape_mermaid_id(node_id, false))
+}
+
+/// The Mermaid id of operator `operator_id` in runtime node `node_id`: the
+/// node's id, `/`, and the escaped operator id. Operator ids are not
+/// charset-validated, so any `/` in one is escaped too.
+fn mermaid_operator_id(node_id: &str, operator_id: &str) -> String {
+    format!(
+        "{}/{}",
+        mermaid_id(node_id),
+        escape_mermaid_id(operator_id, false)
+    )
 }
 
 /// The Mermaid id for a subgraph, under its own `prefix` so a module (`m_`)
 /// and a runtime node's subgraph (`s_`) can't collide with each other or with
-/// a node id. Dots are invalid in subgraph ids, so they become `_`.
+/// a node id. Dots are invalid in subgraph ids, so they are escaped as well.
 fn mermaid_subgraph_id(prefix: &str, id: &str) -> String {
-    format!("{prefix}{}", id.replace('.', "_"))
+    format!("{prefix}{}", escape_mermaid_id(id, true))
+}
+
+/// Escape `id` so it lexes as one Mermaid name, keeping ASCII alphanumerics
+/// (and `.` unless `escape_dot`) as they are. `_` is the escape character:
+/// `_` becomes `__`, `-` becomes `_h`, `.` becomes `_d`, and anything else
+/// `_x{hex}_`. Each escape starts with `_` and is decoded unambiguously, so
+/// two different ids never map to the same Mermaid id.
+fn escape_mermaid_id(id: &str, escape_dot: bool) -> String {
+    let mut out = String::with_capacity(id.len());
+    for c in id.chars() {
+        match c {
+            c if c.is_ascii_alphanumeric() => out.push(c),
+            '.' if !escape_dot => out.push('.'),
+            '.' => out.push_str("_d"),
+            '_' => out.push_str("__"),
+            '-' => out.push_str("_h"),
+            c => {
+                let _ = write!(out, "_x{:x}_", u32::from(c));
+            }
+        }
+    }
+    out
 }
 
 /// Escape Mermaid-significant characters in free-form label text (e.g. a node
@@ -207,18 +244,17 @@ fn visualize_runtime_node(
         } else {
             format!("\"{node_id}{description}\"")
         };
-        // Node ids contain no `/`, so the node part alone decides the prefix.
-        let id = mermaid_id(node_id.as_ref());
+        let id = mermaid_operator_id(node_id.as_ref(), operator_id.as_ref());
         // single operator node
         if operator.config.inputs.is_empty() {
             // source node
-            writeln!(flowchart, "  {id}/{operator_id}[\\{label}/]").unwrap();
+            writeln!(flowchart, "  {id}[\\{label}/]").unwrap();
         } else if operator.config.outputs.is_empty() {
             // sink node
-            writeln!(flowchart, "  {id}/{operator_id}[/{label}\\]").unwrap();
+            writeln!(flowchart, "  {id}[/{label}\\]").unwrap();
         } else {
             // normal node
-            writeln!(flowchart, "  {id}/{operator_id}[{label}]").unwrap();
+            writeln!(flowchart, "  {id}[{label}]").unwrap();
         }
     } else {
         // Sanitize the id for Mermaid the same way the module-subgraph path
@@ -241,16 +277,16 @@ fn visualize_runtime_node(
         writeln!(flowchart, "subgraph {safe_id} [{title}]").unwrap();
         for operator in operators {
             let operator_id = &operator.id;
-            let id = mermaid_id(node_id.as_ref());
+            let id = mermaid_operator_id(node_id.as_ref(), operator_id.as_ref());
             if operator.config.inputs.is_empty() {
                 // source operator
-                writeln!(flowchart, "  {id}/{operator_id}[\\{operator_id}/]").unwrap();
+                writeln!(flowchart, "  {id}[\\{operator_id}/]").unwrap();
             } else if operator.config.outputs.is_empty() {
                 // sink operator
-                writeln!(flowchart, "  {id}/{operator_id}[/{operator_id}\\]").unwrap();
+                writeln!(flowchart, "  {id}[/{operator_id}\\]").unwrap();
             } else {
                 // normal operator
-                writeln!(flowchart, "  {id}/{operator_id}[{operator_id}]").unwrap();
+                writeln!(flowchart, "  {id}[{operator_id}]").unwrap();
             }
         }
         flowchart.push_str("end\n");
@@ -264,13 +300,16 @@ fn visualize_node_inputs(
 ) {
     let node_id = &node.id;
     match &node.kind {
-        CoreNodeKind::Custom(node) => {
-            visualize_inputs(node_id.as_ref(), &node.run_config.inputs, flowchart, nodes)
-        }
+        CoreNodeKind::Custom(node) => visualize_inputs(
+            &mermaid_id(node_id.as_ref()),
+            &node.run_config.inputs,
+            flowchart,
+            nodes,
+        ),
         CoreNodeKind::Runtime(RuntimeNode { operators, .. }) => {
             for operator in operators {
                 visualize_inputs(
-                    &format!("{node_id}/{}", operator.id),
+                    &mermaid_operator_id(node_id.as_ref(), operator.id.as_ref()),
                     &operator.config.inputs,
                     flowchart,
                     nodes,
@@ -280,20 +319,20 @@ fn visualize_node_inputs(
     }
 }
 
+/// `target` is the input's node already as a Mermaid id.
 fn visualize_inputs(
     target: &str,
     inputs: &BTreeMap<DataId, Input>,
     flowchart: &mut String,
     nodes: &HashMap<&NodeId, &ResolvedNode>,
 ) {
-    let target = mermaid_id(target);
     for (input_id, input) in inputs {
         match &input.mapping {
             mapping @ (InputMapping::Timer { .. } | InputMapping::Logs(_)) => {
                 writeln!(flowchart, "  {mapping} -- {input_id} --> {target}").unwrap();
             }
             InputMapping::User(mapping) => {
-                visualize_user_mapping(mapping, &target, nodes, input_id, flowchart)
+                visualize_user_mapping(mapping, target, nodes, input_id, flowchart)
             }
         }
     }
@@ -344,8 +383,8 @@ fn visualize_user_mapping(
                     } else {
                         format!("{output} as {input_id}{type_label}")
                     };
-                    let source = mermaid_id(source.as_ref());
-                    writeln!(flowchart, "  {source}/{operator_id} -- {data} --> {target}").unwrap();
+                    let source = mermaid_operator_id(source.as_ref(), operator_id);
+                    writeln!(flowchart, "  {source} -- {data} --> {target}").unwrap();
                     source_found = true;
                 }
             }
@@ -552,11 +591,11 @@ nodes:
 
         for expected in [
             r#"  n_end[\"**end**"/]"#,
-            r#"  n_style-transfer[/"**style-transfer**"\]"#,
-            "subgraph s_graph_x [graph.x]",
+            r#"  n_style_htransfer[/"**style-transfer**"\]"#,
+            "subgraph s_graph_dx [graph.x]",
             "  n_graph.x/stage1[stage1]",
-            "  n_end -- o as i --> n_style-transfer",
-            "  n_graph.x/stage1 -- mid as arm --> n_style-transfer",
+            "  n_end -- o as i --> n_style_htransfer",
+            "  n_graph.x/stage1 -- mid as arm --> n_style_htransfer",
             "  dora/timer/millis/100 -- tick --> n_graph.x/stage1",
         ] {
             assert!(
@@ -580,18 +619,39 @@ nodes:
 
     #[test]
     fn mermaid_ids_are_always_prefixed() {
-        for id in [
-            "end",
-            "graph",
-            "style.cam",
-            "click",
-            "_top",
-            "camera",
-            "a/op",
+        for (id, expected) in [
+            ("end", "n_end"),
+            ("graph", "n_graph"),
+            ("style.cam", "n_style.cam"),
+            ("_top", "n___top"),
+            // Mermaid ends a name at `--` or `-.`, so `-` is escaped too.
+            ("a--b", "n_a_h_hb"),
+            ("cam-.raw", "n_cam_h.raw"),
         ] {
-            assert_eq!(mermaid_id(id), format!("n_{id}"), "{id}");
+            assert_eq!(mermaid_id(id), expected, "{id}");
         }
-        assert_eq!(super::mermaid_subgraph_id("m_", "class.v2"), "m_class_v2");
+        // Operator ids are not charset-validated: anything else is escaped.
+        assert_eq!(
+            super::mermaid_operator_id("det", "a b/c"),
+            "n_det/a_x20_b_x2f_c"
+        );
+        assert_eq!(super::mermaid_subgraph_id("m_", "class.v2"), "m_class_dv2");
+    }
+
+    /// The escaping must stay one-to-one, or two nodes would merge into one
+    /// box in the diagram.
+    #[test]
+    fn mermaid_id_escaping_is_injective() {
+        let ids = [
+            "a_b", "a-b", "a.b", "a__b", "a_hb", "a_db", "a--b", "a-.b", "a_x2d_b",
+        ];
+        let nodes: std::collections::HashSet<_> = ids.iter().map(|id| mermaid_id(id)).collect();
+        assert_eq!(nodes.len(), ids.len(), "{nodes:?}");
+        let subgraphs: std::collections::HashSet<_> = ids
+            .iter()
+            .map(|id| super::mermaid_subgraph_id("s_", id))
+            .collect();
+        assert_eq!(subgraphs.len(), ids.len(), "{subgraphs:?}");
     }
 
     #[test]
