@@ -141,16 +141,20 @@ daemon's side of the seam is one file,
 [`binaries/daemon/src/pool_extension.rs`](../binaries/daemon/src/pool_extension.rs):
 the capability implementations and the lifecycle call sites, and nothing else.
 
-The direct-TCP data plane authenticates connections when
-`DORA_MEMORY_POOL_AUTH_TOKEN` is set to the same value on every participating
-daemon (unset means no handshake). The token is at most 4096 bytes; a longer
-one is refused as a configuration error and that daemon's writes fall back to
-the zenoh relay. The token covers the direct-TCP plane only, not the zenoh
-control plane, which must be secured separately over an untrusted link.
-
 That is the shape this seam exists to produce: an extension is a package that
 uses these operations, not a fork of the framework. The test for whether it is
 holding is mechanical — a default `cargo tree -p dora-daemon` contains no
 extension crate, and `dora-daemon` contains no `unsafe` beyond the seven
 platform sites in `shutdown.rs`, `running_dataflow.rs` and
 `spawn/prepared.rs`.
+
+### Authenticating the direct-TCP data plane
+
+The tensor pool's direct-TCP data plane authenticates connections when
+`DORA_MEMORY_POOL_AUTH_TOKEN` is set to the same value on every participating
+daemon (unset means no handshake). The token is at most 4096 bytes. A daemon
+with a longer one reports a configuration error on both sides of the
+handshake: it refuses to send the token, and it rejects every incoming
+connection, so writes from it and to it fall back to the zenoh relay. The
+token covers the direct-TCP plane only, not the zenoh control plane, which
+must be secured separately over an untrusted link.

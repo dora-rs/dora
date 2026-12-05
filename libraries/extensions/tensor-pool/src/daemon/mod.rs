@@ -1614,6 +1614,47 @@ mod cross_pool_write_tests {
         );
     }
 
+    // The guard is held across the awaits on purpose, as in the tests below.
+    #[allow(clippy::await_holding_lock)]
+    /// #4336, receive side: a daemon whose own token is over the limit can
+    /// never match a peer (no peer may send one that long), so its gate
+    /// must name the configuration error, not report a mismatch.
+    #[tokio::test]
+    async fn an_over_long_own_token_is_a_receive_side_configuration_error() {
+        let _env_lock = CROSS_DATA_AUTH_ENV_LOCK.lock().unwrap();
+        // SAFETY (env mutation in tests): serialized by `CROSS_DATA_AUTH_ENV_LOCK`.
+        unsafe {
+            std::env::set_var(
+                CROSS_DATA_AUTH_TOKEN_ENV,
+                "x".repeat(MAX_AUTH_TOKEN_LEN + 1),
+            )
+        };
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe { std::env::remove_var(CROSS_DATA_AUTH_TOKEN_ENV) };
+            }
+        }
+        let _guard = EnvGuard;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            auth_gate_within(&mut stream, std::time::Duration::from_secs(5)).await
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        auth_handshake_send(&mut client, "short-peer-token")
+            .await
+            .expect_err("the gate must refuse the peer");
+        let gate_err = server.await.unwrap().unwrap_err();
+        assert!(
+            gate_err.contains(CROSS_DATA_AUTH_TOKEN_ENV) && gate_err.contains("limit"),
+            "must name the env var and the limit: {gate_err}"
+        );
+        assert!(!gate_err.contains("mismatch"), "not a mismatch: {gate_err}");
+    }
+
     // The guard is held across the awaits on purpose: the point is to keep
     // the env var stable for the whole handshake, and an async mutex would
     // let a sibling test's `set_var` interleave at the first await.
