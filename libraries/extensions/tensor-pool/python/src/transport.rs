@@ -2170,14 +2170,14 @@ impl Pool<'_> {
                         self.node_id,
                         buffer_id
                     );
-                    // The mirror daemon stored the pool descriptor before
-                    // its mirror-creation task ran; a failed creation (1 GiB
-                    // cap, leftover-segment EEXIST) otherwise leaves a
-                    // phantom descriptor poisoning receiver lookups until
-                    // dataflow finish. Tell the daemon to tear the
-                    // registration down — the free request drops the
+                    // Tear down what this registration left on the origin
+                    // daemon: the free request drops the origin's own
                     // descriptor, both write locks, and any table entry
-                    // (self-review, 2026-08-16).
+                    // (self-review, 2026-08-16). It does not reach the
+                    // mirror: after the failed register the origin has no
+                    // cross-machine entry, so no peer free is sent. The
+                    // mirror daemon rolls back its own descriptor when
+                    // its mirror creation fails.
                     let _ = crate::seam::free(self.node, buffer_id.clone());
                     rollback_local_pool(
                         &mut shmem,
