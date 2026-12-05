@@ -12,8 +12,12 @@ fn split_once(s: &'_ str, pat: char) -> (&'_ str, Option<&'_ str>) {
 
 fn strip_comment(s: &str) -> &str {
     let type_string = s.split_whitespace().next().unwrap_or("");
+    // Compare the base type, so bounded strings (`string<=N`) and string
+    // arrays/sequences (`string[]`, `string<=N[<=M]`, ...) get the same
+    // quote-aware handling as a bare `string` (#4431).
+    let base_type = type_string.split(['[', '<']).next().unwrap_or("");
 
-    if type_string == "string" || type_string == "wstring" {
+    if base_type == "string" || base_type == "wstring" {
         let mut in_quotes = None;
         let mut have_quotes = false;
         let bytes = s.as_bytes();
@@ -314,5 +318,49 @@ mod test {
     fn primitive_with_attached_comment() {
         let msg = parse_message_string("pkg", "Msg", "int32 LIMIT=100#comment").unwrap();
         assert_eq!(msg.constants[0].value, vec!["100".to_string()]);
+    }
+
+    // #4431: quote-aware `#` handling must cover every string-based type,
+    // not only a bare `string`/`wstring` token.
+    #[test]
+    fn hash_in_quoted_bounded_string_default() {
+        let msg = parse_message_string("pkg", "Msg", r##"string<=10 greeting "a#b""##).unwrap();
+        assert_eq!(msg.members[0].default, Some(vec!["a#b".to_string()]));
+    }
+    #[test]
+    fn hash_in_quoted_bounded_wstring_default() {
+        let msg = parse_message_string("pkg", "Msg", r##"wstring<=10 greeting "a#b""##).unwrap();
+        assert_eq!(msg.members[0].default, Some(vec!["a#b".to_string()]));
+    }
+    #[test]
+    fn hash_in_quoted_string_array_default() {
+        let msg = parse_message_string("pkg", "Msg", r##"string[] names ["a#b", "c"]"##).unwrap();
+        assert_eq!(
+            msg.members[0].default,
+            Some(vec!["a#b".to_string(), "c".to_string()])
+        );
+    }
+    #[test]
+    fn hash_in_quoted_bounded_sequence_default() {
+        let msg = parse_message_string("pkg", "Msg", r##"string[<=3] names ["a#b"]"##).unwrap();
+        assert_eq!(msg.members[0].default, Some(vec!["a#b".to_string()]));
+    }
+    #[test]
+    fn hash_in_quoted_bounded_string_array_default() {
+        let msg = parse_message_string("pkg", "Msg", r##"string<=5[2] names ["a#b", "c"] # note"##)
+            .unwrap();
+        assert_eq!(
+            msg.members[0].default,
+            Some(vec!["a#b".to_string(), "c".to_string()])
+        );
+    }
+    #[test]
+    fn comment_after_string_array_default() {
+        let msg =
+            parse_message_string("pkg", "Msg", r##"string[] names ["a", "b"] #note"##).unwrap();
+        assert_eq!(
+            msg.members[0].default,
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
     }
 }
