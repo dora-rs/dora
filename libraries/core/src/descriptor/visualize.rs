@@ -160,6 +160,14 @@ fn escape_mermaid_id(id: &str, escape_dot: bool) -> String {
     out
 }
 
+/// An edge label, quoted: data ids may contain `--` (a valid `o--x`), which
+/// Mermaid would lex as a link inside unquoted edge text. The type label part
+/// comes from a URN and is not charset-checked, so the whole label is escaped
+/// with [`escape_mermaid_label`] too.
+fn edge_label(text: &str) -> String {
+    format!("\"{}\"", escape_mermaid_label(text))
+}
+
 /// Escape Mermaid-significant characters in free-form label text (e.g. a node
 /// `description`) so it stays well-formed inside a quoted Mermaid label.
 ///
@@ -329,7 +337,8 @@ fn visualize_inputs(
     for (input_id, input) in inputs {
         match &input.mapping {
             InputMapping::Timer { .. } => {
-                writeln!(flowchart, "  {} -- {input_id} --> {target}", input.mapping).unwrap();
+                let label = edge_label(input_id.as_ref());
+                writeln!(flowchart, "  {} -- {label} --> {target}", input.mapping).unwrap();
             }
             InputMapping::Logs(filter) => {
                 // `dora/logs/{level}/{node}` names a user node, which may
@@ -344,7 +353,8 @@ fn visualize_inputs(
                     },
                     None => source,
                 };
-                writeln!(flowchart, "  {source} -- {input_id} --> {target}").unwrap();
+                let label = edge_label(input_id.as_ref());
+                writeln!(flowchart, "  {source} -- {label} --> {target}").unwrap();
             }
             InputMapping::User(mapping) => {
                 visualize_user_mapping(mapping, target, nodes, input_id, flowchart)
@@ -378,7 +388,8 @@ fn visualize_user_mapping(
                         format!("{output} as {input_id}{type_label}")
                     };
                     let source = mermaid_id(source.as_ref());
-                    writeln!(flowchart, "  {source} -- {data} --> {target}").unwrap();
+                    let label = edge_label(&data);
+                    writeln!(flowchart, "  {source} -- {label} --> {target}").unwrap();
                     source_found = true;
                 }
             }
@@ -399,14 +410,16 @@ fn visualize_user_mapping(
                         format!("{output} as {input_id}{type_label}")
                     };
                     let source = mermaid_operator_id(source.as_ref(), operator_id);
-                    writeln!(flowchart, "  {source} -- {data} --> {target}").unwrap();
+                    let label = edge_label(&data);
+                    writeln!(flowchart, "  {source} -- {label} --> {target}").unwrap();
                     source_found = true;
                 }
             }
         }
     }
     if !source_found {
-        writeln!(flowchart, "  missing>missing] -- {input_id} --> {target}").unwrap();
+        let label = edge_label(input_id.as_ref());
+        writeln!(flowchart, "  missing>missing] -- {label} --> {target}").unwrap();
     }
 }
 
@@ -585,11 +598,11 @@ nodes:
   - id: end
     path: ./source
     outputs:
-      - o
+      - o--x
   - id: style-transfer
     path: ./sink
     inputs:
-      i: end/o
+      i: end/o--x
       arm: graph.x/stage1/mid
       l: dora/logs/info/cam-.raw
   - id: cam-.raw
@@ -614,10 +627,10 @@ nodes:
             r#"  n_style_htransfer[/"**style-transfer**"\]"#,
             "subgraph s_graph_dx [graph.x]",
             "  n_graph.x/stage1[stage1]",
-            "  n_end -- o as i --> n_style_htransfer",
-            "  n_graph.x/stage1 -- mid as arm --> n_style_htransfer",
-            "  dora/timer/millis/100 -- tick --> n_graph.x/stage1",
-            "  dora/logs/info/cam_h.raw -- l --> n_style_htransfer",
+            r#"  n_end -- "o--x as i" --> n_style_htransfer"#,
+            r#"  n_graph.x/stage1 -- "mid as arm" --> n_style_htransfer"#,
+            r#"  dora/timer/millis/100 -- "tick" --> n_graph.x/stage1"#,
+            r#"  dora/logs/info/cam_h.raw -- "l" --> n_style_htransfer"#,
         ] {
             assert!(
                 flowchart.lines().any(|l| l == expected),
