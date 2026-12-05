@@ -269,7 +269,10 @@ pub fn validate_subdir(subdir: &str) -> eyre::Result<()> {
     let confined = !subdir.is_empty()
         && !subdir.starts_with(['/', '\\', '-', '~'])
         && !subdir.split(['/', '\\']).any(|c| c == "..")
-        && !subdir.contains(|c: char| c.is_control())
+        // anything the terminal filter would strip (controls, bidi
+        // overrides) is rejected outright: no repository path needs it, and an
+        // accepted subdir is echoed raw by `confine_subdir`
+        && crate::sanitize_for_terminal(subdir) == subdir
         && (subdir.len() < 2 || subdir.as_bytes()[1] != b':');
     if confined {
         Ok(())
@@ -578,6 +581,10 @@ mod tests {
             !msg.contains('\u{202E}') && !msg.contains('\x1b'),
             "{msg:?}"
         );
+        // an otherwise valid subdir with a bidi override is rejected too,
+        // not accepted and echoed later (#4370 review)
+        assert!(validate_subdir("node-hub/\u{202E}x").is_err());
+        assert!(validate_subdir("node-hub/x").is_ok());
     }
 
     #[cfg(unix)]
