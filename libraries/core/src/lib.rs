@@ -25,6 +25,34 @@ pub mod schema_once;
 pub mod topics;
 pub mod types;
 
+/// Strip control and bidirectional/format characters from untrusted text
+/// (a hub index entry, a node manifest, a remote's git output) before it
+/// reaches a terminal: it could otherwise inject terminal escapes or visually
+/// reorder the rendered line.
+///
+/// `char::is_control` only covers Unicode category **Cc** (C0/C1 controls such
+/// as ESC). It does *not* cover the bidi and separator format characters used
+/// in Trojan-Source-style spoofing (CVE-2021-42574) — right-to-left overrides,
+/// isolates, and line/paragraph separators — which can reorder or split a line
+/// on the terminal even after the controls are gone. Drop those too.
+///
+/// Newlines are controls, so they are dropped as well.
+pub fn sanitize_for_terminal(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    *c,
+                    '\u{061C}'                // arabic letter mark
+                        | '\u{200E}'..='\u{200F}' // left/right-to-left mark
+                        | '\u{2028}'..='\u{2029}' // line / paragraph separator
+                        | '\u{202A}'..='\u{202E}' // bidi embeddings + overrides
+                        | '\u{2066}'..='\u{2069}' // bidi isolates
+                )
+        })
+        .collect()
+}
+
 /// Adjusts a shared library path by adding the platform-specific prefix and suffix.
 ///
 /// Takes a base path (without platform-specific prefix and extension) and returns

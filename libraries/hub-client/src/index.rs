@@ -246,9 +246,8 @@ impl IndexCatalog {
         for part in [namespace, name] {
             if !is_valid_key_part(part) {
                 // the key is untrusted — strip control chars before echoing
-                let shown: String = format!("{namespace}/{name}")
+                let shown: String = crate::sanitize(&format!("{namespace}/{name}"))
                     .chars()
-                    .filter(|c| !c.is_control())
                     .take(128)
                     .collect();
                 eyre::bail!("invalid package key `{shown}`");

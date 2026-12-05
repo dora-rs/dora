@@ -20,32 +20,14 @@ pub mod transport;
 pub use semver;
 
 /// Strip control and bidirectional/format characters from untrusted text
-/// (index content, a remote's git output) before it reaches a terminal: a
-/// hostile index could otherwise inject terminal escapes or visually reorder
-/// the rendered line.
+/// (index content, a remote's git output) before it reaches a terminal.
+/// Newlines are dropped too; see [`sanitize_lines`] for multi-line text.
 ///
-/// `char::is_control` only covers Unicode category **Cc** (C0/C1 controls such
-/// as ESC). It does *not* cover the bidi and separator format characters used
-/// in Trojan-Source-style spoofing (CVE-2021-42574) — right-to-left overrides,
-/// isolates, and line/paragraph separators — which can reorder or split a line
-/// on the terminal even after the controls are gone. Drop those too.
-///
-/// Newlines are controls, so they are dropped as well; see
-/// [`sanitize_lines`] for multi-line text.
+/// The filter itself is [`dora_core::sanitize_for_terminal`], so the hub
+/// client, the manifest validator and the build helpers in `dora-core` can
+/// never disagree on what is stripped.
 pub fn sanitize(s: &str) -> String {
-    s.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    *c,
-                    '\u{061C}'                // arabic letter mark
-                        | '\u{200E}'..='\u{200F}' // left/right-to-left mark
-                        | '\u{2028}'..='\u{2029}' // line / paragraph separator
-                        | '\u{202A}'..='\u{202E}' // bidi embeddings + overrides
-                        | '\u{2066}'..='\u{2069}' // bidi isolates
-                )
-        })
-        .collect()
+    dora_core::sanitize_for_terminal(s)
 }
 
 /// [`sanitize`] each line of `s`, keeping the line breaks (normalized to `\n`).
@@ -147,7 +129,7 @@ pub fn validate_git_url(url: &str) -> eyre::Result<()> {
     if !valid || url.contains(|c: char| c.is_control()) {
         eyre::bail!(
             "invalid git URL `{}`: expected a https/ssh/file URL or absolute path",
-            url.chars().filter(|c| !c.is_control()).collect::<String>()
+            sanitize(url)
         );
     }
     // Defense-in-depth: reject a leading '-' in the host component.
@@ -172,7 +154,7 @@ pub fn validate_git_url(url: &str) -> eyre::Result<()> {
     if host.starts_with('-') {
         eyre::bail!(
             "invalid git URL `{}`: host component starts with '-' (option injection risk)",
-            url.chars().filter(|c| !c.is_control()).collect::<String>()
+            sanitize(url)
         );
     }
     Ok(())
@@ -194,7 +176,7 @@ pub fn validate_git_url_untrusted(url: &str) -> eyre::Result<()> {
             "index entry source `{}` is a local path; a public index must use an \
              https/ssh remote (set DORA_HUB_ALLOW_LOCAL_SOURCES=1 to allow local \
              sources for testing or mirrors)",
-            url.chars().filter(|c| !c.is_control()).collect::<String>()
+            sanitize(url)
         );
     }
     Ok(())
@@ -210,6 +192,23 @@ pub const OFFICIAL_INDEX_ALIAS: &str = "official";
 #[cfg(test)]
 mod tests {
     use super::{local_path_to_file_url, validate_git_url, validate_git_url_untrusted};
+
+    /// An index entry's `source.git` is echoed when rejected: bidi overrides
+    /// must be stripped along with controls (#4370 review).
+    #[test]
+    fn rejected_git_urls_are_sanitized() {
+        for result in [
+            validate_git_url("\u{202E}https://evil\x1b[2J"),
+            validate_git_url_untrusted("\u{202E}https://evil\x1b[2J"),
+        ] {
+            let msg = result.unwrap_err().to_string();
+            assert!(msg.contains("https://evil[2J"), "{msg:?}");
+            assert!(
+                !msg.contains('\u{202E}') && !msg.contains('\x1b'),
+                "{msg:?}"
+            );
+        }
+    }
 
     #[test]
     fn sanitize_lines_keeps_line_breaks_only() {

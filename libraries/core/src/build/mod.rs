@@ -277,10 +277,7 @@ pub fn validate_subdir(subdir: &str) -> eyre::Result<()> {
         eyre::bail!(
             "invalid git source subdir `{}`: must be a relative path inside \
              the repository",
-            subdir
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect::<String>()
+            crate::sanitize_for_terminal(subdir)
         )
     }
 }
@@ -567,6 +564,20 @@ mod tests {
         ] {
             assert!(validate_subdir(bad).is_err(), "{bad:?} should be invalid");
         }
+    }
+
+    /// The rejection echoes the (index-supplied) subdir: a bidi override in
+    /// it must not reach the terminal (#4368 / #4370 review).
+    #[test]
+    fn validate_subdir_error_strips_bidi_and_controls() {
+        let msg = validate_subdir("\u{202E}../x\x1b[2J")
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("`../x[2J`"), "{msg:?}");
+        assert!(
+            !msg.contains('\u{202E}') && !msg.contains('\x1b'),
+            "{msg:?}"
+        );
     }
 
     #[cfg(unix)]
