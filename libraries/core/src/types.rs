@@ -823,7 +823,7 @@ impl TypeRegistry {
         if urn.is_empty() || !urn.chars().all(valid_char) {
             return Err(format!(
                 "invalid type URN `{}`",
-                urn.chars().filter(|c| !c.is_control()).collect::<String>()
+                crate::sanitize_for_terminal(urn)
             ));
         }
         self.types.insert(urn.to_string(), def);
