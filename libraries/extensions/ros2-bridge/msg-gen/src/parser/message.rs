@@ -17,7 +17,16 @@ fn strip_comment(s: &str) -> &str {
         let mut in_quotes = None;
         let mut have_quotes = false;
         let bytes = s.as_bytes();
-        for (i, c) in s.char_indices() {
+        let mut chars = s.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            // Inside quotes, `\` before the closing quote char escapes it,
+            // matching the value parser in `literal.rs` (#4432).
+            if c == '\\'
+                && let Some(q) = in_quotes
+                && chars.next_if(|&(_, next)| next == q).is_some()
+            {
+                continue;
+            }
             if c == '\'' {
                 have_quotes = true;
                 if in_quotes.is_none() {
@@ -314,5 +323,23 @@ mod test {
     fn primitive_with_attached_comment() {
         let msg = parse_message_string("pkg", "Msg", "int32 LIMIT=100#comment").unwrap();
         assert_eq!(msg.constants[0].value, vec!["100".to_string()]);
+    }
+
+    // #4432: an escaped quote inside a string literal must not end the
+    // quoted region, so a later `#` stays part of the value.
+    #[test]
+    fn hash_after_escaped_double_quote() {
+        let msg = parse_message_string("pkg", "Msg", r##"string S="a\"#b""##).unwrap();
+        assert_eq!(msg.constants[0].value, vec![r##"a"#b"##.to_string()]);
+    }
+    #[test]
+    fn hash_after_escaped_single_quote() {
+        let msg = parse_message_string("pkg", "Msg", r"string S='a\'#b'").unwrap();
+        assert_eq!(msg.constants[0].value, vec!["a'#b".to_string()]);
+    }
+    #[test]
+    fn comment_after_value_with_escaped_quote() {
+        let msg = parse_message_string("pkg", "Msg", r#"string S="a\"b" # note"#).unwrap();
+        assert_eq!(msg.constants[0].value, vec![r#"a"b"#.to_string()]);
     }
 }
