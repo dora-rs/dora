@@ -13,6 +13,14 @@
 //! (DLPack spec). Pure
 //! Python cannot create such a capsule; doing so takes `ctypes`, which is
 //! already outside Python's memory-safety guarantees.
+//!
+//! The capsule is *consumed*, as the DLPack consumer protocol says: it is
+//! renamed to `"used_*"` before any Python code can run, and the managed
+//! tensor's deleter is called when the [`TensorSource`] is dropped. Merely
+//! holding an unconsumed capsule would not keep the memory alive: a
+//! `__dlpack__` written in Python can keep a reference to the capsule it
+//! returns and hand it to another consumer (`np.from_dlpack`), which would
+//! take it over and free the memory while we still read it.
 
 use std::ffi::c_void;
 
@@ -87,13 +95,63 @@ const KDL_BFLOAT: u8 = 4;
 const KDL_COMPLEX: u8 = 5;
 const KDL_BOOL: u8 = 6;
 
+/// A managed tensor taken over from a consumed DLPack capsule. Calls the
+/// producer's deleter when dropped, which releases the memory.
+///
+/// Not `Send` (it holds raw pointers), and only created with the GIL held;
+/// [`TensorSource`] ties it to a `Python<'py>` token, so it is also dropped
+/// with the GIL held, as some producers' deleters require.
+enum ManagedTensor {
+    Legacy(std::ptr::NonNull<DLManagedTensor>),
+    Versioned(std::ptr::NonNull<DLManagedTensorVersioned>),
+}
+
+impl ManagedTensor {
+    fn dl_tensor(&self) -> &DLTensor {
+        // SAFETY: we own the managed tensor (the capsule was renamed to
+        // "used_*", so neither its destructor nor another consumer touches
+        // it), and its producer keeps it valid until we call its deleter in
+        // `drop`. A `Versioned` value is only built after checking major
+        // version 1, so the 1.x layout applies.
+        unsafe {
+            match self {
+                ManagedTensor::Legacy(m) => &m.as_ref().dl_tensor,
+                ManagedTensor::Versioned(m) => &m.as_ref().dl_tensor,
+            }
+        }
+    }
+}
+
+impl Drop for ManagedTensor {
+    fn drop(&mut self) {
+        // SAFETY: as in `dl_tensor`, we own the managed tensor, so calling
+        // its deleter once, here, is the release the DLPack spec asks of a
+        // consumer. A null deleter means there is nothing to release.
+        unsafe {
+            match self {
+                ManagedTensor::Legacy(m) => {
+                    if let Some(deleter) = m.as_ref().deleter {
+                        deleter(m.as_ptr());
+                    }
+                }
+                ManagedTensor::Versioned(m) => {
+                    if let Some(deleter) = m.as_ref().deleter {
+                        deleter(m.as_ptr());
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A source tensor's memory, as its DLPack producer describes it.
 ///
-/// Holds the capsule, which keeps the memory alive: `ptr` is valid for reads
-/// of `size` bytes for as long as this value exists. Don't keep `ptr` past
-/// the drop.
+/// Owns the consumed managed tensor, which keeps the memory alive: `ptr` is
+/// valid for reads of `size` bytes for as long as this value exists. Don't
+/// keep `ptr` past the drop.
 pub(crate) struct TensorSource<'py> {
-    _capsule: Bound<'py, PyCapsule>,
+    _managed: ManagedTensor,
+    _py: Python<'py>,
     /// Address of the first byte (`data + byte_offset`). A host address for
     /// `device == "cpu"`, a CUDA device address for `"cuda:N"`.
     pub ptr: u64,
@@ -121,20 +179,18 @@ pub(crate) fn tensor_source<'py>(source: &Bound<'py, PyAny>) -> eyre::Result<Ten
         )?,
         Err(_) => source.clone(),
     };
+    let py = tensor.py();
     let tensor = exportable(tensor)?;
-    let (capsule, dl_tensor) = export(&tensor)?;
-    // SAFETY: `export` returns a pointer into the managed tensor that
-    // `capsule` owns. The producer keeps it, and the `shape`/`strides` arrays
-    // it points to, valid until the capsule is consumed or destroyed (DLPack
-    // spec). We hold `capsule` for this whole function, never consume it, and
-    // copy every field out before returning.
-    let tensor = unsafe { dl_tensor.as_ref() };
+    let managed = export(&tensor)?;
+    let tensor = managed.dl_tensor();
     let ndim = usize::try_from(tensor.ndim).ok().context("negative ndim")?;
     let (shape, strides) = if ndim == 0 {
         (Vec::new(), None)
     } else {
-        // SAFETY: as above; for `ndim > 0`, `shape` points to `ndim` values,
-        // and `strides` is null or points to `ndim` values.
+        // SAFETY: the producer keeps the `shape`/`strides` arrays valid
+        // until the deleter runs, which is not before `managed` drops. For
+        // `ndim > 0`, `shape` points to `ndim` values, and `strides` is null
+        // or points to `ndim` values (DLPack spec).
         unsafe {
             eyre::ensure!(!tensor.shape.is_null(), "DLPack shape is null");
             let shape = std::slice::from_raw_parts(tensor.shape, ndim).to_vec();
@@ -153,7 +209,8 @@ pub(crate) fn tensor_source<'py>(source: &Bound<'py, PyAny>) -> eyre::Result<Ten
     };
     let checked = layout.check()?;
     Ok(TensorSource {
-        _capsule: capsule,
+        _managed: managed,
+        _py: py,
         ptr: checked.ptr,
         size: checked.size,
         dtype: checked.dtype,
@@ -192,17 +249,15 @@ fn exportable<'py>(tensor: Bound<'py, PyAny>) -> eyre::Result<Bound<'py, PyAny>>
     Ok(tensor)
 }
 
-/// Export `tensor` through DLPack and return the capsule together with the
-/// `DLTensor` inside it, which is valid for as long as the capsule is held.
+/// Export `tensor` through DLPack and consume the capsule, taking over its
+/// managed tensor.
 ///
 /// Asks for a versioned (DLPack 1.x) capsule first, which numpy needs to
 /// export a read-only array, and falls back to the legacy call for producers
 /// that predate `max_version`. A CUDA tensor is exported for the legacy
 /// default stream (`stream=1`), so the producer orders its pending work
 /// before the synchronous copies the transport makes on that stream.
-fn export<'py>(
-    tensor: &Bound<'py, PyAny>,
-) -> eyre::Result<(Bound<'py, PyCapsule>, std::ptr::NonNull<DLTensor>)> {
+fn export(tensor: &Bound<'_, PyAny>) -> eyre::Result<ManagedTensor> {
     let py = tensor.py();
     let is_cuda = tensor
         .call_method0("__dlpack_device__")
@@ -230,31 +285,46 @@ fn export<'py>(
         .cast_into::<PyCapsule>()
         .map_err(|_| eyre::eyre!("`__dlpack__` did not return a capsule"))?;
 
+    // From here until the rename, nothing may run Python code: another
+    // thread or a finalizer could otherwise consume the capsule first.
     if let Ok(versioned) = capsule.pointer_checked(Some(c"dltensor_versioned")) {
         let versioned = versioned.cast::<DLManagedTensorVersioned>();
         // SAFETY: a capsule named "dltensor_versioned" holds a
         // `DLManagedTensorVersioned*` (DLPack spec), valid while the capsule
-        // lives. Only `version` is read before the major version is checked,
-        // as the spec requires: its layout is the same in every version. The
-        // read goes through a place projection, not `as_ref()`, so it claims
-        // only that field and not the whole 1.x struct.
+        // is unconsumed. Only `version` is read before the major version is
+        // checked, as the spec requires: its layout is the same in every
+        // version. The read goes through a place projection, not `as_ref()`,
+        // so it claims only that field and not the whole 1.x struct.
         let major = unsafe { (*versioned.as_ptr()).version.major };
+        // An unknown major version is left unconsumed, so the capsule's own
+        // destructor releases it: we cannot call a deleter we can't locate.
         eyre::ensure!(
             major == 1,
             "unsupported DLPack major version {major} (need 1)"
         );
-        // SAFETY: as above; a 1.x managed tensor has this layout.
-        let dl_tensor = unsafe { std::ptr::NonNull::from(&versioned.as_ref().dl_tensor) };
-        return Ok((capsule, dl_tensor));
+        consume(&capsule, c"used_dltensor_versioned")?;
+        return Ok(ManagedTensor::Versioned(versioned));
     }
     let managed = capsule
         .pointer_checked(Some(c"dltensor"))
         .wrap_err("`__dlpack__` did not return an unconsumed DLPack capsule")?
         .cast::<DLManagedTensor>();
-    // SAFETY: a capsule named "dltensor" holds a `DLManagedTensor*` (DLPack
-    // spec), valid while the capsule lives.
-    let dl_tensor = unsafe { std::ptr::NonNull::from(&managed.as_ref().dl_tensor) };
-    Ok((capsule, dl_tensor))
+    consume(&capsule, c"used_dltensor")?;
+    Ok(ManagedTensor::Legacy(managed))
+}
+
+/// Mark `capsule` as consumed, so its destructor and other consumers leave
+/// the managed tensor to us (DLPack spec). The caller must then release the
+/// tensor through its deleter.
+fn consume(capsule: &Bound<'_, PyCapsule>, used_name: &'static std::ffi::CStr) -> eyre::Result<()> {
+    // SAFETY: `capsule` is a live capsule object, and `used_name` is a
+    // static C string, so it outlives the capsule as `PyCapsule_SetName`
+    // requires.
+    let status = unsafe { pyo3::ffi::PyCapsule_SetName(capsule.as_ptr(), used_name.as_ptr()) };
+    if status != 0 {
+        return Err(PyErr::fetch(capsule.py())).wrap_err("could not consume the DLPack capsule");
+    }
+    Ok(())
 }
 
 /// The fields of a `DLTensor`, copied out so they can be checked without
@@ -531,6 +601,35 @@ mod tests {
             assert_eq!((source.ptr, source.size), (data_ptr, 24));
             assert_eq!(source.shape, vec![2, 3]);
             assert_eq!(source.dtype, "torch.float32");
+
+            // The capsule is consumed: a producer that keeps a reference to
+            // the capsule it returned cannot hand it to another consumer and
+            // have the memory freed while the source is held, and the memory
+            // is released once the source is dropped.
+            let keeper = pyo3::types::PyModule::from_code(
+                py,
+                c"import weakref\nimport numpy as np\nclass Keeper:\n    def __init__(self):\n        a = np.ones(1 << 18, dtype=np.float32)\n        self.ref = weakref.ref(a)\n        self.a = a\n    def __dlpack__(self, **kwargs):\n        self.c = self.a.__dlpack__(**kwargs)\n        del self.a\n        return self.c\n    def __dlpack_device__(self):\n        return (1, 0)\nclass Steal:\n    def __init__(self, c):\n        self.c = c\n    def __dlpack__(self, **kwargs):\n        return self.c\n    def __dlpack_device__(self):\n        return (1, 0)\ndef steal(keeper):\n    try:\n        np.from_dlpack(Steal(keeper.c))\n    except Exception:\n        return False\n    return True\n",
+                c"keeper.py",
+                c"keeper",
+            )
+            .unwrap();
+            let evil = keeper.getattr("Keeper").unwrap().call0().unwrap();
+            let alive =
+                |evil: &Bound<'_, PyAny>| !evil.getattr("ref").unwrap().call0().unwrap().is_none();
+            let source = tensor_source(&evil).unwrap();
+            assert_eq!(source.size, 1 << 20);
+            let stolen: bool = keeper
+                .getattr("steal")
+                .unwrap()
+                .call1((&evil,))
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(!stolen, "a consumed capsule must not be consumable again");
+            assert!(alive(&evil), "the memory must live while the source does");
+            drop(source);
+            evil.delattr("c").unwrap();
+            assert!(!alive(&evil), "dropping the source must release the memory");
 
             // A read-only array exports through a versioned capsule.
             let kwargs = PyDict::new(py);
