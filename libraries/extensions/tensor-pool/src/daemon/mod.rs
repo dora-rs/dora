@@ -1616,6 +1616,68 @@ mod cross_pool_write_tests {
 
     // The guard is held across the awaits on purpose, as in the tests below.
     #[allow(clippy::await_holding_lock)]
+    /// #4336 as reported: both daemons hold the same over-long token. The
+    /// origin must not open a connection it can only drop unused, and the
+    /// mirror must name the configuration error before reading anything,
+    /// not log an early EOF for every write.
+    #[tokio::test]
+    async fn the_same_over_long_token_on_both_sides_is_reported_on_both() {
+        let _env_lock = CROSS_DATA_AUTH_ENV_LOCK.lock().unwrap();
+        // SAFETY (env mutation in tests): serialized by `CROSS_DATA_AUTH_ENV_LOCK`.
+        unsafe {
+            std::env::set_var(
+                CROSS_DATA_AUTH_TOKEN_ENV,
+                "x".repeat(MAX_AUTH_TOKEN_LEN + 1),
+            )
+        };
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe { std::env::remove_var(CROSS_DATA_AUTH_TOKEN_ENV) };
+            }
+        }
+        let _guard = EnvGuard;
+        let names_the_limit =
+            |e: &str| e.contains(CROSS_DATA_AUTH_TOKEN_ENV) && e.contains("limit");
+
+        // Origin: the write fails up front, and nothing reaches the listener.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let conns = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let err = send_cross_data_frame(
+            &conns,
+            listener.local_addr().unwrap(),
+            Uuid::new_v4(),
+            "pool_node_0",
+            1,
+            &[0u8; 16],
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(names_the_limit(&err), "origin: {err}");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "the origin must not connect with an unusable token"
+        );
+
+        // Mirror: a peer that connects and sends nothing (what the origin
+        // did before) is refused with the configuration error.
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            auth_gate_within(&mut stream, std::time::Duration::from_secs(5)).await
+        });
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let gate_err = server.await.unwrap().unwrap_err();
+        drop(client);
+        assert!(names_the_limit(&gate_err), "mirror: {gate_err}");
+        assert!(!gate_err.contains("eof"), "mirror: {gate_err}");
+    }
+
+    // The guard is held across the awaits on purpose, as in the tests below.
+    #[allow(clippy::await_holding_lock)]
     /// #4336, receive side: a daemon whose own token is over the limit can
     /// never match a peer (no peer may send one that long), so its gate
     /// must name the configuration error, not report a mismatch.

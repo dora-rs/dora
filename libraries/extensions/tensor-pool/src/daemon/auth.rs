@@ -74,6 +74,17 @@ pub(crate) const AUTH_FAIL: u8 = 0;
 /// a configuration error instead of as a peer rejection (#4336).
 pub(crate) const MAX_AUTH_TOKEN_LEN: usize = 4096;
 
+/// Refuse a configured token over [`MAX_AUTH_TOKEN_LEN`]: no peer can send
+/// or accept one, so every handshake with it would fail. Checked before any
+/// connection is opened or any handshake byte read, on both sides.
+pub(crate) fn check_auth_token_len(token: &str) -> Result<(), String> {
+    if token.len() > MAX_AUTH_TOKEN_LEN {
+        Err(token_too_long(token.len()))
+    } else {
+        Ok(())
+    }
+}
+
 fn token_too_long(len: usize) -> String {
     format!(
         "{CROSS_DATA_AUTH_TOKEN_ENV} is {len} bytes, over the \
@@ -92,9 +103,7 @@ pub(crate) async fn auth_handshake_send(
     token: &str,
 ) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
-    if token.len() > MAX_AUTH_TOKEN_LEN {
-        return Err(token_too_long(token.len()));
-    }
+    check_auth_token_len(token)?;
     stream
         .write_all(&CROSS_DATA_AUTH_MAGIC)
         .await
@@ -149,6 +158,15 @@ async fn auth_handshake_reply(stream: &mut tokio::net::TcpStream, reply: u8) -> 
 /// answered with `AUTH_FAIL` here.
 async fn auth_handshake_check(stream: &mut tokio::net::TcpStream) -> Result<(), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Before reading anything: with its own token over the limit no peer can
+    // match it, and a peer holding the same token sends nothing at all, so a
+    // later check would only ever see an early EOF (#4336).
+    if let Some(own) = cross_data_auth_token()
+        && let Err(e) = check_auth_token_len(&own)
+    {
+        let _ = stream.write_all(&[AUTH_FAIL]).await;
+        return Err(e);
+    }
     let mut magic = [0u8; 9];
     stream
         .read_exact(&mut magic)
@@ -176,12 +194,6 @@ async fn auth_handshake_check(stream: &mut tokio::net::TcpStream) -> Result<(), 
         .await
         .map_err(|e| format!("auth handshake read failed: {e}"))?;
     let expected = cross_data_auth_token().unwrap_or_default();
-    if expected.len() > MAX_AUTH_TOKEN_LEN {
-        // No peer can send a token this long, so name the real cause
-        // rather than reporting a mismatch.
-        let _ = stream.write_all(&[AUTH_FAIL]).await;
-        return Err(token_too_long(expected.len()));
-    }
     // Constant-time comparison (parity with the message-layer auth): the
     // handshake token is a shared deployment secret, so a timing side
     // channel on the comparison would leak it byte by byte.

@@ -153,8 +153,9 @@ platform sites in `shutdown.rs`, `running_dataflow.rs` and
 The tensor pool's direct-TCP data plane authenticates connections when
 `DORA_MEMORY_POOL_AUTH_TOKEN` is set to the same value on every participating
 daemon (unset means no handshake). The token is at most 4096 bytes. A daemon
-with a longer one reports a configuration error on both sides of the
-handshake: it refuses to send the token, and it rejects every incoming
-connection, so writes from it and to it fall back to the zenoh relay. The
+with a longer one reports it as a configuration error on both sides: it opens
+no direct-TCP connection of its own, and it rejects every incoming one before
+reading the peer's handshake, so writes from it and to it fall back to the
+zenoh relay. The
 token covers the direct-TCP plane only, not the zenoh control plane, which
 must be secured separately over an untrusted link.
