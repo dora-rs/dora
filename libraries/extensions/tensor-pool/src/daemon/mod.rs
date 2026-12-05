@@ -1774,11 +1774,18 @@ mod cross_pool_write_tests {
         assert_eq!((), (), "shared token must pass the gate");
     }
 
+    // The guard is held across the awaits on purpose, as in the tests above.
+    #[allow(clippy::await_holding_lock)]
     /// A peer that connects and never sends the handshake is dropped after
     /// the auth bound, not after the 300 s frame-read bound (#4033).
     #[tokio::test]
     async fn auth_gate_times_out_a_silent_peer() {
         assert!(CROSS_DATA_AUTH_TIMEOUT < CROSS_DATA_READ_TIMEOUT);
+        // The gate reads the daemon's own token before the peer's handshake,
+        // so a sibling test's over-long token would reject the peer at once.
+        let _env_lock = CROSS_DATA_AUTH_ENV_LOCK.lock().unwrap();
+        // SAFETY (env mutation in tests): serialized by `CROSS_DATA_AUTH_ENV_LOCK`.
+        unsafe { std::env::remove_var(CROSS_DATA_AUTH_TOKEN_ENV) };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
