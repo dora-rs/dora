@@ -236,8 +236,12 @@ fn kill_process_group(
         }
         // Not a group leader after all (the node called `setsid`), or the
         // group is already gone: fall back to the process itself.
-        // SAFETY: `kill` has no memory-safety preconditions; the pid is one of
-        // this process's own children, checked upstream as for `killpg` above.
+        // SAFETY: `kill` has no memory-safety preconditions. It is not
+        // guaranteed to hit one of this process's children, though: on the
+        // group-fallback path of `live_children` the leader has exited, and
+        // `pid_recycled_into_stranger` keeps a pid the OS gave to a non-child
+        // that does not lead group `pid`. If `killpg` then fails (the group
+        // emptied since the probe), this signals that unrelated process.
         unsafe { libc::kill(pid as i32, libc::SIGKILL) == 0 }
     }
     #[cfg(not(unix))]
