@@ -7939,6 +7939,57 @@ async fn resent_finish_report_finalizes_a_recovering_dataflow() {
     );
 }
 
+/// A resent finish report that finalizes a recovered dataflow as `Failed`
+/// must cap the persisted error like every other `Failed` write
+/// (`RunningDataflow::make_record`). Each node's stderr can be up to 16 KiB,
+/// so without the cap the record grows with the number of failed nodes.
+#[tokio::test]
+async fn resent_failed_finish_report_caps_the_persisted_error() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let daemon_id = DaemonId::new(Some("machine".to_string()));
+    let node_id: NodeId = "sender".to_string().into();
+    store
+        .put_dataflow(&recovering_record(
+            dataflow_id,
+            BTreeMap::from([(node_id.clone(), daemon_id.clone())]),
+        ))
+        .expect("seed recovering record");
+    let mut coordinator = coordinator_with_store(store.clone());
+    let clock = coordinator.clock.clone();
+
+    let error = NodeError {
+        timestamp: clock.new_timestamp(),
+        cause: NodeErrorCause::Other {
+            stderr: "x".repeat(10_000),
+        },
+        exit_status: NodeExitStatus::Unknown,
+    };
+    coordinator
+        .handle_dataflow_event(
+            dataflow_id,
+            DataflowEvent::DataflowFinishedOnDaemon {
+                daemon_id: daemon_id.clone(),
+                result: finish_result(&clock, BTreeMap::from([(node_id, Err(error))])),
+            },
+        )
+        .await
+        .expect("handle the resent finish report");
+
+    let record = store
+        .get_dataflow(&dataflow_id)
+        .expect("store lookup")
+        .expect("record present");
+    match record.status {
+        StoreDataflowStatus::Failed { error, .. } => assert!(
+            error.len() <= crate::state::MAX_ERROR_BYTES,
+            "the persisted error must be capped at MAX_ERROR_BYTES, got {}",
+            error.len()
+        ),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
 /// `Recovering` can also mean every daemon dropped while some were still
 /// running. A report that covers only part of the dataflow must not finalize
 /// it, or the daemon that has not reported yet is stopped as an orphan even
