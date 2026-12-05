@@ -2,7 +2,7 @@
 #
 # The label is added when a PR conflicts with the default branch and removed
 # as soon as it stops conflicting — whether the author rebased (handled by the
-# `pull_request_target` trigger) or someone else's merge into main resolved the
+# `workflow_run` trigger) or someone else's merge into main resolved the
 # overlap (handled by the `push` trigger, which rescans every open PR).
 #
 # GitHub computes mergeability lazily: a freshly invalidated PR reports
@@ -16,15 +16,26 @@ name: Needs rebase
 on:
   push:
     branches: [main]
-  pull_request_target:
-    types: [opened, reopened, synchronize]
+  # The PR's own pushes, relayed through the unprivileged pr-activity.yml.
+  # That relay replaces `pull_request_target`, which GitHub now blocks on
+  # public repositories; read its header before changing how this file uses
+  # the run. GitHub does not start the relay while a PR conflicts, so a push
+  # that leaves a PR conflicting is picked up by the sweeps below instead.
+  workflow_run:
+    workflows: [PR activity]
+    types: [completed]
   # Safety net for runs lost to API errors or missed events.
   schedule:
     - cron: "17 5 * * *"
   workflow_dispatch:
 
-# `pull_request_target` runs in the context of the base repo, so the token has
-# write access even for PRs from forks. No code from the PR is checked out.
+# `workflow_run` runs this file from the default branch, so the token has
+# write access even for PRs from forks.
+#
+# SECURITY: never check out, build, or run anything from a PR in this
+# workflow, and never pass `workflow_run` fields other than GitHub-set ones
+# (see pr-activity.yml) into a shell. Anything that needs PR code belongs in a
+# `pull_request` workflow with a read-only token instead.
 permissions:
   # `issues: write` is required in addition to `pull-requests: write`:
   # `ensureLabelExists` calls `issues.getLabel` / `issues.createLabel`, which are
@@ -37,13 +48,22 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: needs-rebase-${{ github.event_name == 'pull_request_target' && github.event.number || 'repo' }}
+  # Only relayed pushes share a per-commit group. Relayed reviews also complete
+  # a `PR activity` run on the same commit, and the job-level `if` skips them
+  # only after they have joined the group, so a shared group would let a review
+  # cancel an in-flight sync and then do nothing. They get a group of their own.
+  group: needs-rebase-${{ github.event_name != 'workflow_run' && 'repo' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_sha) || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   sync:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Reviews don't change mergeability, so only relayed PR events count.
+    if: >-
+      github.event_name != 'workflow_run'
+      || (github.event.workflow_run.event == 'pull_request'
+          && github.event.workflow_run.conclusion == 'success')
     steps:
       - name: Sync needs-rebase label
         uses: actions/github-script@v9
@@ -111,13 +131,36 @@ jobs:
               return pr;
             }
 
-            const singlePr = context.eventName === 'pull_request_target';
+            // The PRs at a relayed run's head commit. Uses only the fields
+            // GitHub sets itself: the relay's own file comes from the PR (see
+            // pr-activity.yml). `pull_requests` on the run is empty for PRs
+            // from forks, so match the head commit and repository instead.
+            async function relayedPrNumbers() {
+              const run = context.payload.workflow_run;
+              const prs = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: 'open',
+                base: baseBranch,
+                per_page: 100,
+              });
+              return prs
+                .filter(
+                  (pr) =>
+                    pr.head.sha === run.head_sha &&
+                    pr.head.repo?.full_name === run.head_repository?.full_name
+                )
+                .map((pr) => pr.number);
+            }
+
+            const singlePr = context.eventName === 'workflow_run';
+            const relayed = singlePr ? await relayedPrNumbers() : [];
             // On a sweep every open PR is invalidated at once, so re-poll with
             // the same bulk query instead of one request per undecided PR.
             const fetchAll = singlePr
               ? async () => {
-                  const pr = await getPr(context.payload.pull_request.number);
-                  return pr ? [pr] : [];
+                  const prs = await Promise.all(relayed.map(getPr));
+                  return prs.filter((pr) => pr !== null);
                 }
               : listOpenPrs;
 
