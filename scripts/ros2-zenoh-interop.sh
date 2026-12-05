@@ -6,7 +6,11 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "$ROOT/scripts/cargo-target-dir.sh"
 TARGET_DIR="$(cargo_target_dir "$ROOT")"
 COMPOSE=(docker compose -f "$ROOT/docker-compose.ros2-zenoh.yml" --profile)
-CASES=(topic-pub topic-sub service-client service-server action-client action-server graph domain namespace qos-transient-local parameters parameter-client rosout)
+PY_CASES=(topic-pub topic-sub service-client service-server action-client action-server graph domain namespace qos-transient-local parameters parameter-client rosout)
+# The YAML-bridge cells of the DDS matrix, run on native Zenoh.
+# shellcheck source=../tests/ros2-dds/fixtures/yaml-cases.sh
+source "$ROOT/tests/ros2-dds/fixtures/yaml-cases.sh" # YAML_CASES
+CASES=("${PY_CASES[@]}" "${YAML_CASES[@]}")
 DISTRO=${1:-}
 CASE=${2:-all}
 
@@ -100,10 +104,28 @@ maturin build --release --manifest-path "$ROOT/libraries/extensions/ros2-bridge/
   --target "$DORA_ROS2_ZENOH_PYTHON" pyarrow \
   "$WHEEL_DIR"/dora_ros2_bridge_python-*.whl
 
+# The YAML cells run `dora run` on the examples/ros2-bridge dataflows, so they
+# need the CLI, the example nodes and the bridge node built for the distro, as
+# in scripts/ros2-dds-interop.sh: each package by its own `cargo build -p`, the
+# command its dataflow runs, so `dora run` finds it built.
+if [[ $CASE == all || $CASE == yaml-* ]]; then
+  cargo build -p dora-cli
+  for package in yaml-bridge-service-handler yaml-bridge-service-requester \
+    yaml-bridge-action-server-handler yaml-bridge-action-goal; do
+    cargo build -p "$package"
+  done
+  BIN_DIR="$TARGET_DIR/ros2-zenoh-$DISTRO/bin"
+  mkdir -p "$BIN_DIR"
+  cargo build -p dora-ros2-bridge-node --features "ros2-$DISTRO"
+  cp "$TARGET_DIR/debug/dora-ros2-bridge-node" "$BIN_DIR/"
+  export PATH="$BIN_DIR:$TARGET_DIR/debug:$PATH"
+fi
+
 run_case() {
-  local name=$1
+  local name=$1 runner=run-case.sh
+  [[ $name == yaml-* ]] && runner=run-yaml-case.sh
   echo "CASE $DISTRO $name"
-  "$ROOT/tests/ros2-zenoh/fixtures/run-case.sh" "$DISTRO" "$name" "$PROJECT" "$service"
+  "$ROOT/tests/ros2-zenoh/fixtures/$runner" "$DISTRO" "$name" "$PROJECT" "$service"
   echo "PASS $DISTRO $name"
 }
 
