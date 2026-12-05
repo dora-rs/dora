@@ -425,10 +425,13 @@ mod tests {
         let resolved = super::absolute_overlay_path(Some(std::path::Path::new("overlay.json5")))
             .unwrap()
             .unwrap();
+        // Not compared against `current_dir()`: other tests in this binary
+        // change the process cwd, so a second read could see another one.
         assert!(resolved.is_absolute(), "{}", resolved.display());
-        assert_eq!(
-            resolved,
-            std::env::current_dir().unwrap().join("overlay.json5")
+        assert!(
+            resolved.ends_with("overlay.json5"),
+            "{}",
+            resolved.display()
         );
         assert_eq!(super::absolute_overlay_path(None).unwrap(), None);
     }
