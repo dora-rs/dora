@@ -48,7 +48,11 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: needs-rebase-${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || 'repo' }}
+  # Only relayed pushes share a per-commit group. Relayed reviews also complete
+  # a `PR activity` run on the same commit, and the job-level `if` skips them
+  # only after they have joined the group, so a shared group would let a review
+  # cancel an in-flight sync and then do nothing. They get a group of their own.
+  group: needs-rebase-${{ github.event_name != 'workflow_run' && 'repo' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_sha) || github.run_id }}
   cancel-in-progress: true
 
 jobs:

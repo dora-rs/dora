@@ -47,9 +47,11 @@ permissions:
 concurrency:
   # Every run in a group performs the same idempotent swap, so superseding an
   # in-flight one is safe: the newest run re-reads the PR and finishes the job.
-  # A relayed run only knows the PR's head commit until it asks the API, so it
-  # groups by that; a comment groups by the PR number.
-  group: waiting-for-review-${{ github.event.issue.number || github.event.workflow_run.head_sha }}
+  # A relayed push only knows the PR's head commit until it asks the API, so it
+  # groups by that; a comment groups by the PR number. A relayed review gets a
+  # group of its own: most come from someone other than the author, so they
+  # would cancel an in-flight swap for a push and then do nothing themselves.
+  group: waiting-for-review-${{ github.event.issue.number || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_sha) || github.run_id }}
   cancel-in-progress: true
 
 jobs:
