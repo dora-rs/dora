@@ -1507,7 +1507,7 @@ register_operator!(MyOperator);
 crate-type = ["cdylib"]
 
 [dependencies]
-dora-operator-api = { workspace = true }
+dora-operator-api = "1"
 ```
 
 ### Python Operator
