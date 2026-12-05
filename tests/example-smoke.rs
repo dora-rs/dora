@@ -420,6 +420,103 @@ fn smoke_rust_dataflow_run_flushes_logs() {
     );
 }
 
+/// Run `dora logs <uuid> --node <node> --follow` and return its stdout, failing
+/// the test if it has not exited (successfully) within `timeout`.
+fn follow_logs_until_exit(dora: &str, uuid: &str, node: &str, timeout: Duration) -> String {
+    let mut child = Command::new(dora)
+        .args(["logs", uuid, "--node", node, "--follow"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn dora logs --follow");
+    let deadline = std::time::Instant::now() + timeout;
+    while child
+        .try_wait()
+        .expect("failed to poll dora logs")
+        .is_none()
+    {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().expect("failed to reap dora logs");
+            cleanup_stale(dora);
+            panic!(
+                "`dora logs --follow` was still running {timeout:?} after the \
+                 dataflow started; it must exit once the dataflow finishes.\n\
+                 stdout:\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let output = child.wait_with_output().expect("failed to read dora logs");
+    assert!(
+        output.status.success(),
+        "dora logs --follow failed\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// `dora logs --follow` against the coordinator ends when the dataflow does,
+/// both when it is followed while running and when it had already finished
+/// (the coordinator keeps the subscription's log channel open either way).
+/// rust-dataflow's source node stops after 100 ticks, so it finishes alone.
+#[test]
+fn smoke_logs_follow_exits_when_dataflow_finishes() {
+    ensure_cli_built();
+    ensure_rust_nodes_built();
+
+    let dora = dora_bin();
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let full_yaml = Path::new(manifest_dir).join("examples/rust-dataflow/dataflow.yml");
+    let yaml = full_yaml.to_str().unwrap();
+
+    cleanup_stale(&dora);
+    let up_status = Command::new(&dora)
+        .arg("up")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("failed to run dora up");
+    assert!(up_status.success(), "dora up failed");
+    let build_status = Command::new(&dora)
+        .args(["build", yaml])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("failed to run dora build");
+    assert!(build_status.success(), "dora build failed");
+
+    let start = Command::new(&dora)
+        .args(["start", yaml, "--detach"])
+        .output()
+        .expect("failed to run dora start");
+    assert!(start.status.success(), "dora start failed");
+    let start_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&start.stdout),
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let uuid = start_output
+        .split_whitespace()
+        .find(|word| uuid::Uuid::parse_str(word).is_ok())
+        .unwrap_or_else(|| panic!("no dataflow id in `dora start` output:\n{start_output}"))
+        .to_owned();
+
+    // Followed from the start; the dataflow runs for about a second.
+    let live = follow_logs_until_exit(&dora, &uuid, "rust-sink", Duration::from_secs(60));
+    // Followed again once it has finished.
+    let finished = follow_logs_until_exit(&dora, &uuid, "rust-sink", Duration::from_secs(30));
+    cleanup_stale(&dora);
+
+    for (when, stdout) in [("while running", &live), ("after finishing", &finished)] {
+        assert!(
+            stdout.contains("sink received message:"),
+            "`dora logs --follow` {when} printed none of the sink's lines.\nstdout:\n{stdout}"
+        );
+    }
+}
+
 #[test]
 fn smoke_rust_dataflow_dynamic() {
     ensure_rust_nodes_built();
