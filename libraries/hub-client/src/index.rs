@@ -517,9 +517,11 @@ pub fn is_valid_key_part(part: &str) -> bool {
 /// verbatim (an unknown key, a bad value), and a YAML key or string can hold
 /// any escaped character, so a hostile index could otherwise put terminal
 /// escapes or bidi overrides into an error that `dora build` / `dora run`
-/// print as-is (#4368). The message is sanitized where it is created.
+/// print as-is (#4368). The message is sanitized where it is created, with
+/// newlines dropped too: serde's messages are single-line, so an embedded
+/// newline can only come from the file and would forge an extra output line.
 fn parse_index_yaml<T: serde::de::DeserializeOwned>(raw: &str) -> eyre::Result<T> {
-    serde_yaml::from_str(raw).map_err(|err| eyre::eyre!(crate::sanitize_lines(&err.to_string())))
+    serde_yaml::from_str(raw).map_err(|err| eyre::eyre!(crate::sanitize(&err.to_string())))
 }
 
 /// Read a small catalog file, bounding the read itself (a metadata-size
@@ -848,7 +850,7 @@ mod tests {
     fn parse_errors_do_not_quote_raw_control_characters() {
         let (tmp, catalog) = fixture();
         let pkg = tmp.path().join("dora-rs/dora-yolo");
-        let hostile = "\"\\e[31mX\\u202Eq\": 1\n";
+        let hostile = "\"\\e[31mX\\u202Eq\\nwarning: forged\": 1\n";
         std::fs::write(pkg.join("0.7.0.yml"), hostile).unwrap();
 
         let entry_err = catalog
@@ -860,6 +862,8 @@ mod tests {
             assert!(msg.contains("[31mXq"), "{msg:?}");
             assert!(!msg.contains('\x1b'), "{msg:?}");
             assert!(!msg.contains('\u{202E}'), "{msg:?}");
+            // a newline in the key would forge an extra output line
+            assert!(!msg.contains('\n'), "{msg:?}");
         }
     }
 

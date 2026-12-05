@@ -126,7 +126,10 @@ pub fn validate_git_url(url: &str) -> eyre::Result<()> {
     // absolute paths are accepted for local repositories (tests, mirrors) —
     // both Unix (`/repo`) and Windows (`C:\repo`) forms
     let valid = SCHEMES.iter().any(|s| url.starts_with(s)) || is_local_path(url);
-    if !valid || url.contains(|c: char| c.is_control()) {
+    // a URL carrying anything `sanitize` would strip (controls, bidi
+    // overrides) is rejected outright: no git URL needs them, and an
+    // accepted one is echoed raw later (`dora hub fetch`, #4370 review)
+    if !valid || sanitize(url) != url {
         eyre::bail!(
             "invalid git URL `{}`: expected a https/ssh/file URL or absolute path",
             sanitize(url)
@@ -208,6 +211,16 @@ mod tests {
                 "{msg:?}"
             );
         }
+    }
+
+    /// An otherwise valid URL with a bidi override is rejected, not
+    /// accepted and echoed later.
+    #[test]
+    fn git_urls_with_bidi_overrides_are_rejected() {
+        let url = "https://github.com/acme/\u{202E}oloy";
+        assert!(validate_git_url(url).is_err());
+        assert!(validate_git_url_untrusted(url).is_err());
+        assert!(validate_git_url("https://github.com/acme/yolo").is_ok());
     }
 
     #[test]
