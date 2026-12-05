@@ -328,8 +328,23 @@ fn visualize_inputs(
 ) {
     for (input_id, input) in inputs {
         match &input.mapping {
-            mapping @ (InputMapping::Timer { .. } | InputMapping::Logs(_)) => {
-                writeln!(flowchart, "  {mapping} -- {input_id} --> {target}").unwrap();
+            InputMapping::Timer { .. } => {
+                writeln!(flowchart, "  {} -- {input_id} --> {target}", input.mapping).unwrap();
+            }
+            InputMapping::Logs(filter) => {
+                // `dora/logs/{level}/{node}` names a user node, which may
+                // contain `--` or `-.`: escape that last segment like any id.
+                let source = input.mapping.to_string();
+                let source = match &filter.node_filter {
+                    Some(node) => match source.strip_suffix(node.as_ref()) {
+                        Some(prefix) => {
+                            format!("{prefix}{}", escape_mermaid_id(node.as_ref(), false))
+                        }
+                        None => source,
+                    },
+                    None => source,
+                };
+                writeln!(flowchart, "  {source} -- {input_id} --> {target}").unwrap();
             }
             InputMapping::User(mapping) => {
                 visualize_user_mapping(mapping, target, nodes, input_id, flowchart)
@@ -576,6 +591,11 @@ nodes:
     inputs:
       i: end/o
       arm: graph.x/stage1/mid
+      l: dora/logs/info/cam-.raw
+  - id: cam-.raw
+    path: ./cam
+    outputs:
+      - frame
   - id: graph.x
     operators:
       - id: stage1
@@ -597,6 +617,7 @@ nodes:
             "  n_end -- o as i --> n_style_htransfer",
             "  n_graph.x/stage1 -- mid as arm --> n_style_htransfer",
             "  dora/timer/millis/100 -- tick --> n_graph.x/stage1",
+            "  dora/logs/info/cam_h.raw -- l --> n_style_htransfer",
         ] {
             assert!(
                 flowchart.lines().any(|l| l == expected),
@@ -609,10 +630,39 @@ nodes:
             let line = line.trim_start();
             assert!(
                 line == "end"
-                    || ["n_", "subgraph ", "dora/timer/"]
+                    || ["n_", "subgraph ", "dora/timer/", "dora/logs/"]
                         .iter()
                         .any(|p| line.starts_with(p)),
                 "line starts with a bare id: `{line}`; got:\n{flowchart}"
+            );
+        }
+    }
+
+    /// Module subgraphs and their members go through the same mapping.
+    #[test]
+    fn module_subgraph_ids_are_escaped() {
+        let yaml = r#"
+nodes:
+  - id: nav.v-2.planner
+    path: ./planner
+    outputs:
+      - plan
+"#;
+        let desc: Descriptor = serde_yaml::from_str(yaml).expect("parse");
+        let resolved = desc.resolve_aliases_and_set_defaults().expect("resolve");
+        let mut boundaries = ModuleBoundaries::default();
+        boundaries
+            .modules
+            .insert("nav.v-2".to_owned(), vec!["nav.v-2.planner".to_owned()]);
+        let flowchart = visualize_nodes_with_boundaries(&resolved, &boundaries);
+
+        for expected in [
+            "subgraph m_nav_dv_h2 [nav.v-2]",
+            r#"  n_nav.v_h2.planner[\"**nav.v-2.planner**"/]"#,
+        ] {
+            assert!(
+                flowchart.lines().any(|l| l == expected),
+                "missing line `{expected}`; got:\n{flowchart}"
             );
         }
     }
