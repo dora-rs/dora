@@ -6,7 +6,7 @@ use dora_message::{
 use eyre::{Context, OptionExt, Result, bail};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env::consts::EXE_EXTENSION,
     path::{Component, Path, PathBuf},
     process::Command,
@@ -186,8 +186,14 @@ pub fn resolve_aliases_and_set_defaults_in_topology(
 ) -> eyre::Result<BTreeMap<NodeId, ResolvedNode>> {
     let default_op_id = OperatorId::from(SINGLE_OPERATOR_DEFAULT_ID.to_string());
 
+    // `desc`'s nodes replace any same-id topology entry outright, whatever
+    // their kind: on `dora node replace` the running descriptor still holds
+    // the old copy, and an `operator:` node replaced by a `path:` node must
+    // not keep its `op/` prefix in the lookup.
+    let desc_ids: HashSet<&NodeId> = desc.nodes.iter().map(|n| &n.id).collect();
     let single_operator_nodes: HashMap<_, _> = topology_nodes
         .iter()
+        .filter(|n| !desc_ids.contains(&n.id))
         .chain(desc.nodes.iter())
         .filter_map(|n| {
             n.operator
@@ -1357,6 +1363,49 @@ nodes:
         match resolved_input_mapping(&resolved, "consumer", "reading") {
             InputMapping::User(m) => {
                 assert_eq!(m.output, DataId::from("fresh/result".to_string()));
+            }
+            other => panic!("expected user mapping, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn topology_lookup_drops_a_same_id_operator_entry_replaced_by_a_custom_node() {
+        // `dora node replace` resolves the new node against the running
+        // descriptor, which still holds the old copy. If an `operator:` node
+        // is replaced by a `path:` node, its self-input must stay bare: the
+        // custom node publishes `state`, not `op/state`.
+        let topology: Descriptor = serde_yaml::from_str(
+            "\
+nodes:
+  - id: worker
+    operator:
+      python: worker.py
+      inputs:
+        state: worker/state
+      outputs:
+        - state
+",
+        )
+        .expect("parse topology");
+
+        let replacement: Descriptor = serde_yaml::from_str(
+            "\
+nodes:
+  - id: worker
+    path: worker
+    inputs:
+      state: worker/state
+    outputs:
+      - state
+",
+        )
+        .expect("parse replacement");
+
+        let resolved = resolve_aliases_and_set_defaults_in_topology(&replacement, &topology.nodes)
+            .expect("resolve in topology");
+        match resolved_input_mapping(&resolved, "worker", "state") {
+            InputMapping::User(m) => {
+                assert_eq!(m.output, DataId::from("state".to_string()));
             }
             other => panic!("expected user mapping, got {other:?}"),
         }
