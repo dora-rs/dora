@@ -52,6 +52,10 @@ them as free functions in `dora-node-api.h` with the Python names; see
 
 - **8192 entries per dataflow.** A store-per-frame loop that never drops will
   hit the cap and get an error rather than exhausting the daemon.
+- **64 KiB per value and 16 MiB per dataflow** (values plus their namespaces
+  and keys). The entry cap alone does not bound memory, so a store over either
+  limit is rejected with an error as well. Overwriting a key counts its new
+  size against the budget in place of the old one.
 - **4096 pending drop notifications per process**, oldest evicted. Missing one
   means the extension frees that resource on its own teardown rather than
   promptly — degraded, not incorrect.
