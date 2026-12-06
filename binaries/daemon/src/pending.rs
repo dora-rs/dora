@@ -375,11 +375,15 @@ impl PendingNodes {
 
     /// Whether this daemon still owes the coordinator an `AllNodesReady`.
     ///
-    /// True for a multi-daemon dataflow whose local cohort finished while the
-    /// daemon was disconnected: the report was deferred rather than latched, so
-    /// it must be sent once a connection exists (dora-rs/dora#4123 review).
+    /// True for a multi-daemon dataflow whose local cohort has finished but
+    /// whose barrier has not been released locally yet. This is independent of
+    /// `reported_init_to_coordinator`: `send_event` returns `Ok` as soon as a
+    /// frame is queued, and the writer drops the queue when the connection
+    /// dies, so a report that was accepted can still be lost. Adoption re-sends
+    /// it until the coordinator's release proves that it arrived
+    /// (dora-rs/dora#4123 review).
     pub fn needs_all_nodes_ready_report(&self) -> bool {
-        self.local_nodes.is_empty() && self.external_nodes && !self.reported_init_to_coordinator
+        self.local_nodes.is_empty() && self.external_nodes && self.external_ready.is_none()
     }
 
     /// Send a start-barrier report that was deferred while disconnected.
@@ -938,6 +942,14 @@ mod tests {
             "the coordinator must receive AllNodesReady"
         );
         assert!(p.reported_init_to_coordinator);
+        assert!(
+            p.needs_all_nodes_ready_report(),
+            "the report stays retryable until the barrier is released locally"
+        );
+
+        p.handle_external_all_nodes_ready(Vec::new(), &mut CascadingErrorCauses::default())
+            .await
+            .expect("release the barrier");
         assert!(!p.needs_all_nodes_ready_report());
     }
 
@@ -978,7 +990,24 @@ mod tests {
             !p.reported_init_to_coordinator,
             "a deferred report must not latch, or the retry is lost"
         );
-        assert!(p.needs_all_nodes_ready_report());
+        assert!(
+            !p.needs_all_nodes_ready_report(),
+            "a barrier that was already released locally owes no report"
+        );
+    }
+
+    /// A report that was accepted by a connection that then died can be lost:
+    /// `send_event` returns `Ok` as soon as the frame is queued, and the writer
+    /// drops the queue on disconnect. Adoption must re-send it until the
+    /// coordinator's release proves that it arrived (dora-rs/dora#4123 review).
+    #[tokio::test]
+    async fn accepted_ready_report_is_retried_until_the_barrier_is_released() {
+        let mut p = pending();
+        p.set_external_nodes(true);
+        // The old connection queued the report before it died, so it latched.
+        p.reported_init_to_coordinator = true;
+        let mut daemon_logger = test_logger();
+        let mut logger = daemon_logger.for_dataflow(uuid::Uuid::nil());
 
         let (sender, mut sent) = CoordinatorSender::for_test();
         p.report_deferred_nodes_ready(
@@ -987,10 +1016,35 @@ mod tests {
             &mut logger,
         )
         .await
-        .expect("the deferred report is sent on the new connection");
+        .expect("the report is re-sent on the adopted connection");
         assert!(
             sent.try_recv().is_ok(),
-            "the coordinator must receive AllNodesReady after reconnecting"
+            "the coordinator must receive AllNodesReady again"
+        );
+        assert!(
+            p.needs_all_nodes_ready_report(),
+            "delivery is unconfirmed until the barrier is released"
+        );
+
+        p.handle_external_all_nodes_ready(Vec::new(), &mut CascadingErrorCauses::default())
+            .await
+            .expect("release the barrier");
+        assert!(
+            !p.needs_all_nodes_ready_report(),
+            "a released barrier no longer owes a report"
+        );
+
+        let (sender, mut sent) = CoordinatorSender::for_test();
+        p.report_deferred_nodes_ready(
+            &mut Some(sender),
+            HLC::default().new_timestamp(),
+            &mut logger,
+        )
+        .await
+        .expect("a released barrier is a no-op");
+        assert!(
+            sent.try_recv().is_err(),
+            "a released barrier must not be re-reported"
         );
     }
 
