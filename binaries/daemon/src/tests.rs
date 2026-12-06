@@ -482,6 +482,44 @@ async fn pending_start_barrier_during_an_outage_keeps_the_event_loop_running() {
     );
 }
 
+/// A ready report deferred while the daemon had no connection is owed on
+/// whichever reconnect path runs, including the outer loop re-registering
+/// after `run_inner` returned. `announce_self_to_coordinator` is shared by
+/// both, so the report goes out from there (dora-rs/dora#4123 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn announce_self_sends_a_deferred_ready_report() {
+    let (coordinator_sender, mut coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let clock = Arc::new(HLC::default());
+    let mut daemon = daemon_reporting_to(coordinator_sender, clock).await;
+
+    // `test_dataflow` builds its `PendingNodes` for the nil id, so use it as
+    // the key too and the report carries the id this test can match.
+    let dataflow_id = Uuid::nil();
+    let mut dataflow = test_dataflow();
+    dataflow.pending_nodes.set_external_nodes(true);
+    daemon.running.insert(dataflow_id, dataflow);
+
+    daemon.announce_self_to_coordinator().await;
+
+    let mut reported = false;
+    while let Ok(frame) = coordinator_rx.try_recv() {
+        let frame: serde_json::Value = serde_json::from_str(&frame).expect("valid frame");
+        let ready = &frame["params"]["inner"]["Event"]["event"]["AllNodesReady"];
+        if ready["dataflow_id"] == serde_json::json!(dataflow_id.to_string()) {
+            reported = true;
+        }
+    }
+    assert!(
+        reported,
+        "the deferred ready report must be sent by announce_self_to_coordinator"
+    );
+    let dataflow = daemon.running.get(&dataflow_id).expect("still running");
+    assert!(
+        !dataflow.pending_nodes.needs_all_nodes_ready_report(),
+        "an accepted report must latch instead of being sent on every reconnect"
+    );
+}
+
 /// The last pending local node of a multi-daemon dataflow exits in the seconds
 /// after the coordinator dies. The ready report fails on the dead connection,
 /// which used to abort `handle_node_stop` halfway: the node stayed in

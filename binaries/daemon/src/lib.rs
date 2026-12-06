@@ -1692,6 +1692,12 @@ impl Daemon {
         {
             tracing::warn!("failed to report zenoh listen endpoint to coordinator: {err}");
         }
+
+        // Cover both reconnect paths: adoption in the event loop and the outer
+        // loop's re-registration after `run_inner` returned. A report that was
+        // deferred while disconnected was never accepted by a connection, so
+        // it is still owed here (dora-rs/dora#4123 review).
+        self.report_deferred_all_nodes_ready().await;
     }
 
     /// Drop a dead coordinator connection and start reconnecting beside the
@@ -1758,16 +1764,15 @@ impl Daemon {
             dataflow.clear_debug_topic_watchers();
         }
         self.announce_self_to_coordinator().await;
-        self.report_deferred_all_nodes_ready().await;
     }
 
-    /// Re-send the start-barrier report of every dataflow that completed its
-    /// local cohort while the daemon was disconnected.
+    /// Send the start-barrier report of every dataflow that completed its
+    /// local cohort while no connection was available.
     ///
-    /// `report_nodes_ready` used to fail with "no coordinator sender". The
-    /// report is deliberately not latched on a failed or deferred send, because
-    /// a restarted coordinator rebuilds the barrier from the reports it
-    /// receives and holds every node until `AllNodesReady` arrives
+    /// `report_nodes_ready` cannot send without a connection and the report is
+    /// deliberately not latched then, so it is still owed when the next
+    /// connection is adopted. A report that a dead connection already accepted
+    /// is not re-sent; see `needs_all_nodes_ready_report`
     /// (dora-rs/dora#4123 review).
     async fn report_deferred_all_nodes_ready(&mut self) {
         let dataflow_ids: Vec<_> = self.running.keys().copied().collect();
