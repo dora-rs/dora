@@ -44,7 +44,7 @@ them as free functions in `dora-node-api.h` with the Python names; see
 | **Reclamation on exit** | When the storing node exits — cleanly or by crashing — its entries are dropped and its readers notified. This is the reason the table is daemon-side; a node cannot do it for itself. |
 | **Reclamation on finish** | Anything left when the dataflow finishes is released, so a long-lived `dora up` daemon does not accumulate entries. |
 | **Notification** | Every node that stored *or read* a key is told when it goes away, so per-process resources keyed on it can be freed promptly instead of at process exit. |
-| **Ownership** | Only the storing node may overwrite a key, so a second node cannot replace the value under a live key's readers. Ownership ends when the key is dropped, though: any node may drop a key, with `extension_drop` or a load that takes it (the consumer-drops pattern above relies on that). Once it is gone, any node may store a new value under the same name and own it. Readers of the old value are told it was dropped. A node that loads the key again afterwards gets the new value, so treat a drop notification as "this descriptor is gone", not "this name is retired". |
+| **Ownership** | Only the storing node may overwrite a key, so a second node cannot replace the value under a live key's readers. Ownership ends when the key is dropped, though: any node may drop a key, with `extension_drop` or a load that takes it (the consumer-drops pattern above relies on that). Once it is gone, any node may store a new value under the same name and own it. Readers of the old value are told it was dropped. |
 | **Scoping** | Entries are per-dataflow and per-namespace. Two dataflows, or two extensions in one process, cannot see or clobber each other. |
 | **Idempotent drop** | Dropping an absent key succeeds and broadcasts nothing, so a retry after a lost reply is safe. |
 
@@ -60,6 +60,15 @@ them as free functions in `dora-node-api.h` with the Python names; see
   regular dora output and keep the descriptor here.
 - **A dropped notification is best-effort.** If the target's channel is full or
   closed the daemon logs it rather than blocking the drop.
+- **A drop notification names the key, not the value.** It carries only
+  `(namespace, key)` and is read whenever the extension next drains. If the
+  same name is stored again after a drop — by the same node or, since
+  ownership ends with the drop, by another — a reader cannot tell which value
+  a pending notification refers to. A reader that caches by key would keep
+  using the dropped value until it drains, and a late drain evicts the new
+  one. **Do not reuse key names**: give each stored value a unique key (a
+  counter or id suffix, as `frame-7` above), and drain pending notifications
+  before trusting a cached entry.
 
 ## Reaching an extension that runs in the daemon
 
