@@ -142,7 +142,10 @@ pub fn validate_git_url(url: &str) -> eyre::Result<()> {
     let dash_led = authority.split('@').any(|part| {
         let part = part.strip_prefix('[').unwrap_or(part);
         // drop a port (host) or password (userinfo) after the first ':'
-        part.split(':').next().unwrap_or(part).starts_with('-')
+        let part = part.split(':').next().unwrap_or(part);
+        // git URL-decodes the host and user of a URL before using them, so
+        // `%2D` reaches it as '-'
+        part.starts_with('-') || part.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("%2d"))
     });
     if dash_led {
         eyre::bail!(
@@ -281,6 +284,10 @@ mod tests {
         assert!(validate_git_url("https://[-oProxyCommand=x]/r").is_err());
         assert!(validate_git_url("ssh://-oProxyCommand=x@host/r").is_err());
         assert!(validate_git_url("ssh://git@-oProxyCommand=x@host/r").is_err());
+        // git percent-decodes the authority, so an encoded dash is the same
+        assert!(validate_git_url("ssh://%2DoProxyCommand=x@host/r").is_err());
+        assert!(validate_git_url("ssh://%2doProxyCommand=x/r").is_err());
+        assert!(validate_git_url("ssh://[%2DoProxyCommand=x]:22/r").is_err());
         // normal URLs are unaffected, including bracketed IPv6 hosts
         assert!(validate_git_url("ssh://git@[::1]:22/o/r").is_ok());
         assert!(validate_git_url("https://[2001:db8::1]/o/r.git").is_ok());
