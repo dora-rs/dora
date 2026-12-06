@@ -44,7 +44,7 @@ them as free functions in `dora-node-api.h` with the Python names; see
 | **Reclamation on exit** | When the storing node exits — cleanly or by crashing — its entries are dropped and its readers notified. This is the reason the table is daemon-side; a node cannot do it for itself. |
 | **Reclamation on finish** | Anything left when the dataflow finishes is released, so a long-lived `dora up` daemon does not accumulate entries. |
 | **Notification** | Every node that stored *or read* a key is told when it goes away, so per-process resources keyed on it can be freed promptly instead of at process exit. |
-| **Ownership** | Only the storing node may overwrite a key. A second node cannot redirect an existing key's readers. |
+| **Ownership** | Only the storing node may overwrite a key, so a second node cannot replace the value under a live key's readers. Ownership ends when the key is dropped, though: any node may drop a key, with `extension_drop` or a load that takes it (the consumer-drops pattern above relies on that). Once it is gone, any node may store a new value under the same name and own it. Readers of the old value are told it was dropped. A node that loads the key again afterwards gets the new value, so treat a drop notification as "this descriptor is gone", not "this name is retired". |
 | **Scoping** | Entries are per-dataflow and per-namespace. Two dataflows, or two extensions in one process, cannot see or clobber each other. |
 | **Idempotent drop** | Dropping an absent key succeeds and broadcasts nothing, so a retry after a lost reply is safe. |
 
