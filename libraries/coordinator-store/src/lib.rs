@@ -145,6 +145,27 @@ pub struct DataflowRecord {
     pub created_at: u64,
     /// Unix epoch milliseconds.
     pub updated_at: u64,
+    /// Build this dataflow was started from, when `dora build` produced one.
+    ///
+    /// Written so a coordinator restart can relaunch with the same artifacts.
+    /// `None` when the dataflow was not started from a build.
+    #[serde(default)]
+    pub build_id: Option<dora_message::BuildId>,
+    /// Session the dataflow was started in.
+    ///
+    /// `None` only on a record assembled without a launch context. Recovery
+    /// then starts a fresh session. Postcard cannot treat a missing trailing
+    /// field as absent, so a store written before these fields existed is
+    /// rejected by the schema version rather than decoded as `None`
+    /// (dora-rs/dora#3709).
+    #[serde(default)]
+    pub session_id: Option<dora_message::SessionId>,
+    /// Working directory relative node paths were resolved against.
+    #[serde(default)]
+    pub local_working_dir: Option<std::path::PathBuf>,
+    /// Directory nodes write their events to (`DORA_WRITE_EVENTS_TO`).
+    #[serde(default)]
+    pub write_events_to: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

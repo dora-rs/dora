@@ -333,6 +333,10 @@ mod tests {
             uv: false,
             ready_barrier_released: false,
             barrier_exited_before_subscribe: Vec::new(),
+            build_id: None,
+            session_id: None,
+            local_working_dir: None,
+            write_events_to: None,
         };
 
         store.put_dataflow(&record).unwrap();

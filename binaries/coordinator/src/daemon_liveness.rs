@@ -305,8 +305,10 @@ pub(crate) fn reestablish_running_dataflow(
     };
     let mut dataflow =
         RunningDataflow::recovered(record, descriptor, nodes, daemon_id.clone(), reported_nodes);
-    // Kept across an orphan reclaim, so `dora restart` still relaunches the
-    // dataflow the way it was started. Absent after a coordinator restart.
+    // Prefer the context captured at reclaim time. It matches the record
+    // when the persist succeeded, and it is the only copy when that persist
+    // failed. A coordinator restart has an empty map and keeps what
+    // `recovered` read from the record.
     if let Some(launch) = reclaimed_launches.remove(&record.uuid) {
         dataflow.launch = launch;
     }
