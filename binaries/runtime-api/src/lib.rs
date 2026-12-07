@@ -8,6 +8,7 @@
 //! Depend on it directly at your own risk. See the "Stability scope at 1.0"
 //! section of `docs/api-rust.md`.
 //!
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use dora_core::{
     config::{DataId, OperatorId},
