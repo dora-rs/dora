@@ -48,6 +48,7 @@ const ENV_DENYLIST: &[&str] = &[
     "LD_AUDIT",
     "DYLD_INSERT_LIBRARIES",
     "DORA_AUTH_TOKEN",
+    "DORA_MEMORY_POOL_AUTH_TOKEN",
     "DORA_ALLOW_SHELL_NODES",
 ];
 
@@ -172,10 +173,10 @@ fn apply_descriptor_env(
 }
 
 /// Keep the daemon's own environment from reaching child nodes: loader-hijack
-/// variables and `DORA_AUTH_TOKEN` (via `/proc/<pid>/environ`), plus the
-/// control-plane wiring, so a stale `DORA_ZENOH_CONNECT` exported in the shell
-/// that started the daemon cannot wrongly wire nodes the daemon deliberately
-/// left unwired.
+/// variables and daemon secrets (`DORA_AUTH_TOKEN`, `DORA_MEMORY_POOL_AUTH_TOKEN`,
+/// visible via `/proc/<pid>/environ`), plus the control-plane wiring, so a stale
+/// `DORA_ZENOH_CONNECT` exported in the shell that started the daemon cannot
+/// wrongly wire nodes the daemon deliberately left unwired.
 ///
 /// [`DEPLOYMENT_ZENOH_ENV`] and [`SEARCH_PATH_ENV`] are deliberately absent:
 /// refused from a descriptor, but inheriting them is how a deployment points
@@ -1471,7 +1472,12 @@ mod tests {
             "real-config".into(),
         );
 
-        for key in ["DORA_AUTH_TOKEN", "LD_PRELOAD", DORA_ZENOH_LISTEN_ENV] {
+        for key in [
+            "DORA_AUTH_TOKEN",
+            "DORA_MEMORY_POOL_AUTH_TOKEN",
+            "LD_PRELOAD",
+            DORA_ZENOH_LISTEN_ENV,
+        ] {
             assert_eq!(
                 env_of(&command, key),
                 Some(None),

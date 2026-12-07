@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -171,10 +171,33 @@ fn resolve_domain_id(
     }
 }
 
+fn resolve_ros_paths(
+    ros_paths: Option<Vec<PathBuf>>,
+    env: Result<String, std::env::VarError>,
+) -> eyre::Result<Vec<PathBuf>> {
+    match ros_paths {
+        Some(paths) => Ok(paths),
+        None => {
+            let empty = String::new();
+            let ament_prefix_path_parsed = match &env {
+                Ok(path) => path,
+                Err(std::env::VarError::NotPresent) => &empty,
+                Err(std::env::VarError::NotUnicode(s)) => {
+                    eyre::bail!(
+                        "AMENT_PREFIX_PATH is not valid unicode: `{}`",
+                        s.to_string_lossy()
+                    );
+                }
+            };
+            Ok(std::env::split_paths(ament_prefix_path_parsed.as_str()).collect())
+        }
+    }
+}
+
 #[cfg(test)]
 mod domain_id_tests {
-    use super::resolve_domain_id;
-    use std::env::VarError;
+    use super::{resolve_domain_id, resolve_ros_paths};
+    use std::{env::VarError, path::PathBuf};
 
     #[test]
     fn resolves_domain_id() {
@@ -187,6 +210,29 @@ mod domain_id_tests {
         ); // unset -> 0
         assert!(resolve_domain_id(None, Ok("abc".into())).is_err()); // set-but-invalid -> error
         assert!(resolve_domain_id(None, Ok("70000".into())).is_err()); // out of u16 range -> error
+    }
+
+    #[test]
+    fn resolves_ros_paths_using_platform_delimiter() {
+        let joined = std::env::join_paths(["/opt/ros/humble", "/opt/ws/install"])
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert_eq!(
+            resolve_ros_paths(None, Ok(joined)).unwrap(),
+            vec![
+                PathBuf::from("/opt/ros/humble"),
+                PathBuf::from("/opt/ws/install"),
+            ]
+        );
+        assert_eq!(
+            resolve_ros_paths(None, Err(VarError::NotPresent)).unwrap(),
+            vec![PathBuf::new()]
+        );
+        assert_eq!(
+            resolve_ros_paths(Some(vec![PathBuf::from("custom")]), Ok("ignored".into())).unwrap(),
+            vec![PathBuf::from("custom")]
+        );
     }
 }
 
@@ -209,26 +255,7 @@ impl Ros2Context {
             .wrap_err("failed to call `warnings.warn` module")?;
             Ok(())
         })?;
-        let ament_prefix_path = std::env::var("AMENT_PREFIX_PATH");
-        let empty = String::new();
-
-        let paths: Vec<_> = match &ros_paths {
-            Some(paths) => paths.iter().map(|p| p.as_path()).collect(),
-            None => {
-                let ament_prefix_path_parsed = match &ament_prefix_path {
-                    Ok(path) => path,
-                    Err(std::env::VarError::NotPresent) => &empty,
-                    Err(std::env::VarError::NotUnicode(s)) => {
-                        eyre::bail!(
-                            "AMENT_PREFIX_PATH is not valid unicode: `{}`",
-                            s.to_string_lossy()
-                        );
-                    }
-                };
-
-                ament_prefix_path_parsed.split(':').map(Path::new).collect()
-            }
-        };
+        let paths = resolve_ros_paths(ros_paths, std::env::var("AMENT_PREFIX_PATH"))?;
 
         let packages = dora_ros2_bridge_msg_gen::get_packages(&paths)
             .map_err(|err| eyre!(err))
