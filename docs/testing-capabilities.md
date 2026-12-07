@@ -55,7 +55,7 @@ Known gap: `dora self update` destructive swap path (tracked in
 | `dora run` (embedded coord + daemon) | `smoke_local_*`, `contract_*` | PR (contract) / Nightly (smoke) | Contract + Smoke |
 | `dora up` + `dora start --detach` (full network mode) | `smoke_*` (networked siblings) | Nightly | Smoke |
 | Module expansion (`module:` inline inclusion) | `smoke_module_dataflow`, `smoke_local_module_dataflow` | Nightly | Smoke |
-| Module loading from URL | `smoke_rust_dataflow_url` | Nightly | Smoke |
+| Node `path:` from a URL (legacy) | no automated coverage | — | Gap |
 | Dynamic dataflow (`dora run` dynamic variant) | `smoke_rust_dataflow_dynamic` | Nightly | Smoke |
 | Python builder API | no automated coverage | — | Gap |
 

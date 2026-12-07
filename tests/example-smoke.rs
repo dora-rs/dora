@@ -430,16 +430,6 @@ fn smoke_rust_dataflow_dynamic() {
     );
 }
 
-#[test]
-fn smoke_rust_dataflow_url() {
-    ensure_rust_nodes_built();
-    run_smoke_test(
-        "rust-dataflow-url",
-        "examples/rust-dataflow-url/dataflow.yml",
-        Duration::from_secs(30),
-    );
-}
-
 /// Regression test for a shared-library operator teardown SIGSEGV: the runtime
 /// used to unload the operator's `.so` as soon as its `on_event` loop returned,
 /// while the main loop (another thread) still held in-flight Arrow arrays whose

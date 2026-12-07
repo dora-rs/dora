@@ -134,13 +134,12 @@ A bash script is also available for quick local validation:
 ./scripts/smoke-all.sh --python-only # Python examples only
 ```
 
-**Networked tests (17):**
+**Networked tests (16):**
 
 | Test | Example | Timeout |
 |------|---------|---------|
 | `smoke_rust_dataflow` | rust-dataflow/dataflow.yml | 30s |
 | `smoke_rust_dataflow_dynamic` | rust-dataflow/dataflow_dynamic.yml | 30s |
-| `smoke_rust_dataflow_url` | rust-dataflow-url/dataflow.yml | 30s |
 | `smoke_benchmark` | benchmark/dataflow.yml | 30s |
 | `smoke_log_sink_file` | log-sink-file/dataflow.yml | 30s |
 | `smoke_log_sink_alert` | log-sink-alert/dataflow.yml | 30s |
