@@ -1330,11 +1330,7 @@ mod send_and_receive_tests {
     async fn send_times_out_when_channel_is_full() {
         let (tx, _rx) = mpsc::channel(1);
         tx.try_send("occupy".to_string()).unwrap();
-        let conn = DaemonConnection::new(
-            tx,
-            Arc::new(Mutex::new(HashMap::new())),
-            BTreeMap::new(),
-        );
+        let conn = DaemonConnection::new(tx, Arc::new(Mutex::new(HashMap::new())), BTreeMap::new());
 
         let result = conn
             .send_with_timeout(b"{}", Duration::from_millis(20))
