@@ -403,6 +403,67 @@ async fn lost_coordinator_connection_keeps_the_event_loop_running() {
     );
 }
 
+/// Once the connection is given up for a reconnect, log forwarding must stop
+/// writing over it. A half-open link can block a send indefinitely, and log
+/// forwarding runs on the event loop as well as in node log tasks, so the
+/// background reconnect would never get to keep the loop alive
+/// (dora-rs/dora#4123 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_connection_detaches_coordinator_log_forwarding() {
+    let (coordinator_sender, coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    // Every send now fails, as it does once the coordinator's writer is gone.
+    drop(coordinator_rx);
+
+    let clock = Arc::new(HLC::default());
+    let target = CoordinatorLogTarget::shared(coordinator_sender.clone(), DaemonId::new(None));
+    let mut daemon = daemon_and_events_rx_with_logs(
+        coordinator_sender,
+        clock.clone(),
+        LogDestination::Coordinator { target },
+    )
+    .await
+    .0;
+
+    // Nothing listens here, so the background reconnect keeps failing.
+    let reconnect = ReconnectConfig {
+        coordinator_ws_addr: "127.0.0.1:1".parse().expect("valid address"),
+        machine_id: None,
+        labels: BTreeMap::new(),
+        zenoh_bind: ZenohBind::Derived(LOCALHOST),
+        bound_listen_endpoint: None,
+        reserved_listen_endpoint: None,
+        clock: clock.clone(),
+    };
+
+    let external_events = futures::stream::iter([
+        Timestamped {
+            inner: Event::HeartbeatInterval,
+            timestamp: clock.new_timestamp(),
+        },
+        Timestamped {
+            inner: Event::CtrlC,
+            timestamp: clock.new_timestamp(),
+        },
+    ]);
+    let (_dora_events_tx, mut dora_events_rx) = mpsc::channel(1);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        daemon.run_inner(external_events, &mut dora_events_rx, None, Some(reconnect)),
+    )
+    .await
+    .expect("the event loop must keep running after the coordinator send failed");
+    assert!(
+        result.is_ok(),
+        "the loop should exit through Ctrl-C, not an error: {result:?}"
+    );
+
+    assert!(
+        daemon.logger.coordinator_target_is_detached(),
+        "log forwarding must fall back to tracing while there is no connection"
+    );
+}
+
 /// A start barrier that completes in the seconds after the coordinator dies,
 /// before the next heartbeat notices, must not end the event loop. Its report
 /// fails on the dead connection, the daemon reconnects in the background, and
@@ -852,6 +913,14 @@ pub(super) async fn daemon_and_events_rx(
     coordinator_sender: coordinator::CoordinatorSender,
     clock: Arc<HLC>,
 ) -> (Daemon, mpsc::Receiver<Timestamped<Event>>) {
+    daemon_and_events_rx_with_logs(coordinator_sender, clock, LogDestination::Tracing).await
+}
+
+async fn daemon_and_events_rx_with_logs(
+    coordinator_sender: coordinator::CoordinatorSender,
+    clock: Arc<HLC>,
+    log_destination: LogDestination,
+) -> (Daemon, mpsc::Receiver<Timestamped<Event>>) {
     Daemon::build_daemon(
         None,
         Some(coordinator_sender),
@@ -860,7 +929,7 @@ pub(super) async fn daemon_and_events_rx(
         clock,
         None,
         BTreeMap::new(),
-        LogDestination::Tracing,
+        log_destination,
         None,
         Vec::new(),
         None,

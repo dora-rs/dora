@@ -1710,6 +1710,10 @@ impl Daemon {
         task: &mut ReconnectTask,
     ) -> eyre::Result<()> {
         self.coordinator_sender = None;
+        // Log forwarding must not keep writing over the connection being
+        // dropped: a half-open link can block a send indefinitely, and that
+        // happens on the event loop too (dora-rs/dora#4123 review).
+        self.logger.detach_coordinator_target();
         if task.running {
             return Ok(());
         }
