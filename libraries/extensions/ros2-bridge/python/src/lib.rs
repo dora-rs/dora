@@ -1706,12 +1706,10 @@ impl Ros2Subscription {
                 }
                 SubscriptionBackend::Zenoh(value) => {
                     let subscription = value.take().context("subscription was already used")?;
-                    let stream =
-                        futures::stream::unfold(subscription, |subscription| async move {
-                            let event =
-                                next_zenoh_subscription_item(subscription.recv_async().await)?;
-                            Some((event, subscription))
-                        });
+                    let stream = futures::stream::unfold(subscription, |subscription| async move {
+                        let event = next_zenoh_subscription_item(subscription.recv_async().await)?;
+                        Some((event, subscription))
+                    });
                     (Box::pin(stream), None)
                 }
             };
@@ -1723,8 +1721,7 @@ impl Ros2Subscription {
     }
 }
 
-type PinSubscriptionStream =
-    std::pin::Pin<Box<dyn Stream<Item = eyre::Result<ArrayData>> + Send>>;
+type PinSubscriptionStream = std::pin::Pin<Box<dyn Stream<Item = eyre::Result<ArrayData>> + Send>>;
 
 fn next_zenoh_subscription_item<M>(
     result: Result<(ArrayData, M), PubSubError>,

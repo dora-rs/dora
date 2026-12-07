@@ -934,17 +934,15 @@ impl Node {
         // Validate before `into_stream`, which consumes the subscription.
         let id = external_event_id(id, subscription.topic_name())?;
         let subscription = subscription.into_stream()?;
-        let stream = subscription.map(|item| {
-            match item.context("failed to read ROS2 message") {
-                Ok(value) => Python::attach(|py| {
-                    value
-                        .to_pyarrow(py)
-                        .map(|b| b.unbind())
-                        .context("failed to convert value to pyarrow")
-                        .unwrap_or_else(|err| err_to_pyany(err, py))
-                }),
-                Err(err) => Python::attach(|py| err_to_pyany(err, py)),
-            }
+        let stream = subscription.map(|item| match item.context("failed to read ROS2 message") {
+            Ok(value) => Python::attach(|py| {
+                value
+                    .to_pyarrow(py)
+                    .map(|b| b.unbind())
+                    .context("failed to convert value to pyarrow")
+                    .unwrap_or_else(|err| err_to_pyany(err, py))
+            }),
+            Err(err) => Python::attach(|py| err_to_pyany(err, py)),
         });
 
         self.merge_external_stream(py, stream, id);
