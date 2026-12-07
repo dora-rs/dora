@@ -528,11 +528,7 @@ impl ParameterClient {
         let events = spawn_event_pump(
             target.to_owned(),
             futures::stream::unfold(subscription, |subscription| async move {
-                let event = subscription
-                    .recv_async()
-                    .await
-                    .map(|(event, _)| event)
-                    .map_err(|error| error.to_string());
+                let event = next_parameter_event(subscription.recv_async().await)?;
                 Some((event, subscription))
             }),
         )
@@ -588,5 +584,39 @@ impl ParameterClient {
     /// The target's changes from `/parameter_events`.
     pub fn events(&self) -> &ParameterEvents {
         &self.events
+    }
+}
+
+/// Convert one `NodeSubscription::recv_async` outcome for the `/parameter_events`
+/// unfold stream, returning `None` when closed so the background pump thread exits
+/// instead of spinning forever on `PubSubError::Closed`.
+fn next_parameter_event<M>(
+    result: Result<(raw::ParameterEvent, M), PubSubError>,
+) -> Option<Result<raw::ParameterEvent, String>> {
+    match result {
+        Ok((event, _)) => Some(Ok(event)),
+        Err(PubSubError::Closed) => None,
+        Err(error) => Some(Err(error.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_parameter_event;
+    use crate::transport::zenoh::pubsub::PubSubError;
+    use ros2_client::{builtin_interfaces::Time, parameters::raw};
+
+    #[test]
+    fn closed_parameter_subscription_ends_stream() {
+        assert!(next_parameter_event::<()>(Err(PubSubError::Closed)).is_none());
+
+        let event = raw::ParameterEvent {
+            stamp: Time::ZERO,
+            node: "/arm".into(),
+            new_parameters: vec![],
+            changed_parameters: vec![],
+            deleted_parameters: vec![],
+        };
+        assert!(next_parameter_event(Ok((event, ()))).is_some());
     }
 }

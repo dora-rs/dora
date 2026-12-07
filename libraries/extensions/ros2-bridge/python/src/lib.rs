@@ -579,10 +579,7 @@ impl Ros2Node {
                     message_name,
                     &TypeDescriptionResolver::from_ament_prefix_path(),
                 )?;
-                let domain = std::env::var("ROS_DOMAIN_ID")
-                    .ok()
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(0);
+                let domain = node.domain();
                 // A relative name is under the node's namespace, as on DDS
                 // (ros2-client `Name::to_dds_name`) and in rcl; the same rule
                 // as the generated C++ `zenoh_full_name` (msg-gen `lib.rs`).
@@ -793,10 +790,7 @@ impl Ros2Node {
                     &type_name,
                     &TypeDescriptionResolver::from_ament_prefix_path(),
                 )?;
-                let domain = std::env::var("ROS_DOMAIN_ID")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
+                let domain = node.domain();
                 let key = DataKey::new(domain, service_name, &identity)?;
                 let token = TopicToken {
                     name: service_name.into(),
@@ -917,10 +911,7 @@ impl Ros2Node {
                     &type_name,
                     &TypeDescriptionResolver::from_ament_prefix_path(),
                 )?;
-                let domain = std::env::var("ROS_DOMAIN_ID")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
+                let domain = node.domain();
                 let key = DataKey::new(domain, service_name, &identity)?;
                 let token = TopicToken {
                     name: service_name.into(),
@@ -993,6 +984,7 @@ impl Ros2Node {
                     unreachable!()
                 };
                 let (keys, tokens) = zenoh_action_entities(
+                    node.domain(),
                     compatibility,
                     action_name,
                     &package,
@@ -1097,6 +1089,7 @@ impl Ros2Node {
                         unreachable!()
                     };
                     let (keys, tokens) = zenoh_action_entities(
+                        node.domain(),
                         compatibility,
                         action_name,
                         &package,
@@ -1670,55 +1663,97 @@ impl Ros2Subscription {
     }
 
     pub fn into_stream(&mut self) -> eyre::Result<Ros2SubscriptionStream> {
-        let subscription = match &mut self.subscription {
-            SubscriptionBackend::Dds(value) => Ros2SubscriptionStreamBackend::Dds(
-                value.take().context("subscription was already used")?,
-            ),
-            SubscriptionBackend::Zenoh(value) => Ros2SubscriptionStreamBackend::Zenoh(
-                value.take().context("subscription was already used")?,
-            ),
-        };
+        let (stream, stop): (PinSubscriptionStream, Option<flume::Sender<()>>) =
+            match &mut self.subscription {
+                SubscriptionBackend::Dds(value) => {
+                    let subscription = value.take().context("subscription was already used")?;
+                    let deserializer = self.deserializer.clone();
+                    let (tx, rx) = flume::bounded::<eyre::Result<ArrayData>>(32);
+                    let (stop, stopped) = flume::bounded::<()>(1);
+                    std::thread::Builder::new()
+                        .name(format!("ros2-subscription {}", self.topic_name))
+                        .spawn(move || {
+                            futures::executor::block_on(async move {
+                                use futures::FutureExt;
+
+                                let mut stopped = stopped.recv_async().fuse();
+                                let stream = subscription
+                                    .async_stream_seed(deserializer)
+                                    .map(|result| result.map(|(data, _)| data).map_err(Into::into))
+                                    .fuse();
+                                futures::pin_mut!(stream);
+                                loop {
+                                    let item = futures::select_biased! {
+                                        _ = stopped => return,
+                                        item = stream.next() => match item {
+                                            Some(item) => item,
+                                            None => return,
+                                        },
+                                    };
+                                    let send = tx.send_async(item).fuse();
+                                    futures::pin_mut!(send);
+                                    futures::select_biased! {
+                                        _ = stopped => return,
+                                        res = send => if res.is_err() { return; },
+                                    }
+                                }
+                            });
+                        })
+                        .map_err(|error| {
+                            eyre!("failed to start ROS2 subscription stream thread: {error}")
+                        })?;
+                    (Box::pin(rx.into_stream()), Some(stop))
+                }
+                SubscriptionBackend::Zenoh(value) => {
+                    let subscription = value.take().context("subscription was already used")?;
+                    let stream =
+                        futures::stream::unfold(subscription, |subscription| async move {
+                            let event =
+                                next_zenoh_subscription_item(subscription.recv_async().await)?;
+                            Some((event, subscription))
+                        });
+                    (Box::pin(stream), None)
+                }
+            };
 
         Ok(Ros2SubscriptionStream {
-            deserializer: self.deserializer.clone(),
-            subscription,
+            stream: std::sync::Mutex::new(stream),
+            _stop: stop,
         })
     }
 }
 
-pub struct Ros2SubscriptionStream {
-    deserializer: StructDeserializer<'static>,
-    subscription: Ros2SubscriptionStreamBackend,
+type PinSubscriptionStream =
+    std::pin::Pin<Box<dyn Stream<Item = eyre::Result<ArrayData>> + Send>>;
+
+fn next_zenoh_subscription_item<M>(
+    result: Result<(ArrayData, M), PubSubError>,
+) -> Option<eyre::Result<ArrayData>> {
+    match result {
+        Ok((data, _)) => Some(Ok(data)),
+        Err(PubSubError::Closed) => None,
+        Err(error) => Some(Err(error.into())),
+    }
 }
 
-// One per subscription; the size difference between the backends does not matter.
-#[allow(clippy::large_enum_variant)]
-enum Ros2SubscriptionStreamBackend {
-    Dds(Watched<ros2_client::Subscription<ArrayData>>),
-    Zenoh(NodeSubscription<ArrayData>),
+pub struct Ros2SubscriptionStream {
+    stream: std::sync::Mutex<PinSubscriptionStream>,
+    _stop: Option<flume::Sender<()>>,
 }
 
 impl Ros2SubscriptionStream {
+    fn poll_stream(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<eyre::Result<ArrayData>>> {
+        self.stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .poll_next_unpin(cx)
+    }
+
     pub fn as_stream(&self) -> std::pin::Pin<Box<dyn Stream<Item = eyre::Result<ArrayData>> + '_>> {
-        match &self.subscription {
-            Ros2SubscriptionStreamBackend::Dds(subscription) => Box::pin(
-                subscription
-                    .async_stream_seed(self.deserializer.clone())
-                    .map(|result| result.map(|(data, _)| data).map_err(Into::into)),
-            ),
-            Ros2SubscriptionStreamBackend::Zenoh(subscription) => Box::pin(
-                futures::stream::unfold(subscription, |subscription| async move {
-                    Some((
-                        subscription
-                            .recv_async()
-                            .await
-                            .map(|(data, _)| data)
-                            .map_err(Into::into),
-                        subscription,
-                    ))
-                }),
-            ),
-        }
+        Box::pin(futures::stream::poll_fn(|cx| self.poll_stream(cx)))
     }
 }
 
@@ -1729,9 +1764,7 @@ impl Stream for Ros2SubscriptionStream {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        let s = self.as_stream();
-        futures::pin_mut!(s);
-        s.poll_next_unpin(cx)
+        self.poll_stream(cx)
     }
 }
 
@@ -1773,6 +1806,7 @@ fn action_type_infos(
 }
 
 fn zenoh_action_entities(
+    domain: usize,
     compatibility: dora_message::descriptor::RmwZenohCompatibility,
     action_name: &str,
     package: &str,
@@ -1798,10 +1832,6 @@ fn zenoh_action_entities(
         package,
         action_type,
     );
-    let domain = std::env::var("ROS_DOMAIN_ID")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
     let key = |name: &str, identity| -> eyre::Result<String> {
         Ok(DataKey::new(domain, name, identity)?.as_str().into())
     };
@@ -2881,6 +2911,7 @@ mod publish_gil_tests {
             .create_action_server(&name(), "gil_test_msgs/Count".into(), reliable())
             .unwrap();
         let (keys, _) = zenoh_action_entities(
+            82,
             dora_message::descriptor::RmwZenohCompatibility::Humble,
             &name(),
             "gil_test_msgs",
@@ -3067,6 +3098,86 @@ mod publish_gil_tests {
             assert_eq!(relative.1, absolute);
             assert_eq!(relative, key_and_name(node, absolute));
         }
+    }
+
+    #[test]
+    fn zenoh_topic_and_action_keys_use_nodes_domain_id() {
+        let (_context, node) = zenoh_test_node("domain_id_check", 86);
+        let topic = node
+            .create_topic("/chatter", "gil_test_msgs/Count".into(), reliable())
+            .unwrap();
+        let TopicBackend::Zenoh { key, .. } = &topic.topic else {
+            panic!("expected a Zenoh topic");
+        };
+        assert!(
+            key.starts_with("86/"),
+            "expected topic key on domain 86, got {key}"
+        );
+
+        let (keys, _) = zenoh_action_entities(
+            86,
+            dora_message::descriptor::RmwZenohCompatibility::Humble,
+            "/count_action",
+            "gil_test_msgs",
+            "Count",
+            &reliable().into(),
+        )
+        .unwrap();
+        for action_key in [
+            &keys.send_goal,
+            &keys.get_result,
+            &keys.cancel_goal,
+            &keys.feedback,
+            &keys.status,
+        ] {
+            assert!(
+                action_key.starts_with("86/"),
+                "expected action key on domain 86, got {action_key}"
+            );
+        }
+    }
+
+    #[test]
+    fn zenoh_subscription_stream_preserves_waker_and_ends_on_close() {
+        use std::task::{Context as TaskContext, Poll, Wake, Waker};
+
+        struct FlagWaker(AtomicBool);
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        assert!(super::next_zenoh_subscription_item::<()>(Err(PubSubError::Closed)).is_none());
+
+        let (_context, mut node) = zenoh_test_node("stream_waker", 87);
+        let topic = node
+            .create_topic(&name(), "gil_test_msgs/Count".into(), reliable())
+            .unwrap();
+        let publisher = node.create_publisher(&topic, None).unwrap();
+        let mut subscription = node.create_subscription(&topic, None).unwrap();
+        let mut stream = subscription.into_stream().unwrap();
+
+        let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(woken.clone());
+        let mut cx = TaskContext::from_waker(&waker);
+
+        assert!(matches!(stream.poll_next_unpin(&mut cx), Poll::Pending));
+        assert!(!woken.0.load(Ordering::SeqCst));
+
+        Python::attach(|py| publisher.publish_array_data(py, count_data(42)).unwrap());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !woken.0.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "waker was lost across Poll::Pending"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let item = stream.poll_next_unpin(&mut cx);
+        assert!(matches!(item, Poll::Ready(Some(Ok(_)))));
     }
 }
 
