@@ -7,3 +7,6 @@ rust-version.workspace = true
 [dependencies]
 dora-node-api = { workspace = true  }
 eyre = "0.6"
+
+[lints]
+workspace = true

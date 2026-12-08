@@ -335,6 +335,53 @@ fn reclaim_extensions_of_exited_node(
     }
 }
 
+/// Settings that otherwise come from environment variables of the daemon's
+/// own process.
+///
+/// The `dora` CLI used to `std::env::set_var` these before starting the
+/// daemon, which is unsound once any other thread may read the environment —
+/// and the CLI is also a library (`dora_cli::lib_main_from_argv`, called from
+/// a running Python interpreter), so "no threads yet" cannot be promised.
+/// Passing them here instead is thread-safe. Each field left unset falls back
+/// to its environment variable, so setting the variable externally keeps
+/// working. Values set here are also handed to spawned nodes exactly as the
+/// inherited variable would have been.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct EnvOptions {
+    /// Allow `path: shell` nodes, as `DORA_ALLOW_SHELL_NODES=true` does.
+    /// `false` defers to the variable.
+    pub allow_shell_nodes: bool,
+    /// The dynamic-node port, as `DORA_DAEMON_LOCAL_LISTEN_PORT` sets it.
+    /// Exported to spawned nodes under that name. A coordinator-connected
+    /// daemon ([`Daemon::run_with_env_options`]) fills this in from the port it
+    /// listens on and rejects a different value.
+    pub local_listen_port: Option<u16>,
+    /// The zenoh config overlay file, as `DORA_ZENOH_CONFIG_OVERLAY` names it.
+    /// Used for the daemon's own session and exported to spawned nodes.
+    pub zenoh_config_overlay: Option<PathBuf>,
+}
+
+impl EnvOptions {
+    /// Sets [`Self::allow_shell_nodes`].
+    pub fn allow_shell_nodes(mut self, allow: bool) -> Self {
+        self.allow_shell_nodes = allow;
+        self
+    }
+
+    /// Sets [`Self::local_listen_port`].
+    pub fn local_listen_port(mut self, port: u16) -> Self {
+        self.local_listen_port = Some(port);
+        self
+    }
+
+    /// Sets [`Self::zenoh_config_overlay`].
+    pub fn zenoh_config_overlay(mut self, path: Option<PathBuf>) -> Self {
+        self.zenoh_config_overlay = path;
+        self
+    }
+}
+
 /// Optional behavior for [`Daemon::run_dataflow_with`].
 ///
 /// A struct rather than more positional parameters so that adding an
@@ -367,9 +414,17 @@ pub struct RunDataflowOptions {
     /// Drops on `drop_oldest` inputs never fail a run: those receivers chose
     /// to lose messages over stalling their producer.
     pub fail_on_lost_backpressure_messages: bool,
+    /// Settings that otherwise come from the process environment.
+    pub env: EnvOptions,
 }
 
 impl RunDataflowOptions {
+    /// Sets [`Self::env`].
+    pub fn env(mut self, env: EnvOptions) -> Self {
+        self.env = env;
+        self
+    }
+
     /// Sets [`Self::fail_on_lost_backpressure_messages`].
     pub fn fail_on_lost_backpressure_messages(mut self, fail: bool) -> Self {
         self.fail_on_lost_backpressure_messages = fail;
@@ -463,6 +518,8 @@ pub struct Daemon {
     /// the `dora up` daemon, whose nodes are deliberately decoupled from it
     /// (#2029).
     pub(crate) bind_nodes_to_parent: bool,
+    /// Settings passed in place of environment variables; see [`EnvOptions`].
+    pub(crate) env_options: EnvOptions,
     /// The dynamic-node port this daemon failed to listen on because another
     /// process holds it, if so. A dynamic node of ours would connect to that
     /// process instead (likely another daemon, which may hand it another
@@ -587,6 +644,27 @@ impl Daemon {
         local_listen_port: u16,
         zenoh: ZenohOptions,
     ) -> eyre::Result<()> {
+        Self::run_with_env_options(
+            coordinator_ws_addr,
+            machine_id,
+            labels,
+            local_listen_port,
+            zenoh,
+            EnvOptions::default(),
+        )
+        .await
+    }
+
+    /// Like [`Self::run_with_zenoh_listen`], with settings passed in place of
+    /// environment variables; see [`EnvOptions`].
+    pub async fn run_with_env_options(
+        coordinator_ws_addr: SocketAddr,
+        machine_id: Option<String>,
+        labels: BTreeMap<String, String>,
+        local_listen_port: u16,
+        zenoh: ZenohOptions,
+        env: EnvOptions,
+    ) -> eyre::Result<()> {
         Self::run_inner_with_builds(
             coordinator_ws_addr,
             machine_id,
@@ -594,6 +672,7 @@ impl Daemon {
             local_listen_port,
             zenoh,
             Default::default(),
+            env,
         )
         .await
     }
@@ -605,7 +684,19 @@ impl Daemon {
         local_listen_port: u16,
         zenoh: ZenohOptions,
         initial_builds: BTreeMap<BuildId, BuildInfo>,
+        mut env_options: EnvOptions,
     ) -> eyre::Result<()> {
+        // The daemon listens for dynamic nodes on `local_listen_port`, so that
+        // is the port its nodes must be told. A different explicit value would
+        // send them to some other process.
+        match env_options.local_listen_port {
+            None => env_options.local_listen_port = Some(local_listen_port),
+            Some(port) if port == local_listen_port => {}
+            Some(port) => eyre::bail!(
+                "EnvOptions::local_listen_port ({port}) differs from the port the \
+                 daemon listens on ({local_listen_port})"
+            ),
+        }
         let ZenohOptions {
             inter_daemon_peer,
             listen: zenoh_listen,
@@ -839,6 +930,7 @@ impl Daemon {
                                 // nodes depend on: they survive coordinator
                                 // drops and reconnects on purpose (#2029).
                                 false,
+                                env_options.clone(),
                             )
                             .await?;
                             built.dynamic_node_port_unavailable = dynamic_node_port_unavailable;
@@ -987,6 +1079,7 @@ impl Daemon {
         let RunDataflowOptions {
             exit_when_nodes_finish,
             fail_on_lost_backpressure_messages,
+            env: env_options,
         } = options;
         let working_dir = dora_core::descriptor::canonicalize_working_dir(
             working_dir_override.as_deref(),
@@ -1037,8 +1130,10 @@ impl Daemon {
             .any(|(_n, resolved_nodes)| resolved_nodes.kind.dynamic());
         if has_dynamic_nodes {
             let port = local_listener::run_listen_port(
-                std::env::var(DORA_DAEMON_LOCAL_LISTEN_PORT_ENV)
-                    .ok()
+                env_options
+                    .local_listen_port
+                    .map(|port| port.to_string())
+                    .or_else(|| std::env::var(DORA_DAEMON_LOCAL_LISTEN_PORT_ENV).ok())
                     .as_deref(),
             )?;
             local_listener::spawn_run_listener(port, events_tx).await?;
@@ -1147,6 +1242,7 @@ impl Daemon {
             // the daemon find each other, so keep it on when the descriptor
             // declares any.
             !has_dynamic_nodes,
+            env_options,
         );
 
         let spawn_result = reply_rx
@@ -1213,6 +1309,7 @@ impl Daemon {
         health_check_interval_duration: Option<Duration>,
         inter_daemon_peer: Option<String>,
         disable_multicast: bool,
+        env_options: EnvOptions,
     ) -> eyre::Result<(DaemonRunResult, Arc<FaultToleranceStats>)> {
         // Single-shot path (`dora run`): build the daemon and run one event
         // loop. The reconnecting daemon binary instead builds the daemon once
@@ -1244,6 +1341,7 @@ impl Daemon {
             ZenohBind::Derived(LOCALHOST),
             disable_multicast,
             bind_nodes_to_parent,
+            env_options,
         )
         .await?;
         let ft_stats = daemon.ft_stats.clone();
@@ -1288,6 +1386,7 @@ impl Daemon {
         zenoh_bind: ZenohBind,
         disable_multicast: bool,
         bind_nodes_to_parent: bool,
+        env_options: EnvOptions,
     ) -> eyre::Result<(Self, mpsc::Receiver<Timestamped<Event>>)> {
         // Fold in `DORA_ZENOH_MULTICAST` so this is the daemon's *effective*
         // decision, not just its flag. The zenoh session honors the variable on
@@ -1338,6 +1437,7 @@ impl Daemon {
                 } else {
                     MulticastScouting::Allowed
                 },
+                config_overlay: env_options.zenoh_config_overlay.as_deref(),
             })
             .await
             .wrap_err("failed to open zenoh session")?;
@@ -1418,6 +1518,7 @@ impl Daemon {
             zenoh_routable_addr: Some(zenoh_bind.addr()).filter(|addr| !addr.is_loopback()),
             disable_multicast,
             bind_nodes_to_parent,
+            env_options,
             dynamic_node_port_unavailable: None,
             pending_destroy: None,
             zenoh_publish_tx,

@@ -31,6 +31,10 @@
 //!   a self-loopback HEARTBEAT to the bound port), so flipping this
 //!   would require revisiting that path too.
 //! * **Serial** baud defaults to `115_200` when `?baud=` is omitted.
+//! * **Serial** device names are percent-decoded, as any URL component is:
+//!   write a space as `%20` (or literally), and a literal `%` or `#` as
+//!   `%25` / `%23`. A name that decodes to invalid UTF-8 or contains a NUL
+//!   byte is a config error.
 //!
 //! Every transport is opened from mavlink's typed config (`TcpConfig`,
 //! `UdpConfig`, `SerialConfig`) rather than a `mavlink::connect` address
@@ -115,11 +119,28 @@ fn host_port(url: &Url, default_port: u16) -> BridgeResult<String> {
 fn serial_device(url: &Url) -> BridgeResult<String> {
     // Windows form `serial://COM1?...` puts the device in `host_str()`;
     // Unix form `serial:///dev/tty.usbmodem1?...` puts it in `path()`
-    // (with its leading slash).
-    let device = match url.host_str() {
-        Some(host) if !host.is_empty() => host.to_string(),
-        _ => url.path().to_string(),
+    // (with its leading slash). Both come back percent-encoded (a space is
+    // `%20`, a literal `%` or `#` is written `%25`/`%23`), so decode before
+    // the name reaches the OS.
+    let raw = match url.host_str() {
+        Some(host) if !host.is_empty() => host,
+        _ => url.path(),
     };
+    let device = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .map_err(|_| {
+            BridgeError::Config(format!(
+                "serial device path in '{url}' is not valid UTF-8 once percent-decoded"
+            ))
+        })?
+        .into_owned();
+    // No OS can open a path with an interior NUL; reject it here so
+    // `validate` reports it once instead of `connect` failing on every retry.
+    if device.contains('\0') {
+        return Err(BridgeError::Config(format!(
+            "serial device path in '{url}' contains a NUL byte"
+        )));
+    }
     if device.is_empty() {
         return Err(BridgeError::Config(format!(
             "missing device path in '{url}'"
@@ -237,6 +258,25 @@ mod tests {
             serial_device(&url).unwrap(),
             "/dev/serial/by-path/pci-0000:00:14.0-usb-0:2:1.0-port0"
         );
+    }
+
+    #[test]
+    fn serial_device_is_percent_decoded() {
+        // The URL parser percent-encodes a space, and `%25` is how a literal
+        // `%` must be written; the device name must reach the OS decoded.
+        let url = Url::parse("serial:///tmp/my dev?baud=57600").unwrap();
+        assert_eq!(serial_device(&url).unwrap(), "/tmp/my dev");
+        let url = Url::parse("serial:///tmp/a%25b%23c").unwrap();
+        assert_eq!(serial_device(&url).unwrap(), "/tmp/a%b#c");
+        // The Windows host form as well.
+        let url = Url::parse("serial://COM%31?baud=57600").unwrap();
+        assert_eq!(serial_device(&url).unwrap(), "COM1");
+        // A name that does not decode to UTF-8 is a config error, not a
+        // lossy guess at the device.
+        let url = Url::parse("serial:///dev/tty%FF").unwrap();
+        assert!(matches!(serial_device(&url), Err(BridgeError::Config(_))));
+        let url = Url::parse("serial:///dev/ttyUSB0%00x").unwrap();
+        assert!(matches!(serial_device(&url), Err(BridgeError::Config(_))));
     }
 
     #[test]

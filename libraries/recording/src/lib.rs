@@ -230,10 +230,19 @@ pub struct RecordingWriter<W: Write> {
 }
 
 impl<W: Write> RecordingWriter<W> {
-    /// Create a writer over `inner`, immediately writing the recording header.
+    /// Create a writer over `inner`, immediately writing and flushing the
+    /// recording header.
+    ///
+    /// The header is flushed rather than left in the buffer so that a recorder
+    /// killed before its first record still leaves a readable (empty,
+    /// unfinished) recording instead of an empty file the reader rejects for
+    /// missing its magic bytes.
     pub fn new(inner: W, header: &RecordingHeader) -> eyre::Result<Self> {
         let mut writer = BufWriter::new(inner);
         write_header(&mut writer, header)?;
+        writer
+            .flush()
+            .wrap_err("failed to flush recording header")?;
         Ok(Self {
             writer,
             total_messages: 0,
@@ -746,6 +755,42 @@ mod tests {
         let mut cursor = std::io::Cursor::new(&buf);
         let read_back = read_header(&mut cursor).unwrap();
         assert_eq!(header, read_back);
+    }
+
+    /// A recorder killed before its first record must still leave a readable
+    /// recording: the header has to reach the sink when the writer is created,
+    /// not when the first record (or the drop) flushes the buffer.
+    #[test]
+    fn header_reaches_the_sink_before_any_record() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Clone, Default)]
+        struct Sink(Rc<RefCell<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = Sink::default();
+        let header = sample_header();
+        // Kept alive (not dropped) so `BufWriter`'s flush-on-drop cannot hide
+        // a missing flush, as it would after a SIGKILL.
+        let _writer = RecordingWriter::new(sink.clone(), &header).unwrap();
+
+        let bytes = sink.0.borrow().clone();
+        let mut reader = RecordingReader::open(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(reader.header(), &header);
+        assert_eq!(reader.next_entry().unwrap(), None);
+        assert!(
+            !reader.reached_footer(),
+            "an unfinished recording has no footer"
+        );
     }
 
     /// A v1 `.drec` holds bincode-encoded `event_bytes`, which this build

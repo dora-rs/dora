@@ -274,6 +274,15 @@ def check_github_release(report: Report, version: str, repo: str) -> None:
     if data is None:
         return
 
+    # The installers and the docs' `releases/latest/download/...` URLs follow
+    # "Latest", and GitHub never makes a pre-release Latest.
+    is_prerelease = "-" in version
+    report.check(
+        data["prerelease"] == is_prerelease,
+        f"GitHub: release is {'a' if is_prerelease else 'not a'} pre-release"
+        f" (prerelease={data['prerelease']})",
+    )
+
     assets = {asset["name"] for asset in data["assets"]}
     for name in REQUIRED_CLI_ASSETS:
         report.check(name in assets, f"GitHub: {name}")

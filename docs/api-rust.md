@@ -449,6 +449,8 @@ pub const ZERO_COPY_THRESHOLD: usize = 4096;
 
 Messages at or above this threshold are published through zenoh shared memory for zero-copy transfer; smaller messages are published through zenoh with a heap-buffered `put`. Outputs that cannot take the direct zenoh path — an output whose consumer lives on another daemon, or one with a consumer declaring `queue_policy: backpressure`, for example — fall back to the daemon path (TCP) regardless of size, and that path enforces the 64 MiB daemon message limit.
 
+A zero-copy payload is read in place from the sender's shared memory, so a node must never modify a sample after sending it, and co-located nodes are trusted not to. See [Trust Model](architecture.md#trust-model).
+
 #### DoraArray
 
 ```rust

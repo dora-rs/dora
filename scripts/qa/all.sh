@@ -356,20 +356,11 @@ case "$MODE" in
       --exclude dora-examples \
       -- proptest
 
-    # miri: the previous target — dora-core's `metadata::tests`, written to
-    # exercise the unsafe pointer arithmetic in `ArrowTypeInfoExt::from_array`
-    # — was removed when the `ArrowTypeInfo` sidecar was dropped for Arrow-IPC
-    # framing. `libraries/core/src/metadata.rs` no longer exists and dora-core
-    # now has zero `unsafe`, so `-- metadata::tests` matched no tests and the
-    # gate silently reported PASS while testing nothing (worse than an honest
-    # skip). The miri-worthy unsafe moved to `dora-node-api`'s IPC encode/
-    # decode paths (`arrow_utils/ipc_encode.rs`, `event_stream`), but that
-    # crate links zenoh + shared-memory-server (`shm_open`), which miri cannot
-    # run wholesale (same limitation as shared-memory-server itself). Pointing
-    # miri at a tightly-scoped, FFI-free subset of those tests needs a verified
-    # run first; until then, skip explicitly rather than fake-pass.
-    echo
-    echo "=== miri (SKIP: no miri-runnable unsafe target after metadata.rs removal) ==="
+    # miri: the curated unsafe-hotspot targets in scripts/qa/miri.sh (the
+    # C node API's pointer handling and arrow-convert's FFI transmutes).
+    # Crates that link zenoh / shared-memory-server can't run under miri
+    # wholesale, so targets are added one at a time after a verified run.
+    run_optional "miri" "cargo +nightly miri --version" scripts/qa/miri.sh
 
     # Ambient Python venv for example-smoke. CI smoke jobs all set one up
     # with `uv pip install -e apis/python/node` before running cargo test;

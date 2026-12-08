@@ -60,8 +60,18 @@ We use a custom Github Action to help manage issue assignments. You can interact
 - `@dora-bot unassign me` - Removes yourself from the issue assignment.
 
 For maintainers only:
-- `dora-bot unassign @username` - Allows maintainers to unassign other contributors
-Note: All issue assignments will be removed automatically after 2 weeks of inactivity.
+- `@dora-bot unassign @username` - Allows maintainers to unassign other contributors
+
+#### Weekly check-in
+
+To keep issues from being blocked by stalled work, dora-bot checks in with assignees once a week (Mondays).
+If you haven't been active on an assigned issue for a week, it asks you for a short status update in a comment.
+If you don't reply within a week of that, you're unassigned so that others can pick the issue up; you can always reassign yourself later.
+
+Any of the following count as activity: being assigned, commenting on the issue, pushing a commit that references the issue, or updating a pull request of yours that references the issue.
+While you have an open pull request that references the issue, you won't be pinged at all.
+
+Maintainers are never pinged, and issues labelled `keep-assigned` or `blocked` are skipped.
 
 ## Style
 
@@ -94,9 +104,9 @@ cargo release minor              # dry-run: review what will happen
 cargo release minor --execute    # bumps workspace version, tags v0.5.0, pushes
 ```
 
-If `main` is protected, `cargo release --execute` cannot push the bump commit to it. Land the version bump as a normal PR instead, then tag the merge commit by hand — `release.yml` verifies the tag against `[workspace.package].version` and fails fast on skew.
+If `main` is protected, `cargo release --execute` cannot push the bump commit to it. Land the version bump as a normal PR instead. You don't need to tag it: when it merges, `release-tag.yml` tags the merge commit `vX.Y.Z` (or `vX.Y.Z-rc.N`) and starts `release.yml` on it. Tagging by hand still works, as a version whose tag already exists is skipped. `release.yml` verifies the tag against `[workspace.package].version` and fails fast on skew.
 
-`release.yml` takes over from the tag push and does the whole release in one run:
+`release.yml` takes over from the tag and does the whole release in one run:
 - Publishes all crates to crates.io, in dependency order
 - Builds and publishes **both** wheels to PyPI — `dora-rs` and `dora-rs-cli` — across the full platform matrix plus sdists, by calling `pip-release.yml`
 - Builds the C/C++ libraries for 4 targets, by calling `publish-c-cpp-libraries.yml`

@@ -103,12 +103,9 @@ ROS2 (dora→ROS2); "server" = a Dora node serving ROS2 clients (ROS2→dora).
 | | topic pub/sub | service client | service server | action client | action server | parameters |
 |---|---|---|---|---|---|---|
 | **YAML bridge** | ✅ | ✅ | ✅ | ✅ | ✅ | (node-hosted) |
-| **Rust** (codegen) | ✅ | ✅ | ✅ | ✅ | ✅ | via `ros2-client` |
+| **Rust** (codegen) | ✅ | ✅ | ✅ | ✅ | ✅ | hosting via `ros2-client`; client via `transport::parameters::ParameterClient` |
 | **C++** (codegen) | ✅ | ✅ | ✅ | ✅ | ✅ | via `ros2-client` |
-| **Python** (pyo3) | ✅ | ✅ | ✅ | ✅¹ | ✅ | ✅ |
-
-¹ On DDS, the first goal can be lost while discovery is still running
-([#4213](https://github.com/dora-rs/dora/issues/4213)).
+| **Python** (pyo3) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 Runnable examples for every cell live under
 [`examples/ros2-bridge/`](https://github.com/dora-rs/dora/tree/main/examples/ros2-bridge)
@@ -154,7 +151,7 @@ Your user nodes never link against ROS2 -- all ROS2 communication is isolated in
 - **ROS2 environment sourced**: `AMENT_PREFIX_PATH` must be set and point to a workspace containing the required message packages
 - **Message packages installed**: e.g., `turtlesim`, `geometry_msgs`, `example_interfaces`
 - **For service client**: A ROS2 service server must be running (or use a companion server dataflow)
-- **For action client**: A ROS2 action server must be running *before* starting the dataflow (no `wait_for_action_server` mechanism)
+- **For action client**: before its first goal, the bridge waits up to 20 s for the ROS2 action server, so start the server before the dataflow or soon after it
 - **For action server**: A ROS2 action client sends goals to the bridge (e.g., `ros2 action send_goal`)
 
 ### Building for your ROS distro
@@ -282,7 +279,49 @@ The bridge waits for the service to become available (up to 10 retries, 2 second
 1. Serializes the Arrow data as an `AddTwoInts_Request` CDR message
 2. Sends the request to the ROS2 service
 3. Waits for a response (30-second timeout)
-4. Deserializes the response into Arrow and sends it on the `response` output
+4. Deserializes the response into Arrow and sends it on the `response` output,
+   with the metadata parameters of the request input it answers
+
+Requests do not wait for each other: the bridge keeps as many in flight as
+the service QoS history holds (`keep_last`, 10 by default, at most 64; 64 with
+`keep_all`), and reads the next input only when fewer are outstanding. More at
+once could push requests out of a server's request history, or responses out
+of the bridge's own, before they are read. Set `qos.keep_last: 1` to send one
+request at a time, as before; that also sets the history depth of the service
+endpoints.
+
+Responses come out in the order of the requests, as before: a response that
+arrives early waits for the ones before it. The oldest unanswered request
+times out once 30 s have passed both since it was sent and since the server's
+last answer to any request. A server that answers one request at a time keeps
+answering, so the requests queued behind it never time out, as with the
+sequential client; a server that stops answering fails all of them about 30 s
+later; a single request it drops fails 30 s after the answers stop. A request
+that fails or times out is dropped with a warning and the next response goes
+out in its place, so pairing responses with requests by position drifts after
+a failure. Only a failure of the DDS participant itself,
+which cannot be recovered, ends the bridge and with it every request in flight.
+
+Each response carries the metadata parameters of the request it answers,
+except those that steer delivery: `flush`, `seq`, `fin`, `session_id`,
+`segment_id`, the tracing context and dora's own `_`-prefixed keys. To match
+responses to requests reliably, put an id in the request's parameters and read
+it back from the response:
+
+```rust
+// requester: number each request
+let mut parameters = MetadataParameters::default();
+parameters.insert("request_number".into(), Parameter::Integer(n));
+node.send_output("request".into(), parameters, request)?;
+
+// ... later, on the `response` input:
+let number = metadata.parameters.get("request_number");
+```
+
+The example requester in `examples/ros2-bridge/yaml-bridge-service/` does this.
+
+When the inputs close or the dataflow stops, the bridge waits for the
+requests already in flight before it exits.
 
 ### Service Server
 
@@ -331,7 +370,8 @@ Responses can arrive in any order -- the bridge correlates them by `request_id`,
 | Behavior | Value |
 |----------|-------|
 | Service client: wait for availability | 10 retries, 2s each (20s total) |
-| Service client: response timeout | 30 seconds |
+| Service client: response timeout | 30 seconds without any answer, for the oldest unanswered request |
+| Service client: requests in flight | `qos.keep_last` (default 10), at most 64; 64 with `keep_all` |
 | Service server: pending request limit | 64 |
 
 ---
@@ -1120,6 +1160,7 @@ qos = Ros2QosPolicies(reliable=True, keep_last=1)
 | `node.create_action_client(name, type, qos)` → `Ros2ActionClient` | `.send_goal(goal)` → `goal_id`, `.take_feedback(goal_id)`, `.take_result(goal_id)`, `.cancel(goal_id=None)` |
 | `node.create_action_server(name, type, qos)` → `Ros2ActionServer` | `.take_goal()` → `(goal_id, goal)`, `.send_feedback(goal_id, fb)`, `.send_result(goal_id, result, status=None)`, `.take_cancel()` |
 | `node.set_parameter` / `get_parameter` / `list_parameters` / `has_parameter` | Runtime parameters (also served to `ros2 param`) |
+| `node.create_parameter_client(node, timeout_s=None)` → `Ros2ParameterClient` | Another node's parameters: `.get(names)`, `.get_types(names)`, `.set(values)`, `.set_atomically(values)`, `.list(prefixes=None, depth=0)`, `.describe(names)`, `.take_event()`, `.next_event(timeout_s=None)` |
 
 Service client example (call an external ROS2 `AddTwoInts`):
 
@@ -1139,6 +1180,34 @@ node.set_parameter("speed", 2.0)
 print(node.get_parameter("speed"), node.list_parameters())
 ```
 
+Another node's parameters (like `ros2 param get/set`, and its changes from
+`/parameter_events`):
+
+```python
+arm = node.create_parameter_client("/robot/arm")    # waits for its services (20s)
+arm.get(["speed", "missing"])        # {"speed": 1.5, "missing": None}
+arm.get_types(["speed"])             # {"speed": "double"}
+arm.set({"speed": 2.0, "gains": "x"})  # [(True, ""), (False, "<reason>")]
+arm.set_atomically({"speed": 3.0, "gains": [3.0]})  # (True, "")
+arm.list()                           # ["gains", "speed", "use_sim_time"]
+arm.describe(["speed"])["speed"]     # {"type": "double", "description": ..., "read_only": False, ...}
+arm.take_event()                     # {"new": {}, "changed": {"speed": 3.0}, "deleted": []} or None
+arm.next_event(timeout_s=5)          # the same, waiting up to 5s for it
+```
+
+Each call blocks, with the GIL released, for up to `timeout_s` (default
+30s). `take_event` and `next_event` return only the target's changes, oldest
+first: they are kept as they arrive (up to 1024, then the oldest are dropped),
+so other nodes' events on `/parameter_events` cannot crowd them out. A change
+made right after the client is created can arrive before the target has
+matched its `/parameter_events` subscription and be missed, so read the
+current values with `get` rather than waiting for an event. On
+native Zenoh with `rep2016`, the client needs the `rcl_interfaces` type
+descriptions in `AMENT_PREFIX_PATH`, as the parameter server does. Under CycloneDDS a
+*dora-hosted* node's parameter services do not answer yet
+([#4215](https://github.com/dora-rs/dora/issues/4215)), so a client cannot
+reach those; nodes hosted by rclcpp or rclpy are not affected.
+
 On native Zenoh, a node created with at least one parameter in `parameters=`
 serves the same six `rcl_interfaces` parameter services and publishes
 `/parameter_events` on a change, as on DDS. A node without any gets neither,
@@ -1155,7 +1224,11 @@ The blocking calls (`call`, `take_*`) release the GIL while waiting. See
 ### Rust (`dora-ros2-bridge`)
 
 A Rust node uses `ros2-client` directly with the generated message structs from
-`dora_ros2_bridge::messages::<package>`. Topic, service, and action client/server
+`dora_ros2_bridge::messages::<package>`. For another node's parameters,
+`dora_ros2_bridge::transport::parameters::ParameterClient` wraps its six
+`rcl_interfaces` services and its `/parameter_events` on both transports
+(`DdsParameterClient::new(&mut ros_node, "/robot/arm")`, or
+`zenoh::parameters::ParameterClient::declare` on native Zenoh). Topic, service, and action client/server
 are all native `ros2-client` calls; the action server uses
 `AsyncActionServer<A>` (no extra codegen needed).
 
@@ -1268,8 +1341,30 @@ DDS only the status stream shows `Aborted`.
   (`Enhanced`) and Cyclone mappings; the bridge picks the mapping from
   `RMW_IMPLEMENTATION` (at codegen time for native, runtime for the YAML bridge).
   A mismatch makes calls hang. Set `RMW_IMPLEMENTATION` consistently on both sides.
-- There is **no `wait_for_action_server`** in `ros2-client`; a client's first
-  `send_goal` simply times out if no server is present.
+- **A Dora node's own parameters are out of reach of CycloneDDS peers.** On
+  DDS, `ros2-client` serves a node's six parameter services with the Fast-DDS
+  (`Enhanced`) mapping whatever `RMW_IMPLEMENTATION` says, so
+  `ros2 param list/get/set` and other clients on `rmw_cyclonedds_cpp` time out
+  on a Dora node's parameters, and so does a Dora parameter client under
+  CycloneDDS ([#4215](https://github.com/dora-rs/dora/issues/4215)). Peers on
+  Fast-DDS, Dora's native Zenoh transport, and Dora parameter clients of
+  `rclcpp`/`rclpy` nodes are not affected. The fix waits on a `ros2-client`
+  release with [Atostek/ros2-client#86](https://github.com/Atostek/ros2-client/pull/86).
+- **Clients wait for their server** before the first request: service clients
+  and action clients, up to 20 s. On DDS they also wait until the server has
+  matched them on its side: discovery is asymmetric, and a request sent earlier
+  is dropped, or its response is lost
+  ([#4213](https://github.com/dora-rs/dora/issues/4213)). After 20 s the Python
+  clients raise an error, the YAML service client fails, and the YAML action
+  client logs a warning and keeps running (its goals time out until a server
+  appears).
+- **Type hashes (Iron and later).** dora's DDS endpoints announce the
+  REP-2016 hash of their type (`typehash=RIHS01_…` in the endpoint's USER_DATA),
+  as `rmw` does, so `ros2 topic info -v` and rclpy's `topic_type_hash` show it
+  instead of `INVALID`. The hash comes from the type descriptions that ROS 2
+  installs under `AMENT_PREFIX_PATH` (`share/<package>/msg/<Name>.json`, and
+  `srv`, `action`); a type without one announces no hash. Humble installs none
+  and has no type hashes, so there dora announces none either.
 
 ### Interop testing
 
@@ -1290,8 +1385,8 @@ have their own notes under [Discovery & RMW notes](#discovery--rmw-notes-native-
 (notably: the Python action client/server *do* support cancel).
 
 - **Action cancel needs a `cancel` output**: Without one, the YAML action server rejects ROS2 cancel requests (see [Canceling goals](#canceling-goals)).
-- **No `wait_for_action_server`**: The `ros2_client` library does not provide this API. Start the action server before the dataflow. The first goal will time out (30s) if the server is unavailable.
-- **Single-flight service client**: The service client processes requests sequentially -- each request blocks until the response arrives (or times out at 30s).
+- **Action server wait**: Before its first goal, the action client waits up to 20 s for the action server. If the server is not there by then, it logs a warning and each goal times out (30s) until the server appears.
+- **Service client limits**: The YAML service client keeps at most `qos.keep_last` (default 10, at most 64) requests in flight, and its 30 s response timeout is not configurable.
 - **QoS uniform for service/action channels**: The `qos` config applies to all service/action sub-channels (goal, result, cancel, feedback, status). Per-channel QoS is not configurable.
 - **`AMENT_PREFIX_PATH` required**: The bridge fails at startup if no ROS2 message definitions are found.
 - **Max 64 topics**: Multi-topic mode supports at most 64 topics per bridge node.
@@ -1304,7 +1399,7 @@ have their own notes under [Discovery & RMW notes](#discovery--rmw-notes-native-
 
 **Source your ROS2 environment before running.** Ensure `AMENT_PREFIX_PATH` is set and includes all required message packages. The bridge logs an error if no definitions are found.
 
-**Start action servers before the dataflow.** There is no wait mechanism for action servers. If the server is not ready, the first goal send will time out after 30 seconds.
+**Start action servers before the dataflow, or soon after it.** Before its first goal, the action client waits up to 20 s for the server; after that, goals time out after 30 seconds until it appears.
 
 **Use multi-topic mode for related topics.** Bridging `/turtle1/pose` (subscribe) and `/turtle1/cmd_vel` (publish) on the same bridge node reduces resource usage compared to two separate bridge nodes.
 

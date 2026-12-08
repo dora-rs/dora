@@ -102,7 +102,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Set up Python venv
@@ -334,7 +334,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Set up Python venv
@@ -411,7 +411,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Set up Python venv
@@ -721,7 +721,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Set up Python venv
@@ -1372,6 +1372,25 @@ jobs:
       - name: Run proof harnesses
         run: scripts/qa/kani.sh
 
+  miri:
+    # Undefined-behavior check: run the curated unsafe-hotspot tests under
+    # Miri (scripts/qa/miri.sh lists them). Miri needs nightly Rust; the
+    # toolchain is pinned so a new nightly can't turn this job red on its own.
+    # Bump the date deliberately.
+    name: Miri UB check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: nightly-2026-12-02
+          components: miri
+      - name: Run Miri on the unsafe hotspots
+        env:
+          MIRI_TOOLCHAIN: nightly-2026-12-02
+        run: scripts/qa/miri.sh
+
   # ===== Moved from ci.yml (#1716) =====
   # Cross-platform Test + Examples + CLI Tests + Bench + Cross-check
   # + ROS2 bridge + MSRV. Run once daily; use qa-test locally for
@@ -1554,6 +1573,21 @@ jobs:
           Remove-Item "C:\Android" -Force -Recurse
           Remove-Item "C:\hostedtoolcache\windows\go" -Force -Recurse
           Remove-Item "C:\hostedtoolcache\windows\CodeQL" -Force -Recurse
+      # The C/C++ examples run `clang++` from PATH, and the MSVC STL rejects a
+      # clang older than it expects (STL1000, #4254). Put the clang Visual
+      # Studio bundles, which always matches its STL, ahead of the standalone
+      # LLVM.
+      - name: Use a Clang that matches the MSVC STL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $bundled = Join-Path $vs 'VC\Tools\Llvm\x64\bin'
+          if (-not (Test-Path "$bundled\clang++.exe")) { throw "Visual Studio bundles no clang in $bundled" }
+          Add-Content -Path $env:GITHUB_PATH -Value $bundled
+          $env:PATH = "$bundled;$env:PATH"
+          (Get-Command clang++).Source
+          clang++ --version
       # Examples call dora_cli as a library (via `examples/*/run.rs`) but the
       # daemon still spawns runtime nodes as child processes via
       # `which::which("dora")`. Build the CLI binary and add it to PATH so
@@ -1880,7 +1914,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Set up Python venv
@@ -2193,7 +2227,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Install pyarrow + numpy
@@ -2376,6 +2410,7 @@ jobs:
       - multi-daemon-late-subscriber
       - repeated-start-stop-routing
       - kani-proofs
+      - miri
       - test-cross-platform
       - examples
       - cli-tests
@@ -2492,6 +2527,10 @@ jobs:
                 # Needs Kani installed: make qa-kani-install
                 echo 'make qa-kani'
                 ;;
+              miri)
+                # Needs nightly + miri: make qa-miri-install
+                echo 'make qa-miri'
+                ;;
               test-cross-platform)
                 echo 'scripts/qa/ci-nightly-jobs.sh test-cross-platform'
                 ;;
@@ -2544,6 +2583,7 @@ jobs:
               multi-daemon-late-subscriber) echo '^multi-daemon late subscriber end-to-end$' ;;
               repeated-start-stop-routing) echo '^repeated start/stop routing end-to-end$' ;;
               kani-proofs) echo '^Kani formal-verification proofs$' ;;
+              miri) echo '^Miri UB check$' ;;
               test-cross-platform) echo '^Test \(.+\) \[nightly\]$' ;;
               examples) echo '^Examples \(.+\)$' ;;
               cli-tests) echo '^CLI Tests \(.+\)$' ;;
@@ -2953,6 +2993,7 @@ jobs:
       - multi-daemon-late-subscriber
       - repeated-start-stop-routing
       - kani-proofs
+      - miri
       - test-cross-platform
       - examples
       - cli-tests

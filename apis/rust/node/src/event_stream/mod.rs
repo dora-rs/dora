@@ -31,7 +31,6 @@ use crate::{
         DaemonChannel,
         node_integration_testing::{convert_arrow_input_to_json, convert_output_to_json},
     },
-    event_stream::data_conversion::RawData,
     node::{ZENOH_TEARDOWN_TIMEOUT, teardown_with_timeout},
 };
 use dora_core::{
@@ -40,6 +39,7 @@ use dora_core::{
 };
 use eyre::{Context, eyre};
 
+pub(crate) use data_conversion::shared_data_to_arrow_array;
 pub use scheduler::Scheduler as EventScheduler;
 
 mod arrival_bound;
@@ -2103,8 +2103,7 @@ impl EventStream {
                 NodeEvent::InputRecovered { id } => Event::InputRecovered { id },
                 NodeEvent::NodeRestarted { id } => Event::NodeRestarted { id },
                 NodeEvent::Input { id, metadata, data } => {
-                    let data_inner = data.map(Arc::unwrap_or_clone);
-                    let result = data_to_arrow_array(data_inner);
+                    let result = shared_data_to_arrow_array(data.as_ref());
                     match result {
                         Ok(data) => {
                             let mut metadata = Arc::unwrap_or_clone(metadata);
@@ -2179,12 +2178,12 @@ pub enum TryRecvError {
 /// back an Arrow `Buffer` via `Buffer::from_custom_allocation`. Keeping the
 /// `ZBytes` alive keeps the underlying SHM mapping (or heap buffer) valid for
 /// the lifetime of the zero-copy Arrow buffer.
+///
+/// `ZBytes` is `Send + Sync` on its own, so this type is too (as Arrow's
+/// `Allocation` requires); no `unsafe impl` is needed, and the compiler keeps
+/// checking it if zenoh ever changes.
 #[allow(dead_code)] // field kept alive to own the zenoh buffer
 struct ZBytesAllocation(zenoh::bytes::ZBytes);
-// SAFETY: the wrapped `ZBytes` is only used to keep the backing allocation
-// alive; the bytes are treated as immutable for the Buffer's lifetime.
-unsafe impl Sync for ZBytesAllocation {}
-unsafe impl Send for ZBytesAllocation {}
 impl std::panic::RefUnwindSafe for ZBytesAllocation {}
 
 /// Wrap a zenoh payload as an Arrow `Buffer` — aliasing the zenoh SHM mapping
@@ -2209,6 +2208,29 @@ fn zenoh_payload_to_buffer(payload: zenoh::bytes::ZBytes) -> arrow::buffer::Buff
         }
         std::borrow::Cow::Owned(vec) => arrow::buffer::Buffer::from_vec(vec),
     }
+}
+
+/// Copy an `@schema` sample's payload into a buffer the decoder can retain.
+///
+/// Unlike [`zenoh_payload_to_buffer`], this never borrows: the decoder keeps
+/// schemas for as long as the input lives (up to its retained-set size), and
+/// a view of a heap-`put` sample points into one of zenoh's receive batch
+/// buffers. Retaining that view would keep the whole batch buffer (up to the
+/// link MTU) out of zenoh's pool per schema, for a payload of a few hundred
+/// bytes. `prime_in_band` copies for the same reason.
+fn schema_sample_to_buffer(payload: &zenoh::bytes::ZBytes) -> arrow::buffer::Buffer {
+    arrow::buffer::Buffer::from_vec(payload.to_bytes().into_owned())
+}
+
+/// The `@schema` subscriber callback's work: install the schema carried by
+/// `payload` into `decoder`, keyed by the hash of its bytes.
+fn prime_from_schema_sample(
+    decoder: &mut crate::arrow_utils::ipc_encode::InputDecoder,
+    payload: &zenoh::bytes::ZBytes,
+) -> eyre::Result<()> {
+    let buffer = schema_sample_to_buffer(payload);
+    let hash = crate::node::fnv1a(buffer.as_slice());
+    decoder.set_schema_raw(hash, buffer)
 }
 
 /// Declare the `@schema` AdvancedSubscriber for an input: its callback primes
@@ -2255,14 +2277,12 @@ fn declare_schema_subscriber(
         .callback(move |sample| {
             // catch_unwind: a panic must not unwind through zenoh's IO worker.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let buffer = zenoh_payload_to_buffer(sample.payload().clone());
-                let hash = crate::node::fnv1a(buffer.as_slice());
                 let mut decoder = decoder.lock().unwrap_or_else(|poison| {
                     let mut guard = poison.into_inner();
                     guard.reset();
                     guard
                 });
-                if let Err(e) = decoder.set_schema_raw(hash, buffer) {
+                if let Err(e) = prime_from_schema_sample(&mut decoder, sample.payload()) {
                     tracing::warn!(input = %input_id_cb, "failed to prime decoder from @schema sample: {e}");
                 }
             }));
@@ -2398,10 +2418,7 @@ fn prime_in_band(
 pub fn data_to_arrow_array(
     data: Option<DataMessage>,
 ) -> eyre::Result<Arc<dyn arrow::array::Array>> {
-    // `DataMessage` has a single infallible variant, so the conversion cannot
-    // fail; the only fallible step is `into_arrow_array`.
-    let raw_data = data.map_or(RawData::Empty, |DataMessage::Vec(v)| RawData::Vec(v));
-    raw_data.into_arrow_array().map(arrow::array::make_array)
+    shared_data_to_arrow_array(data.map(Arc::new).as_ref())
 }
 
 impl Stream for EventStream {
@@ -2644,8 +2661,14 @@ impl WriteEventsTo {
         );
         inputs_file.insert("events".into(), events_buffer.into());
 
-        serde_json::to_writer_pretty(file, &inputs_file)
+        // `serde_json` issues a separate `write` per token, so writing to the
+        // bare `File` cost one syscall per token of the whole recording,
+        // during the node's shutdown. Buffer it, and flush explicitly: a
+        // `BufWriter` dropped with unwritten data swallows the write error.
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, &inputs_file)
             .context("failed to write events to file")?;
+        std::io::Write::flush(&mut writer).context("failed to write events to file")?;
         Ok(())
     }
 }
@@ -2709,6 +2732,41 @@ mod tests {
 
     mod param_state;
     mod param_state_cost;
+
+    /// The `@schema` callback must hand the decoder its own copy: the
+    /// zero-copy view `zenoh_payload_to_buffer` makes would keep the sample's
+    /// backing allocation (a zenoh receive batch buffer) alive for as long as
+    /// the decoder retains the schema.
+    #[test]
+    fn a_schema_sample_is_retained_as_a_copy_of_the_zenoh_payload() {
+        use crate::arrow_utils::ipc_encode::{
+            InputDecoder, encode_ipc_into_data, ipc_fast_path_len_data, schema_block_and_hash,
+        };
+
+        let data = arrow::array::Array::into_data(arrow::array::Int32Array::from(vec![1, 2, 3]));
+        let mut stream = vec![0u8; ipc_fast_path_len_data(&data).expect("fast-path eligible")];
+        encode_ipc_into_data(&data, &mut stream).unwrap();
+        let (_, schema) = schema_block_and_hash(&stream).expect("full stream has a schema block");
+        let hash = crate::node::fnv1a(schema);
+
+        let payload = zenoh::bytes::ZBytes::from(schema.to_vec());
+        let backing = payload.to_bytes().as_ptr();
+        // The data path's conversion borrows; that is what makes the copy
+        // necessary here.
+        assert_eq!(zenoh_payload_to_buffer(payload.clone()).as_ptr(), backing);
+
+        let mut decoder = InputDecoder::new();
+        prime_from_schema_sample(&mut decoder, &payload).unwrap();
+        let retained = decoder
+            .retained_schema(hash)
+            .expect("the sample's schema is retained under its hash");
+        assert_eq!(retained.as_slice(), schema);
+        assert_ne!(
+            retained.as_ptr(),
+            backing,
+            "the decoder must not retain a view of the zenoh payload"
+        );
+    }
 
     fn input_with_queue_size(queue_size: usize) -> Input {
         serde_yaml::from_str(&format!("source: a/out\nqueue_size: {queue_size}\n"))

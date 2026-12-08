@@ -105,7 +105,7 @@ edition = "2024"
 # harnesses (#3090). Bump that one only against Kani's rustc.
 rust-version = "1.95.0"
 # Python packages derive version from CARGO_PKG_VERSION automatically.
-version = "1.1.0"
+version = "1.2.0"
 description = "`dora` goal is to be a low latency, composable, and distributed data flow."
 documentation = "https://dora-rs.ai"
 readme = "./README.md"
@@ -113,36 +113,36 @@ license = "Apache-2.0"
 repository = "https://github.com/dora-rs/dora/"
 
 [workspace.dependencies]
-dora-node-api = { version = "=1.1.0", path = "apis/rust/node", default-features = false }
-dora-node-api-python = { version = "=1.1.0", path = "apis/python/node", default-features = false }
-dora-operator-api = { version = "=1.1.0", path = "apis/rust/operator", default-features = false }
-dora-operator-api-macros = { version = "=1.1.0", path = "apis/rust/operator/macros" }
-dora-operator-api-types = { version = "=1.1.0", path = "apis/rust/operator/types" }
-dora-operator-api-python = { version = "=1.1.0", path = "apis/python/operator" }
-dora-operator-api-c = { version = "=1.1.0", path = "apis/c/operator" }
-dora-node-api-c = { version = "=1.1.0", path = "apis/c/node" }
-dora-core = { version = "=1.1.0", path = "libraries/core" }
-dora-hub-client = { version = "=1.1.0", path = "libraries/hub-client" }
-dora-recording = { version = "=1.1.0", path = "libraries/recording" }
-dora-arrow-convert = { version = "=1.1.0", path = "libraries/arrow-convert" }
-dora-tracing = { version = "=1.1.0", path = "libraries/extensions/telemetry/tracing" }
-dora-metrics = { version = "=1.1.0", path = "libraries/extensions/telemetry/metrics" }
-dora-download = { version = "=1.1.0", path = "libraries/extensions/download" }
-dora-log-utils = { version = "=1.1.0", path = "libraries/log-utils" }
-dora-coordinator-store = { version = "=1.1.0", path = "libraries/coordinator-store" }
-dora-cli = { version = "=1.1.0", path = "binaries/cli" }
-dora-runtime-api = { version = "=1.1.0", path = "binaries/runtime-api" }
-dora-runtime-shared-lib = { version = "=1.1.0", path = "binaries/runtime-shared-lib" }
-dora-runtime-python = { version = "=1.1.0", path = "binaries/runtime-python" }
-dora-daemon = { version = "=1.1.0", path = "binaries/daemon" }
-dora-coordinator = { version = "=1.1.0", path = "binaries/coordinator" }
-dora-ros2-bridge = { version = "=1.1.0", path = "libraries/extensions/ros2-bridge" }
-dora-ros2-bridge-msg-gen = { version = "=1.1.0", path = "libraries/extensions/ros2-bridge/msg-gen" }
+dora-node-api = { version = "=1.2.0", path = "apis/rust/node", default-features = false }
+dora-node-api-python = { version = "=1.2.0", path = "apis/python/node", default-features = false }
+dora-operator-api = { version = "=1.2.0", path = "apis/rust/operator", default-features = false }
+dora-operator-api-macros = { version = "=1.2.0", path = "apis/rust/operator/macros" }
+dora-operator-api-types = { version = "=1.2.0", path = "apis/rust/operator/types" }
+dora-operator-api-python = { version = "=1.2.0", path = "apis/python/operator" }
+dora-operator-api-c = { version = "=1.2.0", path = "apis/c/operator" }
+dora-node-api-c = { version = "=1.2.0", path = "apis/c/node" }
+dora-core = { version = "=1.2.0", path = "libraries/core" }
+dora-hub-client = { version = "=1.2.0", path = "libraries/hub-client" }
+dora-recording = { version = "=1.2.0", path = "libraries/recording" }
+dora-arrow-convert = { version = "=1.2.0", path = "libraries/arrow-convert" }
+dora-tracing = { version = "=1.2.0", path = "libraries/extensions/telemetry/tracing" }
+dora-metrics = { version = "=1.2.0", path = "libraries/extensions/telemetry/metrics" }
+dora-download = { version = "=1.2.0", path = "libraries/extensions/download" }
+dora-log-utils = { version = "=1.2.0", path = "libraries/log-utils" }
+dora-coordinator-store = { version = "=1.2.0", path = "libraries/coordinator-store" }
+dora-cli = { version = "=1.2.0", path = "binaries/cli" }
+dora-runtime-api = { version = "=1.2.0", path = "binaries/runtime-api" }
+dora-runtime-shared-lib = { version = "=1.2.0", path = "binaries/runtime-shared-lib" }
+dora-runtime-python = { version = "=1.2.0", path = "binaries/runtime-python" }
+dora-daemon = { version = "=1.2.0", path = "binaries/daemon" }
+dora-coordinator = { version = "=1.2.0", path = "binaries/coordinator" }
+dora-ros2-bridge = { version = "=1.2.0", path = "libraries/extensions/ros2-bridge" }
+dora-ros2-bridge-msg-gen = { version = "=1.2.0", path = "libraries/extensions/ros2-bridge/msg-gen" }
 dora-ros2-bridge-python = { path = "libraries/extensions/ros2-bridge/python" }
-dora-mavlink2-bridge = { version = "=1.1.0", path = "libraries/extensions/mavlink2-bridge" }
-dora-tensor-pool = { version = "=1.1.0", path = "libraries/extensions/tensor-pool" }
-dora-tensor-pool-python = { version = "=1.1.0", path = "libraries/extensions/tensor-pool/python" }
-dora-message = { version = "=1.1.0", path = "libraries/message" }
+dora-mavlink2-bridge = { version = "=1.2.0", path = "libraries/extensions/mavlink2-bridge" }
+dora-tensor-pool = { version = "=1.2.0", path = "libraries/extensions/tensor-pool" }
+dora-tensor-pool-python = { version = "=1.2.0", path = "libraries/extensions/tensor-pool/python" }
+dora-message = { version = "=1.2.0", path = "libraries/message" }
 # Version plus a Humble floor; the ROS distro is also a feature of every dora
 # crate that links `ros2-client` (`dora-ros2-bridge`, `dora-ros2-bridge-arrow`),
 # so a build can target another distro without patching this manifest. The floor
@@ -157,7 +157,13 @@ dora-message = { version = "=1.1.0", path = "libraries/message" }
 # `pre-iron-gid` opt-out. The features form a chain, so `ros2-jazzy` and
 # `ros2-kilted` still win over the floor. Changing the selected distro changes
 # graph-discovery wire compatibility.
-ros2-client = { version = "0.12.1", default-features = false, features = ["dds", "humble"] }
+#
+# `dora-ros2-client` is the dora-rs maintained fork of ros2-client
+# (https://github.com/dora-rs/ros2-client), on `dora-rustdds`, the fork of
+# RustDDS (https://github.com/dora-rs/RustDDS). They carry ROS 2 fixes that
+# upstream has not released yet; each is also proposed upstream. The libraries
+# keep their upstream names, so the code still says `ros2_client` / `rustdds`.
+ros2-client = { package = "dora-ros2-client", version = "0.12.2", default-features = false, features = ["dds", "humble"] }
 # Same enumeration RustDDS uses for its locators (ros2-bridge, #4227).
 netdev = { version = "0.46", default-features = false }
 # Kept in step with the `cdr-encoding` that `rustdds` depends on, so the
@@ -219,11 +225,14 @@ mavlink = { version = "0.18", default-features = false, features = ["std", "serd
 url = "2.5"
 percent-encoding = "2.3"
 
-# Opt in per crate via `[lints] workspace = true`. `cfg(kani)` gates the
+# Every crate opts in via `[lints] workspace = true`. `cfg(kani)` gates the
 # formal-verification proof harnesses (`make qa-kani`,
-# docs/formal-verification.md).
+# docs/formal-verification.md). `unsafe_op_in_unsafe_fn` requires each unsafe
+# operation inside an `unsafe fn` to sit in its own `unsafe {}` block, so the
+# block can carry a SAFETY comment for that operation.
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+unsafe_op_in_unsafe_fn = "deny"
 
 [package]
 name = "dora-examples"
@@ -271,11 +280,6 @@ path = "examples/rust-dataflow/run.rs"
 [[example]]
 name = "rust-dataflow-git"
 path = "examples/rust-dataflow-git/run.rs"
-
-# TODO: Fix example #192
-[[example]]
-name = "rust-dataflow-url"
-path = "examples/rust-dataflow-url/run.rs"
 
 [[example]]
 name = "cxx-dataflow"
@@ -353,3 +357,6 @@ lto = "thin"
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+
+[lints]
+workspace = true

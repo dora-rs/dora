@@ -4,7 +4,14 @@ on:
   issue_comment:
     types: [created]
   schedule:
-    - cron: "0 0 * * *" # Midnight(UTC)
+    # Weekly; the check-in windows in .github/scripts/assignee-checkin.js assume this cadence.
+    - cron: "23 7 * * 1" # Mondays, 07:23 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only log what the assignee check-in would do"
+        type: boolean
+        default: true
 
 jobs:
   assign-unassign:
@@ -57,7 +64,9 @@ jobs:
               -d "{\"body\":\"Hello @$COMMENT_AUTHOR, you have been unassigned from this issue.\"}"
 
           # Command to help maintainers to unassign 
-          elif [[ "$COMMENT_BODY" =~ @dora-bot\ unassign\ [@]?([a-zA-Z0-9_-]+) ]]; then
+          # Anchored to the whole comment, so that quoting a command (e.g. when
+          # replying to a dora-bot check-in) doesn't trigger it.
+          elif [[ "$COMMENT_BODY" =~ ^@dora-bot\ unassign\ @?([a-zA-Z0-9_-]+)$ && "${BASH_REMATCH[1]}" != "me" ]]; then
             TARGET_USER="${BASH_REMATCH[1]}"
 
             # Checking that the comment author has proper permissions
@@ -82,49 +91,31 @@ jobs:
             echo "No matching command found in comment: $COMMENT_BODY"
           fi
 
-  stale-unassign:
+  # Weekly check-in with issue assignees: pings assignees who have been quiet
+  # for a week and unassigns them if they don't reply within another week.
+  # See `.github/scripts/assignee-checkin.js` for the exact rules.
+  assignee-checkin:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
+      contents: read
       issues: write
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    concurrency:
+      group: assignee-checkin
+      cancel-in-progress: false
     steps:
-      - name: Unassign stale issues
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Check in with assignees
+        uses: actions/github-script@v9
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # Calculate the timestamp for 14 days ago
-          TWO_WEEKS_AGO=$(date -d "14 days ago" +%s)
-          repo="${{ github.repository }}"
-          echo "Fetching open issues for $repo"
-          issues=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
-                      -H "Accept: application/vnd.github+json" \
-                      "https://api.github.com/repos/${repo}/issues?state=open&per_page=100")
-          
-          issue_count=$(echo "$issues" | jq '. | length')
-          echo "Found $issue_count open issues"
-          
-          for (( i=0; i<$issue_count; i++ )); do
-            issue_number=$(echo "$issues" | jq -r ".[$i].number")
-            updated_at=$(echo "$issues" | jq -r ".[$i].updated_at")
-            updated_ts=$(date -d "$updated_at" +%s)
-            
-            # If the issue hasn't been updated within 2 weeks, consider it stale.
-            if [[ $updated_ts -lt $TWO_WEEKS_AGO ]]; then
-              assignees=$(echo "$issues" | jq -r ".[$i].assignees | .[].login")
-              if [[ -n "$assignees" ]]; then
-                echo "Issue #$issue_number is stale. Unassigning users: $assignees"
-                for user in $assignees; do
-                  curl -X DELETE \
-                    -H "Authorization: Bearer $GITHUB_TOKEN" \
-                    -H "Accept: application/vnd.github+json" \
-                    https://api.github.com/repos/${repo}/issues/$issue_number/assignees \
-                    -d "{\"assignees\":[\"$user\"]}"
-                  curl -X POST \
-                    -H "Authorization: Bearer $GITHUB_TOKEN" \
-                    -H "Accept: application/vnd.github+json" \
-                    https://api.github.com/repos/${repo}/issues/$issue_number/comments \
-                    -d "{\"body\":\"@${user} has been automatically unassigned from this stale issue after 2 weeks of inactivity.\"}"
-                done
-              fi
-            fi
-          done
+          # Scheduled runs act; manual runs default to a dry run that only logs.
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        with:
+          script: |
+            const checkin = require('./.github/scripts/assignee-checkin.js');
+            await checkin({ github, context, core, dryRun: process.env.DRY_RUN === 'true' });

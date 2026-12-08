@@ -946,6 +946,14 @@ impl InputDecoder {
         self.schema_hash == Some(hash) || self.schemas.iter().any(|(h, _)| *h == hash)
     }
 
+    /// The schema bytes retained for `hash`, if any.
+    #[cfg(test)]
+    pub(crate) fn retained_schema(&self, hash: u64) -> Option<&ArrowBuffer> {
+        self.schemas
+            .iter()
+            .find_map(|(h, schema)| (*h == hash).then_some(schema))
+    }
+
     /// Install the schema for `hash` from a framed IPC **schema message** (the
     /// payload published on the `@schema` subtopic, or the schema block of a
     /// full stream received in-band): prime a fresh decoder with it and retain
@@ -2258,6 +2266,7 @@ mod tests {
     /// built with `ArrayData::new_unchecked` or imported over FFI, so the same
     /// corrupted array, built that way, must not be sent either.
     #[test]
+    #[cfg_attr(miri, ignore = "deliberately builds an invalid array")]
     fn sending_a_corrupted_run_end_array_is_an_error() {
         use arrow::array::RunArray;
         use arrow::datatypes::Int32Type;
@@ -2283,6 +2292,11 @@ mod tests {
         // The array that decoded before arrow 59.3.2: two rows, but the only
         // run ends after the first.
         let values = array.child_data()[1].clone();
+        // SAFETY: none: this array deliberately violates `build_unchecked`'s
+        // validity contract, to check that the send path rejects arrays arrow
+        // never validated. It is only validated and encoded (the encoder
+        // catches arrow's panic), never read element by element. Excluded from
+        // Miri for that reason (see the attribute on this test).
         let corrupted = unsafe {
             array
                 .into_builder()

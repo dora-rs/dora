@@ -159,6 +159,15 @@ jobs:
         run: >
           cargo clippy -p dora-tensor-pool --features daemon --all-targets -- -D warnings
           && cargo clippy -p dora-daemon --features tensor-pool --all-targets -- -D warnings
+      # Crates that deny `clippy::undocumented_unsafe_blocks` but whose
+      # unsafe code the workspace run above never compiles:
+      # dora-operator-api-python is a PyO3 crate, which that run excludes,
+      # and all of dora-arrow-convert's unsafe is in `ffi_bridge`, behind the
+      # `arrow-v58` feature that no workspace member enables.
+      - name: Clippy (crates with lint ratchets the workspace run misses)
+        run: >
+          cargo clippy -p dora-operator-api-python --all-targets -- -D warnings
+          && cargo clippy -p dora-arrow-convert --features arrow-v58 --all-targets -- -D warnings
 
   # Cheap compile gate on every PR. `cargo check` skips codegen/link,
   # so it's much faster than the full `test` job below. Exposed as the
@@ -647,7 +656,7 @@ jobs:
         # implementation detail (LD_LIBRARY_PATH only adds a search path).
         env:
           LD_LIBRARY_PATH: ${{ env.pythonLocation }}/lib
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Set up Python venv
