@@ -185,6 +185,31 @@ mod domain_id_tests {
         assert!(resolve_domain_id(None, Ok("abc".into())).is_err()); // set-but-invalid -> error
         assert!(resolve_domain_id(None, Ok("70000".into())).is_err()); // out of u16 range -> error
     }
+
+    #[test]
+    fn zenoh_action_entities_uses_explicit_domain() {
+        let (keys, _) = super::zenoh_action_entities(
+            7,
+            dora_message::descriptor::RmwZenohCompatibility::Humble,
+            "/fib",
+            "example_interfaces",
+            "Fibonacci",
+            &dora_ros2_bridge::transport::Ros2Qos::default(),
+        )
+        .unwrap();
+        for key in [
+            &keys.send_goal,
+            &keys.get_result,
+            &keys.cancel_goal,
+            &keys.feedback,
+            &keys.status,
+        ] {
+            assert!(
+                key.starts_with("7/"),
+                "expected key to use domain 7, got {key}"
+            );
+        }
+    }
 }
 
 #[pymethods]
@@ -576,10 +601,6 @@ impl Ros2Node {
                     message_name,
                     &TypeDescriptionResolver::from_ament_prefix_path(),
                 )?;
-                let domain = std::env::var("ROS_DOMAIN_ID")
-                    .ok()
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(0);
                 // A relative name is under the node's namespace, as on DDS
                 // (ros2-client `Name::to_dds_name`) and in rcl; the same rule
                 // as the generated C++ `zenoh_full_name` (msg-gen `lib.rs`).
@@ -588,7 +609,9 @@ impl Ros2Node {
                 } else {
                     format!("{}/{}", node.namespace().trim_end_matches('/'), name)
                 };
-                let key = DataKey::new(domain, &name, &identity)?.as_str().to_owned();
+                let key = DataKey::new(node.domain(), &name, &identity)?
+                    .as_str()
+                    .to_owned();
                 TopicBackend::Zenoh {
                     key,
                     token: TopicToken {
@@ -790,11 +813,7 @@ impl Ros2Node {
                     &type_name,
                     &TypeDescriptionResolver::from_ament_prefix_path(),
                 )?;
-                let domain = std::env::var("ROS_DOMAIN_ID")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
-                let key = DataKey::new(domain, service_name, &identity)?;
+                let key = DataKey::new(node.domain(), service_name, &identity)?;
                 let token = TopicToken {
                     name: service_name.into(),
                     type_name: identity.dds_name.clone(),
@@ -915,11 +934,7 @@ impl Ros2Node {
                     &type_name,
                     &TypeDescriptionResolver::from_ament_prefix_path(),
                 )?;
-                let domain = std::env::var("ROS_DOMAIN_ID")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
-                let key = DataKey::new(domain, service_name, &identity)?;
+                let key = DataKey::new(node.domain(), service_name, &identity)?;
                 let token = TopicToken {
                     name: service_name.into(),
                     type_name: identity.dds_name.clone(),
@@ -991,6 +1006,7 @@ impl Ros2Node {
                     unreachable!()
                 };
                 let (keys, tokens) = zenoh_action_entities(
+                    node.domain(),
                     compatibility,
                     action_name,
                     &package,
@@ -1077,6 +1093,7 @@ impl Ros2Node {
                         unreachable!()
                     };
                     let (keys, tokens) = zenoh_action_entities(
+                        node.domain(),
                         compatibility,
                         action_name,
                         &package,
@@ -1690,6 +1707,7 @@ fn action_type_infos(
 }
 
 fn zenoh_action_entities(
+    domain: usize,
     compatibility: dora_message::descriptor::RmwZenohCompatibility,
     action_name: &str,
     package: &str,
@@ -1715,10 +1733,6 @@ fn zenoh_action_entities(
         package,
         action_type,
     );
-    let domain = std::env::var("ROS_DOMAIN_ID")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
     let key = |name: &str, identity| -> eyre::Result<String> {
         Ok(DataKey::new(domain, name, identity)?.as_str().into())
     };
