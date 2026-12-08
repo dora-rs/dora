@@ -74,21 +74,17 @@ pub(crate) async fn handle_daemon_ws(
                     }
                 };
 
-                // Distinguish request vs response by checking for "method" key.
-                // Parse to Value first just for routing; the typed payload is
-                // deserialized from the raw text below.
-                let value: serde_json::Value = match serde_json::from_str(&text) {
-                    Ok(v) => v,
+                let is_request = match is_daemon_request(&text) {
+                    Ok(is_request) => is_request,
                     Err(e) => {
                         tracing::warn!("invalid JSON from daemon WS: {e}");
                         continue;
                     }
                 };
 
-                if value.get("method").is_some() {
+                if is_request {
                     // Daemon request: deserialize Timestamped<CoordinatorRequest>
-                    // directly from the raw text, skipping a second pass over
-                    // the `Value` we only built for routing.
+                    // directly from the raw text.
                     if !handle_daemon_request(
                         &text,
                         &event_tx,
@@ -110,7 +106,7 @@ pub(crate) async fn handle_daemon_ws(
                     }
                 } else {
                     // Response to coordinator command
-                    handle_daemon_response(value, &pending_replies).await;
+                    handle_daemon_response(&text, &pending_replies).await;
                 }
             }
             // Outgoing commands from coordinator to daemon
@@ -279,9 +275,29 @@ impl DroppedEvents {
     }
 }
 
+/// Whether a daemon WS message is a request (it has a top-level `method`
+/// key) rather than a response to a coordinator command.
+///
+/// Checks for the key without building any of the message's values.
+fn is_daemon_request(raw_text: &str) -> serde_json::Result<bool> {
+    use serde::Deserialize;
+
+    fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Routing {
+        #[serde(default, deserialize_with = "present")]
+        method: bool,
+    }
+
+    serde_json::from_str::<Routing>(raw_text).map(|routing| routing.method)
+}
+
 /// A helper struct to deserialize `Timestamped<CoordinatorRequest>` directly
 /// from the raw JSON text, so the payload is parsed once into its real type
-/// instead of going through the `serde_json::Value` used for routing.
+/// instead of going through a `serde_json::Value`.
 #[derive(serde::Deserialize)]
 struct DaemonWsRequestRaw {
     /// Request id from the daemon envelope — echoed back in replies so
@@ -629,10 +645,10 @@ fn translate_daemon_event(
 }
 
 async fn handle_daemon_response(
-    value: serde_json::Value,
+    raw_text: &str,
     pending_replies: &Arc<Mutex<HashMap<Uuid, oneshot::Sender<String>>>>,
 ) {
-    let response: WsResponse = match serde_json::from_value(value) {
+    let response: WsResponse = match serde_json::from_str(raw_text) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("failed to parse daemon WS response: {e}");
@@ -746,6 +762,40 @@ mod topic_debug_tests {
         while backlog.pop_front().is_some() {}
         assert_eq!(backlog.bytes, 0);
         assert!(!backlog.is_full());
+    }
+}
+
+#[cfg(test)]
+mod routing_probe_tests {
+    use super::is_daemon_request;
+    use dora_message::ws_protocol::{WsRequest, WsResponse};
+
+    #[test]
+    fn a_request_has_a_method_and_a_response_does_not() {
+        let request = WsRequest {
+            id: uuid::Uuid::new_v4(),
+            method: "event".to_string(),
+            params: serde_json::json!({ "bytes": [1, 2, 3] }),
+        };
+        assert!(is_daemon_request(&serde_json::to_string(&request).unwrap()).unwrap());
+
+        let response = WsResponse::ok(uuid::Uuid::new_v4(), serde_json::json!({ "x": 1 }));
+        assert!(!is_daemon_request(&serde_json::to_string(&response).unwrap()).unwrap());
+    }
+
+    /// Matches `Value::get("method").is_some()` for any JSON object.
+    #[test]
+    fn only_a_top_level_method_key_counts_whatever_its_value() {
+        assert!(is_daemon_request(r#"{"method":null}"#).unwrap());
+        assert!(is_daemon_request(r#"{"id":1,"method":{"a":[1]}}"#).unwrap());
+        assert!(!is_daemon_request(r#"{"result":{"method":"x"}}"#).unwrap());
+        assert!(!is_daemon_request("{}").unwrap());
+    }
+
+    #[test]
+    fn malformed_json_is_an_error() {
+        assert!(is_daemon_request(r#"{"method":"x""#).is_err());
+        assert!(is_daemon_request(r#"{"method":"x"} trailing"#).is_err());
     }
 }
 
