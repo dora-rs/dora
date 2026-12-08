@@ -67,16 +67,23 @@
 //! equivalent, and the interpreter under a `--uv` wrapper, which the signal
 //! reaches only once that interpreter reaches `init` here.
 //!
-//! Unix only; on Windows this module compiles to a no-op and the gap remains.
-//! Windows has no process groups in this sense, so a node cannot contain its
-//! own tree the way `killpg` does here. The idiomatic equivalent is the job
-//! object the daemon already spawns nodes into (`process_wrap`'s `JobObject`),
-//! which ties the tree to the parent's handle only once
-//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` is set — a daemon-side change that
-//! `process-wrap` couples to its `KillOnDrop` wrapper, and therefore to
-//! `Command::kill_on_drop`, altering when every node dies. That is not
-//! verifiable from this workspace, so it is left to a follow-up rather than
-//! shipped untested (dora-rs/dora#2856).
+//! Unix only; on Windows this module compiles to a no-op. Windows has no
+//! process groups in this sense, so a node cannot contain its own tree the way
+//! `killpg` does here. The daemon covers the case from its side instead: on the
+//! same `dora run` spawn path it puts each node in a job object with
+//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (`process_wrap`'s `JobObject` plus
+//! `KillOnDrop`, see `wrap_windows_node_command` in the daemon). When
+//! `dora run` dies, even when it is killed outright, Windows closes its handle
+//! to each job and ends every process in it, the node's descendants included;
+//! the job does not allow them to break away.
+//!
+//! That is the Windows counterpart of the daemon-side `PR_SET_PDEATHSIG`
+//! above, not of this guard. It acts only when the daemon's handle to the job
+//! closes, so nothing on Windows ends a node from the node's side, and it
+//! covers only processes inside the job: one a node starts through another
+//! service (the task scheduler, WMI) is not its descendant and survives. A node
+//! started any other way (`dora up` + `dora start`) gets no kill-on-close, as
+//! intended (dora-rs/dora#2029).
 
 use dora_core::topics::DORA_RUN_PARENT_PID_ENV;
 use std::sync::Once;
