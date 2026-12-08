@@ -216,6 +216,30 @@ fn run_parent_marker(command: &std::process::Command) -> Option<&std::ffi::OsStr
         .and_then(|(_, value)| value)
 }
 
+/// Adds the Windows process wrappers for a node: its own console process group,
+/// so a Ctrl-C in the `dora run` console reaches the daemon and not the node,
+/// and a Job Object that holds the node's process tree.
+///
+/// On the in-process `dora run` path (`bind_to_run_parent`), the Job Object is
+/// also made kill-on-close. Closing the daemon's job handle — which is what a
+/// hard kill (`taskkill /F`, Task Manager end-process, supervisor timeout) does
+/// — then terminates the whole tree, where `dora run` otherwise strands every
+/// node it spawned. `KillOnDrop` is what makes process-wrap set
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; it is added only under this gate, so
+/// the coordinator-attached `dora up` path keeps its nodes across a daemon
+/// restart (#2029, dora-rs/dora#3474).
+#[cfg(windows)]
+fn wrap_windows_node_command(command: &mut CommandWrap, bind_to_run_parent: bool) {
+    command
+        .wrap(process_wrap::tokio::CreationFlags(
+            windows::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP,
+        ))
+        .wrap(process_wrap::tokio::JobObject);
+    if bind_to_run_parent {
+        command.wrap(process_wrap::tokio::KillOnDrop);
+    }
+}
+
 #[derive(Clone, Default)]
 struct RestartConfig {
     max_restarts: u32,
@@ -877,27 +901,7 @@ impl PreparedNode {
                     command.wrap(process_wrap::tokio::ProcessGroup::leader());
                 }
                 #[cfg(windows)]
-                {
-                    command
-                        .wrap(process_wrap::tokio::CreationFlags(
-                            windows::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP,
-                        ))
-                        .wrap(process_wrap::tokio::JobObject);
-
-                    // On the in-process `dora run` path, make the Job Object
-                    // kill-on-close. Closing the daemon's job handle — which is
-                    // what a hard kill (`taskkill /F`, Task Manager
-                    // end-process, supervisor timeout) does — then terminates
-                    // the whole tree, where `dora run` otherwise strands every
-                    // node it spawned. `KillOnDrop` is what makes process-wrap
-                    // set `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; it is added only
-                    // under this gate, so the coordinator-attached `dora up`
-                    // path keeps its nodes across a daemon restart (#2029,
-                    // dora-rs/dora#3474).
-                    if bind_to_run_parent {
-                        command.wrap(process_wrap::tokio::KillOnDrop);
-                    }
-                }
+                wrap_windows_node_command(&mut command, bind_to_run_parent);
 
                 match command.spawn() {
                     Ok(child) => child,
@@ -1424,6 +1428,52 @@ struct RestartLoopReceivers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dropping the child of a node command that is bound to the run parent must
+    /// kill the node's whole process tree, not only the direct child. A node that
+    /// starts its own subprocess (a shell script, `uv run`, ...) must not leave
+    /// that subprocess running after the daemon goes away.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_node_job_kills_grandchildren_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("alive.txt");
+        let path = marker.display();
+        // The direct child starts a detached grandchild that appends to the marker
+        // file every 100 ms, then keeps itself alive.
+        let grandchild = format!(
+            "while ($true) {{ Add-Content -LiteralPath ''{path}'' -Value x; Start-Sleep -Milliseconds 100 }}"
+        );
+        let script = format!(
+            "Start-Process -WindowStyle Hidden powershell -ArgumentList '-NoProfile','-Command','{grandchild}'; Start-Sleep -Seconds 60"
+        );
+        let mut std_command = std::process::Command::new("powershell");
+        std_command.args(["-NoProfile", "-Command", &script]);
+        let mut command = CommandWrap::from(tokio::process::Command::from(std_command));
+        wrap_windows_node_command(&mut command, true);
+        let child = command.spawn().unwrap();
+
+        let len = || std::fs::metadata(&marker).map(|m| m.len()).unwrap_or(0);
+        let started = std::time::Instant::now();
+        while len() == 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "grandchild never started"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        drop(child);
+        // Let a write that was already in flight land.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let after_drop = len();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            len(),
+            after_drop,
+            "grandchild kept running after the node's child was dropped"
+        );
+    }
 
     #[test]
     fn restart_backoff_doubles_and_caps() {
