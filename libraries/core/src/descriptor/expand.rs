@@ -615,6 +615,14 @@ fn expand_module_node(
         })?,
     ));
 
+    if dunce::canonicalize(&absolute_module).ok().as_ref() != Some(&canonical) {
+        bail!(
+            "module path `{}` crosses a symlink with `..`; lexical and physical locations differ (node `{}`)",
+            module_path_str,
+            node.id
+        );
+    }
+
     if !seen.insert(canonical.clone()) {
         bail!(
             "circular module reference detected: {} (node `{}`)\n\
@@ -4066,6 +4074,7 @@ nodes:
         let tmp = TempDir::new().unwrap();
         let shared_dir = tmp.path().join("shared_modules");
         std::fs::create_dir_all(&shared_dir).unwrap();
+        write_file(&shared_dir, "worker.py", "");
         write_file(
             &shared_dir,
             "shared.yml",
@@ -4078,6 +4087,7 @@ module:
 nodes:
   - id: worker
     path: worker.py
+    args: "$MODULE_DIR/worker.py"
     inputs:
       data: _mod/in_val
     outputs:
@@ -4109,9 +4119,12 @@ nodes:
         let expanded = expand_modules(&desc, &project_dir).unwrap();
         assert_eq!(expanded.nodes.len(), 1);
         assert_eq!(expanded.nodes[0].id.to_string(), "m.worker");
+        let rewritten_path = expanded.nodes[0].path.as_ref().unwrap();
+        assert_eq!(Path::new(rewritten_path), Path::new("modules/worker.py"));
+        let module_dir_arg = expanded.nodes[0].args.as_ref().unwrap();
         assert_eq!(
-            Path::new(expanded.nodes[0].path.as_ref().unwrap()),
-            Path::new("modules/worker.py")
+            dunce::canonicalize(project_dir.join(rewritten_path)).unwrap(),
+            dunce::canonicalize(module_dir_arg).unwrap()
         );
     }
 
@@ -4121,6 +4134,7 @@ nodes:
         let project_dir = tmp.path().join("project");
         let real_modules = project_dir.join("real_modules");
         std::fs::create_dir_all(&real_modules).unwrap();
+        write_file(&project_dir, "worker.py", "");
 
         write_file(
             &project_dir,
@@ -4134,6 +4148,7 @@ module:
 nodes:
   - id: worker
     path: worker.py
+    args: "$MODULE_DIR/worker.py"
     inputs:
       data: _mod/in_val
     outputs:
@@ -4166,14 +4181,17 @@ nodes:
         let expanded = expand_modules(&desc, &project_dir).unwrap();
         assert_eq!(expanded.nodes.len(), 1);
         assert_eq!(expanded.nodes[0].id.to_string(), "m.worker");
+        let rewritten_path = expanded.nodes[0].path.as_ref().unwrap();
+        assert_eq!(Path::new(rewritten_path), Path::new("worker.py"));
+        let module_dir_arg = expanded.nodes[0].args.as_ref().unwrap();
         assert_eq!(
-            Path::new(expanded.nodes[0].path.as_ref().unwrap()),
-            Path::new("worker.py")
+            dunce::canonicalize(project_dir.join(rewritten_path)).unwrap(),
+            dunce::canonicalize(module_dir_arg).unwrap()
         );
     }
 
     #[test]
-    fn expand_modules_accepts_symlinked_module_dir_with_divergent_dotdot() {
+    fn expand_modules_rejects_symlinked_module_dir_with_divergent_dotdot() {
         let tmp = TempDir::new().unwrap();
         let external_base = tmp.path().join("external");
         let external_modules = external_base.join("modules");
@@ -4198,7 +4216,8 @@ nodes:
             return;
         }
 
-        // `modules/../shared/x.yml` resolves via the symlink to `external/shared/x.yml`.
+        // `modules/../shared/x.yml` resolves via the symlink to `external/shared/x.yml`,
+        // while lexically normalizing to `project/shared/x.yml`.
         let desc = parse_descriptor(
             r#"
 nodes:
@@ -4207,12 +4226,16 @@ nodes:
 "#,
         );
 
-        let expanded = expand_modules(&desc, &project_dir).unwrap();
-        assert!(expanded.nodes.is_empty());
+        let err = expand_modules(&desc, &project_dir).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("lexical and physical locations differ"),
+            "unexpected error: {msg}"
+        );
     }
 
     #[test]
-    fn expand_modules_accepts_symlinked_module_dir_dotdot() {
+    fn expand_modules_rejects_symlinked_module_dir_dotdot() {
         let tmp = TempDir::new().unwrap();
         let shared_base = tmp.path().join("shared_base");
         let shared_dir = shared_base.join("shared_modules");
@@ -4249,8 +4272,65 @@ nodes:
 "#,
         );
 
-        let expanded = expand_modules(&desc, &project_dir).unwrap();
-        assert!(expanded.nodes.is_empty());
+        let err = expand_modules(&desc, &project_dir).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("lexical and physical locations differ"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn expand_modules_accepts_dotdot_shared_modules_dir() {
+        let tmp = TempDir::new().unwrap();
+        let shared_dir = tmp.path().join("modules");
+        let dataflow_dir = tmp.path().join("examples").join("demo");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        std::fs::create_dir_all(&dataflow_dir).unwrap();
+        write_file(&shared_dir, "worker.py", "");
+        write_file(
+            &shared_dir,
+            "shared.yml",
+            r#"
+module:
+  name: shared
+  inputs: [in_val]
+  outputs: [out_val]
+
+nodes:
+  - id: worker
+    path: worker.py
+    args: "$MODULE_DIR/worker.py"
+    inputs:
+      data: _mod/in_val
+    outputs:
+      - out_val
+"#,
+        );
+
+        let desc = parse_descriptor(
+            r#"
+nodes:
+  - id: m
+    module: ../../modules/shared.yml
+    inputs:
+      in_val: source/data
+"#,
+        );
+
+        let expanded = expand_modules(&desc, &dataflow_dir).unwrap();
+        assert_eq!(expanded.nodes.len(), 1);
+        assert_eq!(expanded.nodes[0].id.to_string(), "m.worker");
+        let rewritten_path = expanded.nodes[0].path.as_ref().unwrap();
+        assert_eq!(
+            Path::new(rewritten_path),
+            Path::new("../../modules/worker.py")
+        );
+        let module_dir_arg = expanded.nodes[0].args.as_ref().unwrap();
+        assert_eq!(
+            dunce::canonicalize(dataflow_dir.join(rewritten_path)).unwrap(),
+            dunce::canonicalize(module_dir_arg).unwrap()
+        );
     }
 
     #[test]
