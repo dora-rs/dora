@@ -1554,28 +1554,52 @@ mod real_dataflow {
         WsSession::connect(addr).expect("failed to connect ws session to local coordinator")
     }
 
+    /// Runs `dora start <yaml> --detach` and returns the uuid it prints.
+    ///
+    /// Tests identify their dataflow by this uuid rather than by its place or
+    /// status in `dora list`: the list also shows finished and failed
+    /// dataflows of earlier tests that are still in the persistent store.
+    fn start_detached(dora: &str, yaml: &Path) -> Uuid {
+        let output = Command::new(dora)
+            .args(["start", yaml.to_str().unwrap(), "--detach"])
+            .output()
+            .expect("failed to run dora start");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "dora start failed; stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("dataflow started: ")
+                    .or_else(|| line.strip_prefix("dataflow started and finished: "))
+            })
+            .and_then(|uuid| uuid.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no dataflow uuid in dora start output: {stdout}"))
+    }
+
+    /// Asserts that plain `dora list` output has a row for `uuid`, whatever
+    /// its status: the dataflow may already have finished.
+    fn assert_listed(dora: &str, uuid: Uuid) {
+        let list_output = Command::new(dora).arg("list").output().unwrap();
+        assert!(list_output.status.success(), "dora list failed");
+        let stdout = String::from_utf8_lossy(&list_output.stdout);
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.starts_with(&uuid.to_string())),
+            "dataflow {uuid} not in list output: {stdout}"
+        );
+    }
+
     fn start_rust_dataflow_detached(dora: &str) -> Uuid {
         let yaml =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/rust-dataflow/dataflow.yml");
-        let status = Command::new(dora)
-            .args(["start", yaml.to_str().unwrap(), "--detach"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("failed to run dora start");
-        assert!(status.success(), "dora start failed");
+        let uuid = start_detached(dora, &yaml);
         std::thread::sleep(Duration::from_secs(1));
-
-        let session = connect_session();
-        let reply = super::send_request(&session, &ControlRequest::List).unwrap();
-        match reply {
-            ControlRequestReply::DataflowList(list) => list
-                .0
-                .first()
-                .map(|entry| entry.id.uuid)
-                .expect("expected a started dataflow in list"),
-            other => panic!("unexpected list reply: {other:?}"),
-        }
+        uuid
     }
 
     fn set_param_with_retry(
@@ -2319,29 +2343,13 @@ mod real_dataflow {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/rust-dataflow/dataflow.yml");
 
         // Start dataflow
-        let status = Command::new(&dora)
-            .args(["start", yaml.to_str().unwrap(), "--detach"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "dora start failed");
+        let uuid = start_detached(&dora, &yaml);
 
         // Brief pause to let it register
         std::thread::sleep(Duration::from_secs(1));
 
-        // List should show a dataflow (Running or Succeeded -- it may finish quickly)
-        let list_output = Command::new(&dora).arg("list").output().unwrap();
-        assert!(list_output.status.success(), "dora list failed");
-        let stdout = String::from_utf8_lossy(&list_output.stdout);
-        let has_dataflow = stdout.contains("Running")
-            || stdout.contains("Succeeded")
-            || stdout.contains("Finished")
-            || stdout.contains("Failed");
-        assert!(
-            has_dataflow,
-            "expected a dataflow in list output, got: {stdout}"
-        );
+        // List should show this dataflow (Running or Finished -- it may finish quickly)
+        assert_listed(&dora, uuid);
 
         // Stop all
         let _ = Command::new(&dora)
@@ -2364,13 +2372,7 @@ mod real_dataflow {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/rust-dataflow/dataflow.yml");
 
         // First dataflow
-        let status = Command::new(&dora)
-            .args(["start", yaml.to_str().unwrap(), "--detach"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "first start failed");
+        let first = start_detached(&dora, &yaml);
 
         // Wait for it to finish
         std::thread::sleep(Duration::from_secs(8));
@@ -2385,27 +2387,16 @@ mod real_dataflow {
         std::thread::sleep(Duration::from_secs(3));
 
         // Second dataflow -- verifies coordinator handles sequential runs
-        let output2 = Command::new(&dora)
-            .args(["start", yaml.to_str().unwrap(), "--detach"])
-            .output()
-            .unwrap();
-        assert!(
-            output2.status.success(),
-            "second start failed: {}",
-            String::from_utf8_lossy(&output2.stderr)
+        let second = start_detached(&dora, &yaml);
+        assert_ne!(
+            first, second,
+            "second start reused the first dataflow's uuid"
         );
 
         std::thread::sleep(Duration::from_secs(1));
 
         // Verify it's listed
-        let list_output = Command::new(&dora).arg("list").output().unwrap();
-        assert!(list_output.status.success());
-        let stdout = String::from_utf8_lossy(&list_output.stdout);
-        let has_dataflow = stdout.contains("Running")
-            || stdout.contains("Succeeded")
-            || stdout.contains("Finished")
-            || stdout.contains("Failed");
-        assert!(has_dataflow, "second dataflow not listed: {stdout}");
+        assert_listed(&dora, second);
 
         cleanup(&dora);
     }
