@@ -292,7 +292,9 @@ impl SharedLibraryOperator<'_> {
                     layout::into_raw(operator_context.raw),
                 )
             };
-            match decode_on_event_result(raw_result)? {
+            // SAFETY: `raw_result` comes straight from the `on_event` call above
+            // and is decoded exactly once.
+            match unsafe { decode_on_event_result(raw_result) }? {
                 DoraStatus::Continue => {}
                 DoraStatus::Stop => break StopReason::ExplicitStop,
                 DoraStatus::StopAll => break StopReason::ExplicitStopAll,
@@ -309,16 +311,22 @@ impl SharedLibraryOperator<'_> {
 /// the usual shape of a C operator that sets `result` and leaves `status`
 /// uninitialized.
 ///
-/// What is checked: the error pointer is null or aligned, and the status is
-/// one of `DoraStatus`'s discriminants (a C operator can return any byte,
-/// since the header declares `typedef uint8_t DoraStatus_t`, and reading
-/// another one as the enum would be undefined behaviour). What is assumed: a
-/// non-null error pointer is a live `safer_ffi::String` allocated by Rust whose
-/// ownership the operator hands back, as the operator ABI requires.
-fn decode_on_event_result(raw: CLayoutOf<OnEventResult>) -> Result<DoraStatus> {
+/// Checked here: the error pointer is null or aligned, and the status is one
+/// of `DoraStatus`'s discriminants (a C operator can return any byte, since
+/// the header declares `typedef uint8_t DoraStatus_t`, and reading another
+/// one as the enum would be undefined behaviour).
+///
+/// # Safety
+///
+/// `raw` must come straight from an `on_event` call that follows the operator
+/// ABI, so that a non-null `raw.result.error` is a live, Rust-allocated
+/// `safer_ffi::String` whose ownership is handed to this function. It must
+/// not be decoded again: `CLayoutOf<OnEventResult>` is `Copy`, and decoding a
+/// copy would free that string twice.
+unsafe fn decode_on_event_result(raw: CLayoutOf<OnEventResult>) -> Result<DoraStatus> {
     // SAFETY: `from_raw` runs `DoraResult`'s `is_valid` check before it
-    // transmutes; ownership of a non-null error is the operator's contract
-    // (see above).
+    // transmutes; that a non-null error is live and owned by us is the
+    // caller's precondition (see `# Safety`).
     let DoraResult { error } = unsafe { layout::from_raw::<DoraResult>(raw.result) }
         .ok_or_else(|| eyre!("on_event returned a malformed (misaligned) error pointer"))?;
     if let Some(error) = error {
@@ -412,7 +420,9 @@ mod tests {
 
     #[test]
     fn decode_accepts_only_the_declared_status_codes() {
-        let decode = |status| decode_on_event_result(raw_result(DoraResult::SUCCESS, status));
+        // SAFETY: built from a valid `OnEventResult` with no error, decoded once.
+        let decode =
+            |status| unsafe { decode_on_event_result(raw_result(DoraResult::SUCCESS, status)) };
         assert!(matches!(decode(0), Ok(DoraStatus::Continue)));
         assert!(matches!(decode(1), Ok(DoraStatus::Stop)));
         assert!(matches!(decode(2), Ok(DoraStatus::StopAll)));
@@ -430,7 +440,10 @@ mod tests {
     #[test]
     fn decode_reports_the_operator_error_before_an_invalid_status() {
         let raw = raw_result(DoraResult::from_error("boom".into()), 0xCC);
-        let err = decode_on_event_result(raw).unwrap_err().to_string();
+        // SAFETY: `raw` owns a freshly allocated error and is decoded once.
+        let err = unsafe { decode_on_event_result(raw) }
+            .unwrap_err()
+            .to_string();
         assert_eq!(err, "on_event failed: boom");
     }
 
