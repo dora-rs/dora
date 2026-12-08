@@ -3948,9 +3948,10 @@ nodes:
     /// Regression test for #2851: `check_module_file` must accept a nested
     /// module reference that points to a sibling directory inside the same
     /// project (e.g. `../shared/base.yml`). The real expansion path
-    /// (`expand_module_node`) confines nested modules to the project root, not
-    /// to the referencing module's own directory, so such a reference is valid
-    /// and runnable -- the standalone linter must not spuriously reject it.
+    /// (`expand_module_node`) allows relative traversal across directories
+    /// (rejecting only absolute paths and symlink/dotdot divergence), so such a
+    /// reference is valid and runnable -- the standalone linter must not
+    /// spuriously reject it.
     #[test]
     fn check_module_file_accepts_cross_directory_nested_ref() {
         let tmp = TempDir::new().unwrap();
