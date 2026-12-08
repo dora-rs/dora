@@ -4,7 +4,7 @@ use nom::{
     IResult, Parser,
     branch::alt,
     bytes::complete::{is_not, tag, tag_no_case, take_while},
-    character::complete::{anychar, char, digit1, hex_digit1, none_of, oct_digit1, one_of, space0},
+    character::complete::{char, digit1, hex_digit1, none_of, oct_digit1, one_of, space0},
     combinator::{eof, map, map_res, opt, recognize, rest, success, value, verify},
     multi::{many0, separated_list1},
     number::complete::recognize_float,
@@ -136,43 +136,30 @@ pub fn get_string_literal_parser(
     }
 }
 
+/// A string constant or default, read the way rosidl's
+/// `parse_primitive_value_string` reads it: if the value starts and ends with
+/// the same quote, the quotes are removed, an unescaped inner quote of that
+/// kind is an error, and `\<quote>` becomes `<quote>`. Any other value is
+/// kept as written.
 fn string_literal(s: &str) -> IResult<&str, String> {
-    alt((
-        delimited(
-            char('"'),
-            map(
-                many0(alt((
-                    value(r#"""#, tag(r#"\""#)),
-                    tag(r#"\"#),
-                    recognize(is_not(r#"\""#)),
-                ))),
-                |v| v.join(""),
-            ),
-            char('"'),
-        ),
-        delimited(
-            char('\''),
-            map(
-                many0(alt((
-                    value("'", tag(r#"\'"#)),
-                    tag(r#"\"#),
-                    recognize(is_not(r#"\'"#)),
-                ))),
-                |v| v.join(""),
-            ),
-            char('\''),
-        ),
-        value("".to_string(), one_of(r#""'"#)),
-        map(
-            verify(recognize(many0(anychar)), |v: &str| {
-                let v = v.trim();
-                !(v.starts_with('"') && v.ends_with('"')
-                    || v.starts_with('\'') && v.ends_with('\''))
-            }),
-            |v: &str| v.trim().to_string(),
-        ),
-    ))
-    .parse(s)
+    let v = s.trim();
+    for quote in ['"', '\''] {
+        if v.starts_with(quote) && v.ends_with(quote) {
+            let inner = v.get(1..v.len() - 1).unwrap_or("");
+            let mut prev = None;
+            for c in inner.chars() {
+                if c == quote && prev != Some('\\') {
+                    return Err(nom::Err::Error(nom::error::Error::new(
+                        s,
+                        nom::error::ErrorKind::Verify,
+                    )));
+                }
+                prev = Some(c);
+            }
+            return Ok(("", inner.replace(&format!("\\{quote}"), &quote.to_string())));
+        }
+    }
+    Ok(("", v.to_string()))
 }
 
 pub fn string_literal_sequence(s: &str) -> IResult<&str, Vec<String>> {
@@ -295,6 +282,28 @@ mod test {
     fn parse_string() -> Result<()> {
         assert_eq!(string_literal(r#""aaa\"aaa" "#)?.1, r#"aaa"aaa"#);
         assert_eq!(string_literal(r#"'aaa\'aaa' "#)?.1, "aaa'aaa");
+        Ok(())
+    }
+
+    // Same rules as rosidl's `parse_primitive_value_string`.
+    #[test]
+    fn parse_string_like_rosidl() -> Result<()> {
+        // outer quotes are stripped only when the value starts and ends with one
+        assert_eq!(string_literal(r#""a"#)?.1, r#""a"#);
+        assert_eq!(string_literal(r#"a""#)?.1, r#"a""#);
+        assert_eq!(string_literal("plain text")?.1, "plain text");
+        // a lone quote both starts and ends with a quote
+        assert_eq!(string_literal(r#"""#)?.1, "");
+        assert_eq!(string_literal(r#""""#)?.1, "");
+        // a backslash before the closing quote does not escape it
+        assert_eq!(string_literal(r#""a\""#)?.1, r"a\");
+        // other backslashes are kept
+        assert_eq!(string_literal(r#""a\b""#)?.1, r"a\b");
+        // only the matching quote char is unescaped
+        assert_eq!(string_literal(r#""a\'b""#)?.1, r"a\'b");
+        // an unescaped inner quote is an error
+        assert!(string_literal(r#""a"b""#).is_err());
+        assert!(string_literal("'a'b'").is_err());
         Ok(())
     }
 
