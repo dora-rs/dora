@@ -2272,7 +2272,7 @@ impl Ros2ActionServer {
                         .map(|(id, _)| id)
                         .or_else(|| {
                             let receiver = self.zenoh_result_requests.as_ref()?;
-                            let deadline = Instant::now() + timeout;
+                            let deadline = representable_wait_deadline(timeout);
                             let mut malformed = 0u64;
                             loop {
                                 let remaining = deadline.checked_duration_since(Instant::now())?;
@@ -2994,6 +2994,30 @@ mod publish_gil_tests {
 fn timeout_or(timeout_s: Option<f64>, default_s: f64) -> Duration {
     let secs = timeout_s.unwrap_or(default_s);
     Duration::try_from_secs_f64(secs).unwrap_or_else(|_| Duration::from_secs_f64(default_s))
+}
+
+/// Compute `Instant::now() + timeout` without panicking on monotonic-clock
+/// overflow, halving `timeout` until the sum is representable.
+fn representable_wait_deadline(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    let mut timeout = timeout;
+    while !timeout.is_zero() && now.checked_add(timeout).is_none() {
+        timeout /= 2;
+    }
+    now + timeout
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn representable_wait_deadline_clamps_large_timeout_without_panic() {
+        let now = Instant::now();
+        let timeout = timeout_or(Some(1e18), ACTION_RESULT_TIMEOUT_S);
+        let deadline = representable_wait_deadline(timeout);
+        assert!(deadline >= now);
+    }
 }
 
 fn status_enum_to_str(status: ros2_client::action::GoalStatusEnum) -> String {
