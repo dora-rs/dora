@@ -2272,7 +2272,7 @@ impl Ros2ActionServer {
                         .map(|(id, _)| id)
                         .or_else(|| {
                             let receiver = self.zenoh_result_requests.as_ref()?;
-                            let deadline = representable_wait_deadline(timeout);
+                            let deadline = Instant::now() + timeout;
                             let mut malformed = 0u64;
                             loop {
                                 let remaining = deadline.checked_duration_since(Instant::now())?;
@@ -2987,24 +2987,21 @@ mod publish_gil_tests {
     }
 }
 
+/// Upper bound on Python-supplied timeouts (100 years). Fits in
+/// `Instant::now() + d` on every platform (Linux, macOS, Windows), so callers
+/// of [`timeout_or`] never overflow the monotonic clock.
+const MAX_TIMEOUT: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
 /// Convert an optional `timeout_s` (seconds) from Python into a `Duration`,
 /// falling back to `default_s` for `None` and for any non-finite, negative, or
-/// overflowing value. Guards against `Duration::from_secs_f64` panicking on a
-/// NaN/inf/negative argument (a process crash from public API input).
+/// overflowing value, and clamping to [`MAX_TIMEOUT`]. Guards against
+/// `Duration::from_secs_f64` panicking on a NaN/inf/negative argument and
+/// `Instant::now() + timeout` overflowing on huge finite floats.
 fn timeout_or(timeout_s: Option<f64>, default_s: f64) -> Duration {
     let secs = timeout_s.unwrap_or(default_s);
-    Duration::try_from_secs_f64(secs).unwrap_or_else(|_| Duration::from_secs_f64(default_s))
-}
-
-/// Compute `Instant::now() + timeout` without panicking on monotonic-clock
-/// overflow, halving `timeout` until the sum is representable.
-fn representable_wait_deadline(timeout: Duration) -> Instant {
-    let now = Instant::now();
-    let mut timeout = timeout;
-    while !timeout.is_zero() && now.checked_add(timeout).is_none() {
-        timeout /= 2;
-    }
-    now + timeout
+    Duration::try_from_secs_f64(secs)
+        .unwrap_or_else(|_| Duration::from_secs_f64(default_s))
+        .min(MAX_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -3012,11 +3009,13 @@ mod timeout_tests {
     use super::*;
 
     #[test]
-    fn representable_wait_deadline_clamps_large_timeout_without_panic() {
+    fn timeout_or_clamps_huge_finite_timeouts_without_instant_overflow() {
         let now = Instant::now();
-        let timeout = timeout_or(Some(1e18), ACTION_RESULT_TIMEOUT_S);
-        let deadline = representable_wait_deadline(timeout);
-        assert!(deadline >= now);
+        for huge in [1e18, 1e19] {
+            let timeout = timeout_or(Some(huge), ACTION_RESULT_TIMEOUT_S);
+            assert_eq!(timeout, MAX_TIMEOUT);
+            assert!(now + timeout >= now);
+        }
     }
 }
 
