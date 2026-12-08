@@ -2812,6 +2812,7 @@ mod publish_gil_tests {
             .create_action_server(&name(), "gil_test_msgs/Count".into(), reliable())
             .unwrap();
         let (keys, _) = zenoh_action_entities(
+            82,
             dora_message::descriptor::RmwZenohCompatibility::Humble,
             &name(),
             "gil_test_msgs",
