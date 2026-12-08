@@ -34,6 +34,13 @@ pub struct CoordinatorEvent {
 
 /// Capacity of the outbound topic debug channel. Frames beyond it are dropped.
 const TOPIC_DEBUG_CHANNEL_CAPACITY: usize = 64;
+/// How long a send may wait for room in the WS writer channel before the
+/// connection counts as stalled. A cleanly closed connection fails at once, but
+/// a half-open link fills the channel and would otherwise block the daemon's
+/// event loop forever; the heartbeat could then never notice the outage
+/// (dora-rs/dora#4123 review). Sends into a healthy writer are immediate, so
+/// this only fires on a stalled link.
+const SEND_EVENT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Largest message the coordinator accepts on the daemon socket
 /// (`MAX_CONTROL_MESSAGE_BYTES` in its `ws_server`). A larger one makes it
 /// close the connection, so a topic debug frame past it is dropped here
@@ -103,12 +110,38 @@ impl CoordinatorSender {
     ///
     /// Embeds the raw JSON bytes directly to preserve u128 fidelity
     /// for uhlc::ID inside timestamps.
+    ///
+    /// The wait for a writer slot is bounded: a cleanly closed connection
+    /// fails at once, but a half-open link fills the 64-slot channel and then
+    /// blocks forever, and every send here can run on the daemon's event loop
+    /// (dora-rs/dora#4123 review).
     pub async fn send_event(&self, message: &[u8]) -> eyre::Result<()> {
         let json = Self::format_event_message(message).map_err(|err| eyre!("{err}"))?;
-        self.sender
-            .send(json)
-            .await
-            .map_err(|_| eyre!("WS send channel closed"))
+        match tokio::time::timeout(SEND_EVENT_TIMEOUT, self.sender.send(json)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(eyre!("WS send channel closed")),
+            Err(_) => Err(eyre!(
+                "WS send channel full for {SEND_EVENT_TIMEOUT:?}: coordinator link stalled"
+            )),
+        }
+    }
+
+    /// Queue a serialized event without waiting for room in the writer
+    /// channel.
+    ///
+    /// [`Self::send_event`] waits for a slot, which is unbounded when the
+    /// writer is stuck on a half-open link. Control messages on the event loop
+    /// use it because a stall there has to surface as a failed send, but log
+    /// forwarding also runs in per-node tasks and must never pin one on a
+    /// stalled socket. A full channel is reported as
+    /// [`TrySendEventError::Full`] so the caller can keep the line locally
+    /// instead (dora-rs/dora#4123 review).
+    pub fn try_send_event(&self, message: &[u8]) -> Result<(), TrySendEventError> {
+        let json = Self::format_event_message(message)?;
+        self.sender.try_send(json).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => TrySendEventError::Full,
+            mpsc::error::TrySendError::Closed(_) => TrySendEventError::Closed,
+        })
     }
 
     /// Send a request with a caller-controlled id so the reply can be

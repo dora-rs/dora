@@ -14,11 +14,10 @@ use dora_message::{
     common::{DaemonId, LogLevel, LogMessage, Timestamped},
     daemon_to_coordinator::{CoordinatorRequest, DaemonEvent},
 };
-use eyre::Context;
 use flume::Sender;
 use uuid::Uuid;
 
-use crate::coordinator::{CoordinatorSender, MAX_COORDINATOR_MESSAGE_BYTES};
+use crate::coordinator::{CoordinatorSender, MAX_COORDINATOR_MESSAGE_BYTES, TrySendEventError};
 
 pub fn log_path(working_dir: &Path, dataflow_id: &Uuid, node_id: &NodeId) -> PathBuf {
     let dataflow_dir = working_dir.join("out").join(dataflow_id.to_string());
@@ -422,7 +421,7 @@ impl Logger {
                     },
                     timestamp: self.clock.new_timestamp(),
                 };
-                Self::log_to_coordinator(message, &sender).await
+                Self::log_to_coordinator(message, &sender)
             }
             LogDestination::Channel { sender } => {
                 let _ = sender.send_async(message).await;
@@ -544,7 +543,7 @@ impl Logger {
         })
     }
 
-    async fn log_to_coordinator(
+    fn log_to_coordinator(
         mut message: Timestamped<CoordinatorRequest>,
         sender: &CoordinatorSender,
     ) {
@@ -565,13 +564,29 @@ impl Logger {
             );
             return;
         }
-        match sender
-            .send_event(&msg)
-            .await
-            .wrap_err("failed to send log message to dora-coordinator")
-        {
+        match sender.try_send_event(&msg) {
             Ok(()) => (),
-            Err(err) => tracing::warn!("{err:?}"),
+            Err(err) => {
+                if matches!(err, TrySendEventError::Full) {
+                    // The writer is not draining, which is what a half-open
+                    // link looks like before the heartbeat notices.
+                    tracing::warn!(
+                        "not forwarding a log message to dora-coordinator: WS send channel full"
+                    );
+                } else {
+                    tracing::warn!("failed to send log message to dora-coordinator: {err}");
+                }
+                // Either way the line cannot go out now. Waiting for room
+                // would pin the event loop (or a node's log task) on a stalled
+                // link, so it stays local instead (dora-rs/dora#4123 review).
+                if let CoordinatorRequest::Event {
+                    event: DaemonEvent::Log(log),
+                    ..
+                } = message.inner
+                {
+                    Self::log_to_tracing(log);
+                }
+            }
         }
     }
 }
@@ -792,6 +807,47 @@ mod tests {
         );
     }
 
+    /// A stalled writer fills the channel while the connection still looks
+    /// alive, before the heartbeat notices. A log line must then be dropped to
+    /// `tracing` rather than wait for room that only reconnecting can make:
+    /// the send happens on the daemon's event loop, and blocking there stops
+    /// the heartbeat from ever reaching its timeout check
+    /// (dora-rs/dora#4123 review).
+    #[tokio::test]
+    async fn a_full_writer_channel_does_not_block_log_forwarding() {
+        let clock = Arc::new(uhlc::HLC::default());
+        let daemon_id = DaemonId::new(None);
+        let (sender, mut rx) = CoordinatorSender::for_test();
+        // Fill the writer channel and leave it undrained, as a half-open link
+        // does once the coordinator stops reading.
+        let filler = sender.clone();
+        for _ in 0..8 {
+            filler.send_event(b"{}").await.expect("room for the fill");
+        }
+
+        let mut logger = Logger {
+            destination: LogDestination::Coordinator {
+                target: CoordinatorLogTarget::shared(sender, daemon_id.clone()),
+            },
+            daemon_id: daemon_id.clone(),
+            clock,
+        }
+        .for_daemon(daemon_id);
+
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            logger.log(LogLevel::Info, None, None, None, "hello"),
+        )
+        .await
+        .expect("log forwarding must not wait for room in the writer channel");
+
+        assert_eq!(
+            std::iter::from_fn(|| rx.try_recv().ok()).count(),
+            8,
+            "a full channel must drop the line instead of queueing it"
+        );
+    }
+
     /// Adopting the next connection points forwarding back at it, so log lines
     /// resume after the outage.
     #[tokio::test]
@@ -865,7 +921,7 @@ mod tests {
             "é".repeat(512 * 1024),
         ] {
             let (sender, mut rx) = CoordinatorSender::for_test();
-            Logger::log_to_coordinator(log_event(text.clone()), &sender).await;
+            Logger::log_to_coordinator(log_event(text.clone()), &sender);
             let sent = rx.try_recv().expect("the log line must still be forwarded");
             assert!(
                 sent.len() <= MAX_COORDINATOR_MESSAGE_BYTES,

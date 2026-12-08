@@ -430,6 +430,16 @@ pub struct Daemon {
     pub(crate) exit_when_all_finished: bool,
     pub(crate) dataflow_node_results: BTreeMap<Uuid, BTreeMap<NodeId, Result<(), NodeError>>>,
     pub(crate) pending_finished_dataflows: BTreeMap<Uuid, DataflowDaemonResult>,
+    /// Build and spawn results that were handled while the daemon had no
+    /// coordinator connection.
+    ///
+    /// The event loop keeps running through an outage, so unlike on `main`
+    /// these events are no longer left waiting in the daemon's event channel.
+    /// They carry no daemon id here: the id is stamped when they are actually
+    /// sent, and a reconnect assigns a new one. Sent from
+    /// `announce_self_to_coordinator` after the `StatusReport`
+    /// (dora-rs/dora#4123 review).
+    pub(crate) pending_coordinator_results: VecDeque<DaemonEvent>,
     /// Finish reports handed to the current coordinator connection, with when.
     /// A successful `send_event` only means the report was queued for the WS
     /// writer: a writer that fails its socket write drops it, and a half-open
@@ -1536,6 +1546,7 @@ impl Daemon {
             exit_when_all_finished: false,
             dataflow_node_results: BTreeMap::new(),
             pending_finished_dataflows: BTreeMap::new(),
+            pending_coordinator_results: VecDeque::new(),
             unconfirmed_finished_dataflows: BTreeMap::new(),
             warned_late_outputs: HashSet::new(),
             clock,
@@ -1630,6 +1641,86 @@ impl Daemon {
             .wrap_err("failed to report dataflow finish to dora-coordinator")
     }
 
+    /// Report a build or spawn result to the coordinator, holding it while the
+    /// daemon is reconnecting.
+    ///
+    /// A result handled during an outage has no connection to go out on. The
+    /// event loop now keeps running through the outage, so it cannot be left
+    /// in the daemon's event channel the way `main` did: it is queued and
+    /// stamped with the next connection's daemon id when it is sent
+    /// (dora-rs/dora#4123 review).
+    async fn report_coordinator_result(
+        &mut self,
+        event: DaemonEvent,
+        reconnect: Option<&ReconnectConfig>,
+        task: &mut ReconnectTask,
+    ) -> eyre::Result<()> {
+        let Some(sender) = self.coordinator_sender.clone() else {
+            tracing::info!("coordinator disconnected, keeping the result for the next connection");
+            self.pending_coordinator_results.push_back(event);
+            return Ok(());
+        };
+        let stamped = Timestamped {
+            inner: CoordinatorRequest::Event {
+                daemon_id: self.daemon_id.clone(),
+                event,
+            },
+            timestamp: self.clock.new_timestamp(),
+        };
+        let msg = serde_json::to_vec(&stamped)?;
+        if let Err(err) = sender.send_event(&msg).await {
+            // A refused send was never queued, so the result can still be
+            // delivered on the connection the reconnect establishes.
+            if let CoordinatorRequest::Event { event, .. } = stamped.inner {
+                self.pending_coordinator_results.push_back(event);
+            }
+            let err = coordinator_disconnected(eyre!(
+                "failed to send dataflow result to dora-coordinator: {err}"
+            ));
+            self.recover_coordinator_send(err, reconnect, task)?;
+        }
+        Ok(())
+    }
+
+    /// Send the build and spawn results that were held while disconnected.
+    ///
+    /// Called after the `StatusReport` of a new connection, so the dataflow
+    /// they belong to exists on the coordinator before its result arrives. A
+    /// send that fails keeps that result and the ones behind it queued for the
+    /// next connection (dora-rs/dora#4123 review).
+    async fn report_pending_coordinator_results(&mut self) {
+        while let Some(event) = self.pending_coordinator_results.pop_front() {
+            let Some(sender) = self.coordinator_sender.clone() else {
+                self.pending_coordinator_results.push_front(event);
+                return;
+            };
+            let stamped = Timestamped {
+                inner: CoordinatorRequest::Event {
+                    daemon_id: self.daemon_id.clone(),
+                    event,
+                },
+                timestamp: self.clock.new_timestamp(),
+            };
+            let msg = match serde_json::to_vec(&stamped) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    tracing::warn!("failed to serialize a pending dataflow result: {err}");
+                    continue;
+                }
+            };
+            if let Err(err) = sender.send_event(&msg).await {
+                tracing::warn!(
+                    "failed to send a pending dataflow result, keeping it for the \
+                     next connection: {err}"
+                );
+                if let CoordinatorRequest::Event { event, .. } = stamped.inner {
+                    self.pending_coordinator_results.push_front(event);
+                }
+                return;
+            }
+        }
+    }
+
     /// Send the coordinator what this daemon is running and where it listens.
     ///
     /// Sent on the first connection and again after every reconnect: a
@@ -1660,10 +1751,20 @@ impl Daemon {
             },
             timestamp: self.clock.new_timestamp(),
         };
+        let mut connection_ok = true;
         if let Ok(bytes) = serde_json::to_vec(&stamped)
             && let Err(err) = sender.send_event(&bytes).await
         {
             tracing::warn!("failed to send status report to coordinator: {err}");
+            connection_ok = false;
+        }
+
+        // After the `StatusReport`, so the dataflow a held result belongs to
+        // exists on the coordinator before the result arrives. A connection
+        // that could not take the status report is not worth replaying onto:
+        // the results stay queued for the next one.
+        if connection_ok {
+            self.report_pending_coordinator_results().await;
         }
 
         // Confirm — or withdraw — the endpoint advertised at registration,
@@ -2059,6 +2160,10 @@ impl Daemon {
                             },
                             timestamp: self.clock.new_timestamp(),
                         })?;
+                        // `send_event` itself is bounded, so a stalled writer
+                        // surfaces here as a failed send instead of blocking
+                        // the loop before the timeout check below
+                        // (dora-rs/dora#4123 review).
                         if let Err(err) = sender.send_event(&msg).await {
                             lost = Some(eyre!(
                                 "failed to send watchdog message to dora-coordinator: {err}"
@@ -2218,55 +2323,29 @@ impl Daemon {
                             self.builds.remove(&old_build_id);
                         }
                     }
-                    if let Some(sender) = self.coordinator_sender.clone() {
-                        let msg = serde_json::to_vec(&Timestamped {
-                            inner: CoordinatorRequest::Event {
-                                daemon_id: self.daemon_id.clone(),
-                                event: DaemonEvent::BuildResult {
-                                    build_id,
-                                    result: result.map_err(|err| format!("{err:?}")),
-                                },
-                            },
-                            timestamp: self.clock.new_timestamp(),
-                        })?;
-                        if let Err(err) = sender.send_event(&msg).await {
-                            self.recover_coordinator_send(
-                                coordinator_disconnected(eyre!(
-                                    "failed to send BuildDataflowResult message to \
-                                     dora-coordinator: {err}"
-                                )),
-                                reconnect.as_ref(),
-                                &mut reconnect_task,
-                            )?;
-                        }
-                    }
+                    self.report_coordinator_result(
+                        DaemonEvent::BuildResult {
+                            build_id,
+                            result: result.map_err(|err| format!("{err:?}")),
+                        },
+                        reconnect.as_ref(),
+                        &mut reconnect_task,
+                    )
+                    .await?;
                 }
                 Event::SpawnDataflowResult {
                     dataflow_id,
                     result,
                 } => {
-                    if let Some(sender) = self.coordinator_sender.clone() {
-                        let msg = serde_json::to_vec(&Timestamped {
-                            inner: CoordinatorRequest::Event {
-                                daemon_id: self.daemon_id.clone(),
-                                event: DaemonEvent::SpawnResult {
-                                    dataflow_id,
-                                    result: result.map_err(|err| format!("{err:?}")),
-                                },
-                            },
-                            timestamp: self.clock.new_timestamp(),
-                        })?;
-                        if let Err(err) = sender.send_event(&msg).await {
-                            self.recover_coordinator_send(
-                                coordinator_disconnected(eyre!(
-                                    "failed to send SpawnDataflowResult message to \
-                                     dora-coordinator: {err}"
-                                )),
-                                reconnect.as_ref(),
-                                &mut reconnect_task,
-                            )?;
-                        }
-                    }
+                    self.report_coordinator_result(
+                        DaemonEvent::SpawnResult {
+                            dataflow_id,
+                            result: result.map_err(|err| format!("{err:?}")),
+                        },
+                        reconnect.as_ref(),
+                        &mut reconnect_task,
+                    )
+                    .await?;
                 }
                 Event::NodeStopped {
                     dataflow_id,
