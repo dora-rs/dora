@@ -156,15 +156,17 @@ pub(crate) fn dora_dir() -> std::path::PathBuf {
 #[cfg(feature = "redb-backend")]
 pub(crate) fn default_redb_path() -> eyre::Result<std::path::PathBuf> {
     let dir = dora_dir();
-    // Set restrictive umask before creating directory to close the TOCTOU window
-    // between creation and set_permissions.
+    // Create the directory (and any missing parents) as owner-only from the
+    // start, closing the TOCTOU window between creation and set_permissions.
+    // `DirBuilderExt::mode` does this per call, without changing the
+    // process-wide umask (which would race with other threads creating files).
     #[cfg(unix)]
     {
-        // SAFETY: umask is always safe to call and has no undefined behavior.
-        let old = unsafe { libc::umask(0o077) };
-        let result = std::fs::create_dir_all(&dir);
-        unsafe { libc::umask(old) };
-        result?;
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
     }
     #[cfg(not(unix))]
     std::fs::create_dir_all(&dir)?;
