@@ -279,6 +279,12 @@ impl SharedLibraryOperator<'_> {
                 }
             };
 
+            // SAFETY: assumed, not checked: `dora_on_event` has exactly the
+            // `DoraOnEvent` C signature (the operator ABI contract). The three
+            // arguments are valid for the whole call: `operator_event` and
+            // `send_output` are live locals borrowed for it, and
+            // `operator_context.raw` is the context `dora_init_operator`
+            // returned, dropped only after this loop.
             let raw_result = unsafe {
                 on_event(
                     layout::into_raw(&mut operator_event),
@@ -286,31 +292,47 @@ impl SharedLibraryOperator<'_> {
                     layout::into_raw(operator_context.raw),
                 )
             };
-            // Validated, not transmuted: a C operator can return any byte as
-            // the status (`typedef uint8_t DoraStatus_t`), and reading one
-            // outside `DoraStatus`'s discriminants as that enum would be
-            // undefined behaviour.
-            let raw_status = raw_result.status.discriminant;
-            let OnEventResult {
-                result: DoraResult { error },
-                status,
-            } = unsafe { layout::from_raw::<OnEventResult>(raw_result) }.ok_or_else(|| {
-                eyre!(
-                    "on_event returned invalid status {raw_status} (expected 0 = Continue, \
-                     1 = Stop, or 2 = StopAll)"
-                )
-            })?;
-            match error {
-                Some(error) => bail!("on_event failed: {}", *error),
-                None => match status {
-                    DoraStatus::Continue => {}
-                    DoraStatus::Stop => break StopReason::ExplicitStop,
-                    DoraStatus::StopAll => break StopReason::ExplicitStopAll,
-                },
+            match decode_on_event_result(raw_result)? {
+                DoraStatus::Continue => {}
+                DoraStatus::Stop => break StopReason::ExplicitStop,
+                DoraStatus::StopAll => break StopReason::ExplicitStopAll,
             }
         };
         Ok(reason)
     }
+}
+
+/// Decode what an operator's `on_event` returned, as its raw C layout.
+///
+/// The two fields are decoded separately, error first, so an operator error
+/// is reported (and its string freed) even when `status` is also invalid —
+/// the usual shape of a C operator that sets `result` and leaves `status`
+/// uninitialized.
+///
+/// What is checked: the error pointer is null or aligned, and the status is
+/// one of `DoraStatus`'s discriminants (a C operator can return any byte,
+/// since the header declares `typedef uint8_t DoraStatus_t`, and reading
+/// another one as the enum would be undefined behaviour). What is assumed: a
+/// non-null error pointer is a live `safer_ffi::String` allocated by Rust whose
+/// ownership the operator hands back, as the operator ABI requires.
+fn decode_on_event_result(raw: CLayoutOf<OnEventResult>) -> Result<DoraStatus> {
+    // SAFETY: `from_raw` runs `DoraResult`'s `is_valid` check before it
+    // transmutes; ownership of a non-null error is the operator's contract
+    // (see above).
+    let DoraResult { error } = unsafe { layout::from_raw::<DoraResult>(raw.result) }
+        .ok_or_else(|| eyre!("on_event returned a malformed (misaligned) error pointer"))?;
+    if let Some(error) = error {
+        bail!("on_event failed: {}", *error);
+    }
+    let raw_status = raw.status.discriminant;
+    // SAFETY: `from_raw` rejects any byte that is not a `DoraStatus`
+    // discriminant before it transmutes.
+    unsafe { layout::from_raw::<DoraStatus>(raw.status) }.ok_or_else(|| {
+        eyre!(
+            "on_event returned invalid status {raw_status} (expected 0 = Continue, 1 = Stop, \
+             or 2 = StopAll)"
+        )
+    })
 }
 
 struct OperatorContext<'lib> {
@@ -377,29 +399,39 @@ fn output_parameters(open_telemetry_context: &str) -> BTreeMap<String, Parameter
 mod tests {
     use super::*;
 
-    /// A C operator can put any byte in the status; only the declared
-    /// discriminants may come back as an `OnEventResult`.
-    #[test]
-    fn on_event_result_with_an_unknown_status_is_rejected() {
-        let raw_with_status = |status: u8| {
-            let mut raw = unsafe {
-                layout::into_raw(OnEventResult {
-                    result: DoraResult { error: None },
-                    status: DoraStatus::Continue,
-                })
-            };
-            raw.status.discriminant = status;
-            unsafe { layout::from_raw::<OnEventResult>(raw) }.map(|result| result.status)
+    fn raw_result(result: DoraResult, status: u8) -> CLayoutOf<OnEventResult> {
+        let mut raw = unsafe {
+            layout::into_raw(OnEventResult {
+                result,
+                status: DoraStatus::Continue,
+            })
         };
-        assert!(matches!(raw_with_status(0), Some(DoraStatus::Continue)));
-        assert!(matches!(raw_with_status(1), Some(DoraStatus::Stop)));
-        assert!(matches!(raw_with_status(2), Some(DoraStatus::StopAll)));
+        raw.status.discriminant = status;
+        raw
+    }
+
+    #[test]
+    fn decode_accepts_only_the_declared_status_codes() {
+        let decode = |status| decode_on_event_result(raw_result(DoraResult::SUCCESS, status));
+        assert!(matches!(decode(0), Ok(DoraStatus::Continue)));
+        assert!(matches!(decode(1), Ok(DoraStatus::Stop)));
+        assert!(matches!(decode(2), Ok(DoraStatus::StopAll)));
         for invalid in [3, 7, u8::MAX] {
+            let err = decode(invalid).unwrap_err().to_string();
             assert!(
-                raw_with_status(invalid).is_none(),
-                "status {invalid} accepted"
+                err.contains(&format!("invalid status {invalid}")),
+                "unexpected error: {err}"
             );
         }
+    }
+
+    /// The usual C mistake: `result` set, `status` left uninitialized. The
+    /// operator's error must win over the bad status (and be freed).
+    #[test]
+    fn decode_reports_the_operator_error_before_an_invalid_status() {
+        let raw = raw_result(DoraResult::from_error("boom".into()), 0xCC);
+        let err = decode_on_event_result(raw).unwrap_err().to_string();
+        assert_eq!(err, "on_event failed: boom");
     }
 
     #[test]
