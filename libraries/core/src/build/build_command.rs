@@ -434,7 +434,7 @@ async fn ensure_local_dora_python_wheel(
 ) -> eyre::Result<PathBuf> {
     let _build_guard = LOCAL_DORA_WHEEL_BUILD_LOCK.lock().await;
 
-    let wheel_root = local_dora_python_wheel_root(&source.package_dir)?;
+    let wheel_root = local_dora_python_wheel_root(&source.package_dir);
     cleanup_stale_local_dora_python_wheel_dirs(&wheel_root, LOCAL_DORA_WHEEL_CACHE_MAX_AGE);
 
     let shared_dir = local_dora_python_shared_wheel_dir(&wheel_root, &source.fingerprint);
@@ -509,10 +509,14 @@ async fn ensure_local_dora_python_wheel(
     promote_local_dora_python_wheel(&wheel_dir, &shared_dir)
 }
 
-fn local_dora_python_wheel_root(package_dir: &Path) -> eyre::Result<PathBuf> {
-    Ok(local_dora_workspace_root(package_dir)?
+/// The wheel cache lives in the enclosing Cargo workspace's `target/`, or in the
+/// package's own `target/` when it is not inside a workspace (e.g. an unpacked
+/// sdist pointed at by `DORA_PYTHON_RUNTIME_SOURCE`).
+fn local_dora_python_wheel_root(package_dir: &Path) -> PathBuf {
+    local_dora_workspace_root(package_dir)
+        .unwrap_or(package_dir)
         .join("target")
-        .join("dora-python-wheels"))
+        .join("dora-python-wheels")
 }
 
 /// The key includes OS and architecture so checkouts visible to several platforms
@@ -637,22 +641,26 @@ fn write_local_runtime_marker(python_env_dir: &Path, fingerprint: &str) -> eyre:
     })
 }
 
-fn local_dora_workspace_root(package_dir: &Path) -> eyre::Result<PathBuf> {
-    package_dir
-        .parent()
-        .and_then(|path| path.parent())
-        .and_then(|path| path.parent())
-        .map(Path::to_path_buf)
-        .ok_or_else(|| {
-            eyre!(
-                "local Dora Python package `{}` is not under apis/python/node",
-                package_dir.display()
-            )
+/// The Cargo workspace that builds `package_dir`: the nearest ancestor (or the
+/// directory itself) whose `Cargo.toml` declares `[workspace]`. `None` when the
+/// package is not inside one.
+///
+/// Searched rather than assumed to be three levels up, because
+/// `DORA_PYTHON_RUNTIME_SOURCE` can point anywhere, and a fixed parent count
+/// put the wheel cache at `/target` for `/home/alice/pkg` (#4382).
+fn local_dora_workspace_root(package_dir: &Path) -> Option<&Path> {
+    package_dir.ancestors().find(|dir| {
+        fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|manifest| {
+            manifest
+                .lines()
+                .map(str::trim_start)
+                .any(|line| line.starts_with("[workspace]") || line.starts_with("[workspace."))
         })
+    })
 }
 
 fn local_dora_python_source_fingerprint(package_dir: &Path) -> eyre::Result<String> {
-    let workspace_root = local_dora_workspace_root(package_dir)?;
+    let workspace_root = local_dora_workspace_root(package_dir).unwrap_or(package_dir);
     let mut files = Vec::new();
     for file_name in ["Cargo.lock", "Cargo.toml"] {
         let path = workspace_root.join(file_name);
@@ -662,10 +670,13 @@ fn local_dora_python_source_fingerprint(package_dir: &Path) -> eyre::Result<Stri
     }
     collect_fingerprint_files(package_dir, &mut files)?;
     files.sort();
+    // The package can be the workspace root itself, which lists its
+    // `Cargo.toml` twice.
+    files.dedup();
 
     let mut hash = FNV_OFFSET_BASIS;
     for path in files {
-        let relative = path.strip_prefix(&workspace_root).unwrap_or(&path);
+        let relative = path.strip_prefix(workspace_root).unwrap_or(&path);
         hash_fingerprint_bytes(&mut hash, relative.to_string_lossy().as_bytes());
         hash_fingerprint_bytes(&mut hash, b"\0");
         let contents = fs::read(&path)
@@ -943,8 +954,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let package_dir = temp.path().join("apis").join("python").join("node");
         fs::create_dir_all(&package_dir).unwrap();
+        fs::write(temp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
 
-        let wheel_root = local_dora_python_wheel_root(&package_dir).unwrap();
+        let wheel_root = local_dora_python_wheel_root(&package_dir);
         assert_eq!(
             wheel_root,
             temp.path().join("target").join("dora-python-wheels")
@@ -957,6 +969,82 @@ mod tests {
                 std::env::consts::ARCH
             ))
         );
+    }
+
+    /// A `DORA_PYTHON_RUNTIME_SOURCE` outside the `apis/python/node` layout
+    /// must not put the wheel cache at an unrelated ancestor (`/target/...`
+    /// for `/home/alice/pkg`) or fail for lack of three parents (#4382).
+    #[test]
+    fn wheel_root_outside_a_workspace_stays_under_the_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let package_dir = temp.path().join("pkg");
+        fs::create_dir_all(&package_dir).unwrap();
+
+        assert_eq!(
+            local_dora_python_wheel_root(&package_dir),
+            package_dir.join("target").join("dora-python-wheels")
+        );
+    }
+
+    /// The workspace root is the nearest ancestor that declares `[workspace]`,
+    /// however deep the package sits below it.
+    #[test]
+    fn wheel_root_uses_the_enclosing_cargo_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join("Cargo.toml"),
+            "[workspace]\nmembers = []\n",
+        )
+        .unwrap();
+        // A plain package manifest on the way up is not a workspace root.
+        let member = temp.path().join("vendor");
+        fs::create_dir_all(&member).unwrap();
+        fs::write(member.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        let package_dir = member.join("pkg");
+        fs::create_dir_all(&package_dir).unwrap();
+
+        assert_eq!(
+            local_dora_python_wheel_root(&package_dir),
+            temp.path().join("target").join("dora-python-wheels")
+        );
+    }
+
+    /// The fingerprint covers the real workspace's `Cargo.lock`, so a
+    /// dependency bump invalidates the cached wheel for a package that is not
+    /// exactly three levels below the workspace root.
+    #[test]
+    fn fingerprint_tracks_the_enclosing_workspace_lockfile() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(temp.path().join("Cargo.lock"), "version = 4\n").unwrap();
+        let package_dir = temp.path().join("pkg");
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write(package_dir.join("pyproject.toml"), "[project]\n").unwrap();
+
+        let before = local_dora_python_source_fingerprint(&package_dir).unwrap();
+        fs::write(temp.path().join("Cargo.lock"), "version = 4\n# bumped\n").unwrap();
+        let after = local_dora_python_source_fingerprint(&package_dir).unwrap();
+
+        assert_ne!(before, after);
+    }
+
+    /// Outside any workspace the fingerprint still covers the package itself.
+    #[test]
+    fn fingerprint_outside_a_workspace_covers_the_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let package_dir = temp.path().join("pkg");
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write(package_dir.join("pyproject.toml"), "[project]\n").unwrap();
+
+        let before = local_dora_python_source_fingerprint(&package_dir).unwrap();
+        fs::write(
+            package_dir.join("pyproject.toml"),
+            "[project]\nname = \"x\"\n",
+        )
+        .unwrap();
+        let after = local_dora_python_source_fingerprint(&package_dir).unwrap();
+
+        assert_ne!(before, after);
     }
 
     #[test]
