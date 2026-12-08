@@ -734,7 +734,7 @@ pub(crate) fn now_millis() -> u64 {
 }
 
 /// Maximum bytes for error strings persisted in `DataflowStatus::Failed`.
-const MAX_ERROR_BYTES: usize = 4096;
+pub(crate) const MAX_ERROR_BYTES: usize = 4096;
 
 /// Truncate `s` to at most `max_bytes` bytes on a UTF-8 char boundary.
 pub(crate) fn truncate_str(s: &str, max_bytes: usize) -> &str {

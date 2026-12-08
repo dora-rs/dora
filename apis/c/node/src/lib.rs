@@ -1,5 +1,3 @@
-#![deny(unsafe_op_in_unsafe_fn)]
-
 use dora_node_api::{DoraNode, Event, EventStream};
 use eyre::Context;
 use std::{
@@ -10,7 +8,8 @@ use std::{
 pub const HEADER_NODE_API: &str = include_str!("../node_api.h");
 
 struct DoraContext {
-    node: &'static mut DoraNode,
+    // Field order is drop order: `node` is dropped before `events`.
+    node: DoraNode,
     events: EventStream,
 }
 
@@ -27,7 +26,6 @@ struct DoraContext {
 pub extern "C" fn init_dora_context_from_env() -> *mut c_void {
     let context = || {
         let (node, events) = DoraNode::init_from_env()?;
-        let node = Box::leak(Box::new(node));
         Result::<_, eyre::Report>::Ok(DoraContext { node, events })
     };
     let context = match context().context("failed to initialize node") {
@@ -57,11 +55,10 @@ pub unsafe extern "C" fn free_dora_context(context: *mut c_void) {
     if context.is_null() {
         return;
     }
-    let context: Box<DoraContext> = unsafe { Box::from_raw(context.cast()) };
-    // drop all fields except for `node`
-    let DoraContext { node, .. } = *context;
-    // convert the `'static` reference back to a Box, then drop it
-    let _ = unsafe { Box::from_raw(node as *const DoraNode as *mut DoraNode) };
+    // SAFETY: the caller guarantees that `context` was returned by
+    // `init_dora_context_from_env` (which created it via `Box::into_raw` of a
+    // `Box<DoraContext>`) and has not been freed yet, so we own it here.
+    drop(unsafe { Box::from_raw(context.cast::<DoraContext>()) });
 }
 
 /// Waits for the next incoming event for the node.

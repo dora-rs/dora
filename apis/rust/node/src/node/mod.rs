@@ -1151,7 +1151,8 @@ impl DoraNode {
     pub fn init_interactive() -> NodeResult<(Self, EventStream)> {
         #[cfg(feature = "tracing")]
         {
-            TracingBuilder::new("node")
+            // No OTLP layer, so there is no guard to keep.
+            let _no_otlp_guard = TracingBuilder::new("node")
                 .with_stdout("debug", false)
                 .build()
                 .wrap_err("failed to set up tracing subscriber")?;
@@ -3700,12 +3701,7 @@ pub fn init_tracing(
             || std::env::var("DORA_JAEGER_TRACING").is_ok()
         {
             match builder.with_otlp_tracing() {
-                Ok(b) => {
-                    builder = b.with_stdout("info", true);
-                    if let Ok(mut guard) = clone.lock() {
-                        *guard = builder.guard.take();
-                    }
-                }
+                Ok(b) => builder = b.with_stdout("info", true),
                 Err(e) => {
                     eprintln!("warning: failed to set up OTLP tracing: {e:?}");
                     // Rebuild without OTLP — with_otlp_tracing consumed builder
@@ -3716,8 +3712,13 @@ pub fn init_tracing(
             builder = builder.with_stdout("info", true);
         }
 
-        if let Err(e) = builder.build() {
-            eprintln!("warning: failed to set up tracing subscriber: {e:?}");
+        match builder.build() {
+            Ok(otel_guard) => {
+                if let Ok(mut guard) = clone.lock() {
+                    *guard = otel_guard;
+                }
+            }
+            Err(e) => eprintln!("warning: failed to set up tracing subscriber: {e:?}"),
         }
     };
 
@@ -4999,6 +5000,9 @@ mod operator_boundary_tests {
             released: released.clone(),
             _backing: backing,
         });
+        // SAFETY: `ptr` points to `len` initialized bytes of `backing`, which
+        // `owner` keeps alive (see the comment on `ptr` above), and the bytes
+        // are never written while the buffer exists.
         let buffer = unsafe { Buffer::from_custom_allocation(ptr, len, owner) };
         let array = ArrayData::builder(arrow::datatypes::DataType::UInt8)
             .len(len)

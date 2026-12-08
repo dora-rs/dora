@@ -23,7 +23,10 @@ use ::dora_ros2_bridge::{
             wait_for_server as wait_for_action_server,
         },
     },
-    transport::diagnostics::{Role, Watched},
+    transport::{
+        dds,
+        diagnostics::{Role, Watched},
+    },
 };
 use arrow::{
     array::{ArrayData, make_array},
@@ -826,20 +829,19 @@ impl Ros2Node {
         // for up to 20s and must not freeze other Python threads.
         if let ServiceClientBackend::Dds(client) = &client {
             let node = self.dds_node()?;
-            py.detach(|| {
-                futures::executor::block_on(async {
-                    for _ in 0..10 {
-                        let wait = client.wait_for_service(node);
-                        futures::pin_mut!(wait);
-                        let timeout = futures_timer::Delay::new(Duration::from_secs(2));
-                        match futures::future::select(wait, timeout).await {
-                            futures::future::Either::Left(((), _)) => return Ok(()),
-                            futures::future::Either::Right(_) => {}
-                        }
-                    }
-                    eyre::bail!("service `{service_name}` not available after 10 retries")
-                })
-            })?;
+            let ready = py.detach(|| {
+                futures::executor::block_on(dds::wait_until_ready(
+                    dds::SERVER_WAIT_TRIES,
+                    dds::SERVER_WAIT_PERIOD,
+                    || client.wait_for_service(node),
+                ))
+            });
+            if !ready {
+                eyre::bail!(
+                    "service `{service_name}` not available after {} s",
+                    dds::SERVER_WAIT_TRIES as u64 * dds::SERVER_WAIT_PERIOD.as_secs()
+                );
+            }
         }
 
         Ok(Ros2ServiceClient {
@@ -1016,6 +1018,24 @@ impl Ros2Node {
                 ActionClientBackend::Zenoh(Box::new(client))
             }
         };
+        // As on Zenoh: wait for the server, on both sides of every match, so
+        // the first goal is neither dropped nor its response lost (#4213).
+        if let ActionClientBackend::Dds(client) = &client {
+            let node = self.dds_node()?;
+            let ready = py.detach(|| {
+                futures::executor::block_on(dds::wait_until_ready(
+                    dds::SERVER_WAIT_TRIES,
+                    dds::SERVER_WAIT_PERIOD,
+                    || client.wait_for_action_server(node),
+                ))
+            });
+            if !ready {
+                eyre::bail!(
+                    "action server `{action_name}` not available after {} s",
+                    dds::SERVER_WAIT_TRIES as u64 * dds::SERVER_WAIT_PERIOD.as_secs()
+                );
+            }
+        }
         Ok(Ros2ActionClient {
             client,
             goal_type_info,

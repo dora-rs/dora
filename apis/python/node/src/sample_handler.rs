@@ -39,7 +39,6 @@
 use pyo3::types::PyMemoryView;
 #[cfg(Py_3_11)]
 use std::ffi::{c_int, c_void};
-use std::ops::Deref;
 #[cfg(Py_3_11)]
 use std::ptr;
 use std::sync::Arc;
@@ -460,20 +459,25 @@ impl SampleHandler {
         // `send()` is the only path that takes the sample out, and it requires
         // `view_count == 0` first — so any view we hand out via this `ptr` will
         // be released before the memory can be reclaimed.
+        //
+        // The pointer must be derived from a `&mut [u8]` (via `DerefMut`), not
+        // from a shared `&[u8]`: CPython writes through it (`readonly = 0`),
+        // and writing through a pointer derived from a shared reference is
+        // undefined behavior under Rust's aliasing rules.
         let (ptr, len) = {
-            let sample_lock = self.state.sample.lock().map_err(|_| {
+            let mut sample_lock = self.state.sample.lock().map_err(|_| {
                 pyo3::exceptions::PyRuntimeError::new_err("DataSample lock poisoned")
             })?;
-            let sample = sample_lock.as_ref().ok_or_else(|| {
+            let sample = sample_lock.as_mut().ok_or_else(|| {
                 pyo3::exceptions::PyRuntimeError::new_err(
                     "DataSample missing in state (concurrent send?)",
                 )
             })?;
             // Expose only the IPC stream's data region, not the whole framed
             // sample — Python writes its `data_length` bytes there in place.
-            let slice: &[u8] = sample.deref();
-            let region = &slice[self.data_offset..self.data_offset + self.data_length];
-            (region.as_ptr() as *mut u8, region.len())
+            let slice: &mut [u8] = sample;
+            let region = &mut slice[self.data_offset..self.data_offset + self.data_length];
+            (region.as_mut_ptr(), region.len())
         };
 
         let py_buf = Py::new(

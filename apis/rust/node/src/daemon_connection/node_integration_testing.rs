@@ -205,9 +205,16 @@ impl IntegrationTestingEvents {
         )?;
         match &mut self.output_writer {
             OutputWriter::Writer(writer) => {
-                serde_json::to_writer(writer.as_mut(), &output)
-                    .context("failed to write output as JSON")?;
-                writeln!(writer.as_mut()).context("failed to write newline to output file")?;
+                // Serialize the line first and hand it over in one write:
+                // `serde_json` writes token by token, which on the unbuffered
+                // output file was one syscall per token of every output. The
+                // writer sees the line before the reply, as before.
+                let mut line =
+                    serde_json::to_vec(&output).context("failed to write output as JSON")?;
+                line.push(b'\n');
+                writer
+                    .write_all(&line)
+                    .context("failed to write output to output file")?;
             }
             OutputWriter::Channel(sender) => {
                 // Must not block: the node is waiting for this request's reply.

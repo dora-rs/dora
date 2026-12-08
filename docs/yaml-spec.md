@@ -455,7 +455,7 @@ Operators run in-process inside a shared runtime (no separate process). Use `ope
 
 ### Single Operator
 
-The `id` field is optional for single operators (defaults to the node `id`):
+The `id` field is optional for single operators and defaults to `op`. Other nodes still subscribe with `<node>/<output>` (`detector/bbox` below); dora rewrites that to the operator-qualified name (`detector/op/bbox`) on the wire. For example:
 
 ```yaml
 - id: detector

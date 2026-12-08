@@ -66,7 +66,7 @@
         qa-package-includes qa-lockfile \
         qa-ci-reporting qa-ci-reporting-selftest qa-clippy qa-test qa-test-python \
         qa-test-python-node qa-coverage qa-mutants qa-semver qa-breaking qa-breaking-update \
-        qa-adversarial qa-kani qa-pgo qa-install qa-pgo-install qa-kani-install \
+        qa-adversarial qa-kani qa-miri qa-pgo qa-install qa-pgo-install qa-kani-install qa-miri-install \
         qa-verify-release
 
 qa: qa-fast
@@ -283,6 +283,14 @@ qa-adversarial:
 qa-kani:
 	@scripts/qa/kani.sh
 
+# Undefined-behavior check: run the curated unsafe-hotspot tests under Miri
+# (scripts/qa/miri.sh lists them and why the rest of the workspace can't run
+# under Miri). Budget ~5 min cold. Run when touching unsafe code in those
+# crates; qa-nightly and the nightly CI miri job run the same set. Install via
+# `make qa-miri-install`.
+qa-miri:
+	@scripts/qa/miri.sh
+
 # Profile-Guided Optimization measurement. Build dora-cli with cargo-pgo
 # (instrument -> train on examples/benchmark -> optimize), then run the
 # benchmark twice (baseline vs PGO) and print a side-by-side comparison.
@@ -306,3 +314,6 @@ qa-pgo-install:
 qa-kani-install:
 	cargo install kani-verifier --locked
 	cargo kani setup
+
+qa-miri-install:
+	rustup toolchain install nightly --component miri

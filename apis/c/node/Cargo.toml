@@ -30,3 +30,6 @@ workspace = true
 # Arrow types directly and needs the internal-major re-export plus the
 # borrowing `DoraArray::as_array` accessor it gates.
 features = ["arrow-v59"]
+
+[lints]
+workspace = true

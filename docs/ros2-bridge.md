@@ -65,10 +65,7 @@ node calling into ROS2 (dora→ROS2); "server" = a Dora node serving ROS2 client
 | **YAML bridge** | ✅ | ✅ | ✅ | ✅ | ✅ | (node-hosted) |
 | **Rust** (codegen) | ✅ | ✅ | ✅ | ✅ | ✅ | hosting via `ros2-client`; client via `transport::parameters::ParameterClient` |
 | **C++** (codegen) | ✅ | ✅ | ✅ | ✅ | ✅ | via `ros2-client` |
-| **Python** (pyo3) | ✅ | ✅ | ✅ | ✅¹ | ✅ | ✅ |
-
-¹ On DDS, the first goal can be lost while discovery is still running
-([#4213](https://github.com/dora-rs/dora/issues/4213)).
+| **Python** (pyo3) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 Runnable examples for every cell live under
 [`examples/ros2-bridge/`](https://github.com/dora-rs/dora/tree/main/examples/ros2-bridge)
@@ -101,7 +98,7 @@ Your user nodes never link against ROS2 -- all ROS2 communication is isolated in
 - **ROS2 environment sourced**: `AMENT_PREFIX_PATH` must be set and point to a workspace containing the required message packages
 - **Message packages installed**: e.g., `turtlesim`, `geometry_msgs`, `example_interfaces`
 - **For service client**: A ROS2 service server must be running (or use a companion server dataflow)
-- **For action client**: A ROS2 action server must be running *before* starting the dataflow (no `wait_for_action_server` mechanism)
+- **For action client**: before its first goal, the bridge waits up to 20 s for the ROS2 action server, so start the server before the dataflow or soon after it
 - **For action server**: A ROS2 action client sends goals to the bridge (e.g., `ros2 action send_goal`)
 
 ---
@@ -1333,8 +1330,14 @@ DDS only the status stream shows `Aborted`.
   Fast-DDS, Dora's native Zenoh transport, and Dora parameter clients of
   `rclcpp`/`rclpy` nodes are not affected. The fix waits on a `ros2-client`
   release with [Atostek/ros2-client#86](https://github.com/Atostek/ros2-client/pull/86).
-- There is **no `wait_for_action_server`** in `ros2-client`; a client's first
-  `send_goal` simply times out if no server is present.
+- **Clients wait for their server** before the first request: service clients
+  and action clients, up to 20 s. On DDS they also wait until the server has
+  matched them on its side: discovery is asymmetric, and a request sent earlier
+  is dropped, or its response is lost
+  ([#4213](https://github.com/dora-rs/dora/issues/4213)). After 20 s the Python
+  clients raise an error, the YAML service client fails, and the YAML action
+  client logs a warning and keeps running (its goals time out until a server
+  appears).
 - **Hosts with several network interfaces.** dora advertises an address for every
   IPv4 interface, including `docker0`, VPN and link-local ones. A ROS 2 node on
   another host may pick one it cannot reach: its data then never arrives, while
@@ -1347,6 +1350,13 @@ DDS only the status stream shows `Aborted`.
   must stay assigned while dora runs. The peers have their own settings:
   `<Interfaces>` in `CYCLONEDDS_URI` for CycloneDDS, an interface allowlist
   profile for Fast-DDS.
+- **Type hashes (Iron and later).** dora's DDS endpoints announce the
+  REP-2016 hash of their type (`typehash=RIHS01_…` in the endpoint's USER_DATA),
+  as `rmw` does, so `ros2 topic info -v` and rclpy's `topic_type_hash` show it
+  instead of `INVALID`. The hash comes from the type descriptions that ROS 2
+  installs under `AMENT_PREFIX_PATH` (`share/<package>/msg/<Name>.json`, and
+  `srv`, `action`); a type without one announces no hash. Humble installs none
+  and has no type hashes, so there dora announces none either.
 
 ### DDS diagnostics
 
@@ -1397,7 +1407,7 @@ have their own notes under [Discovery & RMW notes](#discovery--rmw-notes-native-
 (notably: the Python action client/server *do* support cancel).
 
 - **Action cancel needs a `cancel` output**: Without one, the YAML action server rejects ROS2 cancel requests (see [Canceling goals](#canceling-goals)).
-- **No `wait_for_action_server`**: The `ros2_client` library does not provide this API. Start the action server before the dataflow. The first goal will time out (30s) if the server is unavailable.
+- **Action server wait**: Before its first goal, the action client waits up to 20 s for the action server. If the server is not there by then, it logs a warning and each goal times out (30s) until the server appears.
 - **Service client limits**: The YAML service client keeps at most `qos.keep_last` (default 10, at most 64) requests in flight, and its 30 s response timeout is not configurable.
 - **QoS uniform for service/action channels**: The `qos` config applies to all service/action sub-channels (goal, result, cancel, feedback, status). Per-channel QoS is not configurable. On the DDS transport these channels additionally apply the override described in [Service and action QoS](#service-and-action-qos-dds-only); on the Zenoh transport ordinary service/action channels use the configured QoS as-is. On both transports the action status channel is always reliable and `transient_local` (see [Action status channel](#action-status-channel)).
 - **`AMENT_PREFIX_PATH` required**: The bridge fails at startup if no ROS2 message definitions are found.
@@ -1441,7 +1451,7 @@ The standalone bridge module used by the Zenoh interop harness builds the same w
 
 **Source your ROS2 environment before running.** Ensure `AMENT_PREFIX_PATH` is set and includes all required message packages. The bridge logs an error if no definitions are found.
 
-**Start action servers before the dataflow.** There is no wait mechanism for action servers. If the server is not ready, the first goal send will time out after 30 seconds.
+**Start action servers before the dataflow, or soon after it.** Before its first goal, the action client waits up to 20 s for the server; after that, goals time out after 30 seconds until it appears.
 
 **Use multi-topic mode for related topics.** Bridging `/turtle1/pose` (subscribe) and `/turtle1/cmd_vel` (publish) on the same bridge node reduces resource usage compared to two separate bridge nodes.
 

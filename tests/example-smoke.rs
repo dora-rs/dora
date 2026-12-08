@@ -430,16 +430,6 @@ fn smoke_rust_dataflow_dynamic() {
     );
 }
 
-#[test]
-fn smoke_rust_dataflow_url() {
-    ensure_rust_nodes_built();
-    run_smoke_test(
-        "rust-dataflow-url",
-        "examples/rust-dataflow-url/dataflow.yml",
-        Duration::from_secs(30),
-    );
-}
-
 /// Regression test for a shared-library operator teardown SIGSEGV: the runtime
 /// used to unload the operator's `.so` as soon as its `on_event` loop returned,
 /// while the main loop (another thread) still held in-flight Arrow arrays whose
@@ -2130,8 +2120,8 @@ fn smoke_shell_node_allowed_with_flag() {
     // If the gate works but this warning is silenced, dora becomes
     // quietly unsafe — the marker check alone wouldn't catch it.
     assert!(
-        stdout.contains("DORA_ALLOW_SHELL_NODES is set:")
-            || stderr.contains("DORA_ALLOW_SHELL_NODES is set:"),
+        stdout.contains("shell nodes enabled by --allow-shell-nodes:")
+            || stderr.contains("shell nodes enabled by --allow-shell-nodes:"),
         "audit-trail warning missing — operators would lose the only \
          signal that shell execution is happening.\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );

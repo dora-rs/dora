@@ -11,3 +11,6 @@ dora-log-utils = { workspace = true }
 dora-arrow-convert = { workspace = true }
 dora-message = { workspace = true }
 eyre = { workspace = true }
+
+[lints]
+workspace = true
