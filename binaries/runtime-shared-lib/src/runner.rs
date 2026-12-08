@@ -7,7 +7,11 @@ use dora_download::download_file;
 use dora_node_api::{Event, Parameter};
 use dora_operator_api_types::{
     DoraDropOperator, DoraInitOperator, DoraInitResult, DoraOnEvent, DoraResult, DoraStatus,
-    Metadata, OnEventResult, Output, RawEvent, SendOutput, safer_ffi::closure::ArcDynFn1,
+    Metadata, OnEventResult, Output, SendOutput,
+    safer_ffi::{
+        closure::ArcDynFn1,
+        layout::{self, CLayoutOf},
+    },
 };
 use dora_runtime_api::{OperatorEvent, StopReason};
 use eyre::{Context, Result, bail, eyre};
@@ -176,6 +180,11 @@ impl SharedLibraryOperator<'_> {
             send_output: ArcDynFn1::new(send_output_closure),
         };
 
+        let on_event = self
+            .bindings
+            .on_event
+            .on_event
+            .ok_or_else(|| eyre!("`dora_on_event` holds a null function pointer"))?;
         let reason = loop {
             #[allow(unused_mut)]
             let Ok(mut event) = self.incoming_events.recv() else {
@@ -270,19 +279,30 @@ impl SharedLibraryOperator<'_> {
                 }
             };
 
-            let RawOnEventResult {
-                result: DoraResult { error },
-                status,
-            } = unsafe {
-                (self.bindings.on_event.on_event)(
-                    &mut operator_event,
-                    &send_output,
-                    operator_context.raw,
+            let raw_result = unsafe {
+                on_event(
+                    layout::into_raw(&mut operator_event),
+                    layout::into_raw(&send_output),
+                    layout::into_raw(operator_context.raw),
                 )
             };
+            // Validated, not transmuted: a C operator can return any byte as
+            // the status (`typedef uint8_t DoraStatus_t`), and reading one
+            // outside `DoraStatus`'s discriminants as that enum would be
+            // undefined behaviour.
+            let raw_status = raw_result.status.discriminant;
+            let OnEventResult {
+                result: DoraResult { error },
+                status,
+            } = unsafe { layout::from_raw::<OnEventResult>(raw_result) }.ok_or_else(|| {
+                eyre!(
+                    "on_event returned invalid status {raw_status} (expected 0 = Continue, \
+                     1 = Stop, or 2 = StopAll)"
+                )
+            })?;
             match error {
                 Some(error) => bail!("on_event failed: {}", *error),
-                None => match status_from_raw(status)? {
+                None => match status {
                     DoraStatus::Continue => {}
                     DoraStatus::Stop => break StopReason::ExplicitStop,
                     DoraStatus::StopAll => break StopReason::ExplicitStopAll,
@@ -313,54 +333,9 @@ impl Drop for OperatorContext<'_> {
 struct Bindings<'lib> {
     init_operator: Symbol<'lib, DoraInitOperator>,
     drop_operator: Symbol<'lib, DoraDropOperator>,
-    on_event: Symbol<'lib, RawDoraOnEvent>,
-}
-
-/// [`DoraOnEvent`] as the runner loads it from the operator library: the same
-/// layout, but `on_event` returns a [`RawOnEventResult`].
-#[repr(C)]
-struct RawDoraOnEvent {
-    on_event: unsafe extern "C" fn(
-        event: &mut RawEvent,
-        send_output: &SendOutput,
-        operator_context: *mut c_void,
-    ) -> RawOnEventResult,
-}
-
-/// [`OnEventResult`] with `status` as the plain byte the C ABI declares
-/// (`typedef uint8_t DoraStatus_t`). Read as a [`DoraStatus`], a byte outside
-/// its discriminants from a C operator would be undefined behaviour (safer_ffi
-/// does not check what Rust reads back from a C function pointer), so it is
-/// validated by [`status_from_raw`] instead.
-#[repr(C)]
-struct RawOnEventResult {
-    result: DoraResult,
-    status: u8,
-}
-
-// The raw types must stay layout-compatible with the ones the operator
-// libraries are built against.
-const _: () = {
-    use std::mem::{align_of, offset_of, size_of};
-    assert!(size_of::<DoraStatus>() == size_of::<u8>());
-    assert!(size_of::<RawOnEventResult>() == size_of::<OnEventResult>());
-    assert!(align_of::<RawOnEventResult>() == align_of::<OnEventResult>());
-    assert!(offset_of!(RawOnEventResult, status) == offset_of!(OnEventResult, status));
-    assert!(size_of::<RawDoraOnEvent>() == size_of::<DoraOnEvent>());
-};
-
-/// Map the status byte an operator returned onto a [`DoraStatus`], rejecting
-/// a value that is not one of its discriminants.
-fn status_from_raw(raw: u8) -> Result<DoraStatus> {
-    match raw {
-        0 => Ok(DoraStatus::Continue),
-        1 => Ok(DoraStatus::Stop),
-        2 => Ok(DoraStatus::StopAll),
-        other => bail!(
-            "on_event returned invalid status {other} (expected 0 = Continue, 1 = Stop, \
-             or 2 = StopAll)"
-        ),
-    }
+    /// Loaded as its C layout so the result can be validated before it is
+    /// read as Rust types (see the call site).
+    on_event: Symbol<'lib, CLayoutOf<DoraOnEvent>>,
 }
 
 impl<'lib> Bindings<'lib> {
@@ -402,17 +377,27 @@ fn output_parameters(open_telemetry_context: &str) -> BTreeMap<String, Parameter
 mod tests {
     use super::*;
 
+    /// A C operator can put any byte in the status; only the declared
+    /// discriminants may come back as an `OnEventResult`.
     #[test]
-    fn status_from_raw_accepts_only_the_declared_discriminants() {
-        assert!(matches!(status_from_raw(0), Ok(DoraStatus::Continue)));
-        assert!(matches!(status_from_raw(1), Ok(DoraStatus::Stop)));
-        assert!(matches!(status_from_raw(2), Ok(DoraStatus::StopAll)));
+    fn on_event_result_with_an_unknown_status_is_rejected() {
+        let raw_with_status = |status: u8| {
+            let mut raw = unsafe {
+                layout::into_raw(OnEventResult {
+                    result: DoraResult { error: None },
+                    status: DoraStatus::Continue,
+                })
+            };
+            raw.status.discriminant = status;
+            unsafe { layout::from_raw::<OnEventResult>(raw) }.map(|result| result.status)
+        };
+        assert!(matches!(raw_with_status(0), Some(DoraStatus::Continue)));
+        assert!(matches!(raw_with_status(1), Some(DoraStatus::Stop)));
+        assert!(matches!(raw_with_status(2), Some(DoraStatus::StopAll)));
         for invalid in [3, 7, u8::MAX] {
-            let err = status_from_raw(invalid).unwrap_err();
             assert!(
-                err.to_string()
-                    .contains(&format!("invalid status {invalid}")),
-                "unexpected error: {err}"
+                raw_with_status(invalid).is_none(),
+                "status {invalid} accepted"
             );
         }
     }
