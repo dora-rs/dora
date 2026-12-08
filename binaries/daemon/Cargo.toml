@@ -51,7 +51,7 @@ crossbeam = "0.8.4"
 crossbeam-skiplist = "0.1.3"
 zenoh = { workspace = true }
 zenoh-ext = { workspace = true }
-process-wrap = { version = "10.0.2", features = ["tokio1"] }
+process-wrap = { version = "=10.0.1", features = ["tokio1"] }
 memchr = "2.8.2"
 chrono = { version = "0.4", features = ["serde"] }
 shellexpand = "3.1.2"

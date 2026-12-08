@@ -53,7 +53,7 @@ tokio = { workspace = true, features = ["full"] }
 dora-cli = { workspace = true }
 dunce = "1.0.5"
 futures = { workspace = true }
-process-wrap = { version = "10.0.2", features = ["std", "tokio1"] }
+process-wrap = { version = "=10.0.1", features = ["std", "tokio1"] }
 
 [build-dependencies]
 dora-ros2-bridge-msg-gen = { workspace = true, optional = true }

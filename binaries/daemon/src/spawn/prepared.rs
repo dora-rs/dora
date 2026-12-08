@@ -1475,6 +1475,28 @@ mod tests {
         );
     }
 
+    /// A node counts as finished when its own process exits, even if a process it
+    /// started is still running. process-wrap 10.0.2 and 11 wait for the whole Job
+    /// Object instead, which would hold back `NodeProcessFinished` (and with it
+    /// restarts and dataflow completion) until every descendant exits.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_node_finishes_when_its_own_process_exits() {
+        // The direct child starts a grandchild that sleeps for a minute, then exits.
+        let script = "Start-Process -WindowStyle Hidden powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60'";
+        let mut std_command = std::process::Command::new("powershell");
+        std_command.args(["-NoProfile", "-Command", script]);
+        let mut command = CommandWrap::from(tokio::process::Command::from(std_command));
+        wrap_windows_node_command(&mut command, false);
+        let mut child = command.spawn().unwrap();
+
+        let status = tokio::time::timeout(Duration::from_secs(30), child.wait()).await;
+        // Ends the grandchild either way: the job is not kill-on-close on this path.
+        let _ = child.start_kill();
+        let status = status.expect("node was not reported finished while its grandchild ran");
+        assert!(status.unwrap().success());
+    }
+
     #[test]
     fn restart_backoff_doubles_and_caps() {
         let base = Duration::from_millis(100);
