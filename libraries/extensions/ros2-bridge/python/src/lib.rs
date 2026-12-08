@@ -185,31 +185,6 @@ mod domain_id_tests {
         assert!(resolve_domain_id(None, Ok("abc".into())).is_err()); // set-but-invalid -> error
         assert!(resolve_domain_id(None, Ok("70000".into())).is_err()); // out of u16 range -> error
     }
-
-    #[test]
-    fn zenoh_action_entities_uses_explicit_domain() {
-        let (keys, _) = super::zenoh_action_entities(
-            7,
-            dora_message::descriptor::RmwZenohCompatibility::Humble,
-            "/fib",
-            "example_interfaces",
-            "Fibonacci",
-            &dora_ros2_bridge::transport::Ros2Qos::default(),
-        )
-        .unwrap();
-        for key in [
-            &keys.send_goal,
-            &keys.get_result,
-            &keys.cancel_goal,
-            &keys.feedback,
-            &keys.status,
-        ] {
-            assert!(
-                key.starts_with("7/"),
-                "expected key to use domain 7, got {key}"
-            );
-        }
-    }
 }
 
 #[pymethods]
@@ -2999,6 +2974,21 @@ mod publish_gil_tests {
             assert_eq!(relative.1, absolute);
             assert_eq!(relative, key_and_name(node, absolute));
         }
+    }
+
+    #[test]
+    fn zenoh_topic_uses_explicit_domain_id() {
+        let (_context, node) = zenoh_test_node("explicit_domain", 86);
+        let topic = node
+            .create_topic("/chatter", "gil_test_msgs/Count".into(), reliable())
+            .unwrap();
+        let TopicBackend::Zenoh { key, .. } = topic.topic else {
+            panic!("expected a Zenoh topic");
+        };
+        assert!(
+            key.starts_with("86/"),
+            "expected Zenoh topic key to use explicit domain 86, got {key}"
+        );
     }
 }
 
