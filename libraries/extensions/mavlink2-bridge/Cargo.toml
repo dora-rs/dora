@@ -13,6 +13,7 @@ mavlink = { workspace = true }
 arrow = { workspace = true }
 thiserror = { workspace = true }
 num-traits = "0.2"
+percent-encoding = { workspace = true }
 url = { workspace = true }
 
 # Outside the 1.x guarantee (docs/api-rust.md, "Stability scope at 1.0"):

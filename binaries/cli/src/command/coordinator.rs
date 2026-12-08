@@ -59,7 +59,8 @@ impl Executable for Coordinator {
                 builder = builder.with_stdout("info", false);
             }
             builder = builder.with_file(name, LevelFilter::INFO)?;
-            builder
+            // No OTLP layer, so there is no guard to keep.
+            let _no_otlp_guard = builder
                 .build()
                 .wrap_err("failed to set up tracing subscriber")?;
         }

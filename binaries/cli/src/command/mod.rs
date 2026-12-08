@@ -202,7 +202,8 @@ fn default_tracing() -> eyre::Result<()> {
     {
         use dora_tracing::TracingBuilder;
 
-        TracingBuilder::new("dora-cli")
+        // No OTLP layer, so there is no guard to keep.
+        let _no_otlp_guard = TracingBuilder::new("dora-cli")
             .with_stdout("warn", false)
             .build()
             .wrap_err("failed to set up tracing subscriber")?;

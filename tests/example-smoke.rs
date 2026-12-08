@@ -2120,8 +2120,8 @@ fn smoke_shell_node_allowed_with_flag() {
     // If the gate works but this warning is silenced, dora becomes
     // quietly unsafe — the marker check alone wouldn't catch it.
     assert!(
-        stdout.contains("DORA_ALLOW_SHELL_NODES is set:")
-            || stderr.contains("DORA_ALLOW_SHELL_NODES is set:"),
+        stdout.contains("shell nodes enabled by --allow-shell-nodes:")
+            || stderr.contains("shell nodes enabled by --allow-shell-nodes:"),
         "audit-trail warning missing — operators would lose the only \
          signal that shell execution is happening.\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
