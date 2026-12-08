@@ -49,7 +49,12 @@ const DIRECT_ENV: &str = "DORA_TOPIC_DIRECT";
 
 /// Whether to ask the coordinator for a direct subscription.
 pub(crate) fn enabled() -> bool {
-    !std::env::var(DIRECT_ENV).is_ok_and(|v| {
+    direct_enabled(std::env::var(DIRECT_ENV).ok().as_deref())
+}
+
+/// Whether `value` of [`DIRECT_ENV`] leaves direct subscriptions on.
+fn direct_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "off" | "0" | "false" | "no"
@@ -504,16 +509,7 @@ mod tests {
             (Some("false"), false),
             (Some("no"), false),
         ] {
-            // SAFETY: this is the only test that touches `DORA_TOPIC_DIRECT`,
-            // and it doesn't run concurrently with itself.
-            unsafe {
-                match value {
-                    Some(v) => std::env::set_var(DIRECT_ENV, v),
-                    None => std::env::remove_var(DIRECT_ENV),
-                }
-            }
-            assert_eq!(enabled(), expected, "{value:?}");
+            assert_eq!(direct_enabled(value), expected, "{value:?}");
         }
-        unsafe { std::env::remove_var(DIRECT_ENV) };
     }
 }
