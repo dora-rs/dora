@@ -15,7 +15,7 @@
 //!   so per-process resources keyed on it can be released promptly rather
 //!   than at process exit.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, hash_map};
 
 use dora_message::id::NodeId;
 
@@ -52,18 +52,37 @@ struct Entry {
 #[derive(Debug, Default)]
 pub struct ExtensionTable {
     entries: HashMap<ExtensionKey, Entry>,
-    /// Live entry count per `dataflow_id`, kept in step with `entries` so the
-    /// per-dataflow cap check in [`store`](Self::store) is O(1) instead of an
+    /// Live usage per `dataflow_id`, kept in step with `entries` so the
+    /// per-dataflow cap checks in [`store`](Self::store) are O(1) instead of an
     /// O(total-entries) scan of every key across every dataflow. Invariant: a
-    /// dataflow's value equals the number of `entries` keys with that
-    /// `dataflow_id`, and the key is absent once that count reaches zero.
-    per_dataflow_count: HashMap<String, usize>,
+    /// dataflow's usage equals the number of `entries` keys with that
+    /// `dataflow_id` and the sum of their value lengths, and the key is absent
+    /// once the entry count reaches zero.
+    per_dataflow: HashMap<String, Usage>,
+}
+
+/// What one dataflow currently holds in the table.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Usage {
+    entries: usize,
+    bytes: usize,
 }
 
 /// Upper bound on entries per dataflow, so a looping node cannot exhaust the
 /// daemon's memory with a store-per-frame. Chosen to sit well above any
 /// plausible working set while still bounding a runaway.
 pub const MAX_ENTRIES_PER_DATAFLOW: usize = 8192;
+
+/// Upper bound on one value. Values are descriptors on the control plane —
+/// the tensor-pool's is a few hundred bytes of JSON — so this sits far above
+/// any real one while keeping a bulk payload out of the daemon's memory.
+pub const MAX_VALUE_BYTES: usize = 64 * 1024;
+
+/// Upper bound on the summed bytes per dataflow — each entry's value plus its
+/// namespace and key, which are unbounded on the wire too. The entry cap alone
+/// does not bound memory: 8192 values of [`MAX_VALUE_BYTES`] would still be
+/// 512 MiB for one dataflow (dora-rs/dora#4443).
+pub const MAX_BYTES_PER_DATAFLOW: usize = 16 * 1024 * 1024;
 
 impl ExtensionTable {
     pub fn new() -> Self {
@@ -74,52 +93,74 @@ impl ExtensionTable {
     ///
     /// Overwriting is allowed only by the owner: a second node claiming an
     /// existing key would otherwise be able to redirect every reader of it.
-    /// Returns `Err` on a foreign overwrite or when the dataflow is at cap.
+    /// Returns `Err` on a foreign overwrite, on a value over
+    /// [`MAX_VALUE_BYTES`], or when the dataflow is at its entry or byte cap.
     pub fn store(
         &mut self,
         key: ExtensionKey,
         value: Vec<u8>,
         owner: &NodeId,
     ) -> Result<(), String> {
-        match self.entries.get_mut(&key) {
-            Some(entry) => {
-                if &entry.owner != owner {
-                    return Err(format!(
-                        "extension key `{}/{}` is owned by node `{}`; node `{}` may not overwrite it",
-                        key.namespace, key.key, entry.owner, owner
-                    ));
-                }
-                entry.value = value;
-                Ok(())
+        if value.len() > MAX_VALUE_BYTES {
+            return Err(format!(
+                "extension value for `{}/{}` is {} bytes, over the {MAX_VALUE_BYTES}-byte limit; \
+                 keep bulk data out of the extension table",
+                key.namespace,
+                key.key,
+                value.len()
+            ));
+        }
+        let old_cost = match self.entries.get(&key) {
+            Some(entry) if &entry.owner != owner => {
+                return Err(format!(
+                    "extension key `{}/{}` is owned by node `{}`; node `{}` may not overwrite it",
+                    key.namespace, key.key, entry.owner, owner
+                ));
             }
+            Some(entry) => Some(cost(&key, &entry.value)),
+            None => None,
+        };
+        let usage = self
+            .per_dataflow
+            .get(&key.dataflow_id)
+            .copied()
+            .unwrap_or_default();
+        let full = |limit: String| {
+            format!(
+                "extension table full for this dataflow ({limit}); \
+                 node `{owner}` cannot store `{}/{}`",
+                key.namespace, key.key
+            )
+        };
+        if old_cost.is_none() && usage.entries >= MAX_ENTRIES_PER_DATAFLOW {
+            return Err(full(format!("{MAX_ENTRIES_PER_DATAFLOW} entries")));
+        }
+        // An overwrite counts its new size in place of the old one.
+        let new_usage = Usage {
+            entries: usage.entries + usize::from(old_cost.is_none()),
+            bytes: usage.bytes - old_cost.unwrap_or(0) + cost(&key, &value),
+        };
+        if new_usage.bytes > MAX_BYTES_PER_DATAFLOW {
+            return Err(full(format!("{MAX_BYTES_PER_DATAFLOW} bytes")));
+        }
+
+        match self.per_dataflow.get_mut(&key.dataflow_id) {
+            Some(usage) => *usage = new_usage,
             None => {
-                let count = self
-                    .per_dataflow_count
-                    .get(&key.dataflow_id)
-                    .copied()
-                    .unwrap_or(0);
-                if count >= MAX_ENTRIES_PER_DATAFLOW {
-                    return Err(format!(
-                        "extension table full for this dataflow ({MAX_ENTRIES_PER_DATAFLOW} entries); \
-                         node `{owner}` cannot store `{}/{}`",
-                        key.namespace, key.key
-                    ));
-                }
-                *self
-                    .per_dataflow_count
-                    .entry(key.dataflow_id.clone())
-                    .or_insert(0) += 1;
-                self.entries.insert(
-                    key,
-                    Entry {
-                        value,
-                        owner: owner.clone(),
-                        touched_by: BTreeSet::from([owner.clone()]),
-                    },
-                );
-                Ok(())
+                self.per_dataflow.insert(key.dataflow_id.clone(), new_usage);
             }
         }
+        match self.entries.entry(key) {
+            hash_map::Entry::Occupied(mut slot) => slot.get_mut().value = value,
+            hash_map::Entry::Vacant(slot) => {
+                slot.insert(Entry {
+                    value,
+                    owner: owner.clone(),
+                    touched_by: BTreeSet::from([owner.clone()]),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Read `key`, recording `reader` as someone to notify on drop.
@@ -138,18 +179,19 @@ impl ExtensionTable {
     /// from a real one and does not produce a second broadcast.
     pub fn drop_key(&mut self, key: &ExtensionKey) -> Option<BTreeSet<NodeId>> {
         let entry = self.entries.remove(key)?;
-        self.decrement(&key.dataflow_id);
+        self.release(key, &entry);
         Some(entry.touched_by)
     }
 
-    /// Decrement the live-entry counter for `dataflow_id`, dropping the counter
-    /// key entirely at zero so an idle dataflow leaves no residue. Call exactly
-    /// once per entry removed from `entries`.
-    fn decrement(&mut self, dataflow_id: &str) {
-        if let Some(count) = self.per_dataflow_count.get_mut(dataflow_id) {
-            *count -= 1;
-            if *count == 0 {
-                self.per_dataflow_count.remove(dataflow_id);
+    /// Subtract `entry` from its dataflow's usage, dropping the usage key
+    /// entirely at zero entries so an idle dataflow leaves no residue. Call
+    /// exactly once per entry removed from `entries`.
+    fn release(&mut self, key: &ExtensionKey, entry: &Entry) {
+        if let Some(usage) = self.per_dataflow.get_mut(&key.dataflow_id) {
+            usage.entries -= 1;
+            usage.bytes -= cost(key, &entry.value);
+            if usage.entries == 0 {
+                self.per_dataflow.remove(&key.dataflow_id);
             }
         }
     }
@@ -172,9 +214,9 @@ impl ExtensionTable {
         doomed
             .into_iter()
             .filter_map(|k| {
-                let touched = self.entries.remove(&k)?.touched_by;
-                self.decrement(&k.dataflow_id);
-                Some((k, touched))
+                let entry = self.entries.remove(&k)?;
+                self.release(&k, &entry);
+                Some((k, entry.touched_by))
             })
             .collect()
     }
@@ -184,7 +226,7 @@ impl ExtensionTable {
     pub fn reclaim_dataflow(&mut self, dataflow_id: &str) -> usize {
         let before = self.entries.len();
         self.entries.retain(|k, _| k.dataflow_id != dataflow_id);
-        self.per_dataflow_count.remove(dataflow_id);
+        self.per_dataflow.remove(dataflow_id);
         before - self.entries.len()
     }
 
@@ -192,6 +234,12 @@ impl ExtensionTable {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+}
+
+/// What one entry counts against [`MAX_BYTES_PER_DATAFLOW`]. The namespace
+/// and key are stored per entry too, so they count alongside the value.
+fn cost(key: &ExtensionKey, value: &[u8]) -> usize {
+    key.namespace.len() + key.key.len() + value.len()
 }
 
 #[cfg(test)]
@@ -394,18 +442,20 @@ mod tests {
         );
     }
 
-    /// Recompute the per-dataflow counts from `entries` and assert the
-    /// incrementally maintained `per_dataflow_count` matches exactly — no
-    /// drift and no zero-valued residue. This is the invariant the O(1) cap
-    /// check in `store` relies on.
-    fn assert_count_invariant(t: &ExtensionTable) {
-        let mut recomputed: HashMap<String, usize> = HashMap::new();
-        for k in t.entries.keys() {
-            *recomputed.entry(k.dataflow_id.clone()).or_insert(0) += 1;
+    /// Recompute the per-dataflow usage from `entries` and assert the
+    /// incrementally maintained `per_dataflow` matches exactly — no drift and
+    /// no zero-valued residue. This is the invariant the O(1) cap checks in
+    /// `store` rely on.
+    fn assert_usage_invariant(t: &ExtensionTable) {
+        let mut recomputed: HashMap<String, Usage> = HashMap::new();
+        for (k, e) in &t.entries {
+            let usage = recomputed.entry(k.dataflow_id.clone()).or_default();
+            usage.entries += 1;
+            usage.bytes += cost(k, &e.value);
         }
         assert_eq!(
-            t.per_dataflow_count, recomputed,
-            "per_dataflow_count drifted from entries"
+            t.per_dataflow, recomputed,
+            "per_dataflow usage drifted from entries"
         );
     }
 
@@ -428,7 +478,7 @@ mod tests {
             t.store(key("pool", "extra"), b"v".to_vec(), &node("n"))
                 .is_ok()
         );
-        assert_count_invariant(&t);
+        assert_usage_invariant(&t);
     }
 
     #[test]
@@ -441,17 +491,100 @@ mod tests {
         let mut other = key("pool", "c");
         other.dataflow_id = "other-df".into();
         t.store(other, b"v".to_vec(), &node("owner")).unwrap();
-        assert_count_invariant(&t);
+        assert_usage_invariant(&t);
 
         // Owner exit reclaims that owner's entries in "df".
         t.reclaim_owner("df", &node("owner"));
-        assert_count_invariant(&t);
-        // "df" is now empty, so its counter key must be gone (no zero residue).
-        assert!(!t.per_dataflow_count.contains_key("df"));
+        assert_usage_invariant(&t);
+        // "df" is now empty, so its usage key must be gone (no zero residue).
+        assert!(!t.per_dataflow.contains_key("df"));
 
         // Dataflow finish clears the remaining dataflow's counter entirely.
         t.reclaim_dataflow("other-df");
-        assert_count_invariant(&t);
-        assert!(t.per_dataflow_count.is_empty());
+        assert_usage_invariant(&t);
+        assert!(t.per_dataflow.is_empty());
+    }
+
+    #[test]
+    fn an_oversized_value_is_rejected() {
+        let mut t = ExtensionTable::new();
+        let err = t
+            .store(key("pool", "big"), vec![0; MAX_VALUE_BYTES + 1], &node("n"))
+            .unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
+        assert_eq!(t.len(), 0);
+        assert!(
+            t.store(key("pool", "big"), vec![0; MAX_VALUE_BYTES], &node("n"))
+                .is_ok()
+        );
+        // An overwrite is held to the same limit and keeps the old value.
+        assert!(
+            t.store(key("pool", "big"), vec![1; MAX_VALUE_BYTES + 1], &node("n"))
+                .is_err()
+        );
+        assert_eq!(
+            t.load(&key("pool", "big"), &node("n")).map(|v| v[0]),
+            Some(0)
+        );
+        assert_usage_invariant(&t);
+    }
+
+    /// dora-rs/dora#4443: the entry cap alone let 8192 large values through.
+    #[test]
+    fn the_per_dataflow_byte_budget_is_enforced_and_scoped() {
+        let mut t = ExtensionTable::new();
+        let per_value = MAX_VALUE_BYTES;
+        // Fill until the budget refuses; it must bind well before the
+        // entry cap does.
+        let mut stored = 0;
+        let err = loop {
+            match t.store(
+                key("pool", &stored.to_string()),
+                vec![0; per_value],
+                &node("n"),
+            ) {
+                Ok(()) => stored += 1,
+                Err(e) => break e,
+            }
+        };
+        assert!(stored < MAX_ENTRIES_PER_DATAFLOW, "budget must bind first");
+        assert!(err.contains("bytes); node"), "{err}");
+        assert_usage_invariant(&t);
+
+        // Shrinking an existing value frees room for a new one, and growing
+        // it back past the budget is rejected.
+        assert!(t.store(key("pool", "0"), Vec::new(), &node("n")).is_ok());
+        assert!(
+            t.store(key("pool", "x"), vec![0; per_value], &node("n"))
+                .is_ok()
+        );
+        assert!(
+            t.store(key("pool", "0"), vec![0; per_value], &node("n"))
+                .is_err()
+        );
+        assert_usage_invariant(&t);
+
+        // A different dataflow still has its own budget.
+        let mut other = key("pool", "fresh");
+        other.dataflow_id = "other-df".into();
+        assert!(t.store(other, vec![0; per_value], &node("n")).is_ok());
+
+        // Dropping returns the bytes.
+        assert!(t.drop_key(&key("pool", "1")).is_some());
+        assert!(
+            t.store(key("pool", "after-drop"), vec![0; per_value], &node("n"))
+                .is_ok()
+        );
+        assert_usage_invariant(&t);
+    }
+
+    /// The namespace and key are stored per entry, so a huge key with an
+    /// empty value is held to the same budget.
+    #[test]
+    fn keys_count_against_the_byte_budget() {
+        let mut t = ExtensionTable::new();
+        let huge = "k".repeat(MAX_BYTES_PER_DATAFLOW);
+        assert!(t.store(key("pool", &huge), Vec::new(), &node("n")).is_err());
+        assert_eq!(t.len(), 0);
     }
 }
