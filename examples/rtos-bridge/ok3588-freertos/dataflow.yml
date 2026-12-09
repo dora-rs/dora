@@ -1,0 +1,51 @@
+nodes:
+  # OK3588-C RK3588 AMP FreeRTOS SHM ring bridge configuration.
+  # Maps 0x05E10000..0x05FFFFFF (map_offset: 65536, map_size: 2031616) on /dev/rk3588_amp_shm,
+  # leaving 0x05E00000..0x05E0FFFF untouched for rk3588_amp_loader.ko lifecycle control.
+  - id: rtos-bridge
+    build: cargo build -p dora-rtos-bridge-node
+    path: ../../../target/debug/dora-rtos-bridge-node
+    env:
+      DORA_RTOS_CONFIG: |
+        transport:
+          kind: shm_ring
+          device: /dev/rk3588_amp_shm
+          map_size: 2031616
+          map_offset: 65536
+          connect_timeout_ms: 0
+
+        safety:
+          crc: true
+          heartbeat_hz: 20
+          heartbeat_refreshes_watchdog: false
+          watchdog_timeout_ms: 100
+          recovery_frames: 1
+          stale_cmd_ms: 0
+          safe_stop_on_exit: true
+          poll_interval_us: 100
+          status_hz: 10
+          log_poll_ms: 50
+
+        status_output: rtos_status
+
+        inputs:
+          - dora_id: cmd_vel
+            port_id: 16
+            encoding: pod
+            packed: true
+            fields:
+              - { name: vx, type: f32 }
+              - { name: wz, type: f32 }
+
+        outputs:
+          - dora_id: odom_state
+            port_id: 17
+            encoding: pod
+            packed: true
+            fields:
+              - { name: vx, type: f32 }
+              - { name: wz, type: f32 }
+              - { name: rtos_ticks, type: u64 }
+    outputs:
+      - odom_state
+      - rtos_status
