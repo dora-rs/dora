@@ -32,7 +32,7 @@ aarch64-none-elf-gcc -std=c99 -O2 -Wall -Wextra -Werror \
   examples/rtos-bridge/ok3588-freertos/rtos_app.c
 ```
 
-If your BSP already defines `main()` or `vApplicationTickHook()`, compile `rtos_app.c` with `-DDORA_RTOS_APP_NO_MAIN` (and `-DDORA_RTOS_APP_NO_TICK_HOOK`) and call `dora_rtos_app_start_tasks()` before `vTaskStartScheduler()`.
+If your BSP already defines `main()` or `vApplicationTickHook()`, compile `rtos_app.c` with `-DDORA_RTOS_APP_NO_MAIN` (and `-DDORA_RTOS_APP_NO_TICK_HOOK`) and call `dora_rtos_app_init()` followed by `dora_rtos_app_start_tasks()` before `vTaskStartScheduler()`. *(Note: `vDoraControlTask` busy-polls with `taskYIELD()` at priority `2` for low RTT; if your BSP depends on priority-`0` idle hooks, adjust its priority or add a short delay when idle.)*
 
 Host syntax check (no FreeRTOS headers required):
 
@@ -56,7 +56,7 @@ amp_cli load /lib/firmware/ok3588_dora_rtos.bin
 amp_cli start
 ```
 
-2. Build `dora-rtos-bridge-node` (use `--release` for latency benchmarks):
+2. Build `dora-rtos-bridge-node` (use `--release` for latency benchmarks and update `path:` in `dataflow.yml` from `target/debug` to `target/release`):
 
 ```bash
 cargo build --release -p dora-rtos-bridge-node

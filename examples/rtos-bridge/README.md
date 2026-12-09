@@ -29,3 +29,8 @@ To drive `cmd_vel` and consume `odom_echo` / `rtos_status` in your own dataflow:
 - Connect an Arrow `StructArray` producer (`{ vx: Float32, wz: Float32 }`) to `rtos-bridge`'s `cmd_vel` input.
 - Subscribe to `rtos-bridge/odom_echo` (`{ vx: Float32, wz: Float32 }`) and/or `rtos-bridge/rtos_status` (21-field `StructArray` containing `peer_online`, `rtos_boot_epoch`, `link_state`, watchdog/sequence/CRC counters, `rtos_ticks`, host counters, and `last_rtt_us`).
 - Switch `transport.kind` to `shm_ring` (with `device`, `map_size`, `map_offset`) or `rpmsg` (Linux `/dev/rpmsg*`) without changing any downstream Dora nodes.
+
+## Next Steps
+
+- Full hardware/OS/RTOS environment requirements and new-board bring-up checklist: [docs/rtos-bridge.md](../../docs/rtos-bridge.md)
+- Reference AMP FreeRTOS integration on Forlinx OK3588-C: [ok3588-freertos/README.md](./ok3588-freertos/README.md)
