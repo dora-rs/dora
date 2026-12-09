@@ -152,6 +152,18 @@ impl CtrlHandle {
         // SAFETY: `drops` sits at byte offset 8 (4-byte aligned) in SpscControlBlock.
         unsafe { &*self.base.add(8).cast::<AtomicU32>() }
     }
+
+    #[inline]
+    fn record_drop(&self, count: u32) {
+        // `drops` is updated solely by the single SPSC producer; use plain single-copy
+        // load/store (LDR/STR) rather than RMW fetch_add, which can fault on ARM64
+        // Device-nGnRnE / Normal-NC SHM mappings without a global exclusive monitor.
+        let drops = self.drops();
+        drops.store(
+            drops.load(Ordering::Relaxed).wrapping_add(count),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 /// Lock-free single-producer/single-consumer fixed-slot ring over shared memory.
@@ -220,7 +232,7 @@ impl SpscSlotRing {
         let tail = self.ctrl.tail().load(Ordering::Acquire);
 
         if head.wrapping_sub(tail) >= self.slot_count || frame.len() > self.max_frame_bytes() {
-            self.ctrl.drops().fetch_add(1, Ordering::Relaxed);
+            self.ctrl.record_drop(1);
             return false;
         }
 
@@ -350,7 +362,7 @@ impl ByteLogRing {
 
         if dropped > 0 {
             let delta = u32::try_from(dropped).unwrap_or(u32::MAX);
-            self.ctrl.drops().fetch_add(delta, Ordering::Relaxed);
+            self.ctrl.record_drop(delta);
         }
 
         to_write
@@ -649,5 +661,15 @@ mod tests {
         log_ctrl.tail.store(0, Ordering::Relaxed);
         assert_eq!(log.drain(&mut ok), 0);
         assert_eq!(log_ctrl.tail.load(Ordering::Relaxed), 100);
+
+        // Single-producer drops counter wraps cleanly across u32::MAX without panicking
+        assert_eq!(log.write(&[b'Z'; 16]), 16);
+        log_ctrl.drops.store(u32::MAX - 1, Ordering::Relaxed);
+        assert_eq!(log.write(b"overflow"), 0);
+        assert_eq!(log.drops(), 6);
+
+        ctrl.drops.store(u32::MAX, Ordering::Relaxed);
+        assert!(!ring.try_push(&[0u8; 29]));
+        assert_eq!(ring.drops(), 0);
     }
 }
