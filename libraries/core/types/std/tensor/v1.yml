@@ -1,11 +1,17 @@
 types:
   Tensor:
     arrow: Struct
-    description: "Dense N-dimensional tensor with dtype, shape, and raw data buffer"
+    description: >
+      Dense N-dimensional tensor payload. Element bytes in `data` are
+      row-major (C-contiguous) and little-endian, with
+      `data.len() == product(shape) * size_of(dtype)` (product([]) == 1 for
+      0-D scalars) and `shape.len() == rank` when `rank` is specified.
+      Device placement (e.g. CUDA) is handled by `tensor-pool`, not this type.
     params:
       - name: dtype
-        default: f32
+        description: "Element dtype (`f16`, `bf16`, `f32`, `f64`, `i8`..`i64`, `u8`..`u64`, `bool`)"
       - name: rank
+        description: "Number of tensor dimensions (matches `shape.len()`, e.g. 1, 2, 4)"
     fields:
       - name: dtype
         type: Utf8
@@ -13,13 +19,19 @@ types:
         type: List<UInt64>
       - name: data
         type: LargeBinary
+
   Embedding:
     arrow: Struct
-    description: "Dense embedding vector or batch with dtype, shape, and raw data buffer"
+    description: >
+      Dense embedding vector or batch. Shares the `Tensor` wire layout
+      (row-major, little-endian `data` with `data.len() == product(shape) * size_of(dtype)`),
+      but is a distinct semantic type incompatible with `Tensor` or `Logits`
+      unless converted or mapped to `std/core/v1/Bytes`.
     params:
       - name: dtype
-        default: f32
+        description: "Element dtype (`f16`, `bf16`, `f32`, `f64`, `i8`..`i64`, `u8`..`u64`, `bool`)"
       - name: rank
+        description: "Number of tensor dimensions (matches `shape.len()`, e.g. 1, 2)"
     fields:
       - name: dtype
         type: Utf8
@@ -27,13 +39,19 @@ types:
         type: List<UInt64>
       - name: data
         type: LargeBinary
+
   Logits:
     arrow: Struct
-    description: "Unnormalized model output scores with dtype, shape, and raw data buffer"
+    description: >
+      Unnormalized model output scores. Shares the `Tensor` wire layout
+      (row-major, little-endian `data` with `data.len() == product(shape) * size_of(dtype)`),
+      but is a distinct semantic type incompatible with `Tensor` or `Embedding`
+      unless converted or mapped to `std/core/v1/Bytes`.
     params:
       - name: dtype
-        default: f32
+        description: "Element dtype (`f16`, `bf16`, `f32`, `f64`, `i8`..`i64`, `u8`..`u64`, `bool`)"
       - name: rank
+        description: "Number of tensor dimensions (matches `shape.len()`, e.g. 1, 2)"
     fields:
       - name: dtype
         type: Utf8
