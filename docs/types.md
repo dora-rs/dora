@@ -170,6 +170,21 @@ types:
 | `Detection` | Struct | boxes (List\<BoundingBox\>) | Object detection result |
 | `Segmentation` | Struct | width, height, num_classes (UInt32), mask (LargeBinary), class_names (List\<Utf8\>) | Pixel-level segmentation mask |
 
+### `std/tensor/v1`
+
+| Type | Arrow Type | Parameters | Fields | Description |
+|------|-----------|------------|--------|-------------|
+| `Tensor` | Struct | `dtype` (default: f32), `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Dense N-dimensional tensor |
+| `Embedding` | Struct | `dtype` (default: f32), `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Dense embedding vector or batch |
+| `Logits` | Struct | `dtype` (default: f32), `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Unnormalized model output scores |
+
+```yaml
+output_types:
+  embedding: std/tensor/v1/Embedding[dtype=f32,rank=1]
+```
+
+Device placement (such as CUDA) is a transport concern handled by `tensor-pool`, not part of the type URN. Like other `Struct`-backed standard types, `std/tensor/v1` types are checked statically by `dora validate` and `dora build` and skipped by `DORA_RUNTIME_TYPE_CHECK`.
+
 ## Validation Rules
 
 `dora validate` and `dora build` check:
