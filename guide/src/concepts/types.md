@@ -134,6 +134,16 @@ input_types:
 | `Detection` | Struct | Object detection result (list of BoundingBox) |
 | `Segmentation` | Struct | Pixel-level segmentation mask |
 
+### `std/tensor/v1`
+
+| Type | Arrow Type | Parameters | Fields | Description |
+|------|-----------|------------|--------|-------------|
+| `Tensor` | Struct | `dtype`, `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Dense N-dimensional tensor |
+| `Embedding` | Struct | `dtype`, `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Dense embedding vector or batch |
+| `Logits` | Struct | `dtype`, `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Unnormalized model output scores |
+
+`data` stores row-major (C-contiguous), little-endian element bytes (`data.len() == product(shape) * size_of(dtype)`), with `dtype` using short names (`f16`, `bf16`, `f32`, `f64`, `i8`..`i64`, `u8`..`u64`, `bool`). Omitted URN parameters act as wildcards during static matching. `Embedding` and `Logits` are intentionally distinct semantic types (incompatible with `Tensor` or each other unless connected to `std/core/v1/Bytes`). Device placement is handled by `tensor-pool`, and `Struct`-backed types are checked statically by `dora validate`/`dora build` (skipped by `DORA_RUNTIME_TYPE_CHECK`).
+
 ## Validation Rules
 
 `dora validate` and `dora build` check:

@@ -174,16 +174,21 @@ types:
 
 | Type | Arrow Type | Parameters | Fields | Description |
 |------|-----------|------------|--------|-------------|
-| `Tensor` | Struct | `dtype` (default: f32), `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Dense N-dimensional tensor |
-| `Embedding` | Struct | `dtype` (default: f32), `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Dense embedding vector or batch |
-| `Logits` | Struct | `dtype` (default: f32), `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Unnormalized model output scores |
+| `Tensor` | Struct | `dtype`, `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Dense N-dimensional tensor |
+| `Embedding` | Struct | `dtype`, `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Dense embedding vector or batch |
+| `Logits` | Struct | `dtype`, `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Unnormalized model output scores |
 
 ```yaml
 output_types:
   embedding: std/tensor/v1/Embedding[dtype=f32,rank=1]
 ```
 
-Device placement (such as CUDA) is a transport concern handled by `tensor-pool`, not part of the type URN. Like other `Struct`-backed standard types, `std/tensor/v1` types are checked statically by `dora validate` and `dora build` and skipped by `DORA_RUNTIME_TYPE_CHECK`.
+**Payload & matching contract:**
+- **Parameters:** Omitted `dtype` or `rank` parameters act as wildcards during static matching (same as other parameterized `std` types).
+- **`dtype` field (`Utf8`):** Uses the same short element names as the URN parameter (`f16`, `bf16`, `f32`, `f64`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `bool`). Note that `tensor-pool` uses longer strings such as `"float32"`/`"int64"` in its separate zero-copy shmem metadata.
+- **`data` layout (`LargeBinary`):** Dense row-major (C-contiguous), little-endian element bytes with `data.len() == product(shape) * size_of(dtype)` (`product([]) == 1` for 0-D scalars) and `shape.len() == rank` when `rank` is specified. `Struct` fields are used instead of Arrow extension types (`arrow.fixed_shape_tensor`) because `dora` schema validation currently materializes primitive Arrow types directly.
+- **Semantic separation:** `Embedding` and `Logits` intentionally share `Tensor`'s wire fields while remaining incompatible in `dora validate` (unless explicitly connected to `std/core/v1/Bytes`) to prevent wiring raw tensors or logits into embedding ports by mistake.
+- **Device placement & validation scope:** Device placement (such as CUDA) is a transport concern handled by `tensor-pool`, not part of the type URN. Like other `Struct`-backed standard types, `std/tensor/v1` types are checked statically by `dora validate` and `dora build` and skipped by `DORA_RUNTIME_TYPE_CHECK`.
 
 ## Validation Rules
 
