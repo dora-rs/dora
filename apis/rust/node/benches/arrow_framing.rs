@@ -13,12 +13,13 @@
 
 use aligned_vec::{AVec, ConstAlign};
 use arrow::array::Float32Array;
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use dora_node_api::DoraArray;
 use dora_node_api::arrow_utils::ipc_encode::{encode_ipc_into, ipc_fast_path_len};
 use dora_node_api::arrow_utils::{
     IpcPayload, decode_arrow_ipc, decode_arrow_ipc_zero_copy, encode_arrow_ipc,
 };
+use std::hint::black_box;
 
 /// Copy `bytes` into a 128-byte-aligned Arrow buffer, mirroring how Dora's
 /// receive path backs payloads (`AVec<u8, ConstAlign<128>>` / page-aligned
