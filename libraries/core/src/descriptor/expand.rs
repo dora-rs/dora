@@ -105,10 +105,10 @@ pub fn expand_modules_with_boundaries(
         });
     }
 
-    let dataflow_dir = normalize_path(dunce::simplified(
+    let dataflow_dir = dunce::canonicalize(base_dir).unwrap_or(normalize_path(dunce::simplified(
         &std::path::absolute(base_dir)
             .with_context(|| format!("failed to make base_dir absolute: {}", base_dir.display()))?,
-    ));
+    )));
     let mut seen = HashSet::new();
     let mut flat_nodes = Vec::new();
     let mut output_maps: BTreeMap<String, ModuleOutputMap> = BTreeMap::new();
@@ -639,9 +639,10 @@ fn expand_module_node(
         .expect("module file must have a parent directory");
 
     // Builds and nodes can run from a Git checkout or a custom working directory.
-    let physical_dir = canonical
+    let canonical_module_dir = canonical
         .parent()
-        .ok_or_else(|| eyre::eyre!("module file has no parent: {}", canonical.display()))?
+        .ok_or_else(|| eyre::eyre!("module file has no parent: {}", canonical.display()))?;
+    let physical_dir = canonical_module_dir
         .to_string_lossy()
         .replace(std::path::MAIN_SEPARATOR, "/");
     let dir = physical_dir.as_str();
@@ -765,7 +766,7 @@ fn expand_module_node(
             )?;
         }
 
-        resolve_inner_node_paths(&mut inner_node, module_dir, dataflow_dir);
+        resolve_inner_node_paths(&mut inner_node, canonical_module_dir, dataflow_dir);
 
         if let Some(args) = &mut inner_node.args {
             *args = substitute_module_vars(args, params, Some(dir));
@@ -4121,10 +4122,76 @@ nodes:
         assert_eq!(expanded.nodes.len(), 1);
         assert_eq!(expanded.nodes[0].id.to_string(), "m.worker");
         let rewritten_path = expanded.nodes[0].path.as_ref().unwrap();
-        assert_eq!(Path::new(rewritten_path), Path::new("modules/worker.py"));
+        let expected_rel = Path::new("..").join("shared_modules").join("worker.py");
+        assert_eq!(Path::new(rewritten_path), expected_rel);
         let module_dir_arg = expanded.nodes[0].args.as_ref().unwrap();
         assert_eq!(
             dunce::canonicalize(project_dir.join(rewritten_path)).unwrap(),
+            dunce::canonicalize(module_dir_arg).unwrap()
+        );
+    }
+
+    #[test]
+    fn expand_modules_symlinked_module_dir_dotdot_inner_path_matches_module_dir() {
+        let tmp = TempDir::new().unwrap();
+        let modules_dir = tmp.path().join("modules");
+        let node_dir = tmp.path().join("nodes").join("x");
+        std::fs::create_dir_all(&modules_dir).unwrap();
+        std::fs::create_dir_all(&node_dir).unwrap();
+        write_file(&node_dir, "main.py", "");
+        write_file(
+            &modules_dir,
+            "shared.yml",
+            r#"
+module:
+  name: shared
+  inputs: [in_val]
+  outputs: [out_val]
+
+nodes:
+  - id: worker
+    path: ../nodes/x/main.py
+    args: "$MODULE_DIR/../nodes/x/main.py"
+    inputs:
+      data: _mod/in_val
+    outputs:
+      - out_val
+"#,
+        );
+
+        let dataflow_dir = tmp.path().join("dataflows").join("prog_a");
+        std::fs::create_dir_all(&dataflow_dir).unwrap();
+        let symlink_path = dataflow_dir.join("modules");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&modules_dir, &symlink_path).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_dir(&modules_dir, &symlink_path) {
+            eprintln!("skipping symlink test: {e}");
+            return;
+        }
+
+        let desc = parse_descriptor(
+            r#"
+nodes:
+  - id: m
+    module: modules/shared.yml
+    inputs:
+      in_val: source/data
+"#,
+        );
+
+        let expanded = expand_modules(&desc, &dataflow_dir).unwrap();
+        assert_eq!(expanded.nodes.len(), 1);
+        let rewritten_path = expanded.nodes[0].path.as_ref().unwrap();
+        let expected_rel = Path::new("..")
+            .join("..")
+            .join("nodes")
+            .join("x")
+            .join("main.py");
+        assert_eq!(Path::new(rewritten_path), expected_rel);
+        let module_dir_arg = expanded.nodes[0].args.as_ref().unwrap();
+        assert_eq!(
+            dunce::canonicalize(dataflow_dir.join(rewritten_path)).unwrap(),
             dunce::canonicalize(module_dir_arg).unwrap()
         );
     }

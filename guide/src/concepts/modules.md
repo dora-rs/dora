@@ -296,8 +296,7 @@ Two consequences worth knowing:
 
 - A resolved relative path that traverses outside the dataflow directory
   (for example, `python: ../shared/op.py` or `../../target/debug/<bin>`) is
-  rewritten to remain relative to the dataflow directory using `..` segments
-  (unless it crosses a symlink such that lexical and physical locations differ).
+  rewritten to remain relative to the dataflow directory using `..` segments.
 - `build:` commands still run with the **dataflow** directory as their working
   directory. An artifact a build produces must therefore be referenced from
   where the build put it, which is not the module directory --- so
