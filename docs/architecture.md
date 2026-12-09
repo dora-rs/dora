@@ -795,7 +795,8 @@ File download utility for fetching operator/node binaries from HTTP URLs. Saniti
 | `WATCHDOG_INTERVAL` | 5 seconds | Heartbeat to coordinator |
 | `METRICS_INTERVAL` | 2 seconds | Metrics collection |
 | `HEALTH_CHECK_INTERVAL` | 5 seconds | Default node health check |
-| `MAX_BUFFERED_LOG_MESSAGES` | 10,000 | Log buffer capacity |
+| `MAX_BUFFERED_LOG_MESSAGES` | 10,000 | Log lines kept per dataflow or build until a subscriber attaches |
+| `MAX_BUFFERED_LOG_BYTES` | 16 MiB | Log bytes kept per dataflow or build until a subscriber attaches |
 | `MAX_PENDING_REPLIES` | 256 | Pending coordinator replies |
 | `MAX_ERROR_BYTES` | 4096 | Max error message size |
 | Default input queue size | 10 | Per-input message buffer |

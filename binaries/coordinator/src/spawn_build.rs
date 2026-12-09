@@ -135,29 +135,6 @@ pub(crate) async fn handle_dataflow_spawn_result(
     }
 }
 
-/// Maximum number of log messages buffered per dataflow / build while no log
-/// subscriber is attached. Once full, newer messages are dropped (the older
-/// ones are kept so a subscriber that attaches later still sees the start of
-/// the run).
-pub(crate) const MAX_BUFFERED_LOG_MESSAGES: usize = 10_000;
-
-/// Buffer `message`, or drop it once `buffer` already holds
-/// [`MAX_BUFFERED_LOG_MESSAGES`].
-///
-/// Returns `true` exactly once — on the message that fills the buffer — so the
-/// caller logs a single "buffer full" warning. Further messages are dropped and
-/// return `false`, which is what keeps the warning from re-firing on every
-/// subsequent message once the buffer is full.
-pub(crate) fn buffer_log_message(buffer: &mut Vec<LogMessage>, message: LogMessage) -> bool {
-    if buffer.len() < MAX_BUFFERED_LOG_MESSAGES {
-        let now_full = buffer.len() == MAX_BUFFERED_LOG_MESSAGES - 1;
-        buffer.push(message);
-        now_full
-    } else {
-        false
-    }
-}
-
 /// Handle the success arm of `Event::DataflowSpawnResult`.
 ///
 /// Extracted from the inline event loop so the late-arrival guard can be

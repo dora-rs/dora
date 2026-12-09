@@ -1,5 +1,5 @@
 use crate::{
-    log_subscriber::{Admission, LogSubscriber},
+    log_subscriber::{Admission, LogBacklog, LogSubscriber},
     run::{SpawnedDataflow, resolve_daemon, spawn_dataflow},
     state::{
         self, ArchivedDataflow, CachedResult, DaemonConnection, DaemonConnections, RunningBuild,
@@ -70,18 +70,18 @@ pub(crate) fn resolve_name(
 /// Register `subscriber` and replay the logs buffered before it attached.
 ///
 /// The backlog is replayed with [`Admission::Always`]: it is already held in
-/// memory (at most `MAX_BUFFERED_LOG_MESSAGES` lines) and a reader that just
+/// memory (bounded by [`LogBacklog`]) and a reader that just
 /// attached must get all of it, so it does not count against the
 /// connection's byte cap the way live lines do.
 pub(crate) fn attach_log_subscriber(
     log_subscribers: &mut Vec<LogSubscriber>,
-    buffered_log_messages: &mut Vec<LogMessage>,
+    buffered_log_messages: &mut LogBacklog,
     subscriber: LogSubscriber,
     found_tx: tokio::sync::oneshot::Sender<bool>,
 ) {
     log_subscribers.push(subscriber);
     let _ = found_tx.send(true);
-    for message in std::mem::take(buffered_log_messages) {
+    for message in buffered_log_messages.take() {
         deliver_log_message(log_subscribers, &message, Admission::Always);
     }
 }
@@ -717,7 +717,7 @@ pub(crate) async fn build_dataflow(
     Ok(RunningBuild {
         errors: Vec::new(),
         build_result: CachedResult::default(),
-        buffered_log_messages: Vec::new(),
+        buffered_log_messages: Default::default(),
         log_subscribers: Vec::new(),
         pending_build_results: daemons,
         build_started_at: std::time::Instant::now(),
@@ -774,7 +774,7 @@ pub(crate) async fn start_dataflow(
         network_metrics: BTreeMap::new(),
         spawn_result: CachedResult::default(),
         stop_reply_senders: Vec::new(),
-        buffered_log_messages: Vec::new(),
+        buffered_log_messages: Default::default(),
         log_subscribers: Vec::new(),
         topic_subscribers: BTreeMap::new(),
         daemon_ack_sequence: daemons.iter().map(|d| (d.clone(), 0)).collect(),
@@ -1189,7 +1189,7 @@ mod tests {
             ready_barrier_released: false,
             spawn_result: CachedResult::default(),
             stop_reply_senders: vec![],
-            buffered_log_messages: vec![],
+            buffered_log_messages: Default::default(),
             log_subscribers: vec![],
             topic_subscribers: BTreeMap::new(),
             pending_spawn_results: BTreeSet::new(),
@@ -1458,22 +1458,33 @@ mod tests {
         assert!(lines.last().unwrap().starts_with("dropped "));
     }
 
-    /// Attaching replays the whole backlog, even one larger than the byte
-    /// cap: it is already held in memory and a reader that just attached
-    /// must get all of it.
+    /// Attaching replays the whole backlog, even a full one whose encoded
+    /// lines come to more than the connection's byte cap: it is already held
+    /// in memory and a reader that just attached must get all of it.
     #[test]
     fn attach_log_subscriber_replays_a_backlog_over_the_byte_cap() {
-        const BACKLOG: usize = 20;
         let (subscriber, mut queue) = subscriber();
         let (found_tx, found_rx) = tokio::sync::oneshot::channel::<bool>();
         let mut subscribers = Vec::new();
-        let mut buffered = vec![big_log_message(); BACKLOG];
+        let mut buffered = LogBacklog::default();
+        let mut backlog = 0;
+        while !buffered.push(big_log_message()) {
+            backlog += 1;
+        }
         attach_log_subscriber(&mut subscribers, &mut buffered, subscriber, found_tx);
 
         assert_eq!(found_rx.blocking_recv(), Ok(true));
-        assert!(buffered.is_empty(), "the backlog is handed over once");
+        assert!(
+            buffered.take().is_empty(),
+            "the backlog is handed over once"
+        );
         assert_eq!(subscribers.len(), 1);
-        assert_eq!(drain(&mut queue).len(), BACKLOG);
+        let lines: Vec<String> = std::iter::from_fn(|| queue.try_recv()).collect();
+        assert_eq!(lines.len(), backlog);
+        assert!(
+            lines.iter().map(String::len).sum::<usize>()
+                > crate::log_subscriber::MAX_QUEUED_LOG_BYTES
+        );
     }
 
     /// A topic subscriber that got closed (its CLI went away) is evicted when
