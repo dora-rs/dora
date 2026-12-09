@@ -134,21 +134,14 @@ impl<T: RtosTransport> RtosBridge<T> {
             pending_events: Vec::new(),
         };
 
-        if let Some(epoch) = bridge.sync_peer_state()? {
-            bridge
-                .pending_events
-                .push(BridgeEvent::PeerEpochChanged(epoch));
-        }
+        bridge.ensure_peer_synced_queued()?;
 
         Ok(bridge)
     }
 
     /// Encodes a Dora Arrow array for `dora_id` and transmits it over the RTOS transport.
     pub fn send_user_arrow(&mut self, dora_id: &str, arr: &dyn Array) -> Result<(), BridgeError> {
-        if let Some(epoch) = self.sync_peer_state()? {
-            self.pending_events
-                .push(BridgeEvent::PeerEpochChanged(epoch));
-        }
+        self.ensure_peer_synced_queued()?;
         let Some(&idx) = self.input_by_id.get(dora_id) else {
             return Err(BridgeError::Config(format!(
                 "unknown input port dora_id '{dora_id}'"
@@ -213,6 +206,7 @@ impl<T: RtosTransport> RtosBridge<T> {
 
     /// Sends a `PORT_HEARTBEAT` frame containing the current monotonic host timestamp.
     pub fn send_heartbeat(&mut self) -> Result<(), BridgeError> {
+        self.ensure_peer_synced_queued()?;
         let hb = HeartbeatPayload {
             host_ts_ns: self.host_now_ns(),
             rtos_ts_ns: 0,
@@ -222,7 +216,7 @@ impl<T: RtosTransport> RtosBridge<T> {
 
     /// Sends a `PORT_STATE_REQ` frame requesting an immediate `PORT_STATE_RSP` snapshot.
     pub fn request_state(&mut self) -> Result<(), BridgeError> {
-        self.send_frame(PORT_STATE_REQ, &[], false)
+        self.send_synced_frame(PORT_STATE_REQ, &[])
     }
 
     /// Sends a `PORT_WATCHDOG_CFG` frame reflecting `config.safety` and latch/stat flags.
@@ -231,12 +225,13 @@ impl<T: RtosTransport> RtosBridge<T> {
         clear_latch: bool,
         reset_stats: bool,
     ) -> Result<(), BridgeError> {
+        self.ensure_peer_synced_queued()?;
         self.send_watchdog_cfg_internal(clear_latch, reset_stats, false)
     }
 
     /// Sends an explicit latched `PORT_SAFE_STOP` frame.
     pub fn send_safe_stop(&mut self) -> Result<(), BridgeError> {
-        self.send_frame(PORT_SAFE_STOP, &[], false)
+        self.send_synced_frame(PORT_SAFE_STOP, &[])
     }
 
     /// Builds a 1-row 21-field Arrow `StructArray` representing `rtos_status`.
@@ -302,6 +297,19 @@ impl<T: RtosTransport> RtosBridge<T> {
         validate_direction_pod_capacities(&self.inputs, "input", tx_cap, overhead)?;
         validate_direction_pod_capacities(&self.outputs, "output", rx_cap, overhead)?;
         Ok(())
+    }
+
+    fn ensure_peer_synced_queued(&mut self) -> Result<(), BridgeError> {
+        if let Some(epoch) = self.sync_peer_state()? {
+            self.pending_events
+                .push(BridgeEvent::PeerEpochChanged(epoch));
+        }
+        Ok(())
+    }
+
+    fn send_synced_frame(&mut self, port_id: u16, payload: &[u8]) -> Result<(), BridgeError> {
+        self.ensure_peer_synced_queued()?;
+        self.send_frame(port_id, payload, false)
     }
 
     fn sync_peer_state(&mut self) -> Result<Option<u32>, BridgeError> {
@@ -1075,5 +1083,239 @@ outputs:
             .expect("status");
         let st2 = st_arr2.as_any().downcast_ref::<StructArray>().unwrap();
         assert_eq!(status_u32(st2, "link_state"), 1);
+    }
+
+    #[test]
+    fn control_sends_sync_epoch_before_frame_after_reboot() {
+        use dora_node_rtos::watchdog::{FrameAction, LinkState, WatchdogConfig, WatchdogFsm};
+        use dora_node_rtos::wire::{
+            FLAG_RESET_SEQ, PORT_HEARTBEAT, PORT_SAFE_STOP, PORT_STATE_REQ,
+        };
+
+        let map_size = 128 * 1024;
+        let map_offset = 0x10000;
+        let f = NamedTempFile::new().expect("tempfile");
+        f.as_file()
+            .set_len((map_offset + map_size) as u64)
+            .expect("set_len");
+
+        let yaml = format!(
+            r#"
+transport:
+  kind: shm_ring
+  device: {}
+  map_size: {}
+  map_offset: {}
+inputs:
+  - dora_id: cmd_vel
+    port_id: 16
+    encoding: pod
+    packed: true
+    fields:
+      - {{ name: vx, type: f32 }}
+      - {{ name: wz, type: f32 }}
+"#,
+            f.path().display(),
+            map_size,
+            map_offset
+        );
+        let cfg = parse_config_yaml(&yaml).expect("parse cfg");
+
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let delta = map_offset % page;
+        let raw_map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_size + delta,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                std::os::fd::AsRawFd::as_raw_fd(f.as_file()),
+                (map_offset - delta) as libc::off_t,
+            )
+        };
+        assert_ne!(raw_map, libc::MAP_FAILED);
+        let shm_base = unsafe { raw_map.cast::<u8>().add(delta) };
+        let layout = dora_node_rtos::shm::compute_shm_layout(&ShmLayoutConfig::default()).unwrap();
+
+        // Boot epoch 1 and drain initial handshake.
+        let epoch1 =
+            unsafe { init_shm_region(shm_base, map_size, &ShmLayoutConfig::default(), b"epoch-1") }
+                .expect("init epoch 1");
+        assert_eq!(epoch1, 1);
+
+        let tp = ShmRingTransport::open(f.path(), map_size, map_offset).expect("open shm");
+        let mut bridge = RtosBridge::new(cfg, tp).expect("bridge new");
+        let evs1 = bridge.poll_once().expect("poll epoch 1");
+        assert!(
+            evs1.iter()
+                .any(|e| matches!(e, BridgeEvent::PeerEpochChanged(1)))
+        );
+
+        // Reboot to epoch 2 WITHOUT calling bridge.poll_once() first.
+        let epoch2 =
+            unsafe { init_shm_region(shm_base, map_size, &ShmLayoutConfig::default(), b"epoch-2") }
+                .expect("init epoch 2");
+        assert_eq!(epoch2, 2);
+
+        // Call send_safe_stop() immediately after reboot before poll_once().
+        bridge
+            .send_safe_stop()
+            .expect("send_safe_stop after reboot");
+
+        // Subsequent poll_once() must report PeerEpochChanged(2) and NOT send a late FLAG_RESET_SEQ.
+        let evs2 = bridge.poll_once().expect("poll after send_safe_stop");
+        assert!(
+            evs2.iter()
+                .any(|e| matches!(e, BridgeEvent::PeerEpochChanged(2))),
+            "expected PeerEpochChanged(2) after send_safe_stop, got {evs2:?}"
+        );
+
+        // Also send a normal user command after poll_once() to verify latch stays intact.
+        bridge
+            .send_user_arrow("cmd_vel", make_cmd_vel_arrow(1.0, 0.5).as_ref())
+            .expect("send cmd_vel");
+
+        // Drain epoch-2 tx_ring and verify exact frame ordering and WatchdogFsm latch behavior.
+        let tx_ring2 = unsafe {
+            SpscSlotRing::from_raw(
+                shm_base
+                    .add(layout.tx_ring_offset as usize)
+                    .cast::<SpscControlBlock>(),
+                shm_base.add(layout.tx_slots_offset as usize),
+                64,
+                512,
+            )
+        }
+        .unwrap();
+
+        let mut frames = Vec::new();
+        let mut buf = [0u8; 512];
+        while let Some(n) = tx_ring2.try_pop(&mut buf) {
+            let (hdr, payload) = decode_frame(&buf[..n]).expect("valid frame");
+            frames.push((hdr, payload.to_vec()));
+        }
+        assert_eq!(
+            frames.len(),
+            3,
+            "expected [PORT_WATCHDOG_CFG, PORT_SAFE_STOP, cmd_vel], got {} frames",
+            frames.len()
+        );
+        assert_eq!(frames[0].0.port_id, PORT_WATCHDOG_CFG);
+        assert_ne!(frames[0].0.flags & FLAG_RESET_SEQ, 0);
+        assert_eq!(frames[0].0.seq, 1);
+
+        assert_eq!(frames[1].0.port_id, PORT_SAFE_STOP);
+        assert_eq!(frames[1].0.flags & FLAG_RESET_SEQ, 0);
+        assert_eq!(frames[1].0.seq, 2);
+
+        assert_eq!(frames[2].0.port_id, 16);
+        assert_eq!(frames[2].0.seq, 3);
+
+        // Replay frames through WatchdogFsm to prove safe_stop_latched stays latched.
+        let mut fsm = WatchdogFsm::new(WatchdogConfig::default());
+        assert_eq!(
+            fsm.on_valid_frame(&frames[0].0, 1_000_000),
+            FrameAction::SystemHandled
+        );
+        assert_eq!(
+            fsm.on_valid_frame(&frames[1].0, 2_000_000),
+            FrameAction::SystemHandled
+        );
+        assert!(fsm.is_latched());
+        assert_eq!(fsm.state(), LinkState::WatchdogSafeStop);
+        assert_eq!(
+            fsm.on_valid_frame(&frames[2].0, 3_000_000),
+            FrameAction::SuppressLatched
+        );
+        assert!(fsm.is_latched());
+        assert_eq!(fsm.state(), LinkState::WatchdogSafeStop);
+
+        // Reboot to epoch 3 and call send_heartbeat(), request_state(), and send_watchdog_cfg()
+        // across epochs before poll_once() to verify all control send methods sync first.
+        let epoch3 =
+            unsafe { init_shm_region(shm_base, map_size, &ShmLayoutConfig::default(), b"epoch-3") }
+                .expect("init epoch 3");
+        assert_eq!(epoch3, 3);
+
+        bridge
+            .send_heartbeat()
+            .expect("send_heartbeat after reboot");
+        let evs3 = bridge.poll_once().expect("poll after send_heartbeat");
+        assert!(
+            evs3.iter()
+                .any(|e| matches!(e, BridgeEvent::PeerEpochChanged(3))),
+            "expected PeerEpochChanged(3) after send_heartbeat, got {evs3:?}"
+        );
+
+        let tx_ring3 = unsafe {
+            SpscSlotRing::from_raw(
+                shm_base
+                    .add(layout.tx_ring_offset as usize)
+                    .cast::<SpscControlBlock>(),
+                shm_base.add(layout.tx_slots_offset as usize),
+                64,
+                512,
+            )
+        }
+        .unwrap();
+        let mut hb_frames = Vec::new();
+        while let Some(n) = tx_ring3.try_pop(&mut buf) {
+            let (hdr, _) = decode_frame(&buf[..n]).expect("valid frame");
+            hb_frames.push(hdr);
+        }
+        assert_eq!(hb_frames.len(), 2);
+        assert_eq!(hb_frames[0].port_id, PORT_WATCHDOG_CFG);
+        assert_ne!(hb_frames[0].flags & FLAG_RESET_SEQ, 0);
+        assert_eq!(hb_frames[1].port_id, PORT_HEARTBEAT);
+        assert_eq!(hb_frames[1].flags & FLAG_RESET_SEQ, 0);
+
+        // Epoch 4: request_state() before poll_once().
+        let epoch4 =
+            unsafe { init_shm_region(shm_base, map_size, &ShmLayoutConfig::default(), b"epoch-4") }
+                .expect("init epoch 4");
+        assert_eq!(epoch4, 4);
+        bridge.request_state().expect("request_state after reboot");
+        let evs4 = bridge.poll_once().expect("poll after request_state");
+        assert!(
+            evs4.iter()
+                .any(|e| matches!(e, BridgeEvent::PeerEpochChanged(4)))
+        );
+        let mut req_frames = Vec::new();
+        while let Some(n) = tx_ring3.try_pop(&mut buf) {
+            let (hdr, _) = decode_frame(&buf[..n]).expect("valid frame");
+            req_frames.push(hdr);
+        }
+        assert_eq!(req_frames.len(), 2);
+        assert_eq!(req_frames[0].port_id, PORT_WATCHDOG_CFG);
+        assert_ne!(req_frames[0].flags & FLAG_RESET_SEQ, 0);
+        assert_eq!(req_frames[1].port_id, PORT_STATE_REQ);
+
+        // Epoch 5: send_watchdog_cfg() before poll_once().
+        let epoch5 =
+            unsafe { init_shm_region(shm_base, map_size, &ShmLayoutConfig::default(), b"epoch-5") }
+                .expect("init epoch 5");
+        assert_eq!(epoch5, 5);
+        bridge
+            .send_watchdog_cfg(true, false)
+            .expect("send_watchdog_cfg after reboot");
+        let evs5 = bridge.poll_once().expect("poll after send_watchdog_cfg");
+        assert!(
+            evs5.iter()
+                .any(|e| matches!(e, BridgeEvent::PeerEpochChanged(5)))
+        );
+        let mut wdg_frames = Vec::new();
+        while let Some(n) = tx_ring3.try_pop(&mut buf) {
+            let (hdr, _) = decode_frame(&buf[..n]).expect("valid frame");
+            wdg_frames.push(hdr);
+        }
+        assert_eq!(wdg_frames.len(), 2);
+        assert_eq!(wdg_frames[0].port_id, PORT_WATCHDOG_CFG);
+        assert_ne!(wdg_frames[0].flags & FLAG_RESET_SEQ, 0);
+        assert_eq!(wdg_frames[1].port_id, PORT_WATCHDOG_CFG);
+        assert_eq!(wdg_frames[1].flags & FLAG_RESET_SEQ, 0);
+
+        unsafe {
+            libc::munmap(raw_map, map_size + delta);
+        }
     }
 }
