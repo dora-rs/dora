@@ -216,6 +216,30 @@ fn run_parent_marker(command: &std::process::Command) -> Option<&std::ffi::OsStr
         .and_then(|(_, value)| value)
 }
 
+/// Waits for the node's own process to exit.
+///
+/// On Unix this deliberately skips `ProcessGroupChild::wait`, which after the
+/// leader also waits for every process of the group that is a child of the
+/// daemon. Leftovers become the daemon's children when it is pid 1 (a
+/// container started with `dora run` or `dora daemon` as its entrypoint) or a
+/// subreaper, and that wait would then last until they exited by themselves,
+/// so the leftover cleanup after it would never run. The group is reaped
+/// once the cleanup has ended it.
+fn wait_for_node_process(
+    child: &mut dyn process_wrap::tokio::ChildWrapper,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send + '_>,
+> {
+    #[cfg(unix)]
+    {
+        child.inner_mut().wait()
+    }
+    #[cfg(not(unix))]
+    {
+        child.wait()
+    }
+}
+
 #[derive(Clone, Default)]
 struct RestartConfig {
     max_restarts: u32,
@@ -1109,7 +1133,7 @@ impl PreparedNode {
             let mut signalled = super::leftovers::Signalled::Nothing;
             let exit_status: NodeExitStatus = loop {
                 tokio::select! {
-                    status = child.wait() => {
+                    status = wait_for_node_process(child.as_mut()) => {
                         break status.into();
                     }
                     result = op_rx.recv_async() => {
@@ -1121,7 +1145,7 @@ impl PreparedNode {
                             }
                             Err(_) => {
                                 // Sender dropped
-                                break child.wait().await.into();
+                                break wait_for_node_process(child.as_mut()).await.into();
                             }
                         }
                     }
@@ -1158,6 +1182,12 @@ impl PreparedNode {
                         )
                         .await;
                 }
+                // Reap what is left of the group. When the daemon is pid 1 or
+                // a subreaper, the leftovers were reparented to it, and this
+                // collects their zombies. The group is empty or was sent
+                // `SIGKILL` by now, so this returns quickly; the timeout only
+                // covers members the daemon may not signal.
+                let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
             }
 
             let _ = log_finish_rx.await;
@@ -1835,6 +1865,28 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_node_exit_ends_the_grandchild_it_left_behind() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let heartbeat = tmp.path().join("heartbeat");
+        run_shell_node(tmp.path(), &node_leaving_a_grandchild(&heartbeat, "")).await;
+        assert_writer_stopped(&heartbeat).await;
+    }
+
+    /// When the daemon is pid 1 or a subreaper, the leftovers are reparented
+    /// to it. Waiting for the whole group before the cleanup then lasted
+    /// until they exited by themselves, so the node was never reported
+    /// finished. This makes the test process a subreaper, which reparents the
+    /// same way pid 1 does.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_node_exit_ends_its_leftovers_when_the_daemon_is_a_subreaper() {
+        // SAFETY: `prctl` with `PR_SET_CHILD_SUBREAPER` takes no pointers.
+        // It changes this whole test process, which only means that orphans
+        // of other tests are reparented here, where the cleanup handles them.
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) },
+            0,
+            "make the test process a subreaper"
+        );
         let tmp = tempfile::tempdir().expect("create tempdir");
         let heartbeat = tmp.path().join("heartbeat");
         run_shell_node(tmp.path(), &node_leaving_a_grandchild(&heartbeat, "")).await;
