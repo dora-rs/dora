@@ -1874,14 +1874,33 @@ mod tests {
     /// When the daemon is pid 1 or a subreaper, the leftovers are reparented
     /// to it. Waiting for the whole group before the cleanup then lasted
     /// until they exited by themselves, so the node was never reported
-    /// finished. This makes the test process a subreaper, which reparents the
-    /// same way pid 1 does.
+    /// finished. The scenario runs as a subreaper, which reparents the same
+    /// way pid 1 does. That flag applies to a whole process and cannot be
+    /// undone safely while other tests run, so the test re-runs itself alone
+    /// in a child process and sets it there.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_node_exit_ends_its_leftovers_when_the_daemon_is_a_subreaper() {
+        const CHILD_ENV: &str = "DORA_TEST_SUBREAPER_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let status = tokio::process::Command::new(
+                std::env::current_exe().expect("locate the test binary"),
+            )
+            .args([
+                "--exact",
+                "spawn::prepared::tests::a_node_exit_ends_its_leftovers_when_the_daemon_is_a_subreaper",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .status()
+            .await
+            .expect("run the subreaper scenario in a child process");
+            assert!(status.success(), "the subreaper scenario failed: {status}");
+            return;
+        }
+
         // SAFETY: `prctl` with `PR_SET_CHILD_SUBREAPER` takes no pointers.
-        // It changes this whole test process, which only means that orphans
-        // of other tests are reparented here, where the cleanup handles them.
+        // This process runs only this test.
         assert_eq!(
             unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) },
             0,
