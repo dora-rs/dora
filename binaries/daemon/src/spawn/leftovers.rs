@@ -13,9 +13,10 @@
 //! Once the node's own process has exited and been reaped, the wait task calls
 //! [`end_leftover_group`]: `SIGTERM` to the group, a short grace period for the
 //! leftovers to exit, then `SIGKILL` for whatever is still there. When the
-//! node exited because the stop ladder signalled it, the ladder's `SIGTERM`
-//! is not repeated, and its own `Kill` ends the leftovers' grace period, so a
-//! stop keeps the grace the user gave it. It runs
+//! node exited during a graceful stop (on the cooperative `Stop` event or on
+//! the ladder's `SIGTERM`), the leftovers follow the stop ladder instead:
+//! `SIGTERM` with its `SoftKill`, never twice, and `SIGKILL` with its `Kill`,
+//! so a stop keeps the grace period the user gave it. It runs
 //! before the node is reported finished, so restarts and dataflow completion
 //! only proceed once the old process tree is gone.
 //!
@@ -57,6 +58,10 @@ pub(crate) enum Signalled {
     Terminated,
     /// `Kill`: the group got `SIGKILL`.
     Killed,
+    /// Nothing yet, but a graceful stop is scheduled: the node exited on the
+    /// cooperative `Stop` event, and the ladder's `SoftKill` and `Kill` are
+    /// still to come.
+    StopPending,
 }
 
 impl Signalled {
@@ -64,7 +69,9 @@ impl Signalled {
     pub(crate) fn record(&mut self, op: &ProcessOperation) {
         *self = match op {
             ProcessOperation::Kill => Self::Killed,
-            ProcessOperation::SoftKill if *self == Self::Nothing => Self::Terminated,
+            ProcessOperation::SoftKill if matches!(self, Self::Nothing | Self::StopPending) => {
+                Self::Terminated
+            }
             ProcessOperation::SoftKill => *self,
         };
     }
@@ -75,8 +82,7 @@ impl Signalled {
 pub(crate) enum LeftoverOutcome {
     /// The group was already empty; nothing was signalled.
     None,
-    /// The leftovers exited after `SIGTERM` (or after the ladder's own
-    /// `SIGKILL`, if it had already sent one).
+    /// The leftovers exited before `SIGKILL` was needed.
     Terminated,
     /// Some leftovers outlived the grace period, or the ladder's `Kill` came
     /// first, and they were sent `SIGKILL`.
@@ -91,10 +97,10 @@ impl LeftoverOutcome {
     pub(crate) fn report(self) -> Option<(LogLevel, &'static str)> {
         match self {
             Self::None => None,
-            Self::Terminated => Some((LogLevel::Info, "they exited after SIGTERM")),
+            Self::Terminated => Some((LogLevel::Info, "they have exited")),
             Self::Killed => Some((
                 LogLevel::Warn,
-                "they did not exit after SIGTERM and were killed with SIGKILL",
+                "they were still running at the end of their grace period and were killed with SIGKILL",
             )),
             Self::NotPermitted => Some((
                 LogLevel::Warn,
@@ -111,7 +117,10 @@ impl LeftoverOutcome {
 /// [`LEFTOVER_TERM_GRACE`] to exit. If the ladder already sent `SIGTERM` to
 /// the group, that is not repeated: a second `SIGTERM` makes many runtimes
 /// skip their cleanup, and the leftovers keep the rest of the grace period the
-/// stop was given, until the ladder's `Kill`. If the ladder already sent
+/// stop was given, until the ladder's `Kill`. The same holds when the node
+/// exited on the cooperative `Stop` event before the ladder signalled
+/// anything: the leftovers get `SIGTERM` with the ladder's `SoftKill` and
+/// `SIGKILL` with its `Kill`. If the ladder already sent
 /// `SIGKILL`, the leftovers are dying; they get [`LEFTOVER_TERM_GRACE`] to be
 /// gone before `SIGKILL` is sent once more. Either way, operations
 /// that still arrive on `ops` are served while waiting: the ladder's `Kill`
@@ -135,8 +144,9 @@ pub(crate) async fn end_leftover_group(
         Probe::NotPermitted => return LeftoverOutcome::NotPermitted,
         Probe::Members => {}
     }
-    // Every path below has had `SIGTERM` sent to the group once, by the
-    // ladder or here, so a later `SoftKill` changes nothing.
+    // Whether the group has had its one `SIGTERM`, from the ladder or from
+    // here. A later `SoftKill` must not repeat it.
+    let mut terminated = matches!(signalled, Signalled::Terminated | Signalled::Killed);
     let grace_end = || Some(tokio::time::Instant::now() + LEFTOVER_TERM_GRACE);
     let deadline = match signalled {
         Signalled::Nothing => {
@@ -144,10 +154,12 @@ pub(crate) async fn end_leftover_group(
                 // The group emptied between the probe and the signal.
                 return LeftoverOutcome::None;
             }
+            terminated = true;
             grace_end()
         }
-        // The ladder's own `Kill` ends this grace period.
-        Signalled::Terminated => None,
+        // The ladder's own `SoftKill` and `Kill` set the pace, on the grace
+        // period the stop was given.
+        Signalled::Terminated | Signalled::StopPending => None,
         Signalled::Killed => grace_end(),
     };
 
@@ -162,6 +174,13 @@ pub(crate) async fn end_leftover_group(
                 }
             }
             op = ops.recv_async() => match op {
+                Ok(ProcessOperation::SoftKill) if !terminated => {
+                    terminated = true;
+                    if !signal(pgid, libc::SIGTERM) {
+                        // The group emptied before the signal.
+                        return LeftoverOutcome::Terminated;
+                    }
+                }
                 Ok(ProcessOperation::SoftKill) => {}
                 Ok(ProcessOperation::Kill) | Err(_) => break,
             },

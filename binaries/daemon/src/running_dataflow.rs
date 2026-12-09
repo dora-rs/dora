@@ -283,11 +283,34 @@ impl ProcessOperation {
 #[derive(Debug)]
 pub(crate) struct ProcessHandle {
     pub op_tx: flume::Sender<ProcessOperation>,
+    /// Set once a graceful stop is scheduled for this incarnation, before the
+    /// cooperative `Stop` event goes out. The process task reads it when the
+    /// node exits, so that processes the node left behind wait for the stop
+    /// ladder's `SoftKill`/`Kill` instead of getting a shorter grace period of
+    /// their own.
+    pub stop_requested: Arc<AtomicBool>,
 }
 
 impl ProcessHandle {
+    #[cfg(test)]
     pub fn new(op_tx: flume::Sender<ProcessOperation>) -> Self {
-        Self { op_tx }
+        Self::with_stop_flag(op_tx, Arc::default())
+    }
+
+    pub fn with_stop_flag(
+        op_tx: flume::Sender<ProcessOperation>,
+        stop_requested: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            op_tx,
+            stop_requested,
+        }
+    }
+
+    /// Records that a graceful stop with a `SoftKill`/`Kill` ladder is
+    /// scheduled for this process.
+    pub fn mark_stop_requested(&self) {
+        self.stop_requested.store(true, atomic::Ordering::Release);
     }
 
     pub fn submit(&self, operation: ProcessOperation) -> bool {
@@ -890,6 +913,18 @@ impl RunningDataflow {
             }
         }
 
+        // Before the `Stop` events, so a node that exits on its `Stop`
+        // already finds the flag set (`schedule_process_stop` sets it too,
+        // for handles that arrive later).
+        if !force {
+            for process in self
+                .running_nodes
+                .values()
+                .filter_map(|n| n.process.as_ref())
+            {
+                process.mark_stop_requested();
+            }
+        }
         for (node_id, channel) in self.subscribe_channels.drain() {
             if send_with_timestamp(&channel, NodeEvent::Stop, clock).ok() == Some(true)
                 && let Some(counter) = self.pending_messages.get(&node_id)
@@ -932,6 +967,7 @@ impl RunningDataflow {
                 }
             }
             StopProcessPolicy::Graceful(duration) => {
+                process.mark_stop_requested();
                 tokio::spawn(async move {
                     tokio::time::sleep(duration).await;
                     if process.submit(ProcessOperation::SoftKill) {
@@ -1115,6 +1151,11 @@ impl RunningDataflow {
         grace_duration: Option<Duration>,
         default_grace: Duration,
     ) {
+        // Before the `Stop` event, so a node that exits on it already finds
+        // the flag set.
+        if let Some(proc) = &process {
+            proc.mark_stop_requested();
+        }
         if let Some(channel) = self.subscribe_channels.get(node_id)
             && send_with_timestamp(channel, NodeEvent::Stop, clock).ok() == Some(true)
             && let Some(counter) = self.pending_messages.get(node_id)
