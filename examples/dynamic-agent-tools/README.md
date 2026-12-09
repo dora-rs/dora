@@ -61,7 +61,7 @@ from all sources are interleaved in arrival order.
 ### Step 3: Remove calculator tool
 
 ```bash
-dora node remove agent-demo calc-tool
+dora node remove --dataflow agent-demo calc-tool
 ```
 
 Back to echo-only. Calc requests go unanswered again.
