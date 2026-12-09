@@ -115,8 +115,15 @@ impl Daemon {
                 let Some(timeout) = node.health_check_timeout else {
                     continue;
                 };
+                // Read before `last_activity`: leaving the wait stamps it
+                // before clearing the flag (`node_communication::Parked`).
+                let parked = dataflow
+                    .drain_signals
+                    .get(node_id)
+                    .is_some_and(|drained| drained.parked.load(atomic::Ordering::Acquire));
                 let Some(last) = health_check_silence_since(
                     dataflow.dataflow_started,
+                    parked,
                     node.last_activity.load(atomic::Ordering::Acquire),
                     dataflow.started_at_millis,
                 ) else {
