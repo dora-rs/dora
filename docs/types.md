@@ -98,7 +98,7 @@ types:
         type: Quaternion       # resolved to std/math/v1/Quaternion
 ```
 
-Short names (e.g., `Vector3`) are resolved by unique suffix match across all registered types. If a short name is ambiguous (multiple types share it), use the full URN (e.g., `std/math/v1/Vector3`).
+Short names (e.g., `Vector3`) resolve in the referencing type's own package first, then by unique suffix match across all registered types. If a short name is ambiguous across packages (for example, a user type in another package shares a name with `std/tensor/v1/Tensor`), use the full URN (e.g., `std/math/v1/Vector3`).
 
 ### List Types
 
