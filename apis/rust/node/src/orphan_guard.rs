@@ -75,17 +75,18 @@
 //! `KillOnDrop`, see `wrap_windows_node_command` in the daemon). When
 //! `dora run` dies, even when it is killed outright, Windows closes its handle
 //! to each job and ends every process in it, the node's descendants included;
-//! the job does not allow them to break away. The daemon also closes a node's
-//! job handle when the node's own process exits, so on this path anything the
-//! node left running ends with it, which is not the case on Unix.
+//! the job does not allow them to break away. On both spawn paths the daemon
+//! also terminates a node's job as soon as the node's own process exits, so
+//! anything the node left running ends with it, which is not yet the case on
+//! Unix.
 //!
 //! That is the Windows counterpart of the daemon-side `PR_SET_PDEATHSIG`
 //! above, not of this guard. It acts only when the daemon's handle to the job
-//! closes, so nothing on Windows ends a node from the node's side, and it
-//! covers only processes inside the job: one a node starts through another
+//! closes, so nothing on Windows ends a node from the node's side, and like
+//! the termination on exit it covers only processes inside the job: one a node starts through another
 //! service (the task scheduler, WMI) is not its descendant and survives. A node
-//! started any other way (`dora up` + `dora start`) gets no kill-on-close, as
-//! intended (dora-rs/dora#2029).
+//! started any other way (`dora up` + `dora start`) gets no kill-on-close, so
+//! it survives a daemon restart, as intended (dora-rs/dora#2029).
 
 use dora_core::topics::DORA_RUN_PARENT_PID_ENV;
 use std::sync::Once;
