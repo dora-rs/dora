@@ -114,11 +114,12 @@ pub fn inject_adjacent_manifests(
             }
             // body-valid = a known `arrow:` discriminant AND every field type
             // resolves; matches `NodeManifest::validate`.
+            let pkg = crate::types::package_prefix_of(urn);
             let body_valid = crate::types::is_known_arrow_type(&def.arrow)
                 && def
                     .fields
                     .iter()
-                    .all(|f| scratch.field_type_resolves(&f.r#type));
+                    .all(|f| scratch.field_type_resolves_in_package(&f.r#type, pkg));
             if body_valid {
                 scratch.insert_type(urn.clone(), def.clone());
                 admitted = true;
@@ -1102,5 +1103,50 @@ nodes:
         let mut registry = TypeRegistry::new();
         let result = inject_adjacent_manifests(&mut df, tmp.path(), &mut registry);
         assert_eq!(result.notes.len(), 1, "{result:?}");
+    }
+
+    #[test]
+    fn shipped_tensor_and_tensor_batch_short_name_admitted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = r#"
+apiVersion: 1
+name: producer
+namespace: acme
+runtime: rust
+entrypoint: target/release/producer
+outputs:
+  out:
+    type: acme/ml/v1/TensorBatch
+types:
+  acme/ml/v1/Tensor:
+    arrow: Struct
+    fields:
+      - name: data
+        type: LargeBinary
+  acme/ml/v1/TensorBatch:
+    arrow: Struct
+    fields:
+      - name: items
+        type: List<Tensor>
+"#;
+        write_manifest(&tmp.path().join("producer"), manifest);
+        let mut df = dataflow(
+            r#"
+nodes:
+  - id: producer
+    path: producer/target/release/producer
+    outputs: [out]
+"#,
+        );
+        let mut registry = TypeRegistry::new();
+        let result = inject_adjacent_manifests(&mut df, tmp.path(), &mut registry);
+        assert!(
+            result.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            result.warnings
+        );
+        assert_eq!(result.notes.len(), 1, "{result:?}");
+        assert!(registry.resolve("acme/ml/v1/TensorBatch").is_some());
+        assert!(registry.schema_for_urn("acme/ml/v1/TensorBatch").is_some());
     }
 }
