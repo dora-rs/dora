@@ -224,7 +224,11 @@ fn run_parent_marker(command: &std::process::Command) -> Option<&std::ffi::OsStr
 /// also made kill-on-close. Closing the daemon's job handle — which is what a
 /// hard kill (`taskkill /F`, Task Manager end-process, supervisor timeout) does
 /// — then terminates the whole tree, where `dora run` otherwise strands every
-/// node it spawned. `KillOnDrop` is what makes process-wrap set
+/// node it spawned. The handle also closes when the node's own process exits,
+/// because the wait task drops the child then, so any process the node left
+/// running ends with it, also before a restart. That is intended: under
+/// `dora run` a node's descendants do not outlive it on Windows, while on Unix
+/// they keep running. `KillOnDrop` is what makes process-wrap set
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; it is added only under this gate, so
 /// the coordinator-attached `dora up` path keeps its nodes across a daemon
 /// restart (#2029, dora-rs/dora#3474).
@@ -1472,6 +1476,48 @@ mod tests {
             len(),
             after_drop,
             "grandchild kept running after the node's child was dropped"
+        );
+    }
+
+    /// On the `dora run` path a process the node leaves behind ends once the
+    /// node's own process has exited and its child is dropped, as the wait task
+    /// does, not only when `dora run` is killed.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_node_job_ends_leftover_grandchild_after_node_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("alive.txt");
+        let path = marker.display();
+        // The direct child starts a grandchild that appends to the marker file
+        // every 100 ms, waits for it to write, then exits by itself.
+        let grandchild = format!(
+            "while ($true) {{ Add-Content -LiteralPath ''{path}'' -Value x; Start-Sleep -Milliseconds 100 }}"
+        );
+        let script = format!(
+            "Start-Process -WindowStyle Hidden powershell -ArgumentList '-NoProfile','-Command','{grandchild}'; while (-not (Test-Path -LiteralPath '{path}')) {{ Start-Sleep -Milliseconds 100 }}"
+        );
+        let mut std_command = std::process::Command::new("powershell");
+        std_command.args(["-NoProfile", "-Command", &script]);
+        let mut command = CommandWrap::from(tokio::process::Command::from(std_command));
+        wrap_windows_node_command(&mut command, true);
+        let mut child = command.spawn().unwrap();
+
+        let status = tokio::time::timeout(Duration::from_secs(60), child.wait())
+            .await
+            .expect("node did not exit");
+        assert!(status.unwrap().success());
+        let len = || std::fs::metadata(&marker).map(|m| m.len()).unwrap_or(0);
+        assert!(len() > 0, "grandchild never started");
+
+        drop(child);
+        // Let a write that was already in flight land.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let after_drop = len();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            len(),
+            after_drop,
+            "grandchild kept running after the node exited and its child was dropped"
         );
     }
 

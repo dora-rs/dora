@@ -75,7 +75,9 @@
 //! `KillOnDrop`, see `wrap_windows_node_command` in the daemon). When
 //! `dora run` dies, even when it is killed outright, Windows closes its handle
 //! to each job and ends every process in it, the node's descendants included;
-//! the job does not allow them to break away.
+//! the job does not allow them to break away. The daemon also closes a node's
+//! job handle when the node's own process exits, so on this path anything the
+//! node left running ends with it, which is not the case on Unix.
 //!
 //! That is the Windows counterpart of the daemon-side `PR_SET_PDEATHSIG`
 //! above, not of this guard. It acts only when the daemon's handle to the job
