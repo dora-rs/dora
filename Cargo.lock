@@ -2718,6 +2718,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dora-rtos-bridge-node"
+version = "1.2.0"
+dependencies = [
+ "dora-node-api",
+ "dora-node-rtos",
+ "dora-rtos-bridge",
+ "eyre",
+ "flume 0.12.0",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "dora-runtime-api"
 version = "1.2.0"
 dependencies = [

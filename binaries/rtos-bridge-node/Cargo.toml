@@ -1,0 +1,34 @@
+[package]
+name = "dora-rtos-bridge-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+documentation.workspace = true
+readme.workspace = true
+repository.workspace = true
+description = "Daemon-spawnable RTOS bridge node (loopback, shm_ring, rpmsg) for dora-rs"
+
+[[bin]]
+name = "dora-rtos-bridge-node"
+path = "src/main.rs"
+
+[dependencies]
+dora-rtos-bridge = { workspace = true }
+dora-node-api = { workspace = true, features = ["arrow-v59"] }
+flume = { workspace = true }
+eyre = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+dora-node-rtos = { workspace = true, features = ["std"] }
+tempfile = { workspace = true }
+
+# Outside the 1.x guarantee (docs/api-rust.md, "Stability scope at 1.0"):
+# the Rust Semantic Review page shows its breaking changes as allowed.
+[package.metadata.rust-semantic-review]
+allow-breaking-changes = true
+
+[lints]
+workspace = true
