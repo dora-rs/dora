@@ -2478,6 +2478,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dora-node-rtos"
+version = "1.2.0"
+
+[[package]]
 name = "dora-operator-api"
 version = "1.2.0"
 dependencies = [

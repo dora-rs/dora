@@ -64,6 +64,7 @@ members = [
     "libraries/recording",
     "binaries/replay-node",
     "binaries/record-node",
+    "libraries/embedded/dora-node-rtos",
     "libraries/extensions/download",
     "libraries/extensions/telemetry/*",
     "libraries/extensions/mavlink2-bridge",
