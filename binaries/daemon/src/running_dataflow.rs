@@ -280,37 +280,68 @@ impl ProcessOperation {
     }
 }
 
+/// What a node's process task and the daemon's stop paths share about one
+/// incarnation of a spawned node.
+#[derive(Debug, Default)]
+pub(crate) struct ProcessState {
+    /// Set once a graceful stop is scheduled, before the cooperative `Stop`
+    /// event goes out. The process task reads it when the node exits, so that
+    /// processes the node left behind get their `SIGKILL` from the stop
+    /// ladder's `Kill` instead of after a shorter grace period of their own.
+    stop_requested: AtomicBool,
+    /// Set by the process task as soon as the node's own process has exited.
+    /// The process task keeps serving operations after that while it ends the
+    /// node's leftovers, so a delivered operation alone does not mean the
+    /// daemon signalled a running node.
+    exited: AtomicBool,
+}
+
+impl ProcessState {
+    pub fn mark_stop_requested(&self) {
+        self.stop_requested.store(true, atomic::Ordering::Release);
+    }
+
+    pub fn stop_requested(&self) -> bool {
+        self.stop_requested.load(atomic::Ordering::Acquire)
+    }
+
+    pub fn mark_exited(&self) {
+        self.exited.store(true, atomic::Ordering::Release);
+    }
+
+    pub fn exited(&self) -> bool {
+        self.exited.load(atomic::Ordering::Acquire)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ProcessHandle {
     pub op_tx: flume::Sender<ProcessOperation>,
-    /// Set once a graceful stop is scheduled for this incarnation, before the
-    /// cooperative `Stop` event goes out. The process task reads it when the
-    /// node exits, so that processes the node left behind wait for the stop
-    /// ladder's `SoftKill`/`Kill` instead of getting a shorter grace period of
-    /// their own.
-    pub stop_requested: Arc<AtomicBool>,
+    pub state: Arc<ProcessState>,
 }
 
 impl ProcessHandle {
     #[cfg(test)]
     pub fn new(op_tx: flume::Sender<ProcessOperation>) -> Self {
-        Self::with_stop_flag(op_tx, Arc::default())
+        Self::with_state(op_tx, Arc::default())
     }
 
-    pub fn with_stop_flag(
-        op_tx: flume::Sender<ProcessOperation>,
-        stop_requested: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            op_tx,
-            stop_requested,
-        }
+    pub fn with_state(op_tx: flume::Sender<ProcessOperation>, state: Arc<ProcessState>) -> Self {
+        Self { op_tx, state }
     }
 
     /// Records that a graceful stop with a `SoftKill`/`Kill` ladder is
     /// scheduled for this process.
     pub fn mark_stop_requested(&self) {
-        self.stop_requested.store(true, atomic::Ordering::Release);
+        self.state.mark_stop_requested();
+    }
+
+    /// Submits `operation`, and tells whether it reached the node while its
+    /// own process was still running: only then does it count as the daemon
+    /// having signalled the node (`grace_duration_kills`).
+    pub fn submit_to_running(&self, operation: ProcessOperation) -> bool {
+        let running = !self.state.exited();
+        self.submit(operation) && running
     }
 
     pub fn submit(&self, operation: ProcessOperation) -> bool {
@@ -458,7 +489,12 @@ pub struct RunningDataflow {
     /// `dora start --attach`) finds nothing to kill and the nodes run out the
     /// grace period (dora-rs/dora#3969). Plain senders, not `ProcessHandle`s:
     /// dropping one must not kill the process.
-    pub(crate) graceful_stops: Vec<(NodeId, u64, flume::Sender<ProcessOperation>)>,
+    pub(crate) graceful_stops: Vec<(
+        NodeId,
+        u64,
+        flume::Sender<ProcessOperation>,
+        Arc<ProcessState>,
+    )>,
     pub(crate) empty_set: BTreeSet<DataId>,
     pub(crate) cascading_error_causes: CascadingErrorCauses,
     /// Planned-stop kill markers keyed by `(node id, generation)`: scoped to
@@ -899,15 +935,17 @@ impl RunningDataflow {
         };
         self.stop_process_policy = Some(stop_process_policy);
         if force {
-            for (node_id, generation, op_tx) in self.graceful_stops.drain(..) {
+            for (node_id, generation, op_tx, state) in self.graceful_stops.drain(..) {
+                let running = !state.exited();
                 // `try_send`: the process task keeps `op_rx` open but unread
                 // until its log forwarding ends, and a blocking send into the
                 // full channel would stall the daemon loop. A full channel
                 // already holds the grace timer's kill.
                 match op_tx.try_send(ProcessOperation::Kill) {
-                    Ok(()) | Err(flume::TrySendError::Full(_)) => {
+                    Ok(()) | Err(flume::TrySendError::Full(_)) if running => {
                         self.grace_duration_kills.insert((node_id, generation));
                     }
+                    Ok(()) | Err(flume::TrySendError::Full(_)) => {}
                     Err(flume::TrySendError::Disconnected(_)) => {}
                 }
             }
@@ -941,8 +979,12 @@ impl RunningDataflow {
         for (node_id, generation, process) in running_processes {
             if let Some(process) = process {
                 if !force {
-                    self.graceful_stops
-                        .push((node_id.clone(), generation, process.op_tx.clone()));
+                    self.graceful_stops.push((
+                        node_id.clone(),
+                        generation,
+                        process.op_tx.clone(),
+                        process.state.clone(),
+                    ));
                 }
                 self.schedule_process_stop(node_id, generation, process, stop_process_policy);
             }
@@ -952,7 +994,7 @@ impl RunningDataflow {
         Ok(self.should_finish_immediately())
     }
 
-    fn schedule_process_stop(
+    pub(crate) fn schedule_process_stop(
         &self,
         node_id: NodeId,
         generation: u64,
@@ -962,7 +1004,7 @@ impl RunningDataflow {
         let grace_duration_kills = self.grace_duration_kills.clone();
         match policy {
             StopProcessPolicy::Force => {
-                if process.submit(ProcessOperation::Kill) {
+                if process.submit_to_running(ProcessOperation::Kill) {
                     grace_duration_kills.insert((node_id, generation));
                 }
             }
@@ -970,13 +1012,13 @@ impl RunningDataflow {
                 process.mark_stop_requested();
                 tokio::spawn(async move {
                     tokio::time::sleep(duration).await;
-                    if process.submit(ProcessOperation::SoftKill) {
+                    if process.submit_to_running(ProcessOperation::SoftKill) {
                         grace_duration_kills.insert((node_id.clone(), generation));
                     }
 
                     let kill_duration = duration / 2;
                     tokio::time::sleep(kill_duration).await;
-                    if process.submit(ProcessOperation::Kill) {
+                    if process.submit_to_running(ProcessOperation::Kill) {
                         grace_duration_kills.insert((node_id.clone(), generation));
                         warn!(
                             "{node_id} was killed due to not stopping within the {:#?} grace period",
@@ -996,8 +1038,12 @@ impl RunningDataflow {
     ) {
         if let Some(policy) = self.stop_process_policy {
             if let StopProcessPolicy::Graceful(_) = policy {
-                self.graceful_stops
-                    .push((node_id.clone(), generation, process.op_tx.clone()));
+                self.graceful_stops.push((
+                    node_id.clone(),
+                    generation,
+                    process.op_tx.clone(),
+                    process.state.clone(),
+                ));
             }
             self.schedule_process_stop(node_id.clone(), generation, process, policy);
         } else {
@@ -1177,11 +1223,11 @@ impl RunningDataflow {
             let node_id = node_id.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(duration).await;
-                if proc.submit(ProcessOperation::SoftKill) {
+                if proc.submit_to_running(ProcessOperation::SoftKill) {
                     grace_duration_kills.insert((node_id.clone(), generation));
                 }
                 tokio::time::sleep(duration / 2).await;
-                if proc.submit(ProcessOperation::Kill) {
+                if proc.submit_to_running(ProcessOperation::Kill) {
                     grace_duration_kills.insert((node_id, generation));
                 }
             });

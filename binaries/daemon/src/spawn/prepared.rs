@@ -333,19 +333,13 @@ impl PreparedNode {
 
     pub async fn spawn(self, mut logger: NodeLogger<'static>) -> eyre::Result<RunningNode> {
         let (op_tx, op_rx) = flume::bounded(2);
-        let stop_requested = Arc::new(AtomicBool::new(false));
+        let process_state = Arc::new(crate::ProcessState::default());
         let (finished_tx, finished_rx) = oneshot::channel();
         let (registered_tx, registered_rx) = oneshot::channel();
         let pid = Arc::new(AtomicU32::new(0));
         let kind = self
             .clone()
-            .spawn_inner(
-                &mut logger,
-                op_rx,
-                stop_requested.clone(),
-                finished_tx,
-                &pid,
-            )
+            .spawn_inner(&mut logger, op_rx, process_state.clone(), finished_tx, &pid)
             .await?;
 
         let disable_restart = Arc::new(AtomicBool::new(false));
@@ -354,9 +348,7 @@ impl PreparedNode {
         let running_node = RunningNode {
             process: match &kind {
                 NodeKind::Dynamic => None,
-                NodeKind::Spawned => {
-                    Some(crate::ProcessHandle::with_stop_flag(op_tx, stop_requested))
-                }
+                NodeKind::Spawned => Some(crate::ProcessHandle::with_state(op_tx, process_state)),
             },
             restart_loop_start: Some(registered_tx),
             _listener_shutdown: Some(self.listener_shutdown.clone()),
@@ -677,7 +669,7 @@ impl PreparedNode {
                 // reach the new process — closes the race in
                 // dora-rs/adora#152.
                 let (op_tx_new, op_rx_new) = flume::bounded(2);
-                let stop_requested_new = Arc::new(AtomicBool::new(false));
+                let process_state_new = Arc::new(crate::ProcessState::default());
                 let (finished_tx, finished_rx_new) = oneshot::channel();
                 // Mint the successor's generation BEFORE the spawn and
                 // publish it to the listener's shared counter: the new
@@ -695,7 +687,7 @@ impl PreparedNode {
                     .spawn_inner(
                         &mut logger,
                         op_rx_new,
-                        stop_requested_new.clone(),
+                        process_state_new.clone(),
                         finished_tx,
                         &pid,
                     )
@@ -704,7 +696,7 @@ impl PreparedNode {
                     Ok(NodeKind::Spawned) => {
                         finished_rx = finished_rx_new;
                         let new_handle =
-                            crate::ProcessHandle::with_stop_flag(op_tx_new, stop_requested_new);
+                            crate::ProcessHandle::with_state(op_tx_new, process_state_new);
                         // Install the new `ProcessHandle` in
                         // `running_nodes` so subsequent stop/kill
                         // operations target this incarnation.
@@ -763,7 +755,7 @@ impl PreparedNode {
         mut self,
         logger: &mut NodeLogger<'_>,
         op_rx: flume::Receiver<ProcessOperation>,
-        #[cfg_attr(not(unix), allow(unused_variables))] stop_requested: Arc<AtomicBool>,
+        process_state: Arc<crate::ProcessState>,
         finished_tx: oneshot::Sender<NodeProcessFinished>,
         shared_pid: &AtomicU32,
     ) -> eyre::Result<NodeKind> {
@@ -1136,6 +1128,10 @@ impl PreparedNode {
                 }
             };
 
+            // From here on, an operation that still arrives is no sign that
+            // the daemon signalled a running node.
+            process_state.mark_exited();
+
             // The node's own process has exited. End whatever it left running
             // in its process group before reporting it finished, so leftovers
             // neither outlive the node nor overlap a restarted incarnation.
@@ -1145,7 +1141,7 @@ impl PreparedNode {
             #[cfg(unix)]
             {
                 if signalled == super::leftovers::Signalled::Nothing
-                    && stop_requested.load(atomic::Ordering::Acquire)
+                    && process_state.stop_requested()
                 {
                     signalled = super::leftovers::Signalled::StopPending;
                 }
@@ -1879,7 +1875,8 @@ mod tests {
     /// and checks that the grandchild follows the stop ladder: exactly one
     /// SIGTERM, never a second one (which makes many runtimes skip their
     /// cleanup), no SIGKILL after the fixed leftover grace period, and the end
-    /// only with the ladder's `Kill`.
+    /// only with the ladder's `Kill`. Operations that reach the process task
+    /// after the node's own process exited must not count as signalling it.
     #[cfg(unix)]
     async fn leftover_follows_the_stop_ladder(exit: StoppedNodeExit) {
         use clonable_command::{Command, Stdio};
@@ -1908,8 +1905,8 @@ mod tests {
                 .stderr(Stdio::Piped),
         );
         let (op_tx, op_rx) = flume::bounded(2);
-        let stop_requested = Arc::new(AtomicBool::new(false));
-        let process = crate::ProcessHandle::with_stop_flag(op_tx, stop_requested.clone());
+        let process_state = Arc::new(crate::ProcessState::default());
+        let process = crate::ProcessHandle::with_state(op_tx, process_state.clone());
         if let StoppedNodeExit::OnStopEvent = exit {
             process.mark_stop_requested();
         }
@@ -1918,7 +1915,7 @@ mod tests {
             .spawn_inner(
                 &mut test_logger().await,
                 op_rx,
-                stop_requested,
+                process_state,
                 finished_tx,
                 &AtomicU32::new(0),
             )
@@ -1933,14 +1930,14 @@ mod tests {
         let leftover_grace = super::super::leftovers::LEFTOVER_TERM_GRACE;
 
         if let StoppedNodeExit::OnStopEvent = exit {
+            // The leftover gets its SIGTERM right away, not with the SoftKill.
             tokio::time::sleep(leftover_grace + Duration::from_secs(1)).await;
-            assert_eq!(
-                terms_received(),
-                "",
-                "the leftover got SIGTERM before the ladder's SoftKill"
-            );
+            assert_eq!(terms_received(), "term\n");
+            assert!(finished_rx.try_recv().is_err());
+            assert!(!process.submit_to_running(ProcessOperation::SoftKill));
+        } else {
+            assert!(process.submit_to_running(ProcessOperation::SoftKill));
         }
-        assert!(process.submit(ProcessOperation::SoftKill));
         tokio::time::sleep(leftover_grace + Duration::from_secs(1)).await;
         assert!(
             finished_rx.try_recv().is_err(),
@@ -1958,7 +1955,9 @@ mod tests {
             "the leftover should get exactly one SIGTERM"
         );
 
-        assert!(process.submit(ProcessOperation::Kill));
+        // The node's own process has exited, so the ladder's Kill does not
+        // count as the daemon killing it.
+        assert!(!process.submit_to_running(ProcessOperation::Kill));
         tokio::time::timeout(Duration::from_secs(10), finished_rx)
             .await
             .expect("the node was not reported finished after Kill")

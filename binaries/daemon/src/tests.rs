@@ -1868,13 +1868,60 @@ async fn force_stop_does_not_block_on_a_full_op_channel() {
     let node_id: NodeId = "test".to_string().into();
     let (op_tx, _op_rx) = flume::bounded(1);
     op_tx.send(ProcessOperation::SoftKill).unwrap();
-    df.graceful_stops.push((node_id.clone(), 7, op_tx));
+    df.graceful_stops
+        .push((node_id.clone(), 7, op_tx, Arc::default()));
 
     let _ = df
         .stop_all(&mut None, &clock, None, true, &mut logger)
         .await
         .unwrap();
     assert!(df.grace_duration_kills.contains(&(node_id, 7)));
+}
+
+/// A node whose own process already exited, while its process task still
+/// serves operations to end the processes it left behind, was not killed by
+/// the stop: a `Kill` that reaches that task must not mark it as a grace
+/// kill, or a failure during shutdown would be reported as one, without its
+/// stderr.
+#[tokio::test(start_paused = true)]
+async fn force_stop_of_an_exited_node_is_not_a_grace_kill() {
+    let clock = Arc::new(HLC::default());
+    let mut daemon_logger = test_logger(clock.clone());
+    let mut logger = daemon_logger.for_dataflow(Uuid::nil());
+    let mut df = test_dataflow();
+    let node_id: NodeId = "test".to_string().into();
+    let (op_tx, _op_rx) = flume::bounded(1);
+    let state = Arc::new(crate::ProcessState::default());
+    state.mark_exited();
+    df.graceful_stops.push((node_id.clone(), 7, op_tx, state));
+
+    let _ = df
+        .stop_all(&mut None, &clock, None, true, &mut logger)
+        .await
+        .unwrap();
+    assert!(!df.grace_duration_kills.contains(&(node_id, 7)));
+}
+
+/// The graceful ladder's `SoftKill` and `Kill` likewise only count as grace
+/// kills while the node's own process runs.
+#[tokio::test(start_paused = true)]
+async fn ladder_operations_after_the_node_exited_are_not_grace_kills() {
+    let df = test_dataflow();
+    let node_id: NodeId = "test".to_string().into();
+    let (op_tx, op_rx) = flume::bounded(4);
+    let process = ProcessHandle::new(op_tx);
+    process.state.mark_exited();
+    df.schedule_process_stop(
+        node_id.clone(),
+        7,
+        process,
+        StopProcessPolicy::Graceful(Duration::from_secs(4)),
+    );
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    // Both operations were delivered to the still-open channel...
+    assert!(op_rx.len() >= 2);
+    // ...but neither marks the node.
+    assert!(!df.grace_duration_kills.contains(&(node_id, 7)));
 }
 
 #[tokio::test(start_paused = true)]
