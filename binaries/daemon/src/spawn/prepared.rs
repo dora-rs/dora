@@ -1094,6 +1094,9 @@ impl PreparedNode {
         let mut logger_w = logger.try_clone().await?;
 
         tokio::spawn(async move {
+            // Whether the stop ladder has already signalled the node's group.
+            #[cfg(unix)]
+            let mut signalled = super::leftovers::Signalled::Nothing;
             let exit_status: NodeExitStatus = loop {
                 tokio::select! {
                     status = child.wait() => {
@@ -1101,7 +1104,11 @@ impl PreparedNode {
                     }
                     result = op_rx.recv_async() => {
                         match result {
-                            Ok(op) => op.execute(child.as_mut()),
+                            Ok(op) => {
+                                #[cfg(unix)]
+                                signalled.record(&op);
+                                op.execute(child.as_mut());
+                            }
                             Err(_) => {
                                 // Sender dropped
                                 break child.wait().await.into();
@@ -1120,7 +1127,9 @@ impl PreparedNode {
             #[cfg(unix)]
             {
                 if let Some((level, what)) =
-                    super::leftovers::end_leftover_group(pid).await.report()
+                    super::leftovers::end_leftover_group(pid, signalled, &op_rx)
+                        .await
+                        .report()
                 {
                     logger_w
                         .log(
@@ -1820,6 +1829,87 @@ mod tests {
             elapsed >= super::super::leftovers::LEFTOVER_TERM_GRACE,
             "finished after {elapsed:?}, before the SIGTERM grace period ended"
         );
+        assert_writer_stopped(&heartbeat).await;
+    }
+
+    /// A node that dies on the stop ladder's `SIGTERM` before the process it
+    /// started does: that process must not get a second `SIGTERM` (which
+    /// makes many runtimes skip their cleanup) nor a `SIGKILL` after the
+    /// fixed leftover grace period. It keeps the stop's own grace period,
+    /// which the ladder's `Kill` ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_node_s_leftover_keeps_the_stop_grace_period() {
+        use clonable_command::{Command, Stdio};
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let heartbeat = tmp.path().join("heartbeat");
+        let terms = tmp.path().join("terms");
+        let (daemon_tx, _daemon_rx) = tokio::sync::mpsc::channel(64);
+        let mut node = test_prepared_node(daemon_tx, 0, 0.0);
+        node.node_working_dir = tmp.path().to_path_buf();
+        // The leader waits on a foreground `sleep`, so the group's SIGTERM
+        // ends it at once. The grandchild records each SIGTERM and goes on.
+        let script = node_leaving_a_grandchild(
+            &heartbeat,
+            &format!("trap 'echo term >> {}' TERM;", terms.display()),
+        )
+        .replace("exit 0", "sleep 60");
+        node.command = Some(
+            Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .stdin(Stdio::Null)
+                .stdout(Stdio::Piped)
+                .stderr(Stdio::Piped),
+        );
+        let (op_tx, op_rx) = flume::bounded(2);
+        let (finished_tx, mut finished_rx) = oneshot::channel();
+        let kind = node
+            .spawn_inner(
+                &mut test_logger().await,
+                op_rx,
+                finished_tx,
+                &AtomicU32::new(0),
+            )
+            .await
+            .expect("spawn test node");
+        assert!(matches!(kind, NodeKind::Spawned));
+        while std::fs::metadata(&heartbeat).map_or(0, |m| m.len()) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        op_tx
+            .send_async(ProcessOperation::SoftKill)
+            .await
+            .expect("send SoftKill");
+        let leftover_grace = super::super::leftovers::LEFTOVER_TERM_GRACE;
+        tokio::time::sleep(leftover_grace + Duration::from_secs(1)).await;
+        assert!(
+            finished_rx.try_recv().is_err(),
+            "the node was reported finished before the ladder's Kill"
+        );
+        let len = || std::fs::metadata(&heartbeat).map_or(0, |m| m.len());
+        let before = len();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            len() > before,
+            "the leftover was killed before the stop's grace period ended"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&terms).expect("read terms"),
+            "term\n",
+            "the leftover should get exactly one SIGTERM"
+        );
+
+        op_tx
+            .send_async(ProcessOperation::Kill)
+            .await
+            .expect("send Kill");
+        tokio::time::timeout(Duration::from_secs(10), finished_rx)
+            .await
+            .expect("the node was not reported finished after Kill")
+            .expect("node finished");
         assert_writer_stopped(&heartbeat).await;
     }
 

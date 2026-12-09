@@ -12,7 +12,10 @@
 //!
 //! Once the node's own process has exited and been reaped, the wait task calls
 //! [`end_leftover_group`]: `SIGTERM` to the group, a short grace period for the
-//! leftovers to exit, then `SIGKILL` for whatever is still there. It runs
+//! leftovers to exit, then `SIGKILL` for whatever is still there. When the
+//! node exited because the stop ladder signalled it, the ladder's `SIGTERM`
+//! is not repeated, and its own `Kill` ends the leftovers' grace period, so a
+//! stop keeps the grace the user gave it. It runs
 //! before the node is reported finished, so restarts and dataflow completion
 //! only proceed once the old process tree is gone.
 //!
@@ -34,6 +37,7 @@
 //! are allocated sequentially, so that needs the pid space to wrap within that
 //! window.
 
+use crate::ProcessOperation;
 use dora_message::common::LogLevel;
 use std::time::Duration;
 
@@ -43,14 +47,39 @@ pub(crate) const LEFTOVER_TERM_GRACE: Duration = Duration::from_secs(2);
 /// How often the group is re-checked during the grace period.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// What the stop ladder already did to the node's group before its process
+/// exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Signalled {
+    /// Nothing; the node exited by itself.
+    Nothing,
+    /// `SoftKill`: the group got `SIGTERM`, and the ladder's `Kill` follows.
+    Terminated,
+    /// `Kill`: the group got `SIGKILL`.
+    Killed,
+}
+
+impl Signalled {
+    /// Records that `op` was executed on the node.
+    pub(crate) fn record(&mut self, op: &ProcessOperation) {
+        *self = match op {
+            ProcessOperation::Kill => Self::Killed,
+            ProcessOperation::SoftKill if *self == Self::Nothing => Self::Terminated,
+            ProcessOperation::SoftKill => *self,
+        };
+    }
+}
+
 /// What [`end_leftover_group`] had to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LeftoverOutcome {
     /// The group was already empty; nothing was signalled.
     None,
-    /// The leftovers exited after `SIGTERM`.
+    /// The leftovers exited after `SIGTERM` (or after the ladder's own
+    /// `SIGKILL`, if it had already sent one).
     Terminated,
-    /// Some leftovers outlived the grace period and were sent `SIGKILL`.
+    /// Some leftovers outlived the grace period, or the ladder's `Kill` came
+    /// first, and they were sent `SIGKILL`.
     Killed,
     /// The group has members this process may not signal (`EPERM`), for
     /// example a setuid helper.
@@ -62,10 +91,10 @@ impl LeftoverOutcome {
     pub(crate) fn report(self) -> Option<(LogLevel, &'static str)> {
         match self {
             Self::None => None,
-            Self::Terminated => Some((LogLevel::Info, "they were ended with SIGTERM")),
+            Self::Terminated => Some((LogLevel::Info, "they exited after SIGTERM")),
             Self::Killed => Some((
                 LogLevel::Warn,
-                "they ignored SIGTERM and were killed with SIGKILL",
+                "they did not exit after SIGTERM and were killed with SIGKILL",
             )),
             Self::NotPermitted => Some((
                 LogLevel::Warn,
@@ -76,39 +105,70 @@ impl LeftoverOutcome {
 }
 
 /// Ends every process still in the process group `pgid` after the node that
-/// led it has exited, giving them [`LEFTOVER_TERM_GRACE`] between `SIGTERM`
-/// and `SIGKILL`. See the module docs.
+/// led it has exited. See the module docs.
+///
+/// If the stop ladder has not signalled the node, the group gets `SIGTERM` and
+/// [`LEFTOVER_TERM_GRACE`] to exit. If the ladder already sent `SIGTERM` to
+/// the group, that is not repeated: a second `SIGTERM` makes many runtimes
+/// skip their cleanup, and the leftovers keep the rest of the grace period the
+/// stop was given, until the ladder's `Kill`. If the ladder already sent
+/// `SIGKILL`, the leftovers are dying; they get [`LEFTOVER_TERM_GRACE`] to be
+/// gone before `SIGKILL` is sent once more. Either way, operations
+/// that still arrive on `ops` are served while waiting: the ladder's `Kill`
+/// (or the channel closing, which follows a `Kill` from `ProcessHandle`'s
+/// `Drop`) sends `SIGKILL` right away.
 ///
 /// `pgid` is the node's pid. Values that do not name a single process group
 /// (0, 1, or anything above `i32::MAX`) are refused, since `killpg` would
 /// read them as "our own group" or worse.
-pub(crate) async fn end_leftover_group(pgid: u32) -> LeftoverOutcome {
+pub(crate) async fn end_leftover_group(
+    pgid: u32,
+    signalled: Signalled,
+    ops: &flume::Receiver<ProcessOperation>,
+) -> LeftoverOutcome {
     let Some(pgid) = i32::try_from(pgid).ok().filter(|&pgid| pgid > 1) else {
         return LeftoverOutcome::None;
     };
 
-    match probe(pgid) {
+    match probe(pgid).await {
         Probe::Empty => return LeftoverOutcome::None,
         Probe::NotPermitted => return LeftoverOutcome::NotPermitted,
         Probe::Members => {}
     }
-    if !signal(pgid, libc::SIGTERM) {
-        // The group emptied between the probe and the signal.
-        return LeftoverOutcome::None;
-    }
+    // Every path below has had `SIGTERM` sent to the group once, by the
+    // ladder or here, so a later `SoftKill` changes nothing.
+    let grace_end = || Some(tokio::time::Instant::now() + LEFTOVER_TERM_GRACE);
+    let deadline = match signalled {
+        Signalled::Nothing => {
+            if !signal(pgid, libc::SIGTERM) {
+                // The group emptied between the probe and the signal.
+                return LeftoverOutcome::None;
+            }
+            grace_end()
+        }
+        // The ladder's own `Kill` ends this grace period.
+        Signalled::Terminated => None,
+        Signalled::Killed => grace_end(),
+    };
 
-    let deadline = tokio::time::Instant::now() + LEFTOVER_TERM_GRACE;
     loop {
-        tokio::time::sleep(POLL_INTERVAL).await;
-        match probe(pgid) {
-            Probe::Empty => return LeftoverOutcome::Terminated,
-            Probe::NotPermitted => return LeftoverOutcome::NotPermitted,
-            Probe::Members if tokio::time::Instant::now() >= deadline => break,
-            Probe::Members => {}
+        tokio::select! {
+            () = tokio::time::sleep(POLL_INTERVAL) => {
+                match probe(pgid).await {
+                    Probe::Empty => return LeftoverOutcome::Terminated,
+                    Probe::NotPermitted => return LeftoverOutcome::NotPermitted,
+                    Probe::Members if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) => break,
+                    Probe::Members => {}
+                }
+            }
+            op = ops.recv_async() => match op {
+                Ok(ProcessOperation::SoftKill) => {}
+                Ok(ProcessOperation::Kill) | Err(_) => break,
+            },
         }
     }
 
-    if signal(pgid, libc::SIGKILL) {
+    if matches!(probe(pgid).await, Probe::Members) && signal(pgid, libc::SIGKILL) {
         LeftoverOutcome::Killed
     } else {
         LeftoverOutcome::Terminated
@@ -127,15 +187,19 @@ enum Probe {
 /// anything. It also counts zombies: a leftover that died but that its new
 /// parent has not reaped. That happens whenever the leftover was reparented to
 /// a pid 1 that does not reap, as in a container started without an init. On
-/// Linux such a group is checked once more in `/proc`, so a group of only
-/// zombies counts as empty instead of holding the grace period open and being
-/// reported as killed.
-fn probe(pgid: i32) -> Probe {
+/// Linux such a group is checked once more in `/proc` (off the async runtime,
+/// since it reads a file per process), so a group of only zombies counts as
+/// empty instead of holding the grace period open and being reported as
+/// killed.
+async fn probe(pgid: i32) -> Probe {
     // SAFETY: `kill` has no memory-safety preconditions, and signal 0
     // delivers nothing.
     if unsafe { libc::kill(-pgid, 0) } == 0 {
         #[cfg(target_os = "linux")]
-        if !has_live_member(pgid) {
+        if tokio::task::spawn_blocking(move || only_zombies_in_proc(pgid))
+            .await
+            .unwrap_or(false)
+        {
             return Probe::Empty;
         }
         return Probe::Members;
@@ -146,26 +210,41 @@ fn probe(pgid: i32) -> Probe {
     }
 }
 
-/// Whether `/proc` lists a process in group `pgid` that is not a zombie.
+/// Whether `/proc` shows group `pgid` with members that are all zombies.
 ///
-/// Answers `true` when `/proc` cannot be read, so the caller falls back to
-/// what `kill` reported.
+/// Anything short of that answers `false`, so the caller keeps what `kill`
+/// reported: an unreadable `/proc`, and also a `/proc` that lists no member
+/// at all, which happens when it belongs to another pid namespace (a daemon
+/// under `unshare -p` without a remount, or a container given the host's
+/// `/proc`).
 #[cfg(target_os = "linux")]
-fn has_live_member(pgid: i32) -> bool {
+fn only_zombies_in_proc(pgid: i32) -> bool {
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return true;
+        return false;
     };
-    entries.flatten().any(|entry| {
-        let is_pid = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()));
-        is_pid
-            && std::fs::read_to_string(entry.path().join("stat"))
-                .ok()
-                .and_then(|stat| parse_stat(&stat))
-                .is_some_and(|(state, group)| group == pgid && state != 'Z')
-    })
+    only_zombies(
+        entries
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
+            .filter_map(|stat| parse_stat(&stat)),
+        pgid,
+    )
+}
+
+/// Whether `stats` (state, group) hold a member of `pgid` and all of its
+/// members are zombies.
+#[cfg(target_os = "linux")]
+fn only_zombies(stats: impl Iterator<Item = (char, i32)>, pgid: i32) -> bool {
+    let mut found = false;
+    for (state, group) in stats {
+        if group == pgid {
+            if state != 'Z' {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
 }
 
 /// The state and process group from a `/proc/<pid>/stat` line.
@@ -199,8 +278,12 @@ mod tests {
     /// so they must be refused before anything is sent.
     #[tokio::test]
     async fn refuses_group_ids_that_are_not_a_node_group() {
+        let (_op_tx, ops) = flume::bounded(1);
         for pgid in [0, 1, u32::MAX] {
-            assert_eq!(end_leftover_group(pgid).await, LeftoverOutcome::None);
+            assert_eq!(
+                end_leftover_group(pgid, Signalled::Nothing, &ops).await,
+                LeftoverOutcome::None
+            );
         }
     }
 
@@ -215,8 +298,12 @@ mod tests {
         let pgid = leader.id();
         leader.wait().expect("wait for true");
 
+        let (_op_tx, ops) = flume::bounded(1);
         let started = std::time::Instant::now();
-        assert_eq!(end_leftover_group(pgid).await, LeftoverOutcome::None);
+        assert_eq!(
+            end_leftover_group(pgid, Signalled::Nothing, &ops).await,
+            LeftoverOutcome::None
+        );
         assert!(started.elapsed() < LEFTOVER_TERM_GRACE);
     }
 
@@ -230,5 +317,15 @@ mod tests {
         // A command name may contain spaces and parentheses.
         assert_eq!(parse_stat("4242 (a ) b (c)) Z 1 77 77 0"), Some(('Z', 77)));
         assert_eq!(parse_stat("4242 (sh"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_group_of_zombies_counts_as_empty() {
+        assert!(only_zombies([('S', 1), ('Z', 7), ('Z', 7)].into_iter(), 7));
+        assert!(!only_zombies([('Z', 7), ('S', 7)].into_iter(), 7));
+        // No member listed: `/proc` may be another pid namespace's, so the
+        // caller has to trust `kill` instead.
+        assert!(!only_zombies([('S', 1), ('R', 2)].into_iter(), 7));
     }
 }
