@@ -2709,9 +2709,12 @@ version = "1.2.0"
 dependencies = [
  "arrow 59.3.3",
  "dora-node-rtos",
+ "libc",
  "serde",
  "serde_yaml",
+ "tempfile",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
