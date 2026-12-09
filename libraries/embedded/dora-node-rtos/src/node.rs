@@ -43,6 +43,7 @@ pub struct DoraRtosNode<L: RtosLink, const MAX_FRAME: usize> {
     use_crc: bool,
     rtos_ticks: u64,
     tick_jitter_max_ns: u32,
+    io_buf: [u8; MAX_FRAME],
 }
 
 impl<L: RtosLink, const MAX_FRAME: usize> DoraRtosNode<L, MAX_FRAME> {
@@ -54,6 +55,7 @@ impl<L: RtosLink, const MAX_FRAME: usize> DoraRtosNode<L, MAX_FRAME> {
             use_crc: true,
             rtos_ticks: 0,
             tick_jitter_max_ns: 0,
+            io_buf: [0u8; MAX_FRAME],
         }
     }
 
@@ -63,15 +65,14 @@ impl<L: RtosLink, const MAX_FRAME: usize> DoraRtosNode<L, MAX_FRAME> {
     }
 
     pub fn poll_input(&mut self, now_ns: u64, payload_out: &mut [u8]) -> Option<UserInput> {
-        let mut rx_buf = [0u8; MAX_FRAME];
         loop {
-            let raw_len = self.link.try_recv(&mut rx_buf)?;
+            let raw_len = self.link.try_recv(&mut self.io_buf)?;
             if raw_len > MAX_FRAME {
                 self.watchdog.on_bad_len();
                 continue;
             }
 
-            let (hdr, payload) = match decode_frame(&rx_buf[..raw_len]) {
+            let (hdr, payload) = match decode_frame(&self.io_buf[..raw_len]) {
                 Ok(decoded) => decoded,
                 Err(WireError::BadCrc { .. }) => {
                     self.watchdog.on_bad_crc();
@@ -121,18 +122,19 @@ impl<L: RtosLink, const MAX_FRAME: usize> DoraRtosNode<L, MAX_FRAME> {
                     self.watchdog.on_valid_frame(&hdr, now_ns);
                 }
                 _ => {
-                    if payload.len() > payload_out.len() {
+                    let payload_len = payload.len();
+                    if payload_len > payload_out.len() {
                         self.watchdog.on_bad_len();
                         continue;
                     }
                     if self.watchdog.on_valid_frame(&hdr, now_ns) == FrameAction::DeliverUser {
-                        payload_out[..payload.len()].copy_from_slice(payload);
+                        payload_out[..payload_len].copy_from_slice(payload);
                         return Some(UserInput {
                             port_id: hdr.port_id,
                             seq: hdr.seq,
                             flags: hdr.flags,
                             ts_ns: hdr.ts_ns,
-                            payload_len: payload.len(),
+                            payload_len,
                         });
                     }
                 }
@@ -192,11 +194,10 @@ impl<L: RtosLink, const MAX_FRAME: usize> DoraRtosNode<L, MAX_FRAME> {
             flags |= FLAG_SAFE_STOP;
         }
         let hdr = FrameHeader::new(port_id, self.tx_seq, 0, flags, now_ns);
-        let mut tx_buf = [0u8; MAX_FRAME];
-        let Ok(total_len) = encode_frame(&hdr, payload, &mut tx_buf) else {
+        let Ok(total_len) = encode_frame(&hdr, payload, &mut self.io_buf) else {
             return false;
         };
-        if self.link.try_send(&tx_buf[..total_len]) {
+        if self.link.try_send(&self.io_buf[..total_len]) {
             self.tx_seq = self.tx_seq.wrapping_add(1);
             true
         } else {
@@ -589,5 +590,38 @@ mod tests {
         let mut log_out = [0u8; 32];
         let log_n = host_log.drain(&mut log_out);
         assert_eq!(&log_out[..log_n], b"shm_online");
+    }
+
+    #[test]
+    fn node_uses_single_io_buf_and_reuses_it_for_replies_then_user_frame() {
+        assert!(core::mem::size_of::<DoraRtosNode<MockLink, 4096>>() >= 4096);
+        assert!(core::mem::size_of::<DoraRtosNode<MockLink, 4096>>() < 4096 + 1024);
+
+        let mut link = MockLink::default();
+        let hb = HeartbeatPayload {
+            host_ts_ns: 900 * MS,
+            rtos_ts_ns: 0,
+        };
+        link.push_rx(PORT_HEARTBEAT, 1, 0, 900 * MS, &hb.to_le_bytes());
+        link.push_rx(PORT_STATE_REQ, 2, 0, 901 * MS, &[]);
+        link.push_rx(PORT_USER_BASE, 3, 0, 902 * MS, &[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let mut node = DoraRtosNode::<MockLink, 256>::new(link, WatchdogConfig::default());
+        let mut payload_out = [0u8; 32];
+        let input = node
+            .poll_input(500 * MS, &mut payload_out)
+            .expect("user frame after internal replies");
+        assert_eq!(input.port_id, PORT_USER_BASE);
+        assert_eq!(input.seq, 3);
+        assert_eq!(&payload_out[..input.payload_len], &[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let tx = &node.link_mut().tx_queue;
+        assert_eq!(tx.len(), 2);
+        let (h1, _) = decode_frame(&tx[0]).expect("hb reply");
+        assert_eq!(h1.port_id, PORT_HEARTBEAT);
+        let (h2, p2) = decode_frame(&tx[1]).expect("state rsp");
+        assert_eq!(h2.port_id, PORT_STATE_RSP);
+        let snap = DoraRtosStateSnapshot::decode(p2).expect("snapshot");
+        assert_eq!(snap.valid_frames, 2);
     }
 }

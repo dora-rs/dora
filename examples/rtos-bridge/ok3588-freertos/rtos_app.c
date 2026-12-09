@@ -252,11 +252,10 @@ static void vDoraWatchdogTask(void *pv_params) {
     for (;;) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(OK3588_WATCHDOG_PERIOD_MS));
 
+        taskENTER_CRITICAL();
         uint32_t jitter_ns = 0U;
         uint64_t ticks = ok3588_sample_rtos_ticks(&jitter_ns);
         uint64_t now_ns = ok3588_now_ns();
-
-        taskENTER_CRITICAL();
         (void)dora_rtos_tick(&g_rtos_node, now_ns, ticks, jitter_ns);
         taskEXIT_CRITICAL();
     }

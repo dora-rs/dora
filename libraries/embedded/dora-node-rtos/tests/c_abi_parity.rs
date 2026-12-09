@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -96,7 +98,21 @@ fn strip_c_comments(src: &str) -> String {
     out
 }
 
-fn compile_c_object(out_obj: &Path, extra_defs: &[&str]) {
+fn find_c_compiler() -> Option<String> {
+    if let Ok(cc) = std::env::var("CC")
+        && Command::new(&cc).arg("--version").output().is_ok()
+    {
+        return Some(cc);
+    }
+    for candidate in ["cc", "clang", "gcc"] {
+        if Command::new(candidate).arg("--version").output().is_ok() {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn compile_c_object(cc: &str, out_obj: &Path, extra_defs: &[&str]) {
     let src = c_source_path();
     let inc = c_include_dir();
     assert!(src.exists(), "missing C source: {}", src.display());
@@ -106,7 +122,7 @@ fn compile_c_object(out_obj: &Path, extra_defs: &[&str]) {
         c_header_path().display()
     );
 
-    let mut cmd = Command::new("cc");
+    let mut cmd = Command::new(cc);
     cmd.arg("-std=c99")
         .arg("-Wall")
         .arg("-Wextra")
@@ -118,25 +134,25 @@ fn compile_c_object(out_obj: &Path, extra_defs: &[&str]) {
     }
     cmd.arg("-c").arg(&src).arg("-o").arg(out_obj);
 
-    let output = cmd.output().expect("failed to invoke host cc compiler");
+    let output = cmd.output().expect("failed to invoke host C compiler");
     assert!(
         output.status.success(),
-        "cc -c failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        "{cc} -c failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
         output.status.code(),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
 }
 
-fn compile_and_link_harness(dir: &Path, harness_src: &str) -> PathBuf {
+fn compile_and_link_harness(cc: &str, dir: &Path, harness_src: &str) -> PathBuf {
     let obj_path = dir.join("dora_rtos.o");
-    compile_c_object(&obj_path, &[]);
+    compile_c_object(cc, &obj_path, &[]);
 
     let harness_c = dir.join("harness.c");
     fs::write(&harness_c, harness_src).expect("write harness.c");
     let bin_path = dir.join("harness");
 
-    let output = Command::new("cc")
+    let output = Command::new(cc)
         .arg("-std=c99")
         .arg("-Wall")
         .arg("-Wextra")
@@ -148,11 +164,11 @@ fn compile_and_link_harness(dir: &Path, harness_src: &str) -> PathBuf {
         .arg("-o")
         .arg(&bin_path)
         .output()
-        .expect("failed to invoke host cc linker");
+        .expect("failed to invoke host C linker");
 
     assert!(
         output.status.success(),
-        "cc link failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        "{cc} link failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
         output.status.code(),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
@@ -163,13 +179,21 @@ fn compile_and_link_harness(dir: &Path, harness_src: &str) -> PathBuf {
 
 #[test]
 fn c_sources_compile_freestanding_and_avoid_rmw_and_heap() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!("skipping c_abi_parity: no C compiler found on PATH");
+        return;
+    };
     let tmp = TempDirGuard::new("freestanding");
     let obj_default = tmp.path().join("dora_rtos.o");
-    compile_c_object(&obj_default, &[]);
+    compile_c_object(&cc, &obj_default, &[]);
 
     // Also verify DORA_RTOS_DMB() is cleanly overridable by a board header / -D flag.
     let obj_override = tmp.path().join("dora_rtos_dmb.o");
-    compile_c_object(&obj_override, &["-DDORA_RTOS_DMB()=__sync_synchronize()"]);
+    compile_c_object(
+        &cc,
+        &obj_override,
+        &["-DDORA_RTOS_DMB()=__sync_synchronize()"],
+    );
 
     let hdr_text =
         strip_c_comments(&fs::read_to_string(c_header_path()).expect("read dora_rtos.h"));
@@ -201,6 +225,10 @@ fn c_sources_compile_freestanding_and_avoid_rmw_and_heap() {
 
 #[test]
 fn abi_struct_sizes_offsets_and_constants_match_rust() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!("skipping c_abi_parity: no C compiler found on PATH");
+        return;
+    };
     let tmp = TempDirGuard::new("abi_layout");
     let harness_src = r#"
 #include <stdio.h>
@@ -309,7 +337,7 @@ int main(void) {
 }
 "#;
 
-    let bin = compile_and_link_harness(tmp.path(), harness_src);
+    let bin = compile_and_link_harness(&cc, tmp.path(), harness_src);
     let out = Command::new(&bin).output().expect("run layout harness");
     assert!(
         out.status.success(),
@@ -463,6 +491,10 @@ int main(void) {
 
 #[test]
 fn crc16_and_odd_length_frame_wire_parity() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!("skipping c_abi_parity: no C compiler found on PATH");
+        return;
+    };
     let tmp = TempDirGuard::new("wire_parity");
     let rust_to_c_path = tmp.path().join("rust_to_c.bin");
     let c_to_rust_path = tmp.path().join("c_to_rust.bin");
@@ -560,7 +592,7 @@ int main(int argc, char **argv) {
 }
 "#;
 
-    let bin = compile_and_link_harness(tmp.path(), harness_src);
+    let bin = compile_and_link_harness(&cc, tmp.path(), harness_src);
     let out = Command::new(&bin)
         .arg(&rust_to_c_path)
         .arg(&c_to_rust_path)
@@ -595,6 +627,10 @@ int main(int argc, char **argv) {
 
 #[test]
 fn c_node_shm_spsc_watchdog_safe_stop_and_log_wrap_parity() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!("skipping c_abi_parity: no C compiler found on PATH");
+        return;
+    };
     let tmp = TempDirGuard::new("node_shm_parity");
     let shm_path = tmp.path().join("shm_region.bin");
 
@@ -871,7 +907,7 @@ int main(int argc, char **argv) {
 }
 "#;
 
-    let bin = compile_and_link_harness(tmp.path(), harness_src);
+    let bin = compile_and_link_harness(&cc, tmp.path(), harness_src);
 
     // Phase 1: C initializes SHM twice (verifying cold-boot epoch 1 -> 2), Rust validates header.
     let out1 = Command::new(&bin)
@@ -1033,6 +1069,10 @@ int main(int argc, char **argv) {
 
 #[test]
 fn c_edge_cases_reset_seq_bad_shm_ring_full_and_hb_refresh() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!("skipping c_abi_parity: no C compiler found on PATH");
+        return;
+    };
     let tmp = TempDirGuard::new("edge_cases");
     let harness_src = r#"
 #include <assert.h>
@@ -1202,7 +1242,7 @@ int main(void) {
 }
 "#;
 
-    let bin = compile_and_link_harness(tmp.path(), harness_src);
+    let bin = compile_and_link_harness(&cc, tmp.path(), harness_src);
     let out = Command::new(&bin).output().expect("run edge case harness");
     assert!(
         out.status.success(),

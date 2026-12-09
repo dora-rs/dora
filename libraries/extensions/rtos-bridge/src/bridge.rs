@@ -321,6 +321,10 @@ impl<T: RtosTransport> RtosBridge<T> {
         }
 
         let newly_attached = !self.peer_online || self.known_epoch != Some(meta.rtos_boot_epoch);
+        if self.known_epoch != Some(meta.rtos_boot_epoch) {
+            self.last_snapshot = DoraRtosStateSnapshot::default();
+            self.has_snapshot = false;
+        }
         self.peer_online = true;
         self.last_meta = meta.clone();
         if !self.has_snapshot {
@@ -1317,5 +1321,126 @@ inputs:
         unsafe {
             libc::munmap(raw_map, map_size + delta);
         }
+    }
+
+    #[test]
+    fn epoch_bump_resets_stale_snapshot_before_next_state_rsp() {
+        use dora_node_rtos::wire::{FLAG_HAS_CRC, FrameHeader, PORT_STATE_RSP, encode_frame};
+        use std::collections::VecDeque;
+
+        struct MockEpochTransport {
+            meta: PeerMeta,
+            rx_frames: VecDeque<Vec<u8>>,
+        }
+
+        impl RtosTransport for MockEpochTransport {
+            fn send_raw(&mut self, _frame: &[u8]) -> Result<(), RecvError> {
+                if !self.meta.peer_online {
+                    return Err(RecvError::PeerOffline);
+                }
+                Ok(())
+            }
+
+            fn try_recv_raw(&mut self, out: &mut [u8]) -> Result<usize, RecvError> {
+                if !self.meta.peer_online {
+                    return Err(RecvError::PeerOffline);
+                }
+                let Some(frame) = self.rx_frames.pop_front() else {
+                    return Err(RecvError::Empty);
+                };
+                out[..frame.len()].copy_from_slice(&frame);
+                Ok(frame.len())
+            }
+
+            fn poll_peer_meta(&mut self) -> PeerMeta {
+                self.meta.clone()
+            }
+
+            fn max_frame_bytes(&self) -> usize {
+                512
+            }
+        }
+
+        let cfg = BridgeConfig {
+            transport: TransportConfig::Loopback { max_payload: 256 },
+            safety: SafetyConfig::default(),
+            status_output: Some("rtos_status".to_string()),
+            inputs: vec![],
+            outputs: vec![],
+        };
+        let tp = MockEpochTransport {
+            meta: PeerMeta {
+                peer_online: true,
+                rtos_boot_epoch: 1,
+                banner: "epoch-1".to_string(),
+                tick_jitter_max_ns: 100,
+                rtos_ticks: 10,
+            },
+            rx_frames: VecDeque::new(),
+        };
+        let mut bridge = RtosBridge::new(cfg, tp).expect("bridge new");
+
+        // Epoch 1 reports a populated PORT_STATE_RSP snapshot.
+        let snap1 = DoraRtosStateSnapshot {
+            link_state: 2,
+            watchdog_timeout_ms: 100,
+            stale_cmd_ms: 0,
+            valid_frames: 42,
+            bad_crc_frames: 1,
+            seq_gaps: 2,
+            stale_frames: 3,
+            watchdog_trips: 4,
+            recoveries: 1,
+            last_rx_seq: 9,
+            last_recovery_us: 250,
+            tick_jitter_max_ns: 555,
+            rtos_ticks: 999,
+            tx_drops: 5,
+            rx_drops: 6,
+        };
+        let mut frame_buf = [0u8; 256];
+        let hdr = FrameHeader::new(PORT_STATE_RSP, 1, 0, FLAG_HAS_CRC, 1_000_000);
+        let n = encode_frame(&hdr, &snap1.to_le_bytes(), &mut frame_buf).expect("encode snap1");
+        bridge
+            .transport_mut()
+            .rx_frames
+            .push_back(frame_buf[..n].to_vec());
+
+        let evs1 = bridge.poll_once().expect("poll epoch 1");
+        assert!(
+            evs1.iter()
+                .any(|e| matches!(e, BridgeEvent::PeerEpochChanged(1)))
+        );
+        let st1_arr = bridge.build_status_arrow();
+        let st1 = st1_arr.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(status_u32(st1, "rtos_boot_epoch"), 1);
+        assert_eq!(status_u32(st1, "link_state"), 2);
+        assert_eq!(status_u32(st1, "valid_frames"), 42);
+        assert_eq!(status_u32(st1, "watchdog_trips"), 4);
+
+        // Epoch bumps 1 -> 2 without a new PORT_STATE_RSP yet: stale epoch-1 snapshot must reset.
+        bridge.transport_mut().meta = PeerMeta {
+            peer_online: true,
+            rtos_boot_epoch: 2,
+            banner: "epoch-2".to_string(),
+            tick_jitter_max_ns: 321,
+            rtos_ticks: 17,
+        };
+        let evs2 = bridge.poll_once().expect("poll epoch 2");
+        assert!(
+            evs2.iter()
+                .any(|e| matches!(e, BridgeEvent::PeerEpochChanged(2)))
+        );
+
+        let st2_arr = bridge.build_status_arrow();
+        let st2 = st2_arr.as_any().downcast_ref::<StructArray>().unwrap();
+        assert!(status_bool(st2, "peer_online"));
+        assert_eq!(status_u32(st2, "rtos_boot_epoch"), 2);
+        assert_eq!(status_u32(st2, "link_state"), 0);
+        assert_eq!(status_u32(st2, "valid_frames"), 0);
+        assert_eq!(status_u32(st2, "watchdog_trips"), 0);
+        assert_eq!(status_u32(st2, "recoveries"), 0);
+        assert_eq!(status_u64(st2, "rtos_ticks"), 17);
+        assert_eq!(status_u32(st2, "tick_jitter_max_ns"), 321);
     }
 }

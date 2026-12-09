@@ -44,8 +44,8 @@ impl RtosLink for LoopbackLink {
 }
 
 enum LoopbackNode {
-    Small(DoraRtosNode<LoopbackLink, SMALL_NODE_MAX_FRAME>),
-    Large(DoraRtosNode<LoopbackLink, LARGE_NODE_MAX_FRAME>),
+    Small(Box<DoraRtosNode<LoopbackLink, SMALL_NODE_MAX_FRAME>>),
+    Large(Box<DoraRtosNode<LoopbackLink, LARGE_NODE_MAX_FRAME>>),
 }
 
 macro_rules! with_node {
@@ -60,9 +60,9 @@ macro_rules! with_node {
 impl LoopbackNode {
     fn new(max_payload: usize, link: LoopbackLink, cfg: WatchdogConfig, use_crc: bool) -> Self {
         if max_payload <= SMALL_NODE_MAX_PAYLOAD {
-            Self::Small(DoraRtosNode::new(link, cfg).with_crc(use_crc))
+            Self::Small(Box::new(DoraRtosNode::new(link, cfg).with_crc(use_crc)))
         } else {
-            Self::Large(DoraRtosNode::new(link, cfg).with_crc(use_crc))
+            Self::Large(Box::new(DoraRtosNode::new(link, cfg).with_crc(use_crc)))
         }
     }
 

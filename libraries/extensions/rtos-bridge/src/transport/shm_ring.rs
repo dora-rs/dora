@@ -479,244 +479,248 @@ mod non_unix_impl {
 #[cfg(not(unix))]
 pub use non_unix_impl::ShmRingTransport;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use super::*;
-    use dora_node_rtos::ring::{ByteLogRing, SpscControlBlock, SpscSlotRing};
-    use dora_node_rtos::shm::{
-        DoraRtosShmHeader, SHM_HEADER_LEN, SHM_MAGIC, SHM_VERSION, ShmLayoutConfig,
-        compute_shm_layout, init_shm_region,
-    };
-    use std::io::{Read, Seek, SeekFrom, Write};
-    use tempfile::NamedTempFile;
+    #[cfg(unix)]
+    mod unix_tests {
+        use super::super::*;
+        use dora_node_rtos::ring::{ByteLogRing, SpscControlBlock, SpscSlotRing};
+        use dora_node_rtos::shm::{
+            DoraRtosShmHeader, SHM_HEADER_LEN, SHM_MAGIC, SHM_VERSION, ShmLayoutConfig,
+            compute_shm_layout, init_shm_region,
+        };
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use tempfile::NamedTempFile;
 
-    fn create_backing_file(total_len: usize) -> NamedTempFile {
-        let mut f = NamedTempFile::new().expect("create tempfile");
-        f.as_file_mut()
-            .set_len(total_len as u64)
-            .expect("set_len tempfile");
-        f
-    }
-
-    fn write_header_at(file: &mut NamedTempFile, offset: usize, hdr: &DoraRtosShmHeader) {
-        let bytes = hdr.to_le_bytes();
-        file.as_file_mut()
-            .seek(SeekFrom::Start(offset as u64))
-            .expect("seek");
-        file.as_file_mut().write_all(&bytes).expect("write hdr");
-        file.as_file_mut().flush().expect("flush");
-    }
-
-    fn read_header_at(file: &mut NamedTempFile, offset: usize) -> DoraRtosShmHeader {
-        let mut bytes = [0u8; SHM_HEADER_LEN];
-        file.as_file_mut()
-            .seek(SeekFrom::Start(offset as u64))
-            .expect("seek");
-        file.as_file_mut().read_exact(&mut bytes).expect("read hdr");
-        DoraRtosShmHeader::from_le_bytes(bytes)
-    }
-
-    fn valid_base_header(region_size: u32) -> DoraRtosShmHeader {
-        let layout = compute_shm_layout(&ShmLayoutConfig::default()).expect("layout");
-        assert!(region_size >= layout.total_size);
-        DoraRtosShmHeader {
-            magic: SHM_MAGIC,
-            version: SHM_VERSION,
-            region_size,
-            flags: 0,
-            tx_ring_offset: layout.tx_ring_offset,
-            tx_slot_count: 64,
-            tx_slot_stride: 512,
-            rx_ring_offset: layout.rx_ring_offset,
-            rx_slot_count: 64,
-            rx_slot_stride: 512,
-            log_ring_offset: layout.log_ring_offset,
-            log_ring_capacity: 16384,
-            rtos_state: 0,
-            rtos_boot_epoch: 1,
-            rtos_ticks: 0,
-            heartbeat_ts_ns: 0,
-            tick_jitter_min_ns: 0,
-            tick_jitter_max_ns: 0,
-            tick_jitter_last_ns: 0,
-            reserved0: 0,
-            banner: [0u8; 40],
-        }
-    }
-
-    #[test]
-    fn shm_ring_rejects_corrupted_geometry() {
-        let map_size = 256 * 1024;
-        let map_offset = 0x10000;
-
-        // 1. Non-power-of-2 slot_count
-        {
-            let mut f = create_backing_file(map_offset + map_size);
-            let mut hdr = valid_base_header(map_size as u32);
-            hdr.tx_slot_count = 3;
-            write_header_at(&mut f, map_offset, &hdr);
-            assert!(ShmRingTransport::open(f.path(), map_size, map_offset).is_err());
+        fn create_backing_file(total_len: usize) -> NamedTempFile {
+            let mut f = NamedTempFile::new().expect("create tempfile");
+            f.as_file_mut()
+                .set_len(total_len as u64)
+                .expect("set_len tempfile");
+            f
         }
 
-        // 2. slot_stride < 26
-        {
-            let mut f = create_backing_file(map_offset + map_size);
-            let mut hdr = valid_base_header(map_size as u32);
-            hdr.tx_slot_stride = 16;
-            write_header_at(&mut f, map_offset, &hdr);
-            assert!(ShmRingTransport::open(f.path(), map_size, map_offset).is_err());
+        fn write_header_at(file: &mut NamedTempFile, offset: usize, hdr: &DoraRtosShmHeader) {
+            let bytes = hdr.to_le_bytes();
+            file.as_file_mut()
+                .seek(SeekFrom::Start(offset as u64))
+                .expect("seek");
+            file.as_file_mut().write_all(&bytes).expect("write hdr");
+            file.as_file_mut().flush().expect("flush");
         }
 
-        // 3. Out-of-bounds tx_ring_offset
-        {
-            let mut f = create_backing_file(map_offset + map_size);
-            let mut hdr = valid_base_header(map_size as u32);
-            hdr.tx_ring_offset = (map_size as u32) - 64;
-            write_header_at(&mut f, map_offset, &hdr);
-            assert!(ShmRingTransport::open(f.path(), map_size, map_offset).is_err());
+        fn read_header_at(file: &mut NamedTempFile, offset: usize) -> DoraRtosShmHeader {
+            let mut bytes = [0u8; SHM_HEADER_LEN];
+            file.as_file_mut()
+                .seek(SeekFrom::Start(offset as u64))
+                .expect("seek");
+            file.as_file_mut().read_exact(&mut bytes).expect("read hdr");
+            DoraRtosShmHeader::from_le_bytes(bytes)
         }
 
-        // 4. Open zeroed file (WaitingForPeer), then write corrupted geometry mid-run -> Fatal without UB
-        {
+        fn valid_base_header(region_size: u32) -> DoraRtosShmHeader {
+            let layout = compute_shm_layout(&ShmLayoutConfig::default()).expect("layout");
+            assert!(region_size >= layout.total_size);
+            DoraRtosShmHeader {
+                magic: SHM_MAGIC,
+                version: SHM_VERSION,
+                region_size,
+                flags: 0,
+                tx_ring_offset: layout.tx_ring_offset,
+                tx_slot_count: 64,
+                tx_slot_stride: 512,
+                rx_ring_offset: layout.rx_ring_offset,
+                rx_slot_count: 64,
+                rx_slot_stride: 512,
+                log_ring_offset: layout.log_ring_offset,
+                log_ring_capacity: 16384,
+                rtos_state: 0,
+                rtos_boot_epoch: 1,
+                rtos_ticks: 0,
+                heartbeat_ts_ns: 0,
+                tick_jitter_min_ns: 0,
+                tick_jitter_max_ns: 0,
+                tick_jitter_last_ns: 0,
+                reserved0: 0,
+                banner: [0u8; 40],
+            }
+        }
+
+        #[test]
+        fn shm_ring_rejects_corrupted_geometry() {
+            let map_size = 256 * 1024;
+            let map_offset = 0x10000;
+
+            // 1. Non-power-of-2 slot_count
+            {
+                let mut f = create_backing_file(map_offset + map_size);
+                let mut hdr = valid_base_header(map_size as u32);
+                hdr.tx_slot_count = 3;
+                write_header_at(&mut f, map_offset, &hdr);
+                assert!(ShmRingTransport::open(f.path(), map_size, map_offset).is_err());
+            }
+
+            // 2. slot_stride < 26
+            {
+                let mut f = create_backing_file(map_offset + map_size);
+                let mut hdr = valid_base_header(map_size as u32);
+                hdr.tx_slot_stride = 16;
+                write_header_at(&mut f, map_offset, &hdr);
+                assert!(ShmRingTransport::open(f.path(), map_size, map_offset).is_err());
+            }
+
+            // 3. Out-of-bounds tx_ring_offset
+            {
+                let mut f = create_backing_file(map_offset + map_size);
+                let mut hdr = valid_base_header(map_size as u32);
+                hdr.tx_ring_offset = (map_size as u32) - 64;
+                write_header_at(&mut f, map_offset, &hdr);
+                assert!(ShmRingTransport::open(f.path(), map_size, map_offset).is_err());
+            }
+
+            // 4. Open zeroed file (WaitingForPeer), then write corrupted geometry mid-run -> Fatal without UB
+            {
+                let mut f = create_backing_file(map_offset + map_size);
+                let mut tp =
+                    ShmRingTransport::open(f.path(), map_size, map_offset).expect("open zeroed");
+                assert!(!tp.poll_peer_meta().peer_online);
+
+                let mut hdr = valid_base_header(map_size as u32);
+                hdr.rx_slot_count = 6; // invalid non-power-of-2
+                write_header_at(&mut f, map_offset, &hdr);
+
+                let mut buf = [0u8; 64];
+                assert!(matches!(
+                    tp.try_recv_raw(&mut buf),
+                    Err(RecvError::Fatal(_))
+                ));
+                assert!(matches!(tp.send_raw(&[1, 2, 3]), Err(RecvError::Fatal(_))));
+            }
+        }
+
+        #[test]
+        fn shm_ring_treats_invalid_magic_as_peer_offline() {
+            let map_size = 128 * 1024;
+            let map_offset = 0x10000;
             let mut f = create_backing_file(map_offset + map_size);
+
+            // Zeroed magic -> PeerOffline, never Fatal.
             let mut tp =
                 ShmRingTransport::open(f.path(), map_size, map_offset).expect("open zeroed");
-            assert!(!tp.poll_peer_meta().peer_online);
-
-            let mut hdr = valid_base_header(map_size as u32);
-            hdr.rx_slot_count = 6; // invalid non-power-of-2
-            write_header_at(&mut f, map_offset, &hdr);
-
             let mut buf = [0u8; 64];
-            assert!(matches!(
-                tp.try_recv_raw(&mut buf),
-                Err(RecvError::Fatal(_))
-            ));
-            assert!(matches!(tp.send_raw(&[1, 2, 3]), Err(RecvError::Fatal(_))));
+            assert!(!tp.poll_peer_meta().peer_online);
+            assert_eq!(tp.try_recv_raw(&mut buf), Err(RecvError::PeerOffline));
+            assert_eq!(tp.send_raw(&[1, 2, 3]), Err(RecvError::PeerOffline));
+
+            // Bogus magic -> PeerOffline, never Fatal.
+            let mut hdr = valid_base_header(map_size as u32);
+            hdr.magic = 0xDEAD_BEEF;
+            write_header_at(&mut f, map_offset, &hdr);
+            assert!(!tp.poll_peer_meta().peer_online);
+            assert_eq!(tp.try_recv_raw(&mut buf), Err(RecvError::PeerOffline));
         }
-    }
 
-    #[test]
-    fn shm_ring_treats_invalid_magic_as_peer_offline() {
-        let map_size = 128 * 1024;
-        let map_offset = 0x10000;
-        let mut f = create_backing_file(map_offset + map_size);
+        #[test]
+        fn shm_ring_handles_non_zero_page_aligned_and_unaligned_map_offset() {
+            // 512 is 64B/8B aligned for SHM structs, while non-page-aligned on 4K and 16K OSes.
+            for map_offset in [0x10000usize, 512usize] {
+                let map_size = 128 * 1024;
+                let mut f = create_backing_file(map_offset + map_size);
 
-        // Zeroed magic -> PeerOffline, never Fatal.
-        let mut tp = ShmRingTransport::open(f.path(), map_size, map_offset).expect("open zeroed");
-        let mut buf = [0u8; 64];
-        assert!(!tp.poll_peer_meta().peer_online);
-        assert_eq!(tp.try_recv_raw(&mut buf), Err(RecvError::PeerOffline));
-        assert_eq!(tp.send_raw(&[1, 2, 3]), Err(RecvError::PeerOffline));
+                // Initialize region in memory and copy into backing file at `map_offset`.
+                let mut region = vec![0u8; map_size];
+                let epoch = unsafe {
+                    init_shm_region(
+                        region.as_mut_ptr(),
+                        region.len(),
+                        &ShmLayoutConfig::default(),
+                        b"offset-test-peer",
+                    )
+                }
+                .expect("init shm");
+                assert_eq!(epoch, 1);
 
-        // Bogus magic -> PeerOffline, never Fatal.
-        let mut hdr = valid_base_header(map_size as u32);
-        hdr.magic = 0xDEAD_BEEF;
-        write_header_at(&mut f, map_offset, &hdr);
-        assert!(!tp.poll_peer_meta().peer_online);
-        assert_eq!(tp.try_recv_raw(&mut buf), Err(RecvError::PeerOffline));
-    }
+                f.as_file_mut()
+                    .seek(SeekFrom::Start(map_offset as u64))
+                    .expect("seek");
+                f.as_file_mut().write_all(&region).expect("write region");
+                f.as_file_mut().flush().expect("flush");
 
-    #[test]
-    fn shm_ring_handles_non_zero_page_aligned_and_unaligned_map_offset() {
-        // 512 is 64B/8B aligned for SHM structs, while non-page-aligned on 4K and 16K OSes.
-        for map_offset in [0x10000usize, 512usize] {
-            let map_size = 128 * 1024;
-            let mut f = create_backing_file(map_offset + map_size);
+                let mut tp = ShmRingTransport::open(f.path(), map_size, map_offset).expect("open");
+                let meta = tp.poll_peer_meta();
+                assert!(meta.peer_online);
+                assert_eq!(meta.rtos_boot_epoch, 1);
+                assert_eq!(meta.banner, "offset-test-peer");
 
-            // Initialize region in memory and copy into backing file at `map_offset`.
-            let mut region = vec![0u8; map_size];
-            let epoch = unsafe {
-                init_shm_region(
-                    region.as_mut_ptr(),
-                    region.len(),
-                    &ShmLayoutConfig::default(),
-                    b"offset-test-peer",
-                )
-            }
-            .expect("init shm");
-            assert_eq!(epoch, 1);
+                // Host sends frame via ShmRingTransport; read header and verify via mmap'd peer handle.
+                let hdr = read_header_at(&mut f, map_offset);
+                assert_eq!(hdr.magic, SHM_MAGIC);
+                let mut tx_bytes = [0u8; 32];
+                tx_bytes[..4].copy_from_slice(&[0x31, 0x54, 0x52, 0x44]);
+                tp.send_raw(&tx_bytes[..28]).expect("send_raw");
 
-            f.as_file_mut()
-                .seek(SeekFrom::Start(map_offset as u64))
-                .expect("seek");
-            f.as_file_mut().write_all(&region).expect("write region");
-            f.as_file_mut().flush().expect("flush");
+                // Open a raw mmap view of the same region to simulate the peer reading/writing rings.
+                let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+                let delta = map_offset % page;
+                let aligned_off = (map_offset - delta) as libc::off_t;
+                let raw_map = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        map_size + delta,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        std::os::fd::AsRawFd::as_raw_fd(f.as_file()),
+                        aligned_off,
+                    )
+                };
+                assert_ne!(raw_map, libc::MAP_FAILED);
+                let peer_base = unsafe { raw_map.cast::<u8>().add(delta) };
+                let ctrl_len = core::mem::size_of::<SpscControlBlock>();
 
-            let mut tp = ShmRingTransport::open(f.path(), map_size, map_offset).expect("open");
-            let meta = tp.poll_peer_meta();
-            assert!(meta.peer_online);
-            assert_eq!(meta.rtos_boot_epoch, 1);
-            assert_eq!(meta.banner, "offset-test-peer");
+                let peer_tx_reader = unsafe {
+                    SpscSlotRing::from_raw(
+                        peer_base.add(hdr.tx_ring_offset as usize).cast(),
+                        peer_base.add(hdr.tx_ring_offset as usize + ctrl_len),
+                        hdr.tx_slot_count,
+                        hdr.tx_slot_stride,
+                    )
+                }
+                .expect("peer tx_ring");
+                let mut got = [0u8; 64];
+                let got_n = peer_tx_reader.try_pop(&mut got).expect("pop host frame");
+                assert_eq!(got_n, 28);
+                assert_eq!(&got[..4], &[0x31, 0x54, 0x52, 0x44]);
 
-            // Host sends frame via ShmRingTransport; read header and verify via mmap'd peer handle.
-            let hdr = read_header_at(&mut f, map_offset);
-            assert_eq!(hdr.magic, SHM_MAGIC);
-            let mut tx_bytes = [0u8; 32];
-            tx_bytes[..4].copy_from_slice(&[0x31, 0x54, 0x52, 0x44]);
-            tp.send_raw(&tx_bytes[..28]).expect("send_raw");
+                let peer_rx_writer = unsafe {
+                    SpscSlotRing::from_raw(
+                        peer_base.add(hdr.rx_ring_offset as usize).cast(),
+                        peer_base.add(hdr.rx_ring_offset as usize + ctrl_len),
+                        hdr.rx_slot_count,
+                        hdr.rx_slot_stride,
+                    )
+                }
+                .expect("peer rx_ring");
+                assert!(peer_rx_writer.try_push(b"peer->host-frame-bytes-0001"));
+                let mut host_rx = [0u8; 64];
+                let rx_n = tp.try_recv_raw(&mut host_rx).expect("host recv");
+                assert_eq!(&host_rx[..rx_n], b"peer->host-frame-bytes-0001");
 
-            // Open a raw mmap view of the same region to simulate the peer reading/writing rings.
-            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-            let delta = map_offset % page;
-            let aligned_off = (map_offset - delta) as libc::off_t;
-            let raw_map = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    map_size + delta,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    std::os::fd::AsRawFd::as_raw_fd(f.as_file()),
-                    aligned_off,
-                )
-            };
-            assert_ne!(raw_map, libc::MAP_FAILED);
-            let peer_base = unsafe { raw_map.cast::<u8>().add(delta) };
-            let ctrl_len = core::mem::size_of::<SpscControlBlock>();
+                let peer_log_writer = unsafe {
+                    ByteLogRing::from_raw(
+                        peer_base.add(hdr.log_ring_offset as usize).cast(),
+                        peer_base.add(hdr.log_ring_offset as usize + ctrl_len),
+                        hdr.log_ring_capacity,
+                    )
+                }
+                .expect("peer log_ring");
+                assert_eq!(peer_log_writer.write(b"hello log\n"), 10);
+                let mut log_out = [0u8; 32];
+                let drained = tp.drain_logs(&mut log_out);
+                assert_eq!(&log_out[..drained], b"hello log\n");
 
-            let peer_tx_reader = unsafe {
-                SpscSlotRing::from_raw(
-                    peer_base.add(hdr.tx_ring_offset as usize).cast(),
-                    peer_base.add(hdr.tx_ring_offset as usize + ctrl_len),
-                    hdr.tx_slot_count,
-                    hdr.tx_slot_stride,
-                )
-            }
-            .expect("peer tx_ring");
-            let mut got = [0u8; 64];
-            let got_n = peer_tx_reader.try_pop(&mut got).expect("pop host frame");
-            assert_eq!(got_n, 28);
-            assert_eq!(&got[..4], &[0x31, 0x54, 0x52, 0x44]);
-
-            let peer_rx_writer = unsafe {
-                SpscSlotRing::from_raw(
-                    peer_base.add(hdr.rx_ring_offset as usize).cast(),
-                    peer_base.add(hdr.rx_ring_offset as usize + ctrl_len),
-                    hdr.rx_slot_count,
-                    hdr.rx_slot_stride,
-                )
-            }
-            .expect("peer rx_ring");
-            assert!(peer_rx_writer.try_push(b"peer->host-frame-bytes-0001"));
-            let mut host_rx = [0u8; 64];
-            let rx_n = tp.try_recv_raw(&mut host_rx).expect("host recv");
-            assert_eq!(&host_rx[..rx_n], b"peer->host-frame-bytes-0001");
-
-            let peer_log_writer = unsafe {
-                ByteLogRing::from_raw(
-                    peer_base.add(hdr.log_ring_offset as usize).cast(),
-                    peer_base.add(hdr.log_ring_offset as usize + ctrl_len),
-                    hdr.log_ring_capacity,
-                )
-            }
-            .expect("peer log_ring");
-            assert_eq!(peer_log_writer.write(b"hello log\n"), 10);
-            let mut log_out = [0u8; 32];
-            let drained = tp.drain_logs(&mut log_out);
-            assert_eq!(&log_out[..drained], b"hello log\n");
-
-            unsafe {
-                libc::munmap(raw_map, map_size + delta);
+                unsafe {
+                    libc::munmap(raw_map, map_size + delta);
+                }
             }
         }
     }

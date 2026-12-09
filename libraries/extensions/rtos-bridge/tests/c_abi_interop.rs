@@ -587,8 +587,9 @@ outputs:
 
     // 5. Explicit send_safe_stop() latches WATCHDOG_SAFE_STOP until CLEAR_SAFE_STOP_LATCH.
     bridge.send_safe_stop().expect("send_safe_stop");
-    // Wait briefly so C processes PORT_SAFE_STOP before next cmd_vel.
-    std::thread::sleep(Duration::from_millis(10));
+    // Poll for PORT_STATE_RSP (link_state == 2) to flush any pre-stop periodic odom_state frames.
+    let (link_state_stopped, _, _, _, _) = query_status(&mut bridge, &mut logs);
+    assert_eq!(link_state_stopped, 2); // WATCHDOG_SAFE_STOP
     bridge
         .send_user_arrow("cmd_vel", make_cmd_vel_arrow(4.0, 2.0).as_ref())
         .expect("send cmd_vel while latched");
