@@ -31,4 +31,4 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: phil-opp/rust-semantic-review/comment@9d50239c7671976721338c4913b5a88356e63f0c # main, 2026-12-09
+      - uses: phil-opp/rust-semantic-review/comment@3a6faa1a3f9dfff2829cdb97dc9f7a9953714ee5 # main, 2026-12-09
