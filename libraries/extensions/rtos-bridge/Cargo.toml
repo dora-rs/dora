@@ -1,0 +1,23 @@
+[package]
+name = "dora-rtos-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+documentation.workspace = true
+readme.workspace = true
+repository.workspace = true
+description = "Linux host bridge and hybrid Arrow/POD/bytes codec for dora-node-rtos"
+
+[dependencies]
+dora-node-rtos = { workspace = true, features = ["std"] }
+arrow = { workspace = true }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+thiserror = { workspace = true }
+
+[package.metadata.rust-semantic-review]
+allow-breaking-changes = true
+
+[lints]
+workspace = true

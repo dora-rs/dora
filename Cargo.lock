@@ -2704,6 +2704,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dora-rtos-bridge"
+version = "1.2.0"
+dependencies = [
+ "arrow 59.3.3",
+ "dora-node-rtos",
+ "serde",
+ "serde_yaml",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dora-runtime-api"
 version = "1.2.0"
 dependencies = [
