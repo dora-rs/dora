@@ -1090,6 +1090,8 @@ impl PreparedNode {
 
         let (log_finish_tx, log_finish_rx) = oneshot::channel();
         let dataflow_id = self.dataflow_id;
+        #[cfg(unix)]
+        let mut logger_w = logger.try_clone().await?;
 
         tokio::spawn(async move {
             let exit_status: NodeExitStatus = loop {
@@ -1108,6 +1110,27 @@ impl PreparedNode {
                     }
                 }
             };
+
+            // The node's own process has exited. End whatever it left running
+            // in its process group before reporting it finished, so leftovers
+            // neither outlive the node nor overlap a restarted incarnation.
+            // This also has to come before waiting for the log readers: a
+            // leftover that inherited the node's stdout or stderr keeps them
+            // from reaching EOF.
+            #[cfg(unix)]
+            {
+                if let Some((level, what)) =
+                    super::leftovers::end_leftover_group(pid).await.report()
+                {
+                    logger_w
+                        .log(
+                            level,
+                            Some("spawner".into()),
+                            format!("node exited with processes still running in its process group; {what}"),
+                        )
+                        .await;
+                }
+            }
 
             let _ = log_finish_rx.await;
             // Drop `op_rx` here so any grace-kill task still holding
@@ -1703,6 +1726,101 @@ mod tests {
             "spawned_at was set while the shared pid still named the predecessor"
         );
         finished_rx.await.expect("node finished");
+    }
+
+    /// Runs `sh -c <script>` as a node through `spawn_inner`, in `dir`, and
+    /// returns how long it took until the node was reported finished.
+    #[cfg(unix)]
+    async fn run_shell_node(dir: &Path, script: &str) -> Duration {
+        use clonable_command::{Command, Stdio};
+
+        let (daemon_tx, _daemon_rx) = tokio::sync::mpsc::channel(64);
+        let mut node = test_prepared_node(daemon_tx, 0, 0.0);
+        node.node_working_dir = dir.to_path_buf();
+        node.command = Some(
+            Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .stdin(Stdio::Null)
+                .stdout(Stdio::Piped)
+                .stderr(Stdio::Piped),
+        );
+        let (_op_tx, op_rx) = flume::bounded(2);
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let started = std::time::Instant::now();
+        let kind = node
+            .spawn_inner(
+                &mut test_logger().await,
+                op_rx,
+                finished_tx,
+                &AtomicU32::new(0),
+            )
+            .await
+            .expect("spawn test node");
+        assert!(matches!(kind, NodeKind::Spawned));
+        tokio::time::timeout(Duration::from_secs(30), finished_rx)
+            .await
+            .expect("the node was not reported finished within 30 s")
+            .expect("node finished");
+        started.elapsed()
+    }
+
+    /// A node script that starts a grandchild appending to `heartbeat` every
+    /// 100 ms, waits until it has written once, and exits. `grandchild_prelude`
+    /// runs in the grandchild first. The grandchild inherits the node's stdout
+    /// and stderr.
+    #[cfg(unix)]
+    fn node_leaving_a_grandchild(heartbeat: &Path, grandchild_prelude: &str) -> String {
+        let heartbeat = heartbeat.display();
+        format!(
+            "({grandchild_prelude} while :; do echo x >> '{heartbeat}'; sleep 0.1; done) & \
+             while [ ! -s '{heartbeat}' ]; do sleep 0.05; done; exit 0"
+        )
+    }
+
+    /// Fails if `heartbeat` keeps growing, which means its writer still runs.
+    #[cfg(unix)]
+    async fn assert_writer_stopped(heartbeat: &Path) {
+        let len = || std::fs::metadata(heartbeat).map_or(0, |m| m.len());
+        let before = len();
+        assert!(before > 0, "the grandchild never wrote");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            before,
+            len(),
+            "the grandchild the node left behind is still running"
+        );
+    }
+
+    /// When a node's own process exits, the processes it left in its process
+    /// group are ended before it is reported finished. The grandchild here
+    /// also holds the node's stdout and stderr open, so before this the node
+    /// was never reported finished at all: the log readers waited for EOF.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_node_exit_ends_the_grandchild_it_left_behind() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let heartbeat = tmp.path().join("heartbeat");
+        run_shell_node(tmp.path(), &node_leaving_a_grandchild(&heartbeat, "")).await;
+        assert_writer_stopped(&heartbeat).await;
+    }
+
+    /// A leftover that ignores SIGTERM is killed once the grace period ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_node_exit_kills_a_leftover_that_ignores_sigterm() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let heartbeat = tmp.path().join("heartbeat");
+        let elapsed = run_shell_node(
+            tmp.path(),
+            &node_leaving_a_grandchild(&heartbeat, "trap '' TERM;"),
+        )
+        .await;
+        assert!(
+            elapsed >= super::super::leftovers::LEFTOVER_TERM_GRACE,
+            "finished after {elapsed:?}, before the SIGTERM grace period ended"
+        );
+        assert_writer_stopped(&heartbeat).await;
     }
 
     /// The first core this test process may run on.
