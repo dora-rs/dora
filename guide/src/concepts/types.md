@@ -142,7 +142,7 @@ input_types:
 | `Embedding` | Struct | `dtype`, `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Dense embedding vector or batch |
 | `Logits` | Struct | `dtype`, `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Unnormalized model output scores |
 
-`data` stores row-major (C-contiguous), little-endian element bytes (`data.len() == product(shape) * size_of(dtype)`), with `dtype` using short names (`f16`, `bf16`, `f32`, `f64`, `i8`..`i64`, `u8`..`u64`, `bool`). Omitted URN parameters act as wildcards during static matching. `Embedding` and `Logits` are intentionally distinct semantic types (incompatible with `Tensor` or each other unless connected to `std/core/v1/Bytes`). Device placement is handled by `tensor-pool`, and `Struct`-backed types are checked statically by `dora validate`/`dora build` (skipped by `DORA_RUNTIME_TYPE_CHECK`).
+Each message carries one non-null `Struct` row (`dtype`, `shape`, and `data` are non-nullable; batching uses a leading dimension in `shape`, e.g. `[batch, dim]`). `data` stores row-major (C-contiguous), little-endian element bytes (`data.len() == product(shape) * size_of(dtype)`), with `dtype` using short names (`f16`, `bf16`, `f32`, `f64`, `i8`..`i64`, `u8`..`u64`, `bool` as 1 byte). Omitted URN parameters act as wildcards during static matching. `Embedding` and `Logits` are intentionally distinct semantic types (incompatible with `Tensor` or each other unless connected to `std/core/v1/Bytes`). Device placement is handled by `tensor-pool`, and `Struct`-backed types are checked statically by `dora validate`/`dora build` (skipped by `DORA_RUNTIME_TYPE_CHECK`).
 
 ## Validation Rules
 

@@ -773,10 +773,17 @@ impl TypeRegistry {
         None
     }
 
-    fn resolve_short_name_entry(&self, name: &str) -> Option<(&str, &TypeDef)> {
+    fn resolve_short_name_unique(
+        &self,
+        name: &str,
+        non_std_only: bool,
+    ) -> Option<(&str, &TypeDef)> {
         let suffix = format!("/{name}");
         let mut found = None;
         for (urn, def) in &self.types {
+            if non_std_only && urn.starts_with("std/") {
+                continue;
+            }
             if urn.ends_with(&suffix) {
                 if found.is_some() {
                     return None; // ambiguous
@@ -801,7 +808,13 @@ impl TypeRegistry {
         {
             return Some(entry);
         }
-        self.resolve_short_name_entry(type_str)
+        if let Some(entry) = self.resolve_short_name_unique(type_str, false) {
+            return Some(entry);
+        }
+        if current_package.is_some() {
+            return self.resolve_short_name_unique(type_str, true);
+        }
+        None
     }
 
     /// Build an Arrow `Schema` for `urn`, preferring short-name field matches
@@ -2021,13 +2034,16 @@ mod tests {
             assert_eq!(schema.fields().len(), 3);
             assert_eq!(schema.field(0).name(), "dtype");
             assert_eq!(schema.field(0).data_type(), &DataType::Utf8);
+            assert!(!schema.field(0).is_nullable());
             assert_eq!(schema.field(1).name(), "shape");
             assert_eq!(
                 schema.field(1).data_type(),
                 &DataType::LargeList(Arc::new(Field::new("item", DataType::UInt64, true)))
             );
+            assert!(!schema.field(1).is_nullable());
             assert_eq!(schema.field(2).name(), "data");
             assert_eq!(schema.field(2).data_type(), &DataType::LargeBinary);
+            assert!(!schema.field(2).is_nullable());
         }
 
         assert!(reg.resolve_short_name("Tensor").is_some());
@@ -2087,5 +2103,31 @@ mod tests {
         let schema = reg.schema_for_urn("acme/ml/v1/Batch").unwrap();
         assert_eq!(schema.fields().len(), 1);
         assert_eq!(schema.field(0).name(), "items");
+    }
+
+    #[test]
+    fn cross_package_user_short_name_prefers_unique_non_std_over_std_tensor() {
+        let dir = tempfile::tempdir().unwrap();
+        let ml_dir = dir.path().join("acme").join("ml");
+        let vision_dir = dir.path().join("acme").join("vision");
+        std::fs::create_dir_all(&ml_dir).unwrap();
+        std::fs::create_dir_all(&vision_dir).unwrap();
+        std::fs::write(
+            ml_dir.join("v1.yml"),
+            "types:\n  Tensor:\n    arrow: Struct\n    fields:\n      - name: data\n        type: LargeBinary\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vision_dir.join("v1.yml"),
+            "types:\n  Det:\n    arrow: Struct\n    fields:\n      - name: t\n        type: Tensor\n",
+        )
+        .unwrap();
+        let mut reg = TypeRegistry::new();
+        reg.load_from_dir(dir.path()).unwrap();
+
+        assert!(reg.field_type_resolves_in_package("Tensor", Some("acme/vision/v1")));
+        let schema = reg.schema_for_urn("acme/vision/v1/Det").unwrap();
+        assert_eq!(schema.fields().len(), 1);
+        assert_eq!(schema.field(0).name(), "t");
     }
 }
