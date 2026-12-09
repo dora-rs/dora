@@ -226,7 +226,7 @@ jobs:
   self-update-legacy:
     name: Self update from ${{ matrix.from }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -282,22 +282,25 @@ jobs:
           "$bin" --version
           # Released CLIs call the GitHub API without a token, so they share
           # the runner IP's unauthenticated rate limit (60 requests/hour). A
-          # 403 is usually that limit, not a bug in the update: wait for the
-          # window to reset (if it resets within 10 minutes) and try again.
-          # Every attempt failing still fails the job.
+          # 403 is usually that limit, not a bug in the update. The limit is a
+          # fixed window that refills all at once at `x-ratelimit-reset`, so a
+          # retry before then is bound to fail: wait for the actual reset (at
+          # most an hour), then retry once. A second failure fails the job.
           wait_for_rate_limit() {
             local headers remaining reset wait
             headers=$(curl -sS -o /dev/null -D - https://api.github.com/rate_limit || true)
             remaining=$(printf '%s' "$headers" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-ratelimit-remaining" {print $2}')
             reset=$(printf '%s' "$headers" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-ratelimit-reset" {print $2}')
             echo "unauthenticated GitHub API: remaining=${remaining:-?} reset=${reset:-?}"
+            # Limit not exhausted (or headers missing): a secondary limit or a
+            # transient error, which a short pause usually clears.
             wait=60
             if [ "${remaining:-}" = 0 ] && [ -n "${reset:-}" ]; then
               wait=$(( reset - $(date +%s) + 5 ))
-              [ "$wait" -lt 5 ] && wait=5
-              [ "$wait" -gt 600 ] && wait=600
+              if [ "$wait" -lt 5 ]; then wait=5; fi
+              if [ "$wait" -gt 3660 ]; then wait=3660; fi
             fi
-            echo "waiting ${wait}s before retrying"
+            echo "waiting ${wait}s for the rate limit to reset before retrying"
             sleep "$wait"
           }
           attempt=1
@@ -308,8 +311,8 @@ jobs:
               *"status: 403"*|*"status: 429"*) ;;
               *) echo "::error::self update from $FROM failed"; exit 1 ;;
             esac
-            if [ "$attempt" -ge 3 ]; then
-              echo "::error::self update from $FROM was rate-limited by the GitHub API on all $attempt attempts"
+            if [ "$attempt" -ge 2 ]; then
+              echo "::error::self update from $FROM was rate-limited by the GitHub API again after waiting for the limit to reset"
               exit 1
             fi
             attempt=$((attempt + 1))
