@@ -1714,5 +1714,5 @@ Read directly with:
 
 ```bash
 dora logs --local --all-nodes
-dora logs --local <node-name> --tail 50
+dora logs --local --node <node-name> --tail 50
 ```
