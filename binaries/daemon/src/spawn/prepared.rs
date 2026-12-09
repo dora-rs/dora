@@ -1117,6 +1117,13 @@ impl PreparedNode {
                 }
             };
 
+            // The node's own process has exited, so the child is no longer
+            // needed. Dropping it before waiting for the log readers closes
+            // the node's job handle on the Windows `dora run` path, which ends
+            // any process the node left behind. Such a process may hold the
+            // node's stdout or stderr, and the readers only reach EOF once it
+            // is gone. On Unix the drop does nothing.
+            drop(child);
             let _ = log_finish_rx.await;
             // Drop `op_rx` here so any grace-kill task still holding
             // the paired `op_tx` sees a closed channel on the next
@@ -1541,6 +1548,44 @@ mod tests {
         let _ = child.start_kill();
         let status = status.expect("node was not reported finished while its grandchild ran");
         assert!(status.unwrap().success());
+    }
+
+    /// On the `dora run` path a node counts as finished, and its leftover
+    /// processes end, even when a leftover process inherited the node's piped
+    /// stdout and stderr. The wait task must close the job before it waits for
+    /// the log readers, which only see EOF once that process is gone.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_run_node_finishes_when_a_leftover_holds_its_stdio() {
+        use clonable_command::{Command, Stdio};
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let (daemon_tx, _daemon_rx) = tokio::sync::mpsc::channel(64);
+        let mut node = test_prepared_node(daemon_tx, 0, 0.0);
+        node.node_working_dir = tmp.path().to_path_buf();
+        // `start /b` runs the helper in the same console and lets it inherit
+        // the node's stdout and stderr; `cmd` then exits at once.
+        node.command = Some(
+            Command::new("cmd")
+                .args(["/c", "start", "/b", "ping", "-n", "60", "127.0.0.1"])
+                .env(dora_core::topics::DORA_RUN_PARENT_PID_ENV, "1")
+                .stdin(Stdio::Null)
+                .stdout(Stdio::Piped)
+                .stderr(Stdio::Piped),
+        );
+        let shared_pid = AtomicU32::new(0);
+        let (_op_tx, op_rx) = flume::bounded(2);
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let kind = node
+            .spawn_inner(&mut test_logger().await, op_rx, finished_tx, &shared_pid)
+            .await
+            .expect("spawn test node");
+        assert!(matches!(kind, NodeKind::Spawned));
+
+        let finished = tokio::time::timeout(Duration::from_secs(20), finished_rx).await;
+        let finished =
+            finished.expect("node was not reported finished while its helper held its stdio");
+        assert!(finished.expect("node finished").exit_status.is_success());
     }
 
     #[test]
