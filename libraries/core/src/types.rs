@@ -670,6 +670,7 @@ const PACKAGES: &[(&str, &str)] = &[
     ),
     ("std/media/v1", include_str!("../types/std/media/v1.yml")),
     ("std/vision/v1", include_str!("../types/std/vision/v1.yml")),
+    ("std/tensor/v1", include_str!("../types/std/tensor/v1.yml")),
 ];
 
 impl TypeRegistry {
@@ -1707,6 +1708,9 @@ mod tests {
             "std/vision/v1/BoundingBox",
             "std/vision/v1/Detection",
             "std/vision/v1/Segmentation",
+            "std/tensor/v1/Tensor",
+            "std/tensor/v1/Embedding",
+            "std/tensor/v1/Logits",
         ];
         for urn in struct_types {
             let def = reg.resolve(urn).unwrap_or_else(|| panic!("missing {urn}"));
@@ -1906,5 +1910,69 @@ mod tests {
             schema.fields()[1].data_type(),
             DataType::LargeList(_)
         ));
+    }
+
+    #[test]
+    fn tensor_types_resolve_and_build_schemas() {
+        let reg = TypeRegistry::new();
+        for urn in [
+            "std/tensor/v1/Tensor",
+            "std/tensor/v1/Tensor[dtype=f32,rank=1]",
+            "std/tensor/v1/Embedding",
+            "std/tensor/v1/Embedding[dtype=f32,rank=1]",
+            "std/tensor/v1/Logits",
+            "std/tensor/v1/Logits[dtype=f32,rank=2]",
+        ] {
+            let def = reg.resolve(urn).unwrap_or_else(|| panic!("missing {urn}"));
+            let schema = def
+                .to_arrow_schema_with_registry(&reg)
+                .unwrap_or_else(|| panic!("{urn} should resolve to an Arrow Struct schema"));
+            assert_eq!(schema.fields().len(), 3);
+            assert_eq!(schema.field(0).name(), "dtype");
+            assert_eq!(schema.field(0).data_type(), &DataType::Utf8);
+            assert_eq!(schema.field(1).name(), "shape");
+            assert_eq!(
+                schema.field(1).data_type(),
+                &DataType::LargeList(Arc::new(Field::new("item", DataType::UInt64, true)))
+            );
+            assert_eq!(schema.field(2).name(), "data");
+            assert_eq!(schema.field(2).data_type(), &DataType::LargeBinary);
+        }
+
+        assert!(reg.resolve_short_name("Tensor").is_some());
+        assert!(reg.resolve_short_name("Embedding").is_some());
+        assert!(reg.resolve_short_name("Logits").is_some());
+        // Struct-backed tensor types skip primitive runtime checks (same as Image/AudioFrame)
+        assert_eq!(reg.resolve_arrow_type("std/tensor/v1/Tensor"), None);
+    }
+
+    #[test]
+    fn tensor_param_matching_and_no_implicit_widening() {
+        assert!(types_match(
+            "std/tensor/v1/Tensor[dtype=f32,rank=1]",
+            "std/tensor/v1/Tensor"
+        ));
+        assert!(types_match(
+            "std/tensor/v1/Tensor[dtype=f32,rank=1]",
+            "std/tensor/v1/Tensor[dtype=f32]"
+        ));
+        assert!(!types_match(
+            "std/tensor/v1/Tensor[dtype=f32,rank=1]",
+            "std/tensor/v1/Tensor[dtype=f16,rank=1]"
+        ));
+        assert!(!types_match(
+            "std/tensor/v1/Tensor[dtype=f32,rank=1]",
+            "std/tensor/v1/Tensor[dtype=f32,rank=2]"
+        ));
+
+        let g = CompatibilityGraph::new(&[]);
+        assert!(g.is_compatible(
+            "std/tensor/v1/Embedding[dtype=f32,rank=1]",
+            "std/tensor/v1/Embedding[dtype=f32]"
+        ));
+        assert!(!g.is_compatible("std/tensor/v1/Embedding", "std/tensor/v1/Tensor"));
+        assert!(!g.is_compatible("std/tensor/v1/Logits", "std/tensor/v1/Tensor"));
+        assert!(!g.is_compatible("std/tensor/v1/Embedding", "std/tensor/v1/Logits"));
+        assert!(g.is_compatible("std/tensor/v1/Tensor", "std/core/v1/Bytes"));
     }
 }

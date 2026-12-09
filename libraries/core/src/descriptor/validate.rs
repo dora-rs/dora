@@ -3574,6 +3574,69 @@ nodes:
         );
     }
 
+    #[test]
+    fn type_check_tensor_parameter_match_and_mismatch() {
+        let matching = parse_dataflow(
+            "\
+nodes:
+  - id: embedder
+    outputs:
+      - vec
+    output_types:
+      vec: std/tensor/v1/Embedding[dtype=f32,rank=1]
+  - id: retriever
+    inputs:
+      vec: embedder/vec
+    input_types:
+      vec: std/tensor/v1/Embedding[dtype=f32]
+",
+        );
+        let reg = TypeRegistry::new();
+        assert!(
+            check_type_annotations_full(&matching, &reg, true)
+                .warnings
+                .is_empty()
+        );
+
+        let dtype_mismatch = parse_dataflow(
+            "\
+nodes:
+  - id: encoder
+    outputs:
+      - out
+    output_types:
+      out: std/tensor/v1/Tensor[dtype=f32,rank=1]
+  - id: decoder
+    inputs:
+      inp: encoder/out
+    input_types:
+      inp: std/tensor/v1/Tensor[dtype=i64,rank=1]
+",
+        );
+        let warnings = check_type_annotations_full(&dtype_mismatch, &reg, true).warnings;
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].message.contains("type mismatch"));
+
+        let separate_semantic_types = parse_dataflow(
+            "\
+nodes:
+  - id: embedder
+    outputs:
+      - vec
+    output_types:
+      vec: std/tensor/v1/Embedding[dtype=f32,rank=1]
+  - id: classifier
+    inputs:
+      logits: embedder/vec
+    input_types:
+      logits: std/tensor/v1/Tensor[dtype=f32,rank=1]
+",
+        );
+        let warnings = check_type_annotations_full(&separate_semantic_types, &reg, true).warnings;
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].message.contains("type mismatch"));
+    }
+
     // --- Focused unit tests for parse_byte_size and parse_log_level ---
     //
     // Added 2026-04-08 to close the biggest mutation-score gap in
