@@ -1787,6 +1787,8 @@ nodes:
             err.contains("/rate_hz"),
             "invalid git node config must fail schema check after roundtrip: {err}"
         );
+    }
+
     #[test]
     fn shipped_tensor_and_tensor_batch_short_name_admitted() {
         let tmp = tempfile::tempdir().unwrap();

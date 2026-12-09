@@ -811,7 +811,7 @@ impl TypeRegistry {
         if let Some(entry) = self.resolve_short_name_unique(type_str, false) {
             return Some(entry);
         }
-        if current_package.is_some() {
+        if current_package.is_some_and(|pkg| !pkg.starts_with("std/")) {
             return self.resolve_short_name_unique(type_str, true);
         }
         None
@@ -2129,5 +2129,23 @@ mod tests {
         let schema = reg.schema_for_urn("acme/vision/v1/Det").unwrap();
         assert_eq!(schema.fields().len(), 1);
         assert_eq!(schema.field(0).name(), "t");
+    }
+
+    #[test]
+    fn std_package_does_not_resolve_to_user_type_on_short_name_tie() {
+        let dir = tempfile::tempdir().unwrap();
+        let geo_dir = dir.path().join("acme").join("geo");
+        std::fs::create_dir_all(&geo_dir).unwrap();
+        std::fs::write(
+            geo_dir.join("v1.yml"),
+            "types:\n  Vector3:\n    arrow: Struct\n    fields:\n      - name: data\n        type: LargeBinary\n",
+        )
+        .unwrap();
+        let mut reg = TypeRegistry::new();
+        reg.load_from_dir(dir.path()).unwrap();
+
+        // A user Vector3 must not hijack std/control/v1/Twist's linear/angular fields
+        assert!(!reg.field_type_resolves_in_package("Vector3", Some("std/control/v1")));
+        assert!(reg.schema_for_urn("std/control/v1/Twist").is_none());
     }
 }
