@@ -478,7 +478,7 @@ mod tests {
 
         let base = mem.0.as_mut_ptr();
         let hdr = unsafe { &*(base as *const DoraRtosShmHeader) };
-        let host_tx = unsafe {
+        let mut host_tx = unsafe {
             SpscSlotRing::from_raw(
                 base.add(layout.tx_ring_offset as usize)
                     .cast::<SpscControlBlock>(),
@@ -498,7 +498,7 @@ mod tests {
             )
         }
         .expect("rtos_rx");
-        let host_rx = unsafe {
+        let mut host_rx = unsafe {
             SpscSlotRing::from_raw(
                 base.add(layout.rx_ring_offset as usize)
                     .cast::<SpscControlBlock>(),
@@ -527,7 +527,7 @@ mod tests {
             )
         }
         .expect("rtos_log");
-        let host_log = unsafe {
+        let mut host_log = unsafe {
             ByteLogRing::from_raw(
                 base.add(layout.log_ring_offset as usize)
                     .cast::<SpscControlBlock>(),

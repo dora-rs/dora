@@ -170,6 +170,11 @@ impl CtrlHandle {
 ///
 /// Each slot stores a 4-byte little-endian `u32` frame length followed by the
 /// raw frame bytes at offset `+4`.
+///
+/// `SpscSlotRing` is `Send` (a dedicated handle may be moved to a producer or
+/// consumer thread) and intentionally `!Sync`: mutating operations require
+/// `&mut self`, preventing a single handle from being shared across multiple
+/// threads via `&SpscSlotRing`.
 pub struct SpscSlotRing {
     ctrl: CtrlHandle,
     slots_base: *mut u8,
@@ -177,18 +182,25 @@ pub struct SpscSlotRing {
     slot_stride: u32,
 }
 
-// SAFETY: SpscSlotRing enforces a single-producer/single-consumer atomic protocol
-// over shared memory; moving or sharing the handle between one producer and one
-// consumer thread is sound.
+// SAFETY: `SpscSlotRing` coordinates producer and consumer via an atomic SPSC
+// protocol over shared memory, and mutating methods (`try_push`, `try_pop`)
+// require `&mut self`. Moving a handle across threads is sound; `!Sync` is
+// preserved intentionally (via raw pointers) so one handle cannot be shared
+// concurrently across threads via `&SpscSlotRing`.
 unsafe impl Send for SpscSlotRing {}
-unsafe impl Sync for SpscSlotRing {}
 
 impl SpscSlotRing {
     /// Attaches to an initialized SPSC fixed-slot ring in shared memory.
     ///
     /// # Safety
-    /// `ctrl` must point to a valid `SpscControlBlock` and `slots_base` must point
-    /// to at least `slot_count * slot_stride` bytes for the lifetime of this handle.
+    /// - `ctrl` must point to a valid, initialized `SpscControlBlock` and
+    ///   `slots_base` must point to at least `slot_count * slot_stride` bytes
+    ///   for the lifetime of this handle (remaining valid for concurrent peer
+    ///   shared-memory accesses).
+    /// - Across all live handles (including external C/RTOS peers) referencing
+    ///   the same underlying control block and slot buffer, at most one producer
+    ///   (calling `try_push`) and at most one consumer (calling `try_pop`) may
+    ///   exist concurrently for the lifetime of the ring.
     pub unsafe fn from_raw(
         ctrl: *mut SpscControlBlock,
         slots_base: *mut u8,
@@ -227,7 +239,7 @@ impl SpscSlotRing {
         (self.slot_stride as usize) - SLOT_LEN_PREFIX_BYTES
     }
 
-    pub fn try_push(&self, frame: &[u8]) -> bool {
+    pub fn try_push(&mut self, frame: &[u8]) -> bool {
         let head = self.ctrl.head().load(Ordering::Relaxed);
         let tail = self.ctrl.tail().load(Ordering::Acquire);
 
@@ -252,7 +264,7 @@ impl SpscSlotRing {
         true
     }
 
-    pub fn try_pop(&self, out: &mut [u8]) -> Option<usize> {
+    pub fn try_pop(&mut self, out: &mut [u8]) -> Option<usize> {
         let tail = self.ctrl.tail().load(Ordering::Relaxed);
         let head = self.ctrl.head().load(Ordering::Acquire);
         if head == tail {
@@ -294,24 +306,35 @@ impl SpscSlotRing {
 }
 
 /// Lock-free single-producer/single-consumer circular byte log ring.
+///
+/// `ByteLogRing` is `Send` (a dedicated handle may be moved to a writer or
+/// drainer thread) and intentionally `!Sync`: mutating operations require
+/// `&mut self`, preventing a single handle from being shared across multiple
+/// threads via `&ByteLogRing`.
 pub struct ByteLogRing {
     ctrl: CtrlHandle,
     buf_base: *mut u8,
     capacity: u32,
 }
 
-// SAFETY: ByteLogRing enforces a single-producer/single-consumer atomic protocol
-// over shared memory; moving or sharing the handle between one writer and one
-// drainer thread is sound.
+// SAFETY: `ByteLogRing` coordinates writer and drainer via an atomic SPSC
+// protocol over shared memory, and mutating methods (`write`, `drain`) require
+// `&mut self`. Moving a handle across threads is sound; `!Sync` is preserved
+// intentionally (via raw pointers) so one handle cannot be shared concurrently
+// across threads via `&ByteLogRing`.
 unsafe impl Send for ByteLogRing {}
-unsafe impl Sync for ByteLogRing {}
 
 impl ByteLogRing {
     /// Attaches to an initialized byte-stream log ring in shared memory.
     ///
     /// # Safety
-    /// `ctrl` must point to a valid `SpscControlBlock` and `buf_base` must point
-    /// to at least `capacity` bytes for the lifetime of this handle.
+    /// - `ctrl` must point to a valid, initialized `SpscControlBlock` and
+    ///   `buf_base` must point to at least `capacity` bytes for the lifetime of
+    ///   this handle (remaining valid for concurrent peer shared-memory accesses).
+    /// - Across all live handles (including external C/RTOS peers) referencing
+    ///   the same underlying control block and ring buffer, at most one producer
+    ///   (calling `write`) and at most one consumer (calling `drain`) may exist
+    ///   concurrently for the lifetime of the ring.
     pub unsafe fn from_raw(
         ctrl: *mut SpscControlBlock,
         buf_base: *mut u8,
@@ -335,7 +358,7 @@ impl ByteLogRing {
         })
     }
 
-    pub fn write(&self, msg: &[u8]) -> usize {
+    pub fn write(&mut self, msg: &[u8]) -> usize {
         if msg.is_empty() {
             return 0;
         }
@@ -368,7 +391,7 @@ impl ByteLogRing {
         to_write
     }
 
-    pub fn drain(&self, out: &mut [u8]) -> usize {
+    pub fn drain(&mut self, out: &mut [u8]) -> usize {
         if out.is_empty() {
             return 0;
         }
@@ -419,11 +442,21 @@ fn split_ring_chunks(index: u32, capacity: u32, count: usize) -> (usize, usize, 
 mod tests {
     use super::*;
     use core::sync::atomic::Ordering;
-    use std::sync::Arc;
     use std::vec;
 
     #[repr(C, align(64))]
     struct AlignedBytes<const N: usize>([u8; N]);
+
+    #[test]
+    fn ring_types_are_send() {
+        // SpscSlotRing and ByteLogRing are intentionally !Sync (via raw pointers)
+        // so one handle cannot be shared via &self; separate handles are Send.
+        const fn assert_send<T: Send>() {}
+        const {
+            assert_send::<SpscSlotRing>();
+            assert_send::<ByteLogRing>();
+        }
+    }
 
     #[test]
     fn spsc_control_block_is_64_bytes() {
@@ -460,7 +493,7 @@ mod tests {
         ctrl.tail.store(u32::MAX - 2, Ordering::Relaxed);
         let mut slots = AlignedBytes([0u8; 4 * 64]);
 
-        let ring = unsafe { SpscSlotRing::from_raw(&mut ctrl, slots.0.as_mut_ptr(), 4, 64) }
+        let mut ring = unsafe { SpscSlotRing::from_raw(&mut ctrl, slots.0.as_mut_ptr(), 4, 64) }
             .expect("valid ring");
 
         let lengths = [1usize, 3, 17, 31, 1, 3, 17, 31, 5, 19];
@@ -493,14 +526,17 @@ mod tests {
     fn spsc_ring_multithreaded_stress() {
         let mut ctrl = SpscControlBlock::new();
         let mut slots = AlignedBytes([0u8; 64 * 64]);
-        let ring = Arc::new(
-            unsafe { SpscSlotRing::from_raw(&mut ctrl, slots.0.as_mut_ptr(), 64, 64) }
-                .expect("valid ring"),
-        );
+        let ctrl_ptr = core::ptr::addr_of_mut!(ctrl);
+        let slots_ptr = slots.0.as_mut_ptr();
+        // SAFETY: Separate producer and consumer handles reference the same ring
+        // and uphold the SPSC invariant (at most one producer and one consumer).
+        let mut producer = unsafe { SpscSlotRing::from_raw(ctrl_ptr, slots_ptr, 64, 64) }
+            .expect("valid producer ring");
+        let mut consumer = unsafe { SpscSlotRing::from_raw(ctrl_ptr, slots_ptr, 64, 64) }
+            .expect("valid consumer ring");
 
         const COUNT: u32 = 100_000;
-        let producer = Arc::clone(&ring);
-        let retries = std::thread::scope(|s| {
+        let (retries, drops) = std::thread::scope(|s| {
             let p = s.spawn(move || {
                 let mut push_failures = 0u32;
                 for seq in 0..COUNT {
@@ -518,32 +554,38 @@ mod tests {
                 push_failures
             });
 
-            let mut out = [0u8; 64];
-            for seq in 0..COUNT {
-                let n = loop {
-                    if let Some(n) = ring.try_pop(&mut out) {
-                        break n;
+            let c = s.spawn(move || {
+                let mut out = [0u8; 64];
+                for seq in 0..COUNT {
+                    let n = loop {
+                        if let Some(n) = consumer.try_pop(&mut out) {
+                            break n;
+                        }
+                        std::hint::spin_loop();
+                    };
+                    let expected_len = 4 + (seq as usize % 29);
+                    assert_eq!(n, expected_len);
+                    let got_seq = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+                    assert_eq!(got_seq, seq);
+                    for (i, &b) in out[4..n].iter().enumerate() {
+                        assert_eq!(b, (seq.wrapping_add(i as u32) & 0xFF) as u8);
                     }
-                    std::hint::spin_loop();
-                };
-                let expected_len = 4 + (seq as usize % 29);
-                assert_eq!(n, expected_len);
-                let got_seq = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
-                assert_eq!(got_seq, seq);
-                for (i, &b) in out[4..n].iter().enumerate() {
-                    assert_eq!(b, (seq.wrapping_add(i as u32) & 0xFF) as u8);
                 }
-            }
-            p.join().expect("producer thread panicked")
+                consumer
+            });
+
+            let retries = p.join().expect("producer thread panicked");
+            let consumer = c.join().expect("consumer thread panicked");
+            (retries, consumer.drops())
         });
-        assert_eq!(ring.drops(), retries);
+        assert_eq!(drops, retries);
     }
 
     #[test]
     fn log_ring_wrap_and_overflow_drops() {
         let mut ctrl = SpscControlBlock::new();
         let mut buf = AlignedBytes([0u8; 16]);
-        let log = unsafe { ByteLogRing::from_raw(&mut ctrl, buf.0.as_mut_ptr(), 16) }
+        let mut log = unsafe { ByteLogRing::from_raw(&mut ctrl, buf.0.as_mut_ptr(), 16) }
             .expect("valid log ring");
 
         assert_eq!(log.write(b"0123456789"), 10);
@@ -618,7 +660,7 @@ mod tests {
     fn ring_safety_guards_oversized_and_corrupt_len() {
         let mut ctrl = SpscControlBlock::new();
         let mut slots = AlignedBytes([0u8; 4 * 32]);
-        let ring = unsafe { SpscSlotRing::from_raw(&mut ctrl, slots.0.as_mut_ptr(), 4, 32) }
+        let mut ring = unsafe { SpscSlotRing::from_raw(&mut ctrl, slots.0.as_mut_ptr(), 4, 32) }
             .expect("valid ring");
         assert_eq!(ring.max_frame_bytes(), 28);
 
@@ -655,7 +697,7 @@ mod tests {
         // Corrupted ByteLogRing head/tail delta > capacity safely resyncs without OOB read
         let mut log_ctrl = SpscControlBlock::new();
         let mut log_buf = AlignedBytes([0u8; 16]);
-        let log = unsafe { ByteLogRing::from_raw(&mut log_ctrl, log_buf.0.as_mut_ptr(), 16) }
+        let mut log = unsafe { ByteLogRing::from_raw(&mut log_ctrl, log_buf.0.as_mut_ptr(), 16) }
             .expect("valid log ring");
         log_ctrl.head.store(100, Ordering::Relaxed);
         log_ctrl.tail.store(0, Ordering::Relaxed);

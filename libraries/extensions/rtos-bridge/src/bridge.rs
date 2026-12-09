@@ -789,7 +789,7 @@ outputs:
 
         // Verify PORT_WATCHDOG_CFG was automatically pushed into tx_ring.
         let layout = dora_node_rtos::shm::compute_shm_layout(&ShmLayoutConfig::default()).unwrap();
-        let tx_ring = unsafe {
+        let mut tx_ring = unsafe {
             SpscSlotRing::from_raw(
                 shm_base
                     .add(layout.tx_ring_offset as usize)
@@ -846,7 +846,7 @@ outputs:
                 .any(|e| matches!(e, BridgeEvent::PeerEpochChanged(2)))
         );
 
-        let tx_ring2 = unsafe {
+        let mut tx_ring2 = unsafe {
             SpscSlotRing::from_raw(
                 shm_base
                     .add(layout.tx_ring_offset as usize)
@@ -1180,7 +1180,7 @@ inputs:
             .expect("send cmd_vel");
 
         // Drain epoch-2 tx_ring and verify exact frame ordering and WatchdogFsm latch behavior.
-        let tx_ring2 = unsafe {
+        let mut tx_ring2 = unsafe {
             SpscSlotRing::from_raw(
                 shm_base
                     .add(layout.tx_ring_offset as usize)
@@ -1251,7 +1251,7 @@ inputs:
             "expected PeerEpochChanged(3) after send_heartbeat, got {evs3:?}"
         );
 
-        let tx_ring3 = unsafe {
+        let mut tx_ring3 = unsafe {
             SpscSlotRing::from_raw(
                 shm_base
                     .add(layout.tx_ring_offset as usize)

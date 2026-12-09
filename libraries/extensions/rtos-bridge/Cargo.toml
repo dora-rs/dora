@@ -7,6 +7,7 @@ license.workspace = true
 documentation.workspace = true
 readme.workspace = true
 repository.workspace = true
+publish = false # Temporary while RFC #4496 is open
 description = "Linux host bridge and hybrid Arrow/POD/bytes codec for dora-node-rtos"
 
 [dependencies]

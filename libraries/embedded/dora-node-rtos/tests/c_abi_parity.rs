@@ -937,7 +937,7 @@ int main(int argc, char **argv) {
     {
         let base = mem.0.as_mut_ptr();
         // SAFETY: `mem` is 64B aligned and validated by `validate_shm_header`.
-        let host_tx = unsafe {
+        let mut host_tx = unsafe {
             SpscSlotRing::from_raw(
                 base.add(hdr.tx_ring_offset as usize)
                     .cast::<SpscControlBlock>(),
@@ -988,7 +988,7 @@ int main(int argc, char **argv) {
     mem.0.copy_from_slice(&final_raw);
     let base = mem.0.as_mut_ptr();
     // SAFETY: `mem` is 64B aligned and matches validated `hdr`.
-    let host_rx = unsafe {
+    let mut host_rx = unsafe {
         SpscSlotRing::from_raw(
             base.add(hdr.rx_ring_offset as usize)
                 .cast::<SpscControlBlock>(),
@@ -999,7 +999,7 @@ int main(int argc, char **argv) {
     }
     .expect("host_rx");
     // SAFETY: `mem` is 64B aligned and matches validated `hdr`.
-    let host_log = unsafe {
+    let mut host_log = unsafe {
         ByteLogRing::from_raw(
             base.add(hdr.log_ring_offset as usize)
                 .cast::<SpscControlBlock>(),

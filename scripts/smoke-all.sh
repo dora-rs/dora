@@ -423,6 +423,9 @@ if [ "$RUN_RUST" = true ]; then
         -p mavlink2-bridge-example-heartbeat-emitter \
         -p mavlink2-bridge-example-telemetry-printer-rust \
         2>&1 | tail -1
+
+    echo "Building rtos-bridge example node..."
+    cargo build -p dora-rtos-bridge-node 2>&1 | tail -1
 fi
 
 # ---------------------------------------------------------------------------
@@ -616,6 +619,11 @@ if [ "$RUN_RUST" = true ]; then
     echo "=== MAVLink 2 bridge — Rust variant ==="
     run_networked "mavlink2-bridge-rust"       "examples/mavlink2-bridge/dataflow-rust.yml" 30
     run_local     "local-mavlink2-bridge-rust" "examples/mavlink2-bridge/dataflow-rust.yml" 10
+
+    echo ""
+    echo "=== RTOS bridge — loopback variant ==="
+    run_networked "rtos-bridge-loopback"       "examples/rtos-bridge/dataflow-loopback.yml" 30
+    run_local     "local-rtos-bridge-loopback" "examples/rtos-bridge/dataflow-loopback.yml" 10
 fi
 
 # ---------------------------------------------------------------------------
@@ -649,6 +657,7 @@ log_skip "error-propagation" "deliberate node failure demo (success == nonzero e
 log_skip "python-parquet-recorder" "webcam + opencv"
 log_skip "python-yolo-detection" "webcam + YOLO + torch"
 log_skip "mavlink2-bridge-sitl-mission" "external ArduPilot SITL on udp:14550"
+log_skip "rtos-bridge-ok3588-freertos" "external RK3588 AMP FreeRTOS firmware + /dev/rk3588_amp_shm"
 log_skip "ros2-comparison" "ROS2 rclpy comparison (and dataflow.yml node paths are stale, see #issue)"
 
 # ---------------------------------------------------------------------------

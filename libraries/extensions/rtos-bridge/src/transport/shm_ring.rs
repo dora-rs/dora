@@ -252,7 +252,7 @@ mod unix_impl {
     impl RtosTransport for ShmRingTransport {
         fn send_raw(&mut self, frame: &[u8]) -> Result<(), RecvError> {
             self.refresh_state()?;
-            let LinkPhase::Attached(rings) = &self.phase else {
+            let LinkPhase::Attached(rings) = &mut self.phase else {
                 return Err(RecvError::PeerOffline);
             };
             if frame.len() > rings.tx_ring.max_frame_bytes() {
@@ -275,7 +275,7 @@ mod unix_impl {
 
         fn try_recv_raw(&mut self, out: &mut [u8]) -> Result<usize, RecvError> {
             self.refresh_state()?;
-            let LinkPhase::Attached(rings) = &self.phase else {
+            let LinkPhase::Attached(rings) = &mut self.phase else {
                 return Err(RecvError::PeerOffline);
             };
             match rings.rx_ring.try_pop(out) {
@@ -296,7 +296,7 @@ mod unix_impl {
             if self.refresh_state().is_err() {
                 return 0;
             }
-            match &self.phase {
+            match &mut self.phase {
                 LinkPhase::Attached(rings) => rings.log_ring.drain(out),
                 LinkPhase::WaitingForPeer | LinkPhase::PeerRebooting { .. } => 0,
             }
@@ -677,7 +677,7 @@ mod tests {
                 let peer_base = unsafe { raw_map.cast::<u8>().add(delta) };
                 let ctrl_len = core::mem::size_of::<SpscControlBlock>();
 
-                let peer_tx_reader = unsafe {
+                let mut peer_tx_reader = unsafe {
                     SpscSlotRing::from_raw(
                         peer_base.add(hdr.tx_ring_offset as usize).cast(),
                         peer_base.add(hdr.tx_ring_offset as usize + ctrl_len),
@@ -691,7 +691,7 @@ mod tests {
                 assert_eq!(got_n, 28);
                 assert_eq!(&got[..4], &[0x31, 0x54, 0x52, 0x44]);
 
-                let peer_rx_writer = unsafe {
+                let mut peer_rx_writer = unsafe {
                     SpscSlotRing::from_raw(
                         peer_base.add(hdr.rx_ring_offset as usize).cast(),
                         peer_base.add(hdr.rx_ring_offset as usize + ctrl_len),
@@ -705,7 +705,7 @@ mod tests {
                 let rx_n = tp.try_recv_raw(&mut host_rx).expect("host recv");
                 assert_eq!(&host_rx[..rx_n], b"peer->host-frame-bytes-0001");
 
-                let peer_log_writer = unsafe {
+                let mut peer_log_writer = unsafe {
                     ByteLogRing::from_raw(
                         peer_base.add(hdr.log_ring_offset as usize).cast(),
                         peer_base.add(hdr.log_ring_offset as usize + ctrl_len),

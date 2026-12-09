@@ -25,6 +25,7 @@ static BUILD_VALIDATED_PIPELINE_NODES: Once = Once::new();
 static BUILD_RECORD_REPLAY_NODES: Once = Once::new();
 static BUILD_QUEUE_LATEST_RUST: Once = Once::new();
 static BUILD_MAVLINK2_BRIDGE_NODES: Once = Once::new();
+static BUILD_RTOS_BRIDGE_NODES: Once = Once::new();
 
 fn dora_bin() -> String {
     let manifest = env!("CARGO_MANIFEST_DIR");
@@ -1873,6 +1874,44 @@ fn smoke_local_mavlink2_bridge_python() {
     );
 }
 
+fn ensure_rtos_bridge_nodes_built() {
+    BUILD_RTOS_BRIDGE_NODES.call_once(|| {
+        let status = Command::new("cargo")
+            .args(["build", "-p", "dora-rtos-bridge-node"])
+            .status()
+            .expect("failed to run cargo build for rtos-bridge example");
+        assert!(status.success(), "failed to build rtos-bridge nodes");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// RTOS bridge loopback example
+//
+// Self-contained pure-Rust loopback demo backed by a real in-memory
+// `dora_node_rtos::DoraRtosNode`, requiring no external hardware, SHM device,
+// or Python toolchain.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn smoke_rtos_bridge_loopback() {
+    ensure_rtos_bridge_nodes_built();
+    run_smoke_test(
+        "rtos-bridge-loopback",
+        "examples/rtos-bridge/dataflow-loopback.yml",
+        Duration::from_secs(30),
+    );
+}
+
+#[test]
+fn smoke_local_rtos_bridge_loopback() {
+    ensure_rtos_bridge_nodes_built();
+    run_smoke_test_local(
+        "local-rtos-bridge-loopback",
+        "examples/rtos-bridge/dataflow-loopback.yml",
+        10,
+    );
+}
+
 fn ensure_queue_latest_rust_built() {
     BUILD_QUEUE_LATEST_RUST.call_once(|| {
         let status = Command::new("cargo")
@@ -2540,6 +2579,9 @@ fn smoke_memory_pool_cuda2cuda() {
 // | mavlink2-bridge-sitl-     | blocker: needs ArduPilot SITL                        | —        |
 // |   mission                 | (Ubuntu / macOS only, local-only by design;          |          |
 // |                           | see examples/mavlink2-bridge-sitl-mission/README)    |          |
+// | rtos-bridge-ok3588-       | blocker: needs RK3588 AMP FreeRTOS firmware +        | —        |
+// |   freertos                | /dev/rk3588_amp_shm (see                             |          |
+// |                           | examples/rtos-bridge/ok3588-freertos/README.md)      |          |
 //
 // "Covered" rows are listed so future refactors don't assume the examples
 // are entirely unexercised — they run in other CI jobs, just not this file.

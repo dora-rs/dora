@@ -7,6 +7,7 @@ license.workspace = true
 documentation.workspace = true
 readme.workspace = true
 repository.workspace = true
+publish = false # Temporary while RFC #4496 is open
 description = "Zero-allocation no_std RTOS wire protocol, lock-free SPSC rings, and shared-memory layout SDK for dora-rs"
 
 [features]
