@@ -1576,8 +1576,9 @@ impl EventStream {
     /// - `StreamEnded` — the event stream closed (dataflow stopping)
     ///   before a response arrived. The terminal `Stop` event is still
     ///   returned to the caller's next `recv()`.
-    /// - `StreamError` — an upstream error event surfaced during the wait,
-    ///   or the expected server node failed (exited with an error and will
+    /// - `StreamError` — an upstream error event surfaced during the wait
+    ///   (the [`Event::Error`] itself is still returned to the caller's next
+    ///   `recv()`), or the expected server node failed (exited with an error and will
     ///   not be restarted), so no reply can arrive. The server's
     ///   [`Event::NodeFailed`] is still returned to the caller's next
     ///   `recv()`, and later waits on the same server fail the same way
@@ -1912,14 +1913,22 @@ impl EventStream {
                 Either::Right((Some(e), _)) => e,
             };
 
-            match classify_correlation_event(&event, expected_server, |e| is_match(e, needle)) {
-                CorrelationOutcome::Match => return Ok(event),
+            let outcome =
+                classify_correlation_event(&event, expected_server, |e| is_match(e, needle));
+            if outcome == CorrelationOutcome::Match {
+                return Ok(event);
+            }
+            // Every other event still reaches the caller's own loop, including
+            // the one that ends the wait: the server's `NodeRestarted` or
+            // `NodeFailed`, or an `Event::Error` that may concern an input the
+            // caller handles there rather than the reply.
+            self.buffer_passthrough(event);
+            match outcome {
+                CorrelationOutcome::Match | CorrelationOutcome::Passthrough => {}
                 CorrelationOutcome::ServerRestarted => {
-                    self.buffer_passthrough(event);
                     return Err(PatternError::ServerRestarted(expected_server.to_string()));
                 }
                 CorrelationOutcome::ServerFailed(message) => {
-                    self.buffer_passthrough(event);
                     // The scheduler serves control events ahead of queued
                     // inputs, so a reply the server sent just before failing
                     // can still be waiting behind its `NodeFailed`.
@@ -1927,14 +1936,8 @@ impl EventStream {
                         .take_queued_match(|event| is_match(event, needle))
                         .ok_or(PatternError::StreamError(message));
                 }
-                CorrelationOutcome::StreamError => {
-                    if let Event::Error(err) = event {
-                        return Err(PatternError::StreamError(err));
-                    }
-                    unreachable!("StreamError only returned for Event::Error");
-                }
-                CorrelationOutcome::Passthrough => {
-                    self.buffer_passthrough(event);
+                CorrelationOutcome::StreamError(message) => {
+                    return Err(PatternError::StreamError(message));
                 }
             }
         }
@@ -2036,8 +2039,8 @@ enum CorrelationOutcome {
     /// expected_server`: the server exited with an error and the daemon will
     /// not restart it, so the correlated reply can never arrive.
     ServerFailed(String),
-    /// `Event::Error(_)` — the stream surfaced an error.
-    StreamError,
+    /// `Event::Error(message)` — the stream surfaced an error.
+    StreamError(String),
     /// Unrelated event, or a `Stop` (see `wait_for_correlation`) — buffer it
     /// and keep waiting.
     Passthrough,
@@ -2063,7 +2066,7 @@ where
         } if source_node_id == expected_server => {
             CorrelationOutcome::ServerFailed(server_failed_message(expected_server, error))
         }
-        Event::Error(_) => CorrelationOutcome::StreamError,
+        Event::Error(message) => CorrelationOutcome::StreamError(message.clone()),
         _ => CorrelationOutcome::Passthrough,
     }
 }
@@ -3244,7 +3247,7 @@ mod tests {
         let event = Event::Error("boom".to_string());
         assert_eq!(
             classify_correlation_event(&event, &server, is_request_match("req-42")),
-            CorrelationOutcome::StreamError
+            CorrelationOutcome::StreamError("boom".to_string())
         );
     }
 
@@ -4244,6 +4247,37 @@ mod tests {
             events.recv(),
             Some(Event::NodeFailed { source_node_id, .. }) if source_node_id.as_ref() == "calc"
         ));
+    }
+
+    /// An error event ends the wait with `StreamError`, but like every other
+    /// event the wait reads, it must still reach the caller's own loop.
+    /// Regression: the wait used to consume it, so the main loop never saw,
+    /// e.g., a failed decode of one of its own inputs.
+    #[test]
+    fn recv_service_response_stream_error_keeps_the_error_event() {
+        use dora_message::daemon_to_node::NodeEvent;
+        let (_node, mut events) = test_event_stream();
+        // An undecodable parameter value becomes an `Event::Error`.
+        events.push_scheduler_event_for_testing(NodeEvent::ParamUpdate {
+            key: "gain".to_string(),
+            value_json: b"not json".to_vec(),
+        });
+
+        let server = NodeId::from("calc".to_string());
+        let response = futures::executor::block_on(events.recv_service_response(
+            "req-1",
+            &server,
+            Duration::from_secs(5),
+        ));
+        let Err(PatternError::StreamError(msg)) = &response else {
+            panic!("expected StreamError, got {response:?}");
+        };
+        assert!(msg.contains("`gain`"), "unexpected message: {msg}");
+
+        assert!(
+            matches!(&events.recv(), Some(Event::Error(err)) if err == msg),
+            "the error event must still reach the caller's loop"
+        );
     }
 
     /// A reply the server sent just before it
