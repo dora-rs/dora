@@ -3179,7 +3179,7 @@ mod publish_gil_tests {
         let dora_ros2_bridge::transport::Node::Zenoh(zenoh_node) = &node.node else {
             unreachable!();
         };
-        futures::executor::block_on(zenoh_node.session().close()).unwrap();
+        futures::executor::block_on(async { zenoh_node.session().close().await }).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while !woken.0.load(Ordering::SeqCst) {
