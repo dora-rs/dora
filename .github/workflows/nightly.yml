@@ -102,7 +102,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Set up Python venv
@@ -334,7 +334,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Set up Python venv
@@ -411,7 +411,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Set up Python venv
@@ -721,7 +721,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Set up Python venv
@@ -990,6 +990,23 @@ jobs:
             exit 1
           fi
           echo "OK: probe ran with the expected affinity mask: $mask"
+      - name: "Run cpu-affinity-probe with a missing core (cpu_affinity: [0, 1023])"
+        # Core 1023 fits in a cpu_set_t but does not exist on the runner.
+        # The kernel would drop it and run the probe on core 0 alone; the
+        # daemon must refuse to start the node instead.
+        run: |
+          cd examples/cpu-affinity-probe
+          out=$(dora run dataflow-missing-core.yml --stop-after 3s 2>&1 || true)
+          echo "$out"
+          if echo "$out" | grep -q 'AFFINITY_MASK:'; then
+            echo "ERROR: probe ran although cpu_affinity [0, 1023] cannot be applied"
+            exit 1
+          fi
+          if ! echo "$out" | grep -qF 'cpu_affinity [0, 1023] of node probe could not be applied exactly'; then
+            echo "ERROR: expected the spawn error to name the node's cpu_affinity"
+            exit 1
+          fi
+          echo "OK: probe with a missing core did not start"
 
   redb-backend-smoke:
     # Regression test for #253. Proves the redb coordinator store survives
@@ -1355,6 +1372,25 @@ jobs:
       - name: Run proof harnesses
         run: scripts/qa/kani.sh
 
+  miri:
+    # Undefined-behavior check: run the curated unsafe-hotspot tests under
+    # Miri (scripts/qa/miri.sh lists them). Miri needs nightly Rust; the
+    # toolchain is pinned so a new nightly can't turn this job red on its own.
+    # Bump the date deliberately.
+    name: Miri UB check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: nightly-2026-12-02
+          components: miri
+      - name: Run Miri on the unsafe hotspots
+        env:
+          MIRI_TOOLCHAIN: nightly-2026-12-02
+        run: scripts/qa/miri.sh
+
   # ===== Moved from ci.yml (#1716) =====
   # Cross-platform Test + Examples + CLI Tests + Bench + Cross-check
   # + ROS2 bridge + MSRV. Run once daily; use qa-test locally for
@@ -1537,6 +1573,21 @@ jobs:
           Remove-Item "C:\Android" -Force -Recurse
           Remove-Item "C:\hostedtoolcache\windows\go" -Force -Recurse
           Remove-Item "C:\hostedtoolcache\windows\CodeQL" -Force -Recurse
+      # The C/C++ examples run `clang++` from PATH, and the MSVC STL rejects a
+      # clang older than it expects (STL1000, #4254). Put the clang Visual
+      # Studio bundles, which always matches its STL, ahead of the standalone
+      # LLVM.
+      - name: Use a Clang that matches the MSVC STL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $bundled = Join-Path $vs 'VC\Tools\Llvm\x64\bin'
+          if (-not (Test-Path "$bundled\clang++.exe")) { throw "Visual Studio bundles no clang in $bundled" }
+          Add-Content -Path $env:GITHUB_PATH -Value $bundled
+          $env:PATH = "$bundled;$env:PATH"
+          (Get-Command clang++).Source
+          clang++ --version
       # Examples call dora_cli as a library (via `examples/*/run.rs`) but the
       # daemon still spawns runtime nodes as child processes via
       # `which::which("dora")`. Build the CLI binary and add it to PATH so
@@ -1863,7 +1914,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Set up Python venv
@@ -2176,7 +2227,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Install pyarrow + numpy
@@ -2254,6 +2305,54 @@ jobs:
           name: ros2-zenoh-kilted-logs
           path: target/ros2-zenoh-logs
 
+  # ROS 2 DDS interop matrix (#4205): dora's Python bridge and YAML bridge
+  # against real rclpy peers over Fast-DDS and CycloneDDS, both directions.
+  # Known failures live in tests/ros2-dds/expected-failures.txt, so the job
+  # fails only on a new failure or on a fix whose entry was not removed.
+  ros2-dds-humble:
+    name: ROS2 DDS Interop (Humble)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      # The script builds the Python bridge wheel with maturin.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install maturin
+        run: pip install maturin
+      - run: scripts/ros2-dds-interop.sh humble all all
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ros2-dds-humble-logs
+          path: target/ros2-dds-logs
+
+  ros2-dds-kilted:
+    name: ROS2 DDS Interop (Kilted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      # The script builds the Python bridge wheel with maturin.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install maturin
+        run: pip install maturin
+      - run: scripts/ros2-dds-interop.sh kilted all all
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ros2-dds-kilted-logs
+          path: target/ros2-dds-logs
+
   # ===== MSRV check =====
   # Restored from upstream dora CI — verifies the minimum supported
   # Rust version declared in Cargo.toml.
@@ -2311,6 +2410,7 @@ jobs:
       - multi-daemon-late-subscriber
       - repeated-start-stop-routing
       - kani-proofs
+      - miri
       - test-cross-platform
       - examples
       - cli-tests
@@ -2320,6 +2420,8 @@ jobs:
       - ros2-bridge
       - ros2-zenoh-humble
       - ros2-zenoh-kilted
+      - ros2-dds-humble
+      - ros2-dds-kilted
       - msrv
     # `always() && contains(needs.*.result, 'failure')` covers both direct
     # failures and the case where build-cli fails and downstream jobs get
@@ -2425,6 +2527,10 @@ jobs:
                 # Needs Kani installed: make qa-kani-install
                 echo 'make qa-kani'
                 ;;
+              miri)
+                # Needs nightly + miri: make qa-miri-install
+                echo 'make qa-miri'
+                ;;
               test-cross-platform)
                 echo 'scripts/qa/ci-nightly-jobs.sh test-cross-platform'
                 ;;
@@ -2477,6 +2583,7 @@ jobs:
               multi-daemon-late-subscriber) echo '^multi-daemon late subscriber end-to-end$' ;;
               repeated-start-stop-routing) echo '^repeated start/stop routing end-to-end$' ;;
               kani-proofs) echo '^Kani formal-verification proofs$' ;;
+              miri) echo '^Miri UB check$' ;;
               test-cross-platform) echo '^Test \(.+\) \[nightly\]$' ;;
               examples) echo '^Examples \(.+\)$' ;;
               cli-tests) echo '^CLI Tests \(.+\)$' ;;
@@ -2488,6 +2595,8 @@ jobs:
               # an unmapped name there defaults to "report it".
               ros2-zenoh-humble) echo '^ROS2 Zenoh Interop \(Humble\)$' ;;
               ros2-zenoh-kilted) echo '^ROS2 Zenoh Interop \(Kilted\)$' ;;
+              ros2-dds-humble) echo '^ROS2 DDS Interop \(Humble\)$' ;;
+              ros2-dds-kilted) echo '^ROS2 DDS Interop \(Kilted\)$' ;;
               msrv) echo '^MSRV check$' ;;
               *) echo '' ;;
             esac
@@ -2884,6 +2993,7 @@ jobs:
       - multi-daemon-late-subscriber
       - repeated-start-stop-routing
       - kani-proofs
+      - miri
       - test-cross-platform
       - examples
       - cli-tests
@@ -2897,6 +3007,8 @@ jobs:
       # are advisory (`result` reads `success`), correct once that drops (#2987).
       - ros2-zenoh-humble
       - ros2-zenoh-kilted
+      - ros2-dds-humble
+      - ros2-dds-kilted
       - msrv
     # Inverse of `file-issue-on-failure`: on a scheduled run where the suite
     # actually ran (build-cli succeeded) and nothing failed or was cancelled

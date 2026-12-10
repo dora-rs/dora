@@ -126,7 +126,6 @@ The coordinator is an Axum-based WebSocket server that orchestrates distributed 
    CLI ◄──────────────────►  │  │   State    │  │ ◄──────────────────► Daemon(s)
                           │  │   Store    │  │
                           │  └────────────┘  │
-                          │  /api/artifacts  │
                           │  /health         │
                           └──────────────────┘
 ```
@@ -134,7 +133,6 @@ The coordinator is an Axum-based WebSocket server that orchestrates distributed 
 **WebSocket routes:**
 - `/api/control` — CLI control plane (build, start, stop, list, logs, topic subscribe)
 - `/api/daemon` — Daemon registration and event stream
-- `/api/artifacts/{build_id}/{node_id}` — Binary artifact downloads
 - `/health` — Health check endpoint
 
 **State management:** In-memory by default, optional persistent storage via `redb` backend.
@@ -452,6 +450,29 @@ There is no separate release message: lifetime follows the Arrow `Buffer` that h
 | Node SHM pool size | 8 MiB (`shared_memory_pool_size` or `DORA_NODE_SHM_POOL_SIZE`) |
 | `MAX_MESSAGE_BYTES` | 64 MiB, daemon (TCP) path only; the direct path is bounded by the node's SHM pool instead, and a payload that does not fit takes the daemon path |
 
+## Trust Model
+
+dora treats all nodes of a dataflow that run on the same machine as one trust domain, like the threads of one program. It does not defend a node against a misbehaving local peer.
+
+**Why.** Payloads of `ZERO_COPY_THRESHOLD` or more reach a receiver on the same machine without a copy: the receiver reads the sender's [Zenoh shared-memory](#zero-copy-shared-memory) buffer in place. The sender's process keeps its own writable mapping of that pool, and the operating system cannot revoke it. Arrow validates a payload once, when it is decoded, and its accessors trust that validation afterwards (for example, `StringArray::value` reads offsets without bounds checks). A sender that writes into a buffer after publishing it therefore causes undefined behavior in its receivers: out-of-bounds reads through rewritten offsets, invalid UTF-8 behind a `&str`, or, for any data type, a data race on memory the receiver holds as immutable. No validation in the receiver can prevent this without giving up zero-copy.
+
+**What senders must uphold.**
+
+- Never modify a sample after sending it. The node APIs enforce this: in Rust, sending consumes the sample; in Python, `send_output_raw`'s `send()` refuses while a memoryview of the sample is open and invalidates the sample afterwards; the C and C++ APIs, and Python's `send_output`, copy the data you pass into a fresh sample. So this only concerns code that reaches into shared memory on its own, for example by keeping a raw pointer or using `ctypes`.
+- Don't run code you do not trust as a node next to nodes that rely on its outputs being well-formed.
+
+**Paths without this exposure.** The receiver decodes from memory only it can write to when:
+
+- the payload is smaller than `ZERO_COPY_THRESHOLD` (heap-buffered Zenoh `put`)
+- the output takes the daemon path: the payload arrives over TCP into a `DataMessage::Vec` owned by the receiver
+- the sender runs on another machine: the bytes arrive over the network into the receiver's own buffers
+
+To run untrusted code, place it on another machine (or in an isolated VM or container without shared `/dev/shm`), so its data crosses the network. Processes running as the same OS user on one machine can also interfere with each other directly (for example with `ptrace`), so the OS user is the effective boundary on a single machine in any case.
+
+The daemon, coordinator and CLI are trusted components.
+
+A per-node opt-out, so that a receiver can mark an input as untrusted and have dora copy and validate it, is possible future work.
+
 ## Dataflow Specification
 
 ### YAML Format
@@ -642,10 +663,7 @@ dora/{network_id}/{dataflow_id}/output/{node_id}/{output_id}
 
 ### Build Distribution
 
-Three strategies via `DistributeStrategy`:
-- **Local** — each daemon builds from source (default)
-- **Scp** — CLI pushes built binaries via SSH/SCP
-- **Http** — daemons pull from coordinator's `/api/artifacts` endpoint
+Configured build steps run on the target machine. Prebuilt binaries must already exist there. The values `scp` and `http` are accepted for compatibility and use the same behavior as `local`.
 
 ### Machine Labels
 

@@ -12,3 +12,6 @@ license.workspace = true
 [dependencies]
 dora-node-api = { workspace = true, features = ["arrow-v59", "tracing"] }
 eyre = { workspace = true }
+
+[lints]
+workspace = true

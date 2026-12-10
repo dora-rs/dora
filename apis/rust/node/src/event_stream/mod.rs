@@ -23,6 +23,7 @@ use futures::{
 use futures_timer::Delay;
 use scheduler::{KeyedQueue, NON_INPUT_EVENT_QUEUE_SIZE, ParamKeyed, Scheduler};
 
+use self::arrival_bound::ZenohPayload;
 use self::thread::{EventItem, EventStreamThreadHandle};
 use crate::{
     DaemonCommunicationWrapper, PatternError,
@@ -30,7 +31,6 @@ use crate::{
         DaemonChannel,
         node_integration_testing::{convert_arrow_input_to_json, convert_output_to_json},
     },
-    event_stream::data_conversion::RawData,
     node::{ZENOH_TEARDOWN_TIMEOUT, teardown_with_timeout},
 };
 use dora_core::{
@@ -39,8 +39,10 @@ use dora_core::{
 };
 use eyre::{Context, eyre};
 
+pub(crate) use data_conversion::shared_data_to_arrow_array;
 pub use scheduler::Scheduler as EventScheduler;
 
+mod arrival_bound;
 mod data_conversion;
 mod event;
 /// Drop notifications for the daemon's opaque extension table.
@@ -53,7 +55,7 @@ mod scheduler;
 mod thread;
 
 /// Hand one zenoh-delivered event to the shared ingress channel, counting it as
-/// a drop if the channel is full.
+/// a drop if the channel is full. Returns whether the event was sent.
 ///
 /// The callback runs on zenoh's tokio IO worker, where `blocking_send` would
 /// panic, so the send is a `try_send` and a full channel means the payload is
@@ -72,10 +74,10 @@ fn send_or_count_ingress_drop(
     item: EventItem,
     input_id: &DataId,
     dropped: &AtomicU64,
-) {
+) -> bool {
     use tokio::sync::mpsc::error::TrySendError;
     match tx.try_send(item) {
-        Ok(()) => {}
+        Ok(()) => true,
         Err(TrySendError::Full(_)) => {
             // Rate-limit the log, but not on `drain_drop_counts()`: a formatted
             // `warn!` with a subscriber attached measures ~1.6 us against ~1.7 ns
@@ -104,10 +106,38 @@ fn send_or_count_ingress_drop(
                      node's input queue_sizes."
                 );
             }
+            false
         }
         Err(TrySendError::Closed(_)) => {
             // Normal shutdown: the receiver is gone, nothing to report.
+            false
         }
+    }
+}
+
+/// Hand one zenoh-delivered input to the shared ingress channel and, if it was
+/// sent, add it to its input's arrival bound (see `arrival_bound`).
+fn deliver_zenoh_input(
+    tx: &tokio::sync::mpsc::Sender<EventItem>,
+    bound: Option<&arrival_bound::ArrivalBound>,
+    input_id: &DataId,
+    metadata: dora_message::metadata::Metadata,
+    data: arrow::array::ArrayData,
+    dropped: &AtomicU64,
+) {
+    let (data, waiting) = match bound {
+        Some(bound) => bound.wrap(data, &metadata),
+        None => (ZenohPayload::Settled(data), None),
+    };
+    let item = EventItem::ZenohInput {
+        id: input_id.clone(),
+        metadata: Arc::new(metadata),
+        data,
+    };
+    if send_or_count_ingress_drop(tx, item, input_id, dropped)
+        && let (Some(bound), Some(waiting)) = (bound, waiting)
+    {
+        bound.admit(waiting);
     }
 }
 
@@ -553,6 +583,7 @@ impl EventStream {
         // Populated per subscribed input below and moved into `EventStream`, so
         // `drain_drop_counts` can read what the zenoh IO workers recorded.
         let mut ingress_drops: HashMap<DataId, Arc<AtomicU64>> = HashMap::new();
+        let stop_enqueued = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(session) = zenoh_session {
             use zenoh::Wait;
             use zenoh::qos::CongestionControl;
@@ -644,6 +675,12 @@ impl EventStream {
                     let input_id_cb = input_id.clone();
                     let ingress_drops_cb =
                         ingress_drops.entry(input_id.clone()).or_default().clone();
+                    let arrival_bound = arrival_bound::ArrivalBound::for_input(
+                        input_id.clone(),
+                        input,
+                        ingress_drops_cb.clone(),
+                        stop_enqueued.clone(),
+                    );
                     let decoder = decoder.clone();
                     let first_undecodable_cb = first_undecodable.clone();
                     let clock_cb = clock.clone();
@@ -820,14 +857,12 @@ impl EventStream {
                                             .lock()
                                             .unwrap_or_else(|p| p.into_inner()) = None;
                                     }
-                                    send_or_count_ingress_drop(
+                                    deliver_zenoh_input(
                                         &tx_cb,
-                                        EventItem::ZenohInput {
-                                            id: input_id_cb.clone(),
-                                            metadata: std::sync::Arc::new(metadata),
-                                            data,
-                                        },
+                                        arrival_bound.as_ref(),
                                         &input_id_cb,
+                                        metadata,
+                                        data,
                                         &ingress_drops_cb,
                                     );
                                 }));
@@ -891,7 +926,8 @@ impl EventStream {
 
         close_channel.register(dataflow_id, node_id.clone(), clock.new_timestamp())?;
 
-        let thread_handle = thread::init(node_id.clone(), tx, channel, clock.clone())?;
+        let thread_handle =
+            thread::init(node_id.clone(), tx, channel, clock.clone(), stop_enqueued)?;
 
         Ok(EventStream {
             node_id: node_id.clone(),
@@ -1087,8 +1123,7 @@ impl EventStream {
             return self.pop_scheduled(true);
         }
         let event = if !self.use_scheduler {
-            self.receiver
-                .recv()
+            self.recv_settled()
                 .await
                 .inspect(|item| self.record_or_poison(item))
                 .map(Self::convert_event_item)
@@ -1107,16 +1142,28 @@ impl EventStream {
             // previous "block until a retained event arrives" behavior while
             // checking `is_empty()` only twice in the common case instead of
             // once per drained event.
-            while self.scheduler.is_empty() {
-                match self.receiver.recv().await {
-                    Some(event) => self.add_event(event),
-                    None => break,
+            //
+            // The scheduler can also hold only messages whose payloads a newer
+            // arrival released after the drain. That arrival is still on its
+            // way through the channel, so go back to waiting for it.
+            let mut closed = false;
+            loop {
+                while !closed && self.scheduler.is_empty() {
+                    match self.receiver.recv().await {
+                        Some(event) => self.add_event(event),
+                        None => closed = true,
+                    }
+                }
+                while let Ok(event) = self.receiver.try_recv() {
+                    self.add_event(event);
+                }
+                if let Some(event) = self.next_settled() {
+                    break Some(Self::convert_event_item(event));
+                }
+                if closed {
+                    break None;
                 }
             }
-            while let Ok(event) = self.receiver.try_recv() {
-                self.add_event(event);
-            }
-            self.scheduler.next().map(Self::convert_event_item)
         };
 
         if let Some(ref event) = event {
@@ -1132,7 +1179,7 @@ impl EventStream {
         if !self.use_scheduler {
             return None;
         }
-        while let Some(item) = self.scheduler.next() {
+        while let Some(item) = self.next_settled() {
             if inputs_only
                 && !matches!(
                     &item,
@@ -1236,10 +1283,11 @@ impl EventStream {
     /// `max(10 × queue_size, 100)`.
     /// This method returns a map from input ID to the number of messages dropped
     /// since the last call.
-    /// Drops are reported per input across both loss sites — the scheduler's
-    /// per-input eviction and the shared zenoh ingress channel — so a caller
-    /// does not have to know which transport a payload took to learn it was
-    /// lost (#3282).
+    /// Drops are reported per input across every loss site — the scheduler's
+    /// per-input eviction, the arrival bound on zenoh inputs waiting in the
+    /// node, and the shared ingress channel overflowing — so a caller does
+    /// not have to know which transport a payload took to learn it was lost
+    /// (#3282).
     ///
     /// Parameter changes are never dropped: pending changes of one key are coalesced into one
     /// event (see [`EventScheduler`]), and this is not counted as a drop.
@@ -1276,6 +1324,43 @@ impl EventStream {
         }
         self.scheduler.add_event(event);
         self.scheduler_maybe_nonempty = true;
+    }
+
+    /// The next event in the scheduler, skipping zenoh inputs that their
+    /// arrival bound released while they were queued.
+    fn next_settled(&mut self) -> Option<EventItem> {
+        loop {
+            if let Some(item) = self.scheduler.next()?.settle() {
+                return Some(item);
+            }
+        }
+    }
+
+    /// The next event off the ingress channel, skipping zenoh inputs that
+    /// their arrival bound released. `None` once the channel is closed.
+    async fn recv_settled(&mut self) -> Option<EventItem> {
+        loop {
+            if let Some(item) = self.receiver.recv().await?.settle() {
+                return Some(item);
+            }
+        }
+    }
+
+    /// [`recv_settled`](Self::recv_settled) for the `Stream` path.
+    fn poll_recv_settled(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<EventItem>> {
+        loop {
+            match self.receiver.poll_recv(cx) {
+                std::task::Poll::Ready(Some(item)) => {
+                    if let Some(item) = item.settle() {
+                        return std::task::Poll::Ready(Some(item));
+                    }
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Record `event` to the optional `write_events_to` log. Every event taken
@@ -1357,22 +1442,26 @@ impl EventStream {
                 // bypass the daemon, so neither this recorder nor the daemon
                 // would otherwise capture them — silently dropping inputs from
                 // the `write_events_to` recording. Record them here too.
-                EventItem::ZenohInput { id, metadata, data } => {
-                    let array = arrow::array::make_array(data.clone());
-                    let mut event_json = convert_arrow_input_to_json(
-                        id,
-                        metadata,
-                        array,
-                        self.start_timestamp,
-                        false,
-                    )?;
-                    event_json.insert("type".into(), "Input".into());
-                    write_events_to.note_non_finite_params(insert_recorded_metadata(
-                        &mut event_json,
-                        &metadata.parameters,
-                    )?);
-                    Some(event_json.into())
-                }
+                // A released payload never reaches the node, so isn't recorded.
+                EventItem::ZenohInput { id, metadata, data } => match data.data() {
+                    None => None,
+                    Some(data) => {
+                        let array = arrow::array::make_array(data);
+                        let mut event_json = convert_arrow_input_to_json(
+                            id,
+                            metadata,
+                            array,
+                            self.start_timestamp,
+                            false,
+                        )?;
+                        event_json.insert("type".into(), "Input".into());
+                        write_events_to.note_non_finite_params(insert_recorded_metadata(
+                            &mut event_json,
+                            &metadata.parameters,
+                        )?);
+                        Some(event_json.into())
+                    }
+                },
                 _ => None,
             };
             if let Some(event_json) = event_json {
@@ -2014,8 +2103,7 @@ impl EventStream {
                 NodeEvent::InputRecovered { id } => Event::InputRecovered { id },
                 NodeEvent::NodeRestarted { id } => Event::NodeRestarted { id },
                 NodeEvent::Input { id, metadata, data } => {
-                    let data_inner = data.map(Arc::unwrap_or_clone);
-                    let result = data_to_arrow_array(data_inner);
+                    let result = shared_data_to_arrow_array(data.as_ref());
                     match result {
                         Ok(data) => {
                             let mut metadata = Arc::unwrap_or_clone(metadata);
@@ -2063,7 +2151,7 @@ impl EventStream {
                     id,
                     metadata,
                     // Already decoded in the subscriber callback (receipt order).
-                    data: dora_arrow_convert::internal::from_array_data(data),
+                    data: dora_arrow_convert::internal::from_array_data(data.into_settled_data()),
                 }
             }
 
@@ -2090,12 +2178,12 @@ pub enum TryRecvError {
 /// back an Arrow `Buffer` via `Buffer::from_custom_allocation`. Keeping the
 /// `ZBytes` alive keeps the underlying SHM mapping (or heap buffer) valid for
 /// the lifetime of the zero-copy Arrow buffer.
+///
+/// `ZBytes` is `Send + Sync` on its own, so this type is too (as Arrow's
+/// `Allocation` requires); no `unsafe impl` is needed, and the compiler keeps
+/// checking it if zenoh ever changes.
 #[allow(dead_code)] // field kept alive to own the zenoh buffer
 struct ZBytesAllocation(zenoh::bytes::ZBytes);
-// SAFETY: the wrapped `ZBytes` is only used to keep the backing allocation
-// alive; the bytes are treated as immutable for the Buffer's lifetime.
-unsafe impl Sync for ZBytesAllocation {}
-unsafe impl Send for ZBytesAllocation {}
 impl std::panic::RefUnwindSafe for ZBytesAllocation {}
 
 /// Wrap a zenoh payload as an Arrow `Buffer` — aliasing the zenoh SHM mapping
@@ -2120,6 +2208,29 @@ fn zenoh_payload_to_buffer(payload: zenoh::bytes::ZBytes) -> arrow::buffer::Buff
         }
         std::borrow::Cow::Owned(vec) => arrow::buffer::Buffer::from_vec(vec),
     }
+}
+
+/// Copy an `@schema` sample's payload into a buffer the decoder can retain.
+///
+/// Unlike [`zenoh_payload_to_buffer`], this never borrows: the decoder keeps
+/// schemas for as long as the input lives (up to its retained-set size), and
+/// a view of a heap-`put` sample points into one of zenoh's receive batch
+/// buffers. Retaining that view would keep the whole batch buffer (up to the
+/// link MTU) out of zenoh's pool per schema, for a payload of a few hundred
+/// bytes. `prime_in_band` copies for the same reason.
+fn schema_sample_to_buffer(payload: &zenoh::bytes::ZBytes) -> arrow::buffer::Buffer {
+    arrow::buffer::Buffer::from_vec(payload.to_bytes().into_owned())
+}
+
+/// The `@schema` subscriber callback's work: install the schema carried by
+/// `payload` into `decoder`, keyed by the hash of its bytes.
+fn prime_from_schema_sample(
+    decoder: &mut crate::arrow_utils::ipc_encode::InputDecoder,
+    payload: &zenoh::bytes::ZBytes,
+) -> eyre::Result<()> {
+    let buffer = schema_sample_to_buffer(payload);
+    let hash = crate::node::fnv1a(buffer.as_slice());
+    decoder.set_schema_raw(hash, buffer)
 }
 
 /// Declare the `@schema` AdvancedSubscriber for an input: its callback primes
@@ -2166,14 +2277,12 @@ fn declare_schema_subscriber(
         .callback(move |sample| {
             // catch_unwind: a panic must not unwind through zenoh's IO worker.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let buffer = zenoh_payload_to_buffer(sample.payload().clone());
-                let hash = crate::node::fnv1a(buffer.as_slice());
                 let mut decoder = decoder.lock().unwrap_or_else(|poison| {
                     let mut guard = poison.into_inner();
                     guard.reset();
                     guard
                 });
-                if let Err(e) = decoder.set_schema_raw(hash, buffer) {
+                if let Err(e) = prime_from_schema_sample(&mut decoder, sample.payload()) {
                     tracing::warn!(input = %input_id_cb, "failed to prime decoder from @schema sample: {e}");
                 }
             }));
@@ -2309,10 +2418,7 @@ fn prime_in_band(
 pub fn data_to_arrow_array(
     data: Option<DataMessage>,
 ) -> eyre::Result<Arc<dyn arrow::array::Array>> {
-    // `DataMessage` has a single infallible variant, so the conversion cannot
-    // fail; the only fallible step is `into_arrow_array`.
-    let raw_data = data.map_or(RawData::Empty, |DataMessage::Vec(v)| RawData::Vec(v));
-    raw_data.into_arrow_array().map(arrow::array::make_array)
+    shared_data_to_arrow_array(data.map(Arc::new).as_ref())
 }
 
 impl Stream for EventStream {
@@ -2352,7 +2458,7 @@ impl Stream for EventStream {
             self.scheduler_maybe_nonempty = false;
         }
 
-        let poll = self.receiver.poll_recv(cx);
+        let poll = self.poll_recv_settled(cx);
         // This path bypasses `add_event`, so record the event here — otherwise
         // a node reading with `StreamExt::next()` writes an empty `events`
         // array that is still marked `clean`.
@@ -2555,8 +2661,14 @@ impl WriteEventsTo {
         );
         inputs_file.insert("events".into(), events_buffer.into());
 
-        serde_json::to_writer_pretty(file, &inputs_file)
+        // `serde_json` issues a separate `write` per token, so writing to the
+        // bare `File` cost one syscall per token of the whole recording,
+        // during the node's shutdown. Buffer it, and flush explicitly: a
+        // `BufWriter` dropped with unwritten data swallows the write error.
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, &inputs_file)
             .context("failed to write events to file")?;
+        std::io::Write::flush(&mut writer).context("failed to write events to file")?;
         Ok(())
     }
 }
@@ -2620,6 +2732,41 @@ mod tests {
 
     mod param_state;
     mod param_state_cost;
+
+    /// The `@schema` callback must hand the decoder its own copy: the
+    /// zero-copy view `zenoh_payload_to_buffer` makes would keep the sample's
+    /// backing allocation (a zenoh receive batch buffer) alive for as long as
+    /// the decoder retains the schema.
+    #[test]
+    fn a_schema_sample_is_retained_as_a_copy_of_the_zenoh_payload() {
+        use crate::arrow_utils::ipc_encode::{
+            InputDecoder, encode_ipc_into_data, ipc_fast_path_len_data, schema_block_and_hash,
+        };
+
+        let data = arrow::array::Array::into_data(arrow::array::Int32Array::from(vec![1, 2, 3]));
+        let mut stream = vec![0u8; ipc_fast_path_len_data(&data).expect("fast-path eligible")];
+        encode_ipc_into_data(&data, &mut stream).unwrap();
+        let (_, schema) = schema_block_and_hash(&stream).expect("full stream has a schema block");
+        let hash = crate::node::fnv1a(schema);
+
+        let payload = zenoh::bytes::ZBytes::from(schema.to_vec());
+        let backing = payload.to_bytes().as_ptr();
+        // The data path's conversion borrows; that is what makes the copy
+        // necessary here.
+        assert_eq!(zenoh_payload_to_buffer(payload.clone()).as_ptr(), backing);
+
+        let mut decoder = InputDecoder::new();
+        prime_from_schema_sample(&mut decoder, &payload).unwrap();
+        let retained = decoder
+            .retained_schema(hash)
+            .expect("the sample's schema is retained under its hash");
+        assert_eq!(retained.as_slice(), schema);
+        assert_ne!(
+            retained.as_ptr(),
+            backing,
+            "the decoder must not retain a view of the zenoh payload"
+        );
+    }
 
     fn input_with_queue_size(queue_size: usize) -> Input {
         serde_yaml::from_str(&format!("source: a/out\nqueue_size: {queue_size}\n"))
@@ -3465,10 +3612,10 @@ mod tests {
             EventItem::ZenohInput {
                 id: "zenoh".parse().unwrap(),
                 metadata,
-                data: {
+                data: ZenohPayload::Settled({
                     use arrow::array::Array;
                     arrow::array::Int32Array::from(vec![1]).into_data()
-                },
+                }),
             },
             EventItem::NodeEvent {
                 event: NodeEvent::Stop,
@@ -3704,10 +3851,10 @@ mod tests {
                 dora_core::uhlc::HLC::default().new_timestamp(),
                 params,
             )),
-            data: {
+            data: ZenohPayload::Settled({
                 use arrow::array::Array;
                 arrow::array::Int32Array::from(vec![3]).into_data()
-            },
+            }),
         })
         .unwrap();
         drop(tx);
@@ -4374,10 +4521,10 @@ mod tests {
             metadata: std::sync::Arc::new(Metadata::new(
                 dora_core::uhlc::HLC::default().new_timestamp(),
             )),
-            data: {
+            data: ZenohPayload::Settled({
                 use arrow::array::Array;
                 arrow::array::Int32Array::from(vec![1]).into_data()
-            },
+            }),
         });
 
         let drained = events.recv();
@@ -4592,10 +4739,10 @@ mod tests {
         let zenoh_item = EventItem::ZenohInput {
             id: DataId::from("in".to_string()),
             metadata: Arc::new(metadata.clone()),
-            data: {
+            data: ZenohPayload::Settled({
                 use arrow::array::Array;
                 arrow::array::Int32Array::from(vec![1]).into_data()
-            },
+            }),
         };
         let Event::Input {
             metadata: user_metadata,
@@ -4745,6 +4892,296 @@ mod tests {
         );
     }
 
+    // ---- arrival bound: zenoh inputs held to queue_size from arrival ----
+
+    /// An `EventStream` that reads a `capacity`-deep channel the test feeds
+    /// through `deliver_zenoh_input`, with `input` held to `queue_size` on
+    /// arrival and in the scheduler, as `init` configures both.
+    fn stream_with_arrival_bound(
+        input: &DataId,
+        queue_size: usize,
+        capacity: usize,
+    ) -> (
+        crate::DoraNode,
+        EventStream,
+        tokio::sync::mpsc::Sender<EventItem>,
+        arrival_bound::ArrivalBound,
+    ) {
+        let (node, mut events) = test_event_stream();
+        let _ = events.recv(); // drain the initial Stop
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+        events.receiver = rx;
+        events.stop_received = false;
+        events.use_scheduler = true;
+        events.scheduler = Scheduler::with_policies(
+            HashMap::from([(input.clone(), (queue_size, VecDeque::new()))]),
+            HashMap::new(),
+        );
+        let dropped = events
+            .ingress_drops
+            .entry(input.clone())
+            .or_default()
+            .clone();
+        let bound = arrival_bound::ArrivalBound::for_input(
+            input.clone(),
+            &input_with_queue_size(queue_size),
+            dropped,
+            Arc::default(),
+        )
+        .unwrap();
+        (node, events, tx, bound)
+    }
+
+    fn arrive(
+        events: &EventStream,
+        tx: &tokio::sync::mpsc::Sender<EventItem>,
+        bound: &arrival_bound::ArrivalBound,
+        id: &DataId,
+        value: i32,
+        params: MetadataParameters,
+    ) {
+        use arrow::array::Array;
+        deliver_zenoh_input(
+            tx,
+            Some(bound),
+            id,
+            Metadata::from_parameters(uhlc::HLC::default().new_timestamp(), params),
+            arrow::array::Int32Array::from(vec![value]).into_data(),
+            &events.ingress_drops[id],
+        );
+    }
+
+    /// Sends a daemon event the way the event thread forwards it.
+    fn forward(
+        tx: &tokio::sync::mpsc::Sender<EventItem>,
+        bound: &arrival_bound::ArrivalBound,
+        event: NodeEvent,
+    ) {
+        thread::note_stream_end(&event, bound.stop_enqueued());
+        tx.try_send(EventItem::NodeEvent { event }).unwrap();
+    }
+
+    /// The `Int32` value of each event `received` on `input`, `None` for any
+    /// other payload.
+    fn input_values(received: &[Event], input: &DataId) -> Vec<Option<i32>> {
+        received
+            .iter()
+            .filter_map(|event| match event {
+                Event::Input { id, data, .. } if id == input => Some(i32::try_from(data).ok()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn receive_with_recv(events: &mut EventStream) -> Vec<Event> {
+        std::iter::from_fn(|| events.recv()).collect()
+    }
+
+    fn receive_with_stream(events: &mut EventStream) -> Vec<Event> {
+        std::iter::from_fn(|| futures::executor::block_on(futures::StreamExt::next(events)))
+            .collect()
+    }
+
+    /// A node that falls behind gets the newest `queue_size` messages of an
+    /// input; the older ones were released while they waited, are never
+    /// delivered on either read path, and count as drops. Other inputs are
+    /// untouched.
+    #[test]
+    fn inputs_released_on_arrival_are_skipped() {
+        for receive_all in [receive_with_recv, receive_with_stream] {
+            let cam = DataId::from("cam".to_string());
+            let (_node, mut events, tx, bound) = stream_with_arrival_bound(&cam, 2, 16);
+            let other = DataId::from("other".to_string());
+            events.ingress_drops.insert(other.clone(), Arc::default());
+            let unbounded = arrival_bound::ArrivalBound::for_input(
+                other.clone(),
+                &input_with_queue_size(10),
+                Arc::default(),
+                Arc::default(),
+            )
+            .unwrap();
+
+            for value in 1..=5 {
+                arrive(&events, &tx, &bound, &cam, value, MetadataParameters::new());
+                arrive(
+                    &events,
+                    &tx,
+                    &unbounded,
+                    &other,
+                    value,
+                    MetadataParameters::new(),
+                );
+            }
+            drop(tx);
+
+            let received = receive_all(&mut events);
+            assert_eq!(input_values(&received, &cam), [Some(4), Some(5)]);
+            assert_eq!(
+                input_values(&received, &other),
+                (1..=5).map(Some).collect::<Vec<_>>()
+            );
+            assert_eq!(events.drain_drop_counts().get(&cam), Some(&3));
+        }
+    }
+
+    /// A message the full channel turns away doesn't push out one that is
+    /// already waiting.
+    #[test]
+    fn an_arrival_dropped_at_a_full_channel_releases_nothing() {
+        let cam = DataId::from("cam".to_string());
+        let (_node, mut events, tx, bound) = stream_with_arrival_bound(&cam, 2, 2);
+        for value in 1..=3 {
+            arrive(&events, &tx, &bound, &cam, value, MetadataParameters::new());
+        }
+        drop(tx);
+
+        let received = receive_with_recv(&mut events);
+        assert_eq!(input_values(&received, &cam), [Some(1), Some(2)]);
+        assert_eq!(events.drain_drop_counts().get(&cam), Some(&1));
+    }
+
+    /// The node reads nothing that arrives after `Stop`, so a message behind
+    /// `Stop` doesn't release the one ahead of it, which the `Stream` path
+    /// still delivers.
+    #[test]
+    fn arrivals_behind_stop_release_nothing() {
+        for end in [NodeEvent::Stop, NodeEvent::AllInputsClosed] {
+            let cam = DataId::from("cam".to_string());
+            let (_node, mut events, tx, bound) = stream_with_arrival_bound(&cam, 1, 16);
+            arrive(&events, &tx, &bound, &cam, 1, MetadataParameters::new());
+            forward(&tx, &bound, end);
+            arrive(&events, &tx, &bound, &cam, 2, MetadataParameters::new());
+            drop(tx);
+
+            let received = receive_with_stream(&mut events);
+            assert_eq!(input_values(&received, &cam), [Some(1)]);
+            assert_eq!(events.drain_drop_counts().get(&cam), None);
+        }
+    }
+
+    /// The bound covers messages the node already moved into the scheduler:
+    /// newer arrivals release them there, every read path skips them, and each
+    /// counts as one drop, not a second one when the scheduler evicts it.
+    #[test]
+    fn inputs_released_while_queued_are_skipped_and_counted_once() {
+        for receive_all in [receive_with_recv, receive_with_stream] {
+            let cam = DataId::from("cam".to_string());
+            let (_node, mut events, tx, bound) = stream_with_arrival_bound(&cam, 2, 16);
+            arrive(&events, &tx, &bound, &cam, 1, MetadataParameters::new());
+            arrive(&events, &tx, &bound, &cam, 2, MetadataParameters::new());
+            events.absorb_ready_events();
+            arrive(&events, &tx, &bound, &cam, 3, MetadataParameters::new());
+            arrive(&events, &tx, &bound, &cam, 4, MetadataParameters::new());
+            drop(tx);
+
+            let received = receive_all(&mut events);
+            assert_eq!(input_values(&received, &cam), [Some(3), Some(4)]);
+            assert_eq!(events.drain_drop_counts().get(&cam), Some(&2));
+        }
+    }
+
+    /// A newer arrival can release the only queued message right after `recv`
+    /// drained the channel, so `recv` finds nothing to deliver. It waits for
+    /// that arrival rather than reporting the stream as closed.
+    #[test]
+    fn recv_waits_when_every_queued_message_was_released() {
+        use arrow::array::Array;
+        let cam = DataId::from("cam".to_string());
+        let (_node, mut events, tx, bound) = stream_with_arrival_bound(&cam, 1, 16);
+        arrive(&events, &tx, &bound, &cam, 1, MetadataParameters::new());
+        events.absorb_ready_events();
+
+        // Message 2 releases message 1 but reaches the channel only later, as
+        // when its callback runs between the drain and the pop.
+        let metadata = Metadata::new(uhlc::HLC::default().new_timestamp());
+        let (data, waiting) = bound.wrap(
+            arrow::array::Int32Array::from(vec![2]).into_data(),
+            &metadata,
+        );
+        bound.admit(waiting.unwrap());
+
+        let waited = events.recv_timeout(Duration::from_millis(100));
+        assert!(matches!(waited, Some(Event::Error(_))), "got {waited:?}");
+
+        tx.try_send(EventItem::ZenohInput {
+            id: cam.clone(),
+            metadata: Arc::new(metadata),
+            data,
+        })
+        .unwrap();
+        drop(tx);
+        let received = receive_with_recv(&mut events);
+        assert_eq!(input_values(&received, &cam), [Some(2)]);
+    }
+
+    /// An input queued when `Stop` is delivered is still delivered after it:
+    /// the arrivals behind `Stop` don't release it.
+    #[test]
+    fn inputs_queued_before_stop_are_delivered_after_it() {
+        let cam = DataId::from("cam".to_string());
+        let (_node, mut events, tx, bound) = stream_with_arrival_bound(&cam, 1, 16);
+        arrive(&events, &tx, &bound, &cam, 1, MetadataParameters::new());
+        forward(&tx, &bound, NodeEvent::Stop);
+        assert!(matches!(events.recv(), Some(Event::Stop(_))));
+
+        arrive(&events, &tx, &bound, &cam, 2, MetadataParameters::new());
+        drop(tx);
+        let received = receive_with_recv(&mut events);
+        assert_eq!(input_values(&received, &cam), [Some(1)]);
+    }
+
+    /// A released `flush: true` chunk still flushes, on both read paths: the
+    /// stale chunks that a pattern-aware wait buffered are discarded, not
+    /// delivered.
+    #[test]
+    fn a_released_flush_still_flushes() {
+        for receive_all in [receive_with_recv, receive_with_stream] {
+            let audio = DataId::from("audio".to_string());
+            let (_node, mut events, tx, bound) = stream_with_arrival_bound(&audio, 1, 16);
+            events.buffer_passthrough(passthrough_input(&audio, None));
+
+            let mut flush = MetadataParameters::new();
+            flush.insert(dora_message::metadata::FLUSH.into(), Parameter::Bool(true));
+            arrive(&events, &tx, &bound, &audio, 1, flush);
+            arrive(&events, &tx, &bound, &audio, 2, MetadataParameters::new());
+            drop(tx);
+
+            let received = receive_all(&mut events);
+            assert_eq!(
+                input_values(&received, &audio),
+                [Some(2)],
+                "got {received:?}"
+            );
+        }
+    }
+
+    /// A released `flush: true` chunk flushes the stale chunks queued in the
+    /// scheduler too, so they are discarded rather than counted as drops when
+    /// newer chunks evict them.
+    #[test]
+    fn a_released_flush_flushes_the_queue() {
+        let audio = DataId::from("audio".to_string());
+        let (_node, mut events, tx, bound) = stream_with_arrival_bound(&audio, 1, 16);
+        events.add_event(EventItem::ZenohInput {
+            id: audio.clone(),
+            metadata: Arc::new(Metadata::new(uhlc::HLC::default().new_timestamp())),
+            data: ZenohPayload::Settled({
+                use arrow::array::Array;
+                arrow::array::Int32Array::from(vec![0]).into_data()
+            }),
+        });
+
+        let mut flush = MetadataParameters::new();
+        flush.insert(dora_message::metadata::FLUSH.into(), Parameter::Bool(true));
+        arrive(&events, &tx, &bound, &audio, 1, flush);
+        arrive(&events, &tx, &bound, &audio, 2, MetadataParameters::new());
+        drop(tx);
+
+        let received = receive_with_recv(&mut events);
+        assert_eq!(input_values(&received, &audio), [Some(2)]);
+        assert_eq!(events.drain_drop_counts().get(&audio), Some(&1));
+    }
+
     // ---- #3282: zenoh-path ingress drops must reach drain_drop_counts() ----
 
     fn zenoh_item(id: &str) -> EventItem {
@@ -4753,7 +5190,9 @@ mod tests {
         EventItem::ZenohInput {
             id: DataId::from(id.to_string()),
             metadata: std::sync::Arc::new(Metadata::new(ts)),
-            data: dora_arrow_convert::internal::into_array_ref(().into_arrow()).to_data(),
+            data: ZenohPayload::Settled(
+                dora_arrow_convert::internal::into_array_ref(().into_arrow()).to_data(),
+            ),
         }
     }
 

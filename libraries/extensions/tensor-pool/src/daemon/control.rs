@@ -136,26 +136,20 @@ pub(crate) async fn publish_pool_message(
     Ok(())
 }
 
-/// Release a cross-machine pool from the freeing daemon: unlink this
-/// machine's mirror (self-machine-qualified name; on the origin daemon
-/// the unlink is a harmless NotFound no-op) and publish a targeted
-/// `FreePool` so the peer drops its tracking entry. The publish is
-/// Remote-only — the initiator never receives its own echo, so it must
-/// unlink its own mirror here. The caller has already removed the
-/// cross_pools entry and passes the recorded peer (the pool's other
-/// machine) as the free target.
-pub(crate) async fn release_cross_pool(
+/// Tell the pool's other machine that the freeing daemon released a
+/// cross-machine pool: a targeted `FreePool` so the peer drops its
+/// tracking entry (and, on the mirror side, its segment). The publish is
+/// Remote-only — the initiator never receives its own echo — so the
+/// caller must already have released its own side with
+/// [`release_cross_pool_entry`], whose entry names the peer.
+pub(crate) async fn publish_cross_pool_free(
     session: &zenoh::Session,
     clock: &Arc<HLC>,
     dataflow_id: &Uuid,
-    machine_id: &str,
     peer_machine_id: &str,
     shared_memory_id: &str,
     shm_provider: Option<&ShmProvider<PosixShmProviderBackend>>,
 ) {
-    if !unlink_cross_pool_segment(machine_id, &dataflow_id.to_string(), shared_memory_id) {
-        return;
-    }
     tracing::info!("memory pool: forwarding free of {shared_memory_id} to peer {peer_machine_id}");
     if let Err(e) = publish_pool_message(
         session,
@@ -179,11 +173,49 @@ pub(crate) async fn release_cross_pool(
 /// repeats across concurrently running dataflows and an ack could
 /// satisfy the wrong registration.
 pub(crate) type RegisterAckSenders = std::sync::Mutex<
-    std::collections::HashMap<
-        (Uuid, String),
-        tokio::sync::oneshot::Sender<(bool, bool, Option<u16>, Option<std::net::SocketAddr>)>,
-    >,
+    std::collections::HashMap<(Uuid, String), tokio::sync::oneshot::Sender<RegisterAckReply>>,
 >;
+
+/// The fields of a [`PeerMessage::RegisterAck`] the waiting register task
+/// needs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RegisterAckReply {
+    pub(crate) ok: bool,
+    pub(crate) direct: bool,
+    pub(crate) data_port: Option<u16>,
+    pub(crate) data_addr: Option<std::net::SocketAddr>,
+    pub(crate) data_auth: bool,
+}
+
+impl RegisterAckReply {
+    /// The mirror's direct-TCP data listener this origin should write to.
+    ///
+    /// The explicitly advertised address wins: the coordinator-derived one
+    /// (`peer_ip`, the mirror daemon's WS source address) is the wrong dial
+    /// target under NAT, on a multi-homed host, or with a same-host
+    /// coordinator. `Ok(None)` when the mirror has no listener. `Err` when
+    /// it has one but the two daemons disagree on the auth token
+    /// (`origin_has_token` against [`Self::data_auth`]): the origin must
+    /// stay on the zenoh relay rather than lose writes to it (#4211).
+    pub(crate) fn direct_endpoint(
+        &self,
+        peer_ip: std::net::IpAddr,
+        origin_has_token: bool,
+    ) -> Result<Option<std::net::SocketAddr>, String> {
+        let Some(endpoint) = self.data_addr.or_else(|| {
+            self.data_port
+                .map(|data_port| std::net::SocketAddr::new(peer_ip, data_port))
+        }) else {
+            return Ok(None);
+        };
+        match direct_auth_mismatch(origin_has_token, self.data_auth) {
+            None => Ok(Some(endpoint)),
+            Some(mismatch) => Err(format!(
+                "not using the direct-TCP data listener {endpoint}: {mismatch}"
+            )),
+        }
+    }
+}
 pub(crate) static CROSS_REGISTER_PENDING: std::sync::LazyLock<RegisterAckSenders> =
     std::sync::LazyLock::new(RegisterAckSenders::default);
 

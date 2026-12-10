@@ -136,6 +136,7 @@ impl PoolState {
                 direct,
                 data_port,
                 data_addr,
+                data_auth,
                 ..
             } => {
                 // Complete a synchronous cross-machine register: hand the
@@ -145,7 +146,13 @@ impl PoolState {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&(dataflow_id, shared_memory_id))
                 {
-                    let _ = tx.send((ok, direct, data_port, data_addr));
+                    let _ = tx.send(RegisterAckReply {
+                        ok,
+                        direct,
+                        data_port,
+                        data_addr,
+                        data_auth,
+                    });
                 }
                 Ok(())
             }
@@ -352,6 +359,7 @@ impl PoolState {
                             error,
                             data_port,
                             data_addr,
+                            data_auth: data_listener_requires_token(),
                         },
                         shm_provider.as_deref(),
                     )
@@ -363,8 +371,15 @@ impl PoolState {
                 Ok(())
             }
             PeerMessage::Free { shared_memory_id } => {
-                self.tensor_pool
-                    .unregister_cross_pool(&dataflow_id.to_string(), &shared_memory_id);
+                // Unlinks only a mirror this daemon recorded creating: on
+                // the origin, or for a pool that was never cross-machine
+                // here, the id's derived name may be a live local segment
+                // (#4241).
+                let released = release_cross_pool_entry(
+                    &self.tensor_pool,
+                    &dataflow_id.to_string(),
+                    &shared_memory_id,
+                );
                 // The replicated mirror descriptor goes away with the
                 // pool — through the notify path so receiver nodes on
                 // this machine learn via `drain_dropped` and release
@@ -390,15 +405,9 @@ impl PoolState {
                     .lock()
                     .await
                     .remove(&(dataflow_id, shared_memory_id.to_string()));
-                // Same machine-qualified id as `create_cross_pool_shmem`.
-                if !unlink_cross_pool_segment(
-                    svc.machine_id().unwrap_or_default().as_str(),
-                    &dataflow_id.to_string(),
-                    &shared_memory_id,
-                ) {
-                    return Ok(());
+                if released.is_some() {
+                    tracing::info!("memory pool: freed cross-machine pool {shared_memory_id}");
                 }
-                tracing::info!("memory pool: freed cross-machine pool {shared_memory_id}");
                 Ok(())
             }
         }
@@ -898,24 +907,23 @@ impl PoolState {
                             )
                             .await
                             {
-                                Ok(Ok((true, ack_direct, ack_data_port, ack_data_addr))) => {
+                                Ok(Ok(ack)) if ack.ok => {
                                     // Direct-TCP data plane: remember the
                                     // mirror's data listener so per-frame
-                                    // writes bypass the zenoh relay. The
-                                    // explicitly advertised address wins —
-                                    // the coordinator-derived one
-                                    // (`peer_addr.ip()`, the mirror daemon's
-                                    // WS source address) is the wrong dial
-                                    // target under NAT / multi-homed /
-                                    // same-host coordinator deployment.
-                                    let endpoint = ack_data_addr.or_else(|| {
-                                        ack_data_port.map(|data_port| {
-                                            std::net::SocketAddr::new(
-                                                peer_addr.ip(),
-                                                data_port,
-                                            )
-                                        })
-                                    });
+                                    // writes bypass the zenoh relay.
+                                    let endpoint = ack
+                                        .direct_endpoint(
+                                            peer_addr.ip(),
+                                            cross_data_auth_token().is_some(),
+                                        )
+                                        .unwrap_or_else(|e| {
+                                            tracing::warn!(
+                                                "memory pool: pool {shared_memory_id} on \
+                                                 machine \"{machine_id}\": {e}; writes go \
+                                                 over the zenoh relay"
+                                            );
+                                            None
+                                        });
                                     if let Some(endpoint) = endpoint {
                                         cross_data_endpoints
                                             .lock()
@@ -973,10 +981,10 @@ impl PoolState {
                                         );
                                     });
                                     reply = Ok(());
-                                    direct = ack_direct;
+                                    direct = ack.direct;
                                     break;
                                 }
-                                Ok(Ok((false, _, _, _))) => {
+                                Ok(Ok(_)) => {
                                     reply = Err(format!(
                                         r#"machine "{machine_id}" resolved but remote pool creation failed: remote returned ok=false; cross-machine memory pool not created"#
                                     ));
@@ -1023,19 +1031,19 @@ impl PoolState {
             }
             NodeRequest::Free { shared_memory_id } => {
                 // Drop the cross_pools entry and, when the pool was
-                // cross-machine, publish the targeted `PeerMessage::Free` and unlink
-                // this machine's mirror.
-                let peer = self
-                    .tensor_pool
-                    .unregister_cross_pool(&dataflow_id.to_string(), &shared_memory_id)
-                    .map(|entry| entry.peer_machine);
-                if let Some(peer) = &peer {
-                    release_cross_pool(
+                // cross-machine, unlink the mirror this machine recorded
+                // (if it is the mirror side) and publish the targeted
+                // `PeerMessage::Free` to the pool's other machine.
+                if let Some(entry) = release_cross_pool_entry(
+                    &self.tensor_pool,
+                    &dataflow_id.to_string(),
+                    &shared_memory_id,
+                ) {
+                    publish_cross_pool_free(
                         &svc.zenoh_session(),
                         &svc.clock(),
                         &dataflow_id,
-                        svc.machine_id().unwrap_or_default().as_str(),
-                        peer,
+                        &entry.peer_machine,
                         &shared_memory_id,
                         self.shm_provider.as_deref(),
                     )
@@ -1046,8 +1054,8 @@ impl PoolState {
                 // resolves the segment). Remove it here — and let
                 // `free_tensor_pool` unlink the *actual* sender segment
                 // (the metadata's `shared_memory_name` is the real
-                // `name=`, which the derived-name unlink in
-                // `release_cross_pool` misses, leaving the /dev/shm
+                // `name=`, which the mirror-only unlink in
+                // `release_cross_pool_entry` leaves alone, leaving the /dev/shm
                 // object behind). Not-found (local pools, auto-named
                 // cross-machine pools) is fine — the table is only
                 // populated on the explicit-name path (何勇 review
@@ -1122,7 +1130,7 @@ impl PoolState {
         tokio::spawn(accept_cross_data_connections(
             listener,
             cross_data_max_connections(),
-            move |mut stream, peer| {
+            move |mut stream, peer, slot| {
                 let (tensor_pool, machine_id, session, clock, shm_provider) = (
                     tensor_pool.clone(),
                     machine_id.clone(),
@@ -1131,18 +1139,24 @@ impl PoolState {
                     shm_provider.clone(),
                 );
                 async move {
-                    match admit_fresh_cross_data_conn(&mut stream, CROSS_DATA_FIRST_FRAME_TIMEOUT)
-                        .await
+                    // Held until the connection is done: it is what counts
+                    // the connection towards the listener's cap.
+                    let _permit = match admit_fresh_cross_data_conn(
+                        &mut stream,
+                        CROSS_DATA_FIRST_FRAME_TIMEOUT,
+                        slot,
+                    )
+                    .await
                     {
-                        Ok(true) => {}
-                        Ok(false) => return,
+                        Ok(Some(permit)) => permit,
+                        Ok(None) => return,
                         Err(e) => {
                             tracing::warn!(
                                 "memory pool: direct-TCP connection from {peer} dropped: {e}"
                             );
                             return;
                         }
-                    }
+                    };
                     loop {
                         match serve_cross_data_frame(
                             &tensor_pool,

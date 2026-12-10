@@ -36,12 +36,7 @@ widestring = "1.2.1"
 # Version comes from `[workspace.dependencies]`; the ROS distro is selected by
 # the `ros2-*` features above.
 ros2-client = { workspace = true }
-# No longer pinned to `=0.11.4`. That pin existed because rustdds 0.11.5-0.13.x
-# depended unconditionally on `pnet`, whose `pnet_datalink` links `Packet.lib`
-# on Windows (https://github.com/Atostek/RustDDS/issues/375). 0.14 replaced
-# `pnet` with `netdev`, which uses `windows-sys` and needs no npcap SDK, so the
-# issue is closed and Windows builds the bridge again.
-rustdds = "0.14"
+netdev = { workspace = true }
 eyre = { workspace = true }
 tracing = { workspace = true }
 flume = "0.12.0"
@@ -145,3 +140,11 @@ required-features = ["ros2-examples"]
 name = "cxx-ros2-dataflow-action-server"
 path = "../../../examples/ros2-bridge/c++/action-server/run.rs"
 required-features = ["ros2-examples"]
+
+# Outside the 1.x guarantee (docs/api-rust.md, "Stability scope at 1.0"):
+# the Rust Semantic Review page shows its breaking changes as allowed.
+[package.metadata.rust-semantic-review]
+allow-breaking-changes = true
+
+[lints]
+workspace = true

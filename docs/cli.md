@@ -508,7 +508,7 @@ dora record <DATAFLOW_YAML> [OPTIONS]
 
 Default mode injects a record node into the dataflow. `--proxy` mode requires a running dataflow and `enable_debug_inspection: true`.
 
-**Recording completeness.** The injected record node writes to disk, so a producer burst or a stalled write can outrun it, and the messages it could not take are dropped before the writer sees them. `--queue-size` is how much slack each recorded topic gets; the depth also sizes the node's zenoh ingress channel, which is what zero-copy payloads (>=4 KB) actually overflow. Raise it to ride out longer stalls, at the cost of the memory the buffered payloads hold -- peak resident is roughly `2 x queue_size x payload size` per topic (the per-input scheduler queue and the shared ingress channel can each hold a full depth), which is a lot for video frames. For payloads at or above the zero-copy threshold, a buffered message also pins its shared-memory region: once a stalled recorder holds more than the producer's pool (`DORA_NODE_SHM_POOL_SIZE`, 8 MiB by default) can spare, that producer falls back to heap copies for all its consumers.
+**Recording completeness.** The injected record node writes to disk, so a producer burst or a stalled write can outrun it, and the messages it could not take are dropped before the writer sees them. `--queue-size` is how much slack each recorded topic gets; zero-copy payloads (>=4 KB) are limited to that depth from the moment they arrive, and the depth also sizes the node's zenoh ingress channel. Raise it to ride out longer stalls, at the cost of the memory the buffered payloads hold -- peak resident is roughly `queue_size x payload size` per topic, which is a lot for video frames. For payloads at or above the zero-copy threshold, a buffered message also pins its shared-memory region: once a stalled recorder holds more than the producer's pool (`DORA_NODE_SHM_POOL_SIZE`, 8 MiB by default) can spare, that producer falls back to heap copies for all its consumers.
 
 Dropped messages are reported per topic when the run ends, and the summary says `INCOMPLETE`, so a short `.drec` is not mistaken for a whole one. A long capture also warns on stderr the first time it drops something. A clean run reports "no dropped messages detected" rather than "complete": producers publish with `CongestionControl::Drop`, so a message discarded in zenoh's egress never reaches the recorder's counters, and zero drops means nothing was lost on any path the recorder can see.
 
@@ -1015,6 +1015,8 @@ Add a live mapping between two nodes in a running dataflow.
 dora node connect <SOURCE/OUTPUT> <TARGET/INPUT> [OPTIONS]
 ```
 
+> **Note on transport admission:** A node's outputs that were configured for direct Zenoh delivery establish subscriptions at consumer startup. Connecting an existing direct-capable output to a dynamically added node at runtime cannot deliver payloads over Zenoh (the consumer has no subscription), and live transport renegotiation is not supported in 1.x. Declare the input in the node YAML when adding the consumer (`dora node add --from-yaml ...`) instead. Runtime `dora node connect` succeeds for local outputs pinned to the daemon path (such as receiver-less outputs of dynamically added nodes). Connecting across daemons is not supported at runtime; declare the input in the node YAML when adding the node.
+
 ##### `dora node disconnect`
 
 Remove a live mapping between two nodes in a running dataflow.
@@ -1457,6 +1459,8 @@ dora self update [--check-only]
 
 Downloads from GitHub releases (`dora-rs/dora`). TLS certificates are validated against the operating system's trust store; minimal images need `ca-certificates` installed.
 
+A CLI installed from the `dora-rs-cli` Python package is not replaced in place: `dora self update` stops and tells you to upgrade the package with the installer you used (`pip install -U dora-rs-cli`, `uv pip install -U dora-rs-cli`, `uv tool upgrade dora-rs-cli` or `pipx upgrade dora-rs-cli`), so the installer's record of the package stays correct. `--check-only` works the same for both installs and names that command when an update is available.
+
 #### `dora self uninstall`
 
 Remove the CLI from the system.
@@ -1480,7 +1484,7 @@ All environment variables serve as fallbacks. CLI flags always take precedence.
 | `DORA_LOG_LEVEL` | `stdout` | `run`, `logs` | Default minimum log level |
 | `DORA_LOG_FORMAT` | `pretty` | `run`, `logs` | Default output format |
 | `DORA_LOG_FILTER` | | `run`, `logs` | Default per-node level overrides |
-| `DORA_ALLOW_SHELL_NODES` | | `run` | Enable shell node execution |
+| `DORA_ALLOW_SHELL_NODES` | | `run`, `daemon` | Enable shell node execution (same as `--allow-shell-nodes`) |
 | `DORA_RUNTIME_TYPE_CHECK` | | `run`, `start` | Runtime type checking: `warn` (log mismatches) or `error` (fail on mismatch). See [Type Annotations](types.md#runtime-type-checking) |
 
 ```bash

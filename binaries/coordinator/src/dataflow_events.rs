@@ -607,8 +607,12 @@ fn dataflow_store_status<'a>(
     } else {
         // Normal end-of-life failure: not flagged terminal because there is no
         // concurrent path that could resurrect a properly-finished dataflow.
+        // Capped here, not only in `RunningDataflow::make_record`: a resent
+        // finish report for a recovered dataflow persists this status
+        // directly, and each node's stderr can be up to 16 KiB.
+        let error = errors.join("; ");
         StoreDataflowStatus::Failed {
-            error: errors.join("; "),
+            error: crate::state::truncate_str(&error, crate::state::MAX_ERROR_BYTES).to_owned(),
             terminal: false,
         }
     }

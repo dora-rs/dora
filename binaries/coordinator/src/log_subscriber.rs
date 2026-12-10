@@ -97,10 +97,20 @@ pub struct LogSubscriber {
     dropped: u64,
 }
 
+/// Encode `message` as a `log` [`WsEvent`](dora_message::ws_protocol::WsEvent).
+///
+/// Serializes the message in place rather than building a `WsEvent`, whose
+/// `serde_json::Value` payload would first copy every field of every log
+/// line into a JSON tree on the coordinator's event loop.
 fn encode(message: &LogMessage) -> eyre::Result<String> {
-    serde_json::to_string(&dora_message::ws_protocol::WsEvent {
-        event: "log".to_string(),
-        payload: serde_json::to_value(message)?,
+    #[derive(serde::Serialize)]
+    struct LogEvent<'a> {
+        event: &'static str,
+        payload: &'a LogMessage,
+    }
+    serde_json::to_string(&LogEvent {
+        event: "log",
+        payload: message,
     })
     .context("failed to serialize log WsEvent")
 }
@@ -202,6 +212,30 @@ mod tests {
         let sub = LogSubscriber::new(log::LevelFilter::Info, sink);
         drop(queue);
         assert!(sub.is_closed());
+    }
+
+    /// `encode` skips the `WsEvent` it used to build, so pin that it still
+    /// decodes as one carrying the same log message.
+    #[test]
+    fn encoded_line_is_a_log_ws_event() {
+        let message = LogMessage {
+            build_id: None,
+            dataflow_id: None,
+            node_id: Some("camera".to_string().into()),
+            daemon_id: None,
+            level: dora_message::common::LogLevel::Info.into(),
+            target: Some("node".into()),
+            module_path: None,
+            file: None,
+            line: Some(7),
+            message: "hello \"world\"\n".into(),
+            timestamp: Default::default(),
+            fields: Some([("k".to_owned(), "v".to_owned())].into()),
+        };
+        let line = encode(&message).unwrap();
+        let event: dora_message::ws_protocol::WsEvent = serde_json::from_str(&line).unwrap();
+        assert_eq!(event.event, "log");
+        assert_eq!(event.payload, serde_json::to_value(&message).unwrap());
     }
 
     #[test]

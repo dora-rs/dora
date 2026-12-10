@@ -10,49 +10,14 @@ fn split_once(s: &'_ str, pat: char) -> (&'_ str, Option<&'_ str>) {
     (items.next().unwrap(), items.next())
 }
 
+/// Cut a line at its first `#`, whatever the type and even inside quotes.
+///
+/// This matches `rosidl_adapter`'s `parse_message_string`, so a `.msg` file
+/// produces the same fields and defaults here as in rclcpp/rclpy.
 fn strip_comment(s: &str) -> &str {
-    let type_string = s.split_whitespace().next().unwrap_or("");
-
-    if type_string == "string" || type_string == "wstring" {
-        let mut in_quotes = None;
-        let mut have_quotes = false;
-        let bytes = s.as_bytes();
-        for (i, c) in s.char_indices() {
-            if c == '\'' {
-                have_quotes = true;
-                if in_quotes.is_none() {
-                    in_quotes = Some('\'');
-                } else if in_quotes == Some('\'') {
-                    in_quotes = None;
-                }
-            } else if c == '\"' {
-                have_quotes = true;
-                if in_quotes.is_none() {
-                    in_quotes = Some('\"');
-                } else if in_quotes == Some('\"') {
-                    in_quotes = None;
-                }
-            }
-
-            if c == '#' {
-                if have_quotes {
-                    if in_quotes.is_none() {
-                        return &s[..i];
-                    }
-                } else {
-                    if bytes[i - 1].is_ascii_whitespace() {
-                        return &s[..i];
-                    }
-                }
-            }
-        }
-    } else {
-        if let Some(i) = s.find('#') {
-            return &s[..i];
-        }
-    }
-    s
+    split_once(s, '#').0
 }
+
 pub fn parse_message_file<P: AsRef<Path>>(pkg_name: &str, interface_file: P) -> Result<Message> {
     parse_message_string(
         pkg_name,
@@ -268,17 +233,7 @@ mod test {
         );
         assert_eq!(spaced.constants[0].name, "Y");
     }
-    #[test]
-    fn hash_in_unquoted_string_value() {
-        let msg = parse_message_string("pkg", "Msg", "string PATTERN=a#b").unwrap();
-        assert_eq!(msg.constants[0].value, vec!["a#b".to_string()]);
-    }
 
-    #[test]
-    fn hash_in_quoted_string_value() {
-        let msg = parse_message_string("pkg", "Msg", r#"string GREETING="a # b""#).unwrap();
-        assert_eq!(msg.constants[0].value, vec!["a # b".to_string()]);
-    }
     #[test]
     fn comment_besides_value() {
         let msg = parse_message_string("pkg", "Msg", "int32 x#comment").unwrap();
@@ -288,11 +243,6 @@ mod test {
     fn comment_besides_constant() {
         let msg = parse_message_string("pkg", "Msg", "int32 X=5#comment").unwrap();
         assert_eq!(msg.constants[0].value, vec!["5".to_string()]);
-    }
-    #[test]
-    fn hash_in_single_quoted_string_value() {
-        let msg = parse_message_string("pkg", "Msg", "string PATTERN='a # b'").unwrap();
-        assert_eq!(msg.constants[0].value, vec!["a # b".to_string()]);
     }
     #[test]
     fn unquoted_string_with_comment() {
@@ -314,5 +264,51 @@ mod test {
     fn primitive_with_attached_comment() {
         let msg = parse_message_string("pkg", "Msg", "int32 LIMIT=100#comment").unwrap();
         assert_eq!(msg.constants[0].value, vec!["100".to_string()]);
+    }
+
+    // rosidl parity (#4431, #4432): `rosidl_adapter`'s `parse_message_string`
+    // cuts every line at the first `#`, whatever the type and whether or not
+    // the `#` is inside quotes. These tests pin what rosidl produces.
+    #[test]
+    fn hash_cuts_unquoted_string_constant() {
+        let msg = parse_message_string("pkg", "Msg", "string PATTERN=a#b").unwrap();
+        assert_eq!(msg.constants[0].value, vec!["a".to_string()]);
+    }
+    #[test]
+    fn hash_cuts_quoted_string_default() {
+        // rosidl keeps the unterminated `"a` verbatim: it strips quotes only
+        // when the value both starts and ends with one.
+        let msg = parse_message_string("pkg", "Msg", r##"string greeting "a#b""##).unwrap();
+        assert_eq!(msg.members[0].default, Some(vec![r#""a"#.to_string()]));
+    }
+    #[test]
+    fn hash_cuts_quoted_bounded_string_default() {
+        let msg = parse_message_string("pkg", "Msg", r##"string<=10 greeting "a#b""##).unwrap();
+        assert_eq!(msg.members[0].default, Some(vec![r#""a"#.to_string()]));
+    }
+    #[test]
+    fn hash_cuts_single_quoted_string_constant() {
+        let msg = parse_message_string("pkg", "Msg", "string PATTERN='a # b'").unwrap();
+        assert_eq!(msg.constants[0].value, vec!["'a".to_string()]);
+    }
+    #[test]
+    fn hash_cuts_after_escaped_quote() {
+        // `string S="a\"#b"` becomes `string S="a\"`; rosidl strips the outer
+        // quotes of `"a\"` and keeps `a\`.
+        let msg = parse_message_string("pkg", "Msg", r##"string S="a\"#b""##).unwrap();
+        assert_eq!(msg.constants[0].value, vec![r"a\".to_string()]);
+    }
+    #[test]
+    fn hash_in_quoted_string_array_default_is_rejected() {
+        for line in [
+            r##"string[] names ["a#b", "c"]"##,
+            r##"string[<=3] names ["a#b"]"##,
+            r##"string<=5[2] names ["a#b", "c"]"##,
+        ] {
+            assert!(
+                parse_message_string("pkg", "Msg", line).is_err(),
+                "{line} must be rejected, as rosidl does"
+            );
+        }
     }
 }

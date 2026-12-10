@@ -282,16 +282,19 @@ pub fn drain(&mut self) -> Option<Vec<Event>>
 // True if no events are buffered in the scheduler or receiver.
 pub fn is_empty(&self) -> bool
 
-// Returns and resets accumulated drop counts per input ID, across both
-// loss sites:
+// Returns and resets accumulated drop counts per input ID, across every
+// loss site:
 //   - The scheduler's per-input queue. For `drop_oldest` inputs drops
 //     happen at `queue_size`; for `backpressure` inputs at 10x `queue_size`
 //     (hard safety cap).
-//   - The shared zenoh ingress channel, which a payload on the direct
-//     zero-copy path overflows before the per-input policy ever applies.
-//     That channel is sized from the *sum* of the node's input
-//     `queue_size`s (floor 64), so raising any input's `queue_size`
-//     deepens it.
+//   - A `drop_oldest` input's messages on the direct zero-copy path while
+//     they wait in the node, in the shared zenoh ingress channel or the
+//     scheduler: past `queue_size`, the oldest is discarded as a new one
+//     arrives.
+//   - That channel itself, which a payload on the direct path overflows
+//     before the per-input policy ever applies. It is sized from the *sum*
+//     of the node's input `queue_size`s (floor 64), so raising any input's
+//     `queue_size` deepens it.
 pub fn drain_drop_counts(&mut self) -> HashMap<DataId, u64>
 ```
 
@@ -445,6 +448,8 @@ pub const ZERO_COPY_THRESHOLD: usize = 4096;
 ```
 
 Messages at or above this threshold are published through zenoh shared memory for zero-copy transfer; smaller messages are published through zenoh with a heap-buffered `put`. Outputs that cannot take the direct zenoh path — an output whose consumer lives on another daemon, or one with a consumer declaring `queue_policy: backpressure`, for example — fall back to the daemon path (TCP) regardless of size, and that path enforces the 64 MiB daemon message limit.
+
+A zero-copy payload is read in place from the sender's shared memory, so a node must never modify a sample after sending it, and co-located nodes are trusted not to. See [Trust Model](architecture.md#trust-model).
 
 #### DoraArray
 

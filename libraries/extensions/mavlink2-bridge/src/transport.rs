@@ -31,6 +31,10 @@
 //!   a self-loopback HEARTBEAT to the bound port), so flipping this
 //!   would require revisiting that path too.
 //! * **Serial** baud defaults to `115_200` when `?baud=` is omitted.
+//! * **Serial** device names are percent-decoded, as any URL component is:
+//!   write a space as `%20` (or literally), and a literal `%` or `#` as
+//!   `%25` / `%23`. A name that decodes to invalid UTF-8 or contains a NUL
+//!   byte is a config error.
 //!
 //! Every transport is opened from mavlink's typed config (`TcpConfig`,
 //! `UdpConfig`, `SerialConfig`) rather than a `mavlink::connect` address
@@ -41,8 +45,8 @@
 
 use crate::{BridgeError, BridgeResult};
 use mavlink::{
-    Connectable, MavConnection, MavlinkVersion, SerialConfig, TcpConfig, TcpMode, UdpConfig,
-    UdpMode, dialects::common::MavMessage,
+    Connectable, ConnectionAddress, MavConnection, MavlinkVersion, SerialConfig, TcpConfig,
+    TcpMode, UdpConfig, UdpMode, dialects::common::MavMessage,
 };
 use url::Url;
 
@@ -59,56 +63,84 @@ pub const DEFAULT_SERIAL_BAUD: u32 = 115_200;
 /// query selects V1 (see the module docs). It is `Send + Sync`, so
 /// reader and writer threads may share an `Arc<_>` without an extra mutex.
 pub fn connect(url: &Url) -> BridgeResult<Box<dyn MavConnection<MavMessage> + Send + Sync>> {
-    match url.scheme() {
-        "tcp" => connect_tcp(url),
-        "udp" => connect_udp(url),
-        "serial" => connect_serial(url),
-        scheme => Err(BridgeError::Config(format!(
-            "unsupported transport scheme '{scheme}' (supported: tcp, udp, serial)"
-        ))),
-    }
+    let (address, version) = resolve(url)?;
+    open_mavlink_versioned(&address, version)
 }
 
-fn connect_tcp(url: &Url) -> BridgeResult<Box<dyn MavConnection<MavMessage> + Send + Sync>> {
+/// Check that `url` names a well-formed endpoint without opening it.
+///
+/// Fails on exactly the errors [`connect`] reports before it tries to open
+/// the transport: an unsupported scheme, a missing host or device, or an
+/// invalid `?proto=` / `?baud=` value. These never go away by retrying, so a
+/// caller that retries [`connect`] while the peer comes up should validate
+/// first and give up at once on an error here.
+///
+/// ```
+/// use dora_mavlink2_bridge::transport;
+/// use url::Url;
+///
+/// # fn main() -> Result<(), url::ParseError> {
+/// assert!(transport::validate(&Url::parse("tcp://127.0.0.1:5760")?).is_ok());
+/// assert!(transport::validate(&Url::parse("tcp://127.0.0.1:5760?proto=v3")?).is_err());
+/// assert!(transport::validate(&Url::parse("udpx://127.0.0.1:14550")?).is_err());
+/// # Ok(())
+/// # }
+/// ```
+pub fn validate(url: &Url) -> BridgeResult<()> {
+    resolve(url).map(drop)
+}
+
+/// Parse `url` into the transport to open and its protocol version, doing
+/// no I/O. Shared by [`connect`] and [`validate`] so the two can never
+/// disagree on what a well-formed endpoint is.
+fn resolve(url: &Url) -> BridgeResult<(ConnectionAddress, MavlinkVersion)> {
+    let address = match url.scheme() {
+        "tcp" => TcpConfig::new(host_port(url, DEFAULT_TCP_PORT)?, TcpMode::TcpOut).into(),
+        "udp" => UdpConfig::new(host_port(url, DEFAULT_UDP_PORT)?, UdpMode::Udpin).into(),
+        "serial" => SerialConfig::new(serial_device(url)?, parse_baud(url)?).into(),
+        scheme => {
+            return Err(BridgeError::Config(format!(
+                "unsupported transport scheme '{scheme}' (supported: tcp, udp, serial)"
+            )));
+        }
+    };
+    Ok((address, parse_proto_query(url)?))
+}
+
+/// The `host:port` of a network endpoint, with `default_port` if omitted.
+fn host_port(url: &Url, default_port: u16) -> BridgeResult<String> {
     let host = url
         .host_str()
         .ok_or_else(|| BridgeError::Config(format!("missing host in '{url}'")))?;
-    let port = url.port().unwrap_or(DEFAULT_TCP_PORT);
-    let version = parse_proto_query(url)?;
-    open_mavlink_versioned(
-        &TcpConfig::new(format!("{host}:{port}"), TcpMode::TcpOut),
-        version,
-    )
-}
-
-fn connect_udp(url: &Url) -> BridgeResult<Box<dyn MavConnection<MavMessage> + Send + Sync>> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| BridgeError::Config(format!("missing host in '{url}'")))?;
-    let port = url.port().unwrap_or(DEFAULT_UDP_PORT);
-    let version = parse_proto_query(url)?;
-    open_mavlink_versioned(
-        &UdpConfig::new(format!("{host}:{port}"), UdpMode::Udpin),
-        version,
-    )
-}
-
-fn connect_serial(url: &Url) -> BridgeResult<Box<dyn MavConnection<MavMessage> + Send + Sync>> {
-    let device = serial_device(url)?;
-    let baud = parse_baud(url)?;
-    let version = parse_proto_query(url)?;
-    open_mavlink_versioned(&SerialConfig::new(device, baud), version)
+    Ok(format!("{host}:{}", url.port().unwrap_or(default_port)))
 }
 
 /// Extract the serial device name from a `serial:` URL.
 fn serial_device(url: &Url) -> BridgeResult<String> {
     // Windows form `serial://COM1?...` puts the device in `host_str()`;
     // Unix form `serial:///dev/tty.usbmodem1?...` puts it in `path()`
-    // (with its leading slash).
-    let device = match url.host_str() {
-        Some(host) if !host.is_empty() => host.to_string(),
-        _ => url.path().to_string(),
+    // (with its leading slash). Both come back percent-encoded (a space is
+    // `%20`, a literal `%` or `#` is written `%25`/`%23`), so decode before
+    // the name reaches the OS.
+    let raw = match url.host_str() {
+        Some(host) if !host.is_empty() => host,
+        _ => url.path(),
     };
+    let device = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .map_err(|_| {
+            BridgeError::Config(format!(
+                "serial device path in '{url}' is not valid UTF-8 once percent-decoded"
+            ))
+        })?
+        .into_owned();
+    // No OS can open a path with an interior NUL; reject it here so
+    // `validate` reports it once instead of `connect` failing on every retry.
+    if device.contains('\0') {
+        return Err(BridgeError::Config(format!(
+            "serial device path in '{url}' contains a NUL byte"
+        )));
+    }
     if device.is_empty() {
         return Err(BridgeError::Config(format!(
             "missing device path in '{url}'"
@@ -226,6 +258,25 @@ mod tests {
             serial_device(&url).unwrap(),
             "/dev/serial/by-path/pci-0000:00:14.0-usb-0:2:1.0-port0"
         );
+    }
+
+    #[test]
+    fn serial_device_is_percent_decoded() {
+        // The URL parser percent-encodes a space, and `%25` is how a literal
+        // `%` must be written; the device name must reach the OS decoded.
+        let url = Url::parse("serial:///tmp/my dev?baud=57600").unwrap();
+        assert_eq!(serial_device(&url).unwrap(), "/tmp/my dev");
+        let url = Url::parse("serial:///tmp/a%25b%23c").unwrap();
+        assert_eq!(serial_device(&url).unwrap(), "/tmp/a%b#c");
+        // The Windows host form as well.
+        let url = Url::parse("serial://COM%31?baud=57600").unwrap();
+        assert_eq!(serial_device(&url).unwrap(), "COM1");
+        // A name that does not decode to UTF-8 is a config error, not a
+        // lossy guess at the device.
+        let url = Url::parse("serial:///dev/tty%FF").unwrap();
+        assert!(matches!(serial_device(&url), Err(BridgeError::Config(_))));
+        let url = Url::parse("serial:///dev/ttyUSB0%00x").unwrap();
+        assert!(matches!(serial_device(&url), Err(BridgeError::Config(_))));
     }
 
     #[test]

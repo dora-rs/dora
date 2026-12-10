@@ -558,8 +558,9 @@ fn merge_env(
 /// Struct fields already reject duplicates on their own, so this only adds
 /// errors for map-valued fields.
 ///
-/// [`DescriptorExt::parse`] and module loading call this already; call it
-/// when deserializing other dataflow YAML (such as a single node) directly.
+/// [`DescriptorExt::parse`], module loading, node manifests and user type
+/// files call this already; call it when deserializing other YAML that users
+/// write (such as a single node) directly.
 ///
 /// ```
 /// use dora_core::descriptor::reject_duplicate_keys;
@@ -629,9 +630,10 @@ pub fn source_is_url(source: &str) -> bool {
 pub fn resolve_path(source: &str, working_dir: &Path) -> Result<PathBuf> {
     let path = with_exe_extension(source);
 
-    // Search path within current working directory.
+    // Search path within current working directory. A folder that cannot be
+    // spawned must not shadow the uv/`$PATH` lookup (see `is_spawnable`).
     let joined = working_dir.join(&path);
-    if joined.exists() {
+    if is_spawnable(&joined) {
         absolutize_preserving_symlinks(&joined)
     // Otherwise resolve against the `uv`-managed environment first (when `uv`
     // is available), then fall back to the system `$PATH`.
@@ -642,6 +644,17 @@ pub fn resolve_path(source: &str, working_dir: &Path) -> Result<PathBuf> {
     } else {
         bail!("Could not find source path {}", path.display())
     }
+}
+
+/// Whether a node path found on disk can be spawned.
+///
+/// A folder named like the executable (often a Python package's source, next
+/// to the console script that `pip install -e` puts on `$PATH`) cannot be, so
+/// it must not count as found. The exception is a folder with a
+/// `__main__.py`: under `--uv` it is spawned as `uv run <folder>`, which runs
+/// that file.
+fn is_spawnable(path: &Path) -> bool {
+    path.is_file() || path.join("__main__.py").is_file()
 }
 
 /// `source` with the platform's executable extension when it has none.
@@ -738,7 +751,7 @@ pub fn resolve_path_confined(
 
     // a file within the node's working dir (e.g. target/release/<bin>)
     let candidate = working_dir.join(&path);
-    if candidate.exists() {
+    if is_spawnable(&candidate) {
         return confine(&candidate, working_dir);
     }
 
@@ -1505,6 +1518,41 @@ nodes:
         );
     }
 
+    /// A folder named like the executable is not the executable: on Unix
+    /// (`EXE_EXTENSION` is empty) the source folder `talker` of a package
+    /// whose console script is `talker` used to resolve to the folder, and
+    /// spawn then failed with EACCES instead of finding the script.
+    #[test]
+    fn resolve_path_skips_a_directory_with_the_executable_name() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let name = format!(
+            "dora-dir-not-exe-regression{}",
+            std::env::consts::EXE_SUFFIX
+        );
+        std::fs::create_dir(tmp.path().join(&name)).unwrap();
+
+        let result = resolve_path(&name, tmp.path());
+        assert!(
+            result.is_err(),
+            "a directory must not resolve (nothing on uv/$PATH matches this \
+             name either), got {result:?}"
+        );
+    }
+
+    /// A folder with a `__main__.py` is still a node path: under `--uv` it is
+    /// spawned as `uv run <folder>`, which runs that file.
+    #[test]
+    fn resolve_path_keeps_a_directory_with_a_main_py() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let name = format!("dora-main-py-dir{}", std::env::consts::EXE_SUFFIX);
+        let dir = tmp.path().join(&name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("__main__.py"), "").unwrap();
+
+        let resolved = resolve_path(&name, tmp.path()).unwrap();
+        assert_eq!(resolved, absolutize_preserving_symlinks(&dir).unwrap());
+    }
+
     /// `path_fallback` is internal, so a dataflow file must not set it, with
     /// or without modules. Only reading a file checks this: a descriptor that
     /// expansion already filled in (`dora build`'s session) keeps it.
@@ -1690,6 +1738,40 @@ nodes:
         let resolved =
             resolve_path_confined(exe, tmp.path().join("empty").as_path(), Some(&env_dir));
         assert!(resolved.is_ok(), "{resolved:?}");
+    }
+
+    /// Like [`resolve_path`], a folder named like the entrypoint (often the
+    /// package source next to its console script) cannot be spawned, so it
+    /// must fail resolution with the "could not find" error instead of
+    /// resolving and failing at spawn with `Permission denied`.
+    #[test]
+    fn resolve_path_confined_skips_a_directory_with_the_entrypoint_name() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let name = format!("talker{}", std::env::consts::EXE_SUFFIX);
+        std::fs::create_dir(tmp.path().join(&name)).unwrap();
+        let env_dir = tmp.path().join("env");
+        std::fs::create_dir_all(env_dir.join(if cfg!(windows) { "Scripts" } else { "bin" }))
+            .unwrap();
+
+        let err = resolve_path_confined(&name, tmp.path(), Some(&env_dir)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("could not find"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    /// A folder with a `__main__.py` still resolves, as it does for
+    /// [`resolve_path`]: under `--uv` it is spawned as `uv run <folder>`.
+    #[test]
+    fn resolve_path_confined_keeps_a_directory_with_a_main_py() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let name = format!("talker{}", std::env::consts::EXE_SUFFIX);
+        let dir = tmp.path().join(&name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("__main__.py"), "").unwrap();
+
+        let resolved = resolve_path_confined(&name, tmp.path(), None).unwrap();
+        assert_eq!(resolved, dir.canonicalize().unwrap());
     }
 
     #[cfg(unix)]

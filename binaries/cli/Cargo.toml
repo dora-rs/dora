@@ -128,3 +128,6 @@ flatbuffers = "25.12.19"
 # self-update regression test can only write and read a Deflate entry when the
 # `self_update` dependency above enables it (#4034).
 zip = { version = "9.3.0", default-features = false }
+
+[lints]
+workspace = true

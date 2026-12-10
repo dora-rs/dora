@@ -23,6 +23,10 @@ use ::dora_ros2_bridge::{
             wait_for_server as wait_for_action_server,
         },
     },
+    transport::{
+        dds,
+        diagnostics::{Role, Watched},
+    },
 };
 use arrow::{
     array::{ArrayData, make_array},
@@ -42,10 +46,7 @@ use pyo3::{
     },
 };
 use std::time::{Duration, Instant};
-use typed::{
-    BridgeActionType, BridgeMessage, BridgeServiceType, TypeInfo, TypeInfoGuard, TypedValue,
-    deserialize::StructDeserializer,
-};
+use typed::{BridgeMessage, TypeInfo, TypeInfoGuard, TypedValue, deserialize::StructDeserializer};
 
 pub mod qos;
 pub mod typed;
@@ -480,8 +481,6 @@ fn declare_zenoh_rosout(
 /// warnings::
 /// - dora Ros2 bridge functionality is considered **unstable**. It may be changed
 ///   at any point without it being considered a breaking change.
-/// - There's a known issue about ROS2 nodes not being discoverable by ROS2
-///   See: https://github.com/jhelovuo/ros2-client/issues/4
 ///
 #[pyclass]
 pub struct Ros2Node {
@@ -565,7 +564,7 @@ impl Ros2Node {
                 TopicBackend::Dds(node.as_inner().create_topic(
                     &topic_name,
                     message_type_name,
-                    &dora_ros2_bridge::transport::dds::to_rustdds_qos(&neutral_qos),
+                    &dora_ros2_bridge::transport::dds::to_qos_profile(&neutral_qos),
                 )?)
             }
             dora_ros2_bridge::transport::Node::Zenoh(node) => {
@@ -638,10 +637,12 @@ impl Ros2Node {
     ) -> eyre::Result<Ros2Publisher> {
         let publisher = match (&mut self.node, &topic.topic) {
             (dora_ros2_bridge::transport::Node::Dds(node), TopicBackend::Dds(topic)) => {
-                PublisherBackend::Dds(
-                    node.as_inner_mut()
-                        .create_publisher(topic, qos.map(Into::into))?,
-                )
+                let qos: Option<ros2_client::QosProfile> = qos.map(Into::into);
+                let publisher = node.as_inner_mut().create_publisher(topic, qos.clone())?;
+                let watch = node
+                    .diagnostics()
+                    .watch_topic(topic, Role::Writer, qos.as_ref());
+                PublisherBackend::Dds(watch.attach(publisher))
             }
             (
                 dora_ros2_bridge::transport::Node::Zenoh(node),
@@ -685,10 +686,14 @@ impl Ros2Node {
     ) -> eyre::Result<Ros2Subscription> {
         let subscription = match (&mut self.node, &topic.topic) {
             (dora_ros2_bridge::transport::Node::Dds(node), TopicBackend::Dds(topic)) => {
-                SubscriptionBackend::Dds(Some(
-                    node.as_inner_mut()
-                        .create_subscription(topic, qos.map(Into::into))?,
-                ))
+                let qos: Option<ros2_client::QosProfile> = qos.map(Into::into);
+                let subscription = node
+                    .as_inner_mut()
+                    .create_subscription(topic, qos.clone())?;
+                let watch = node
+                    .diagnostics()
+                    .watch_topic(topic, Role::Reader, qos.as_ref());
+                SubscriptionBackend::Dds(Some(watch.attach(subscription)))
             }
             (
                 dora_ros2_bridge::transport::Node::Zenoh(node),
@@ -758,17 +763,24 @@ impl Ros2Node {
 
         let neutral_qos: dora_ros2_bridge::transport::Ros2Qos = qos.into();
         let client = match &mut self.node {
-            dora_ros2_bridge::transport::Node::Dds(node) => ServiceClientBackend::Dds(Box::new(
-                node.as_inner_mut()
-                    .create_client::<BridgeServiceType>(
+            dora_ros2_bridge::transport::Node::Dds(node) => {
+                let qos = dora_ros2_bridge::transport::dds::to_qos_profile(&neutral_qos);
+                let name = parse_ros2_name(service_name)?;
+                let client = node
+                    .as_inner_mut()
+                    .create_client::<BridgeMessage, BridgeMessage>(
                         dora_ros2_bridge::detect_service_mapping(),
-                        &parse_ros2_name(service_name)?,
+                        &name,
                         &ros2_client::ServiceTypeName::new(&package, &type_name),
-                        dora_ros2_bridge::transport::dds::to_rustdds_qos(&neutral_qos),
-                        dora_ros2_bridge::transport::dds::to_rustdds_qos(&neutral_qos),
+                        qos.clone(),
+                        qos.clone(),
                     )
-                    .map_err(|e| eyre!("failed to create service client: {e:?}"))?,
-            )),
+                    .map_err(|e| eyre!("failed to create service client: {e:?}"))?;
+                let watch = node
+                    .diagnostics()
+                    .watch_service(node.name(), &name, true, &qos, &qos);
+                ServiceClientBackend::Dds(Box::new(watch.attach(client)))
+            }
             dora_ros2_bridge::transport::Node::Zenoh(node) => {
                 let dora_message::descriptor::Ros2TransportConfig::Zenoh { compatibility, .. } =
                     self.transport.config
@@ -817,20 +829,19 @@ impl Ros2Node {
         // for up to 20s and must not freeze other Python threads.
         if let ServiceClientBackend::Dds(client) = &client {
             let node = self.dds_node()?;
-            py.detach(|| {
-                futures::executor::block_on(async {
-                    for _ in 0..10 {
-                        let wait = client.wait_for_service(node);
-                        futures::pin_mut!(wait);
-                        let timeout = futures_timer::Delay::new(Duration::from_secs(2));
-                        match futures::future::select(wait, timeout).await {
-                            futures::future::Either::Left(((), _)) => return Ok(()),
-                            futures::future::Either::Right(_) => {}
-                        }
-                    }
-                    eyre::bail!("service `{service_name}` not available after 10 retries")
-                })
-            })?;
+            let ready = py.detach(|| {
+                futures::executor::block_on(dds::wait_until_ready(
+                    dds::SERVER_WAIT_TRIES,
+                    dds::SERVER_WAIT_PERIOD,
+                    || client.wait_for_service(node),
+                ))
+            });
+            if !ready {
+                eyre::bail!(
+                    "service `{service_name}` not available after {} s",
+                    dds::SERVER_WAIT_TRIES as u64 * dds::SERVER_WAIT_PERIOD.as_secs()
+                );
+            }
         }
 
         Ok(Ros2ServiceClient {
@@ -876,17 +887,24 @@ impl Ros2Node {
 
         let neutral_qos: dora_ros2_bridge::transport::Ros2Qos = qos.into();
         let server = match &mut self.node {
-            dora_ros2_bridge::transport::Node::Dds(node) => ServiceServerBackend::Dds(Box::new(
-                node.as_inner_mut()
-                    .create_server::<BridgeServiceType>(
+            dora_ros2_bridge::transport::Node::Dds(node) => {
+                let qos = dora_ros2_bridge::transport::dds::to_qos_profile(&neutral_qos);
+                let name = parse_ros2_name(service_name)?;
+                let server = node
+                    .as_inner_mut()
+                    .create_server::<BridgeMessage, BridgeMessage>(
                         dora_ros2_bridge::detect_service_mapping(),
-                        &parse_ros2_name(service_name)?,
+                        &name,
                         &ros2_client::ServiceTypeName::new(&package, &type_name),
-                        dora_ros2_bridge::transport::dds::to_rustdds_qos(&neutral_qos),
-                        dora_ros2_bridge::transport::dds::to_rustdds_qos(&neutral_qos),
+                        qos.clone(),
+                        qos.clone(),
                     )
-                    .map_err(|e| eyre!("failed to create service server: {e:?}"))?,
-            )),
+                    .map_err(|e| eyre!("failed to create service server: {e:?}"))?;
+                let watch = node
+                    .diagnostics()
+                    .watch_service(node.name(), &name, false, &qos, &qos);
+                ServiceServerBackend::Dds(Box::new(watch.attach(server)))
+            }
             dora_ros2_bridge::transport::Node::Zenoh(node) => {
                 let dora_message::descriptor::Ros2TransportConfig::Zenoh { compatibility, .. } =
                     self.transport.config
@@ -944,30 +962,29 @@ impl Ros2Node {
         let neutral_qos: dora_ros2_bridge::transport::Ros2Qos = qos.into();
         let client = match &mut self.node {
             dora_ros2_bridge::transport::Node::Dds(node) => {
-                ActionClientBackend::Dds(Box::new(
-                    node.as_inner_mut()
-                        .create_action_client::<BridgeActionType>(
-                            dora_ros2_bridge::detect_service_mapping(),
-                            &parse_ros2_name(action_name)?,
-                            &ros2_client::ActionTypeName::new(&package, &type_name),
-                            ros2_client::action::ActionClientQosPolicies {
-                                goal_service: dora_ros2_bridge::transport::dds::to_rustdds_qos(
-                                    &neutral_qos,
-                                ),
-                                result_service: dora_ros2_bridge::transport::dds::to_rustdds_qos(
-                                    &neutral_qos,
-                                ),
-                                cancel_service: dora_ros2_bridge::transport::dds::to_rustdds_qos(
-                                    &neutral_qos,
-                                ),
-                                feedback_subscription:
-                                    dora_ros2_bridge::transport::dds::to_rustdds_qos(&neutral_qos),
-                                status_subscription:
-                                    dora_ros2_bridge::transport::dds::to_rustdds_qos(&neutral_qos),
-                            },
-                        )
-                        .map_err(|e| eyre!("failed to create action client: {e:?}"))?,
-                ))
+                let qos = dora_ros2_bridge::transport::dds::to_qos_profile(&neutral_qos);
+                let name = parse_ros2_name(action_name)?;
+                // Not `Clone`: built once for ros2-client and once for the diagnostics.
+                let policies = || ros2_client::action::ActionClientQosPolicies {
+                    goal_service: qos.clone(),
+                    result_service: qos.clone(),
+                    cancel_service: qos.clone(),
+                    feedback_subscription: qos.clone(),
+                    status_subscription: qos.clone(),
+                };
+                let client = node
+                    .as_inner_mut()
+                    .create_action_client::<BridgeMessage, BridgeMessage, BridgeMessage>(
+                        dora_ros2_bridge::detect_service_mapping(),
+                        &name,
+                        &ros2_client::ActionTypeName::new(&package, &type_name),
+                        policies(),
+                    )
+                    .map_err(|e| eyre!("failed to create action client: {e:?}"))?;
+                let watch = node
+                    .diagnostics()
+                    .watch_action_client(node.name(), &name, &policies());
+                ActionClientBackend::Dds(Box::new(watch.attach(client)))
             }
             dora_ros2_bridge::transport::Node::Zenoh(node) => {
                 let dora_message::descriptor::Ros2TransportConfig::Zenoh { compatibility, .. } =
@@ -1001,6 +1018,24 @@ impl Ros2Node {
                 ActionClientBackend::Zenoh(Box::new(client))
             }
         };
+        // As on Zenoh: wait for the server, on both sides of every match, so
+        // the first goal is neither dropped nor its response lost (#4213).
+        if let ActionClientBackend::Dds(client) = &client {
+            let node = self.dds_node()?;
+            let ready = py.detach(|| {
+                futures::executor::block_on(dds::wait_until_ready(
+                    dds::SERVER_WAIT_TRIES,
+                    dds::SERVER_WAIT_PERIOD,
+                    || client.wait_for_action_server(node),
+                ))
+            });
+            if !ready {
+                eyre::bail!(
+                    "action server `{action_name}` not available after {} s",
+                    dds::SERVER_WAIT_TRIES as u64 * dds::SERVER_WAIT_PERIOD.as_secs()
+                );
+            }
+        }
         Ok(Ros2ActionClient {
             client,
             goal_type_info,
@@ -1022,33 +1057,34 @@ impl Ros2Node {
         let (server, zenoh_result_requests) =
             match &mut self.node {
                 dora_ros2_bridge::transport::Node::Dds(node) => {
+                    let qos = dora_ros2_bridge::transport::dds::to_qos_profile(&neutral_qos);
+                    let status_qos = dora_ros2_bridge::transport::dds::to_qos_profile(
+                        &dora_ros2_bridge::transport::action::action_status_qos(&neutral_qos),
+                    );
+                    let name = parse_ros2_name(action_name)?;
+                    // Not `Clone`: built once for ros2-client and once for the diagnostics.
+                    let policies = || ros2_client::action::ActionServerQosPolicies {
+                        goal_service: qos.clone(),
+                        result_service: qos.clone(),
+                        cancel_service: qos.clone(),
+                        feedback_publisher: qos.clone(),
+                        status_publisher: status_qos.clone(),
+                    };
                     let server = node
                         .as_inner_mut()
-                        .create_action_server::<BridgeActionType>(
+                        .create_action_server::<BridgeMessage, BridgeMessage, BridgeMessage>(
                             dora_ros2_bridge::detect_service_mapping(),
-                            &parse_ros2_name(action_name)?,
+                            &name,
                             &ros2_client::ActionTypeName::new(&package, &type_name),
-                            ros2_client::action::ActionServerQosPolicies {
-                                goal_service: dora_ros2_bridge::transport::dds::to_rustdds_qos(
-                                    &neutral_qos,
-                                ),
-                                result_service: dora_ros2_bridge::transport::dds::to_rustdds_qos(
-                                    &neutral_qos,
-                                ),
-                                cancel_service: dora_ros2_bridge::transport::dds::to_rustdds_qos(
-                                    &neutral_qos,
-                                ),
-                                feedback_publisher:
-                                    dora_ros2_bridge::transport::dds::to_rustdds_qos(&neutral_qos),
-                                status_publisher: dora_ros2_bridge::transport::dds::to_rustdds_qos(
-                                    &neutral_qos,
-                                ),
-                            },
+                            policies(),
                         )
                         .map_err(|e| eyre!("failed to create action server: {e:?}"))?;
+                    let watch =
+                        node.diagnostics()
+                            .watch_action_server(node.name(), &name, &policies());
                     (
                         ActionServerBackend::Dds(Box::new(
-                            ros2_client::action::AsyncActionServer::new(server),
+                            watch.attach(ros2_client::action::AsyncActionServer::new(server)),
                         )),
                         None,
                     )
@@ -1159,6 +1195,69 @@ impl Ros2Node {
             Some(parameters) => parameters.has(name),
             None => self.dds_node().is_ok_and(|node| node.has_parameter(name)),
         }
+    }
+
+    /// Create a client for the parameters of another ROS2 node, given its
+    /// fully qualified name (e.g. `/robot/arm`). Waits until the node's
+    /// parameter services are available, for up to `timeout_s` (default 20s).
+    ///
+    /// ```python
+    /// arm = ros2_node.create_parameter_client("/robot/arm")
+    /// arm.get(["speed"])           # {"speed": 1.5}
+    /// arm.set({"speed": 2.0})      # [(True, "")]
+    /// arm.take_event()             # {"new": {}, "changed": {"speed": 2.0}, "deleted": []}
+    /// ```
+    ///
+    /// :type node: str
+    /// :type timeout_s: float, optional
+    /// :rtype: Ros2ParameterClient
+    #[pyo3(signature = (node, timeout_s=None))]
+    pub fn create_parameter_client(
+        &mut self,
+        py: Python<'_>,
+        node: &str,
+        timeout_s: Option<f64>,
+    ) -> eyre::Result<Ros2ParameterClient> {
+        use dora_ros2_bridge::transport::{
+            parameters::{DdsParameterClient, ParameterClient},
+            zenoh::parameters::ParameterClient as ZenohParameterClient,
+        };
+        let timeout = timeout_or(timeout_s, 20.0);
+        let target = node;
+        let client = match &mut self.node {
+            dora_ros2_bridge::transport::Node::Dds(node) => {
+                let client = DdsParameterClient::new(node.as_inner_mut(), target)
+                    .map_err(|error| eyre!(error))?;
+                let node = node.as_inner();
+                // Releases the GIL: this waits for discovery.
+                py.detach(|| futures::executor::block_on(client.wait_for_services(node, timeout)))
+                    .map_err(|error| eyre!(error))?;
+                ParameterClient::Dds(Box::new(client))
+            }
+            dora_ros2_bridge::transport::Node::Zenoh(node) => {
+                let dora_message::descriptor::Ros2TransportConfig::Zenoh { compatibility, .. } =
+                    self.transport.config
+                else {
+                    unreachable!()
+                };
+                let types = ParameterTypes::resolve(
+                    compatibility,
+                    &TypeDescriptionResolver::from_ament_prefix_path(),
+                )
+                .wrap_err("a ROS2 parameter client on Zenoh needs the `rcl_interfaces` types")?;
+                let node = &*node;
+                let client = futures::executor::block_on(ZenohParameterClient::declare(
+                    node, target, &types,
+                ))
+                .wrap_err_with(|| format!("failed to create a parameter client for `{target}`"))?;
+                py.detach(|| futures::executor::block_on(client.wait_for_services(node, timeout)))
+                    .wrap_err_with(|| {
+                        format!("the parameter services of `{target}` are not available")
+                    })?;
+                ParameterClient::Zenoh(Box::new(client))
+            }
+        };
+        Ok(Ros2ParameterClient { client })
     }
 }
 
@@ -1436,7 +1535,7 @@ pub struct Ros2Publisher {
 }
 
 enum PublisherBackend {
-    Dds(ros2_client::Publisher<TypedValue<'static>>),
+    Dds(Watched<ros2_client::Publisher<TypedValue<'static>>>),
     /// Locked for each publish: the attachment's sequence number is taken
     /// before the put, so two puts at once could go out of order, which
     /// rmw_zenoh counts as lost messages. rmw_zenoh locks each publisher too.
@@ -1520,8 +1619,10 @@ pub struct Ros2Subscription {
     subscription: SubscriptionBackend,
 }
 
+// One per subscription; the size difference between the backends does not matter.
+#[allow(clippy::large_enum_variant)]
 enum SubscriptionBackend {
-    Dds(Option<ros2_client::Subscription<ArrayData>>),
+    Dds(Option<Watched<ros2_client::Subscription<ArrayData>>>),
     Zenoh(Option<NodeSubscription<ArrayData>>),
 }
 
@@ -1590,8 +1691,10 @@ pub struct Ros2SubscriptionStream {
     subscription: Ros2SubscriptionStreamBackend,
 }
 
+// One per subscription; the size difference between the backends does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Ros2SubscriptionStreamBackend {
-    Dds(ros2_client::Subscription<ArrayData>),
+    Dds(Watched<ros2_client::Subscription<ArrayData>>),
     Zenoh(NodeSubscription<ArrayData>),
 }
 
@@ -1746,7 +1849,11 @@ pub struct Ros2ActionClient {
 }
 
 enum ActionClientBackend {
-    Dds(Box<ros2_client::action::ActionClient<BridgeActionType>>),
+    Dds(
+        Box<
+            Watched<ros2_client::action::ActionClient<BridgeMessage, BridgeMessage, BridgeMessage>>,
+        >,
+    ),
     Zenoh(Box<ZenohActionClient>),
 }
 
@@ -1770,7 +1877,13 @@ pub struct Ros2ActionServer {
 }
 
 enum ActionServerBackend {
-    Dds(Box<ros2_client::action::AsyncActionServer<BridgeActionType>>),
+    Dds(
+        Box<
+            Watched<
+                ros2_client::action::AsyncActionServer<BridgeMessage, BridgeMessage, BridgeMessage>,
+            >,
+        >,
+    ),
     Zenoh(Arc<ZenohActionServer>),
 }
 
@@ -3000,7 +3113,7 @@ pub struct Ros2ServiceClient {
 }
 
 enum ServiceClientBackend {
-    Dds(Box<ros2_client::Client<BridgeServiceType>>),
+    Dds(Box<Watched<ros2_client::Client<BridgeMessage, BridgeMessage>>>),
     Zenoh(NodeServiceClient),
 }
 
@@ -3077,6 +3190,301 @@ impl Ros2ServiceClient {
     }
 }
 
+/// A client for another ROS2 node's parameters. Create via
+/// [`Ros2Node::create_parameter_client`].
+///
+/// Each call blocks, with the GIL released, until the target answers or
+/// `timeout_s` (default 30s) passes. Values are `bool`, `int`, `float`,
+/// `str`, `bytes` or homogeneous lists of them, as for `set_parameter`.
+///
+/// warnings:
+/// - dora Ros2 bridge functionality is considered **unstable**. It may be changed
+///   at any point without it being considered a breaking change.
+#[pyclass]
+#[non_exhaustive]
+pub struct Ros2ParameterClient {
+    client: dora_ros2_bridge::transport::parameters::ParameterClient,
+}
+
+#[pymethods]
+impl Ros2ParameterClient {
+    /// The target node's fully qualified name.
+    ///
+    /// :rtype: str
+    #[getter]
+    pub fn target(&self) -> String {
+        self.client.target().to_owned()
+    }
+
+    /// The values of `names`, as a dict; `None` for a name the target does
+    /// not have.
+    ///
+    /// :type names: list[str]
+    /// :type timeout_s: float, optional
+    /// :rtype: dict
+    #[pyo3(signature = (names, timeout_s=None))]
+    pub fn get(
+        &self,
+        py: Python<'_>,
+        names: Vec<String>,
+        timeout_s: Option<f64>,
+    ) -> eyre::Result<Py<PyDict>> {
+        let timeout = timeout_or(timeout_s, 30.0);
+        let values = py.detach(|| futures::executor::block_on(self.client.get(&names, timeout)))?;
+        let dict = PyDict::new(py);
+        for (name, value) in names.iter().zip(values) {
+            let value = match value {
+                Some(value) => parameter_value_to_py(py, &value)?,
+                None => py.None(),
+            };
+            dict.set_item(name, value)?;
+        }
+        Ok(dict.unbind())
+    }
+
+    /// The type of each of `names` (`"bool"`, `"integer"`, `"double"`,
+    /// `"string"`, `"byte_array"`, `"bool_array"`, `"integer_array"`,
+    /// `"double_array"`, `"string_array"`, or `"not_set"` for a name the
+    /// target does not have).
+    ///
+    /// :type names: list[str]
+    /// :type timeout_s: float, optional
+    /// :rtype: dict[str, str]
+    #[pyo3(signature = (names, timeout_s=None))]
+    pub fn get_types(
+        &self,
+        py: Python<'_>,
+        names: Vec<String>,
+        timeout_s: Option<f64>,
+    ) -> eyre::Result<HashMap<String, String>> {
+        let timeout = timeout_or(timeout_s, 30.0);
+        let types =
+            py.detach(|| futures::executor::block_on(self.client.get_types(&names, timeout)))?;
+        Ok(names
+            .into_iter()
+            .zip(types)
+            .map(|(name, ty)| (name, parameter_type_name(ty).to_owned()))
+            .collect())
+    }
+
+    /// Set each of `values` on its own. Returns one `(successful, reason)`
+    /// per value, in order.
+    ///
+    /// :type values: dict
+    /// :type timeout_s: float, optional
+    /// :rtype: list[tuple[bool, str]]
+    #[pyo3(signature = (values, timeout_s=None))]
+    pub fn set(
+        &self,
+        values: Bound<'_, PyDict>,
+        timeout_s: Option<f64>,
+    ) -> eyre::Result<Vec<(bool, String)>> {
+        let py = values.py();
+        let values = parameter_values(&values)?;
+        let timeout = timeout_or(timeout_s, 30.0);
+        let results =
+            py.detach(|| futures::executor::block_on(self.client.set(values, timeout)))?;
+        Ok(results.into_iter().map(set_outcome).collect())
+    }
+
+    /// Set all of `values` or none of them. Returns `(successful, reason)`.
+    ///
+    /// :type values: dict
+    /// :type timeout_s: float, optional
+    /// :rtype: tuple[bool, str]
+    #[pyo3(signature = (values, timeout_s=None))]
+    pub fn set_atomically(
+        &self,
+        values: Bound<'_, PyDict>,
+        timeout_s: Option<f64>,
+    ) -> eyre::Result<(bool, String)> {
+        let py = values.py();
+        let values = parameter_values(&values)?;
+        let timeout = timeout_or(timeout_s, 30.0);
+        let result =
+            py.detach(|| futures::executor::block_on(self.client.set_atomically(values, timeout)))?;
+        Ok(set_outcome(result))
+    }
+
+    /// The target's parameter names under `prefixes` (all if empty), to
+    /// `depth` levels (0: no limit).
+    ///
+    /// :type prefixes: list[str], optional
+    /// :type depth: int, optional
+    /// :type timeout_s: float, optional
+    /// :rtype: list[str]
+    #[pyo3(signature = (prefixes=None, depth=0, timeout_s=None))]
+    pub fn list(
+        &self,
+        py: Python<'_>,
+        prefixes: Option<Vec<String>>,
+        depth: u64,
+        timeout_s: Option<f64>,
+    ) -> eyre::Result<Vec<String>> {
+        let timeout = timeout_or(timeout_s, 30.0);
+        let prefixes = prefixes.unwrap_or_default();
+        let listed =
+            py.detach(|| futures::executor::block_on(self.client.list(prefixes, depth, timeout)))?;
+        Ok(listed.names)
+    }
+
+    /// The descriptor of each of `names`: a dict with `type`, `description`,
+    /// `additional_constraints`, `read_only`, `dynamic_typing`,
+    /// `integer_range` and `floating_point_range` (lists of
+    /// `(from, to, step)`), or `None` for a name the target does not have.
+    ///
+    /// :type names: list[str]
+    /// :type timeout_s: float, optional
+    /// :rtype: dict[str, dict]
+    #[pyo3(signature = (names, timeout_s=None))]
+    pub fn describe(
+        &self,
+        py: Python<'_>,
+        names: Vec<String>,
+        timeout_s: Option<f64>,
+    ) -> eyre::Result<Py<PyDict>> {
+        let timeout = timeout_or(timeout_s, 30.0);
+        let descriptors =
+            py.detach(|| futures::executor::block_on(self.client.describe(&names, timeout)))?;
+        let dict = PyDict::new(py);
+        for (name, descriptor) in names.iter().zip(descriptors) {
+            let Some(descriptor) = descriptor else {
+                dict.set_item(name, py.None())?;
+                continue;
+            };
+            let entry = PyDict::new(py);
+            entry.set_item("type", parameter_type_name(descriptor.r#type))?;
+            entry.set_item("description", descriptor.description)?;
+            entry.set_item("additional_constraints", descriptor.additional_constraints)?;
+            entry.set_item("read_only", descriptor.read_only)?;
+            entry.set_item("dynamic_typing", descriptor.dynamic_typing)?;
+            let integer_range: Vec<_> = descriptor
+                .integer_range
+                .iter()
+                .map(|range| (range.from_value, range.to_value, range.step))
+                .collect();
+            entry.set_item("integer_range", integer_range)?;
+            let floating_point_range: Vec<_> = descriptor
+                .floating_point_range
+                .iter()
+                .map(|range| (range.from_value, range.to_value, range.step))
+                .collect();
+            entry.set_item("floating_point_range", floating_point_range)?;
+            dict.set_item(name, entry)?;
+        }
+        Ok(dict.unbind())
+    }
+
+    /// The next change to the target's parameters, or `None` if none has
+    /// arrived: a dict with `new` and `changed` (dicts of values) and
+    /// `deleted` (a list of names). Changes are kept as they arrive, up to
+    /// 1024. A change made right after the client was created can be missed;
+    /// read current values with `get`.
+    ///
+    /// :rtype: dict | None
+    pub fn take_event(&self, py: Python<'_>) -> eyre::Result<Option<Py<PyDict>>> {
+        match self.client.try_next_change()? {
+            Some(change) => Ok(Some(parameter_change_to_py(py, change)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Wait for the next change to the target's parameters, like
+    /// `take_event`, for up to `timeout_s` (no limit if `None`). Returns
+    /// `None` if none came in time. Releases the GIL while it waits.
+    ///
+    /// :type timeout_s: float, optional
+    /// :rtype: dict | None
+    #[pyo3(signature = (timeout_s=None))]
+    pub fn next_event(
+        &self,
+        py: Python<'_>,
+        timeout_s: Option<f64>,
+    ) -> eyre::Result<Option<Py<PyDict>>> {
+        let timeout = timeout_s.map(|secs| timeout_or(Some(secs), 0.0));
+        let change = py.detach(|| {
+            futures::executor::block_on(async {
+                let next = self.client.next_change();
+                futures::pin_mut!(next);
+                match timeout {
+                    None => next.await.map(Some),
+                    Some(timeout) => {
+                        match futures::future::select(next, futures_timer::Delay::new(timeout))
+                            .await
+                        {
+                            futures::future::Either::Left((change, _)) => change.map(Some),
+                            futures::future::Either::Right(_) => Ok(None),
+                        }
+                    }
+                }
+            })
+        })?;
+        change
+            .map(|change| parameter_change_to_py(py, change))
+            .transpose()
+    }
+}
+
+/// A parameter change as the dict `take_event` and `next_event` return.
+fn parameter_change_to_py(
+    py: Python<'_>,
+    change: dora_ros2_bridge::transport::parameters::ParameterChange,
+) -> eyre::Result<Py<PyDict>> {
+    let values = |values: Vec<(String, ros2_client::ParameterValue)>| -> eyre::Result<_> {
+        let dict = PyDict::new(py);
+        for (name, value) in values {
+            dict.set_item(name, parameter_value_to_py(py, &value)?)?;
+        }
+        Ok(dict)
+    };
+    let event = PyDict::new(py);
+    event.set_item("new", values(change.new)?)?;
+    event.set_item("changed", values(change.changed)?)?;
+    event.set_item("deleted", change.deleted)?;
+    Ok(event.unbind())
+}
+
+/// The `rcl_interfaces/msg/ParameterType` constant as a Python-side name.
+fn parameter_type_name(ty: u8) -> &'static str {
+    match ty {
+        0 => "not_set",
+        1 => "bool",
+        2 => "integer",
+        3 => "double",
+        4 => "string",
+        5 => "byte_array",
+        6 => "bool_array",
+        7 => "integer_array",
+        8 => "double_array",
+        9 => "string_array",
+        _ => "unknown",
+    }
+}
+
+/// `values` as parameter values, in the dict's order.
+fn parameter_values(
+    values: &Bound<'_, PyDict>,
+) -> eyre::Result<Vec<(String, ros2_client::ParameterValue)>> {
+    values
+        .iter()
+        .map(|(name, value)| {
+            let name: String = name
+                .extract()
+                .map_err(|e| eyre!("parameter names must be str: {e}"))?;
+            let value = py_to_parameter_value(&value)
+                .wrap_err_with(|| format!("invalid value for parameter `{name}`"))?;
+            Ok((name, value))
+        })
+        .collect()
+}
+
+fn set_outcome(result: Result<(), String>) -> (bool, String) {
+    match result {
+        Ok(()) => (true, String::new()),
+        Err(reason) => (false, reason),
+    }
+}
+
 /// ROS2 service server. Create via [`Ros2Node::create_service_server`].
 ///
 /// warnings:
@@ -3097,7 +3505,7 @@ pub struct Ros2ServiceServer {
 }
 
 enum ServiceServerBackend {
-    Dds(Box<ros2_client::Server<BridgeServiceType>>),
+    Dds(Box<Watched<ros2_client::Server<BridgeMessage, BridgeMessage>>>),
     Zenoh(NodeServiceServer),
 }
 
@@ -3282,6 +3690,7 @@ pub fn create_dora_ros2_bridge_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Ros2Publisher>()?;
     m.add_class::<Ros2Subscription>()?;
     m.add_class::<Ros2ServiceClient>()?;
+    m.add_class::<Ros2ParameterClient>()?;
     m.add_class::<Ros2ServiceServer>()?;
     m.add_class::<Ros2ActionClient>()?;
     m.add_class::<Ros2ActionServer>()?;
@@ -3786,6 +4195,193 @@ mod zenoh_node_feature_tests {
             py.run(c"thread.join()", Some(&globals), None).unwrap();
             // ~80 ticks when the GIL is free, ~1 when `set_parameter` holds it.
             assert!(during >= 10, "the Python thread ticked {during} times");
+        });
+    }
+}
+
+#[cfg(test)]
+mod dds_action_status_tests {
+    use super::*;
+    use ::dora_ros2_bridge::rustdds::policy::{Durability, Reliability};
+
+    /// A domain no other test in this crate uses.
+    const DOMAIN_ID: u16 = 92;
+
+    /// A DDS node that knows the action `status_test_msgs/Count`.
+    fn dds_test_node(node_name: &str) -> (Ros2Context, Ros2Node) {
+        let packages = std::env::temp_dir().join(format!(
+            "dora-dds-status-{node_name}-{}",
+            std::process::id()
+        ));
+        let package = packages.join("status_test_msgs");
+        std::fs::create_dir_all(package.join("action")).unwrap();
+        std::fs::write(
+            package.join("package.xml"),
+            "<package><name>status_test_msgs</name></package>",
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("action/Count.action"),
+            "int32 goal\n---\nint32 result\n---\nint32 feedback\n",
+        )
+        .unwrap();
+        let context = Ros2Context::new(
+            Some(vec![packages.clone()]),
+            Some(Ros2Transport::dds()),
+            Some(DOMAIN_ID),
+        );
+        std::fs::remove_dir_all(&packages).unwrap();
+        let context = context.unwrap();
+        let node = context
+            .new_node(node_name, "/", Ros2NodeOptions::new(Some(false)), None)
+            .unwrap();
+        (context, node)
+    }
+
+    /// The QoS with which `observer` discovers the status writer of the
+    /// action `name`.
+    fn status_writer_qos(
+        observer: &rustdds::DomainParticipant,
+        name: &str,
+    ) -> rustdds::QosPolicies {
+        let topic = format!("rt{name}/_action/status");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let found = observer
+                .discovered_writers()
+                .into_iter()
+                .find(|w| w.publication_topic_data.topic_name == topic);
+            if let Some(writer) = found {
+                return writer.publication_topic_data.qos();
+            }
+            assert!(Instant::now() < deadline, "{topic} was never discovered");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// rcl action clients subscribe to the status topic transient-local, so a
+    /// volatile status writer never matches them (#4214).
+    #[test]
+    fn a_dds_action_server_publishes_its_status_transient_local() {
+        let name = format!("/status_server_{}", std::process::id());
+        let (_context, mut node) = dds_test_node("status_server");
+        let _server = node
+            .create_action_server(
+                &name,
+                "status_test_msgs/Count".into(),
+                // Reliable and, by default, volatile.
+                qos::Ros2QosPolicies::new(None, None, Some(true), None, None, None, None),
+            )
+            .unwrap();
+        let observer = rustdds::DomainParticipant::new(DOMAIN_ID).unwrap();
+        let qos = status_writer_qos(&observer, &name);
+        assert_eq!(qos.durability(), Some(Durability::TransientLocal));
+        assert!(
+            matches!(qos.reliability(), Some(Reliability::Reliable { .. })),
+            "{qos:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod parameter_client_tests {
+    use super::*;
+
+    /// One Python node tunes another's parameters through
+    /// `create_parameter_client` (#4297), on Zenoh.
+    #[test]
+    fn a_python_node_reads_and_sets_another_nodes_parameters() {
+        use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyList};
+        let context = Ros2Context::new(
+            Some(Vec::new()),
+            Some(Ros2Transport::zenoh("humble", None).unwrap()),
+            Some(79),
+        )
+        .unwrap();
+        pyo3::Python::attach(|py| {
+            let parameters = PyDict::new(py);
+            parameters.set_item("speed", 1.5).unwrap();
+            parameters.set_item("gains", vec![1.0, 2.0]).unwrap();
+            let _host = context
+                .new_node(
+                    "arm",
+                    "/robot",
+                    Ros2NodeOptions::new(Some(false)),
+                    Some(parameters),
+                )
+                .unwrap();
+            let mut tuner = context
+                .new_node("tuner", "/tools", Ros2NodeOptions::new(Some(false)), None)
+                .unwrap();
+            let client = tuner
+                .create_parameter_client(py, "/robot/arm", Some(10.0))
+                .unwrap();
+            assert_eq!(client.target(), "/robot/arm");
+
+            let names = |names: &[&str]| {
+                PyList::new(py, names)
+                    .unwrap()
+                    .extract::<Vec<String>>()
+                    .unwrap()
+            };
+            let values = client.get(py, names(&["speed", "missing"]), None).unwrap();
+            let values = values.bind(py);
+            assert_eq!(
+                values
+                    .get_item("speed")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                1.5
+            );
+            assert!(values.get_item("missing").unwrap().unwrap().is_none());
+
+            let types = client
+                .get_types(py, names(&["speed", "gains"]), None)
+                .unwrap();
+            assert_eq!(types["speed"], "double");
+            assert_eq!(types["gains"], "double_array");
+
+            let mut listed = client.list(py, None, 0, None).unwrap();
+            listed.sort();
+            assert_eq!(listed, ["gains", "speed", "use_sim_time"]);
+
+            let described = client.describe(py, names(&["speed"]), None).unwrap();
+            let speed = described.bind(py).get_item("speed").unwrap().unwrap();
+            assert_eq!(
+                speed.get_item("type").unwrap().extract::<String>().unwrap(),
+                "double"
+            );
+
+            let update = PyDict::new(py);
+            update.set_item("speed", 2.0).unwrap();
+            update.set_item("gains", "not a list").unwrap();
+            let results = client.set(update, None).unwrap();
+            assert_eq!(results[0], (true, String::new()));
+            assert!(!results[1].0, "{results:?}");
+
+            let change = client
+                .next_event(py, Some(10.0))
+                .unwrap()
+                .expect("a parameter event within 10 s");
+            let changed = change.bind(py).get_item("changed").unwrap().unwrap();
+            assert_eq!(
+                changed.get_item("speed").unwrap().extract::<f64>().unwrap(),
+                2.0
+            );
+
+            let atomic = PyDict::new(py);
+            atomic.set_item("speed", 3.0).unwrap();
+            assert_eq!(
+                client.set_atomically(atomic, None).unwrap(),
+                (true, String::new())
+            );
+            // Nothing else changes: the wait ends empty-handed at its timeout.
+            assert!(client.next_event(py, Some(10.0)).unwrap().is_some());
+            let started = std::time::Instant::now();
+            assert!(client.next_event(py, Some(0.2)).unwrap().is_none());
+            assert!(started.elapsed() < Duration::from_secs(2));
         });
     }
 }

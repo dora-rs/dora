@@ -12,7 +12,6 @@ use dora_core::{
     uhlc::HLC,
 };
 use dora_message::{
-    common::DaemonId,
     daemon_to_node::{NodeConfig, NodeEvent},
     descriptor::RestartPolicy,
     metadata::{self},
@@ -137,6 +136,20 @@ impl RunningNode {
     pub(crate) fn mark_registered(&mut self) {
         if let Some(start) = self.restart_loop_start.take() {
             let _ = start.send(());
+        }
+    }
+
+    /// Whether `output` is pinned to daemon-only routing.
+    ///
+    /// Returns `None` if the node has a routing table and `output` is not in it
+    /// (the output does not exist on this node).
+    /// Returns `Some(true)` if the node has no routing table (legacy/unconfigured,
+    /// daemon delivers all outputs) or if the output is explicitly flagged `daemon_only`.
+    /// Returns `Some(false)` if the output exists but may publish directly over Zenoh.
+    pub(crate) fn output_daemon_only(&self, output: &DataId) -> Option<bool> {
+        match &self.node_config.output_routing {
+            None => Some(true),
+            Some(routing) => routing.get(output).map(|r| r.daemon_only),
         }
     }
 
@@ -297,6 +310,20 @@ pub struct LogSubscriber {
     pub filter: dora_message::config::LogSubscriptionFilter,
 }
 
+/// Every Zenoh listen endpoint planned by `dataflows`. A planned port is
+/// only probed free, not held, until its node binds it, so a node IPC
+/// listener of *any* dataflow on this daemon must stay off it (#4107,
+/// #4242).
+pub(crate) fn planned_zenoh_endpoints<'a>(
+    dataflows: impl IntoIterator<Item = &'a RunningDataflow>,
+) -> BTreeSet<String> {
+    dataflows
+        .into_iter()
+        .flat_map(|dataflow| dataflow.zenoh_peering.values())
+        .flat_map(|peering| peering.listen.iter().cloned())
+        .collect()
+}
+
 pub struct RunningDataflow {
     pub(crate) id: uuid::Uuid,
     pub(crate) descriptor: Descriptor,
@@ -312,6 +339,10 @@ pub struct RunningDataflow {
     pub(crate) endpoint_exchange: Option<crate::spawn::endpoint_exchange::ExchangeHandle>,
     pub(crate) pending_nodes: PendingNodes,
     pub(crate) dataflow_started: bool,
+    /// When `start()` first released the startup barrier, on the clock the
+    /// health check uses. A node is silent while it waits at the barrier, so
+    /// its liveness is measured from here, not from its last request.
+    pub(crate) started_at_millis: u64,
     pub(crate) subscribe_channels: HashMap<NodeId, Sender<Timestamped<NodeEvent>>>,
     /// One entry per locally assigned node, from spawn/add through removal.
     /// Delayed coordinator writes may update a slot, but cannot recreate it.
@@ -489,19 +520,16 @@ impl RunningDataflow {
         self.debug_watched_outputs.clear();
     }
 
-    pub(crate) fn new(
-        dataflow_id: uuid::Uuid,
-        daemon_id: DaemonId,
-        dataflow_descriptor: Descriptor,
-    ) -> RunningDataflow {
+    pub(crate) fn new(dataflow_id: uuid::Uuid, dataflow_descriptor: Descriptor) -> RunningDataflow {
         let (finished_tx, _) = broadcast::channel(1);
         let (listener_shutdown_tx, listener_shutdown_rx) = tokio::sync::watch::channel(false);
         Self {
             id: dataflow_id,
             zenoh_peering: Arc::new(BTreeMap::new()),
             endpoint_exchange: None,
-            pending_nodes: PendingNodes::new(dataflow_id, daemon_id),
+            pending_nodes: PendingNodes::new(dataflow_id),
             dataflow_started: false,
+            started_at_millis: 0,
             subscribe_channels: HashMap::new(),
             runtime_params: BTreeMap::new(),
             pending_messages: HashMap::new(),
@@ -591,7 +619,13 @@ impl RunningDataflow {
     /// grows while a user holds a `dora topic` subscription, and
     /// `StopTopicDebugStream` already reaps its entries on unsubscribe, so it is
     /// bounded by live subscriptions rather than by add/remove churn.
+    ///
+    /// The node's `dynamic_nodes` marker goes too: it describes the removed
+    /// incarnation, not the id. Left behind, a later static re-add under the
+    /// same id was still treated as dynamic — `dora node replace` refused it,
+    /// and producers added afterwards skipped it as a required startup acker.
     pub(crate) fn forget_node_bookkeeping(&mut self, node_id: &NodeId) {
+        self.dynamic_nodes.remove(node_id);
         self.input_deadlines.retain(|(n, _), _| n != node_id);
         self.broken_inputs.retain(|(n, _), _| n != node_id);
         self.node_stderr_most_recent.remove(node_id);
@@ -760,6 +794,12 @@ impl RunningDataflow {
         // the readiness path spawn the tasks". Setting it at only one call site
         // (as before) left it `false` for the entire life of a distributed
         // dataflow, silently starving timer inputs on nodes added later.
+        // `start()` runs again from `AddNode` once the dataflow is running;
+        // re-stamping there would reset every node's silence clock and keep
+        // sparing a hung node, so only the first release is recorded.
+        if !self.dataflow_started {
+            self.started_at_millis = crate::node_communication::current_millis();
+        }
         self.dataflow_started = true;
 
         Ok(())
@@ -1191,6 +1231,70 @@ impl RunningDataflow {
         self.open_inputs.get(node_id).unwrap_or(&self.empty_set)
     }
 
+    /// Check whether a runtime mapping (`dora node connect`) can safely deliver
+    /// payloads before mutating any dataflow state.
+    ///
+    /// An output running on direct Zenoh cannot deliver to a newly added consumer
+    /// because the consumer started without that input mapping and therefore did not
+    /// establish a Zenoh subscription for the output. Neither `AddMapping` nor the
+    /// running producer can re-negotiate transport dynamically in 1.x without risking
+    /// in-flight message reordering or exceeding daemon transport limits.
+    ///
+    /// Thus, an edge is admitted only if:
+    /// 1. It is already present in `mappings` (idempotent retry).
+    /// 2. The source node is running locally and its output is pinned to `daemon_only`
+    ///    (or legacy unconfigured routing, which stays on the daemon path).
+    ///
+    /// Edges from non-running local nodes and cross-daemon edges are refused with
+    /// clear, actionable errors.
+    pub(crate) fn check_add_mapping(
+        &self,
+        source_node: &NodeId,
+        source_output: &DataId,
+        target_node: &NodeId,
+        target_input: &DataId,
+    ) -> Result<(), String> {
+        let output_id = OutputId(source_node.clone(), source_output.clone());
+        if let Some(receivers) = self.mappings.get(&output_id)
+            && receivers.contains(&(target_node.clone(), target_input.clone()))
+        {
+            return Ok(());
+        }
+        if source_node.as_ref() == "dora" {
+            return Err(format!(
+                "Cannot connect {source_node}/{source_output} to {target_node}/{target_input}: \
+                 built-in timer inputs cannot be connected at runtime; declare the input in the \
+                 node YAML when adding {target_node}."
+            ));
+        }
+        let Some(producer) = self.running_nodes.get(source_node) else {
+            return Err(format!(
+                "Cannot connect {source_node}/{source_output} to {target_node}/{target_input}: \
+                 source node `{source_node}` is not running on this daemon (it has not started, has exited, \
+                 or runs on another machine, where runtime connect is not supported; declare the input in the \
+                 node YAML when adding {target_node})."
+            ));
+        };
+
+        match producer.output_daemon_only(source_output) {
+            None => {
+                return Err(format!(
+                    "Cannot connect {source_node}/{source_output} to {target_node}/{target_input}: \
+                     node `{source_node}` has no output `{source_output}`."
+                ));
+            }
+            Some(false) => {
+                return Err(format!(
+                    "Cannot connect {source_node}/{source_output} to {target_node}/{target_input} because \
+                     {source_node}/{source_output} may publish directly over Zenoh. \
+                     Declare input: {source_node}/{source_output} in the node YAML when adding {target_node}."
+                ));
+            }
+            Some(true) => {}
+        }
+        Ok(())
+    }
+
     /// Wire up a node-to-node edge added at runtime (`dora node connect`).
     ///
     /// Kept here, rather than inline in the `AddMapping` handler, so the
@@ -1362,12 +1466,9 @@ impl RunningDataflow {
                 return None;
             }
             let producer = self.running_nodes.get(&mapping.source)?;
-            let pinned = match &producer.node_config.output_routing {
-                None => true,
-                Some(routing) => routing
-                    .get(&mapping.output)
-                    .is_some_and(|routing| routing.daemon_only),
-            };
+            let pinned = producer
+                .output_daemon_only(&mapping.output)
+                .unwrap_or(false);
             (!pinned).then(|| {
                 (
                     input_id.clone(),
@@ -1809,11 +1910,7 @@ mod tests {
     /// data inputs recorded in `data_inputs` — mirroring what the daemon
     /// does when it registers a node's inputs.
     fn dataflow_with_node(node_id: &str, inputs: &[(&str, bool)]) -> RunningDataflow {
-        let mut df = RunningDataflow::new(
-            uuid::Uuid::nil(),
-            DaemonId::new(None),
-            descriptor_with_node(node_id, inputs),
-        );
+        let mut df = RunningDataflow::new(uuid::Uuid::nil(), descriptor_with_node(node_id, inputs));
         register_inputs(&mut df, node_id, inputs);
         df
     }
@@ -2061,7 +2158,7 @@ mod tests {
              which is exactly why the descriptor cannot answer this question"
         );
 
-        let mut df = RunningDataflow::new(uuid::Uuid::nil(), DaemonId::new(None), descriptor);
+        let mut df = RunningDataflow::new(uuid::Uuid::nil(), descriptor);
         // The daemon registers the flattened `op/data` input.
         register_inputs(&mut df, "sink", &[("op/data", false)]);
         df.timers_gate_drain = false;
@@ -2094,7 +2191,7 @@ mod tests {
                             data: source/op/data\n";
         let descriptor: Descriptor = serde_yaml::from_str(yaml).expect("parse");
         let node: NodeId = "sink".to_string().into();
-        let mut df = RunningDataflow::new(uuid::Uuid::nil(), DaemonId::new(None), descriptor);
+        let mut df = RunningDataflow::new(uuid::Uuid::nil(), descriptor);
         register_inputs(&mut df, "sink", &[("op/data", false)]);
         df.timers_gate_drain = false;
 
@@ -2207,8 +2304,7 @@ mod tests {
 
     #[test]
     fn propagate_node_failed_keeps_idle_receiver_counter_consistent() {
-        let mut df =
-            RunningDataflow::new(uuid::Uuid::nil(), DaemonId::new(None), empty_descriptor());
+        let mut df = RunningDataflow::new(uuid::Uuid::nil(), empty_descriptor());
         let failed = node_id("source");
         let receiver = node_id("sink");
 
@@ -2480,8 +2576,7 @@ mod tests {
 
     #[test]
     fn unrelated_remote_output_does_not_disable_local_straggler_watchdog() {
-        let mut df =
-            RunningDataflow::new(uuid::Uuid::nil(), DaemonId::new(None), empty_descriptor());
+        let mut df = RunningDataflow::new(uuid::Uuid::nil(), empty_descriptor());
         let local_stuck = node_id("local_stuck");
         let remote_producer = node_id("remote_producer");
         let now = 10_000;
@@ -2517,8 +2612,7 @@ mod tests {
 
     #[test]
     fn remote_output_producer_keeps_local_consumer_from_escalating() {
-        let mut df =
-            RunningDataflow::new(uuid::Uuid::nil(), DaemonId::new(None), empty_descriptor());
+        let mut df = RunningDataflow::new(uuid::Uuid::nil(), empty_descriptor());
         let producer = node_id("producer");
         let local_consumer = node_id("local_consumer");
         let unrelated_stuck = node_id("unrelated_stuck");
@@ -2594,8 +2688,7 @@ mod tests {
 
     #[test]
     fn remote_output_producer_protects_multi_hop_local_consumers() {
-        let mut df =
-            RunningDataflow::new(uuid::Uuid::nil(), DaemonId::new(None), empty_descriptor());
+        let mut df = RunningDataflow::new(uuid::Uuid::nil(), empty_descriptor());
         let producer = node_id("producer");
         let middle = node_id("middle");
         let leaf = node_id("leaf");
@@ -2683,8 +2776,7 @@ mod tests {
 
     #[test]
     fn inbound_remote_source_keeps_local_consumer_from_escalating() {
-        let mut df =
-            RunningDataflow::new(uuid::Uuid::nil(), DaemonId::new(None), empty_descriptor());
+        let mut df = RunningDataflow::new(uuid::Uuid::nil(), empty_descriptor());
         let remote_source = node_id("remote_source");
         let inbound_consumer = node_id("inbound_consumer");
         let unrelated_stuck = node_id("unrelated_stuck");

@@ -1,12 +1,12 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{HashMap, HashSet},
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use arrow::array::{ArrayData, StructArray};
+use arrow::array::{Array, ArrayData, StructArray};
 use dora_message::{
     descriptor::{
         Ros2BridgeConfig, Ros2Direction, Ros2QosConfig, Ros2Role, Ros2TopicConfig,
@@ -15,14 +15,17 @@ use dora_message::{
     metadata::{Parameter, get_string_param},
 };
 use dora_node_api::{
-    DoraNode, Event,
+    DoraArray, DoraNode, Event,
     merged::{MergeExternal, MergedEvent},
 };
+use dora_ros2_bridge::ros2_client;
 use dora_ros2_bridge::transport::action::zenoh::{
     ActionClient as ZenohActionClient, ActionKeys, ActionServer as ZenohActionServer, ActionTokens,
     CancelableGoal, goal_accept_stamp, process_cancel_request,
 };
 use dora_ros2_bridge::transport::action::{ConcurrentGoalLimit, GoalSlots, MAX_CONCURRENT_GOALS};
+use dora_ros2_bridge::transport::dds;
+use dora_ros2_bridge::transport::diagnostics::{DdsDiagnostics, Role};
 use dora_ros2_bridge::transport::zenoh::{
     Context as ZenohContext, ContextOptions as ZenohContextOptions,
     compatibility::{TypeDescriptionResolver, resolve_action, resolve_message, resolve_service},
@@ -32,15 +35,15 @@ use dora_ros2_bridge::transport::zenoh::{
     service::{NodeServiceClient, NodeServiceServer},
 };
 use dora_ros2_bridge::transport::{Durability, History, Liveliness, Reliability, Ros2Qos};
-use dora_ros2_bridge::{ros2_client, rustdds};
 use dora_ros2_bridge_arrow::{
-    BridgeActionType, BridgeMessage, BridgeServiceType, TypeInfo, TypeInfoGuard, TypedValue,
-    deserialize::StructDeserializer, deserialize_cdr, deserialize_raw_cdr, serialize_cdr,
-    serialize_raw_cdr,
+    BridgeMessage, TypeInfo, TypeInfoGuard, TypedValue, deserialize::StructDeserializer,
+    deserialize_cdr, deserialize_raw_cdr, serialize_cdr, serialize_raw_cdr,
 };
 use dora_ros2_bridge_msg_gen::types::Message;
 use eyre::{Context, ContextCompat, eyre};
 use futures::{StreamExt, task::SpawnExt};
+
+mod service_client;
 
 /// Maximum pending service requests before dropping new ones.
 const MAX_PENDING_REQUESTS: usize = 64;
@@ -61,9 +64,12 @@ fn value_or_warn<T, E: std::fmt::Display>(result: Result<T, E>, operation: &str)
 /// Why one DDS service or action call failed.
 #[derive(Debug)]
 enum DdsCallFailure {
-    Write(rustdds::dds::result::WriteError<()>),
-    Read(rustdds::dds::result::ReadError),
+    Write(ros2_client::WriteError<()>),
+    Read(ros2_client::ReadError),
     TimedOut(Duration),
+    /// The thread that receives a service client's responses stopped on a
+    /// fatal read error, given here.
+    PumpStopped(String),
 }
 
 impl From<ros2_client::service::CallServiceError<()>> for DdsCallFailure {
@@ -81,6 +87,7 @@ impl std::fmt::Display for DdsCallFailure {
             Self::Write(e) => write!(f, "{e}"),
             Self::Read(e) => write!(f, "{e}"),
             Self::TimedOut(after) => write!(f, "timed out after {after:?}"),
+            Self::PumpStopped(error) => write!(f, "no longer receiving responses: {error}"),
         }
     }
 }
@@ -96,13 +103,14 @@ impl DdsCallFailure {
     /// nested-message or sequence row, #3678), so the next message of the
     /// same type may go out fine; it is dropped like on the Zenoh path.
     fn is_fatal(&self) -> bool {
-        use rustdds::dds::result::{ReadError, WriteError};
+        use ros2_client::{ReadError, WriteError};
         match self {
             Self::Write(e) => {
                 matches!(e, WriteError::Poisoned { .. } | WriteError::Internal { .. })
             }
             Self::Read(e) => matches!(e, ReadError::Poisoned { .. } | ReadError::Internal { .. }),
             Self::TimedOut(_) => false,
+            Self::PumpStopped(_) => true,
         }
     }
 }
@@ -359,42 +367,51 @@ fn run_zenoh_service_mode(
                 MAX_PENDING_REQUESTS,
             ))?;
             let (mut node, events) = DoraNode::init_from_env()?;
-            for event in futures::executor::block_on_stream(events) {
-                match event {
-                    Event::Input { data, .. } => {
-                        let Some(request) = value_or_warn(
-                            serialize_raw_cdr(&TypedValue {
-                                value: data.as_array(),
-                                type_info: &request_info,
-                            }),
+            let limit = service_client_in_flight_limit(&config.qos);
+            // The driver gives up on unanswered calls; this only bounds a
+            // query it no longer waits for.
+            let backstop = SERVICE_RESPONSE_TIMEOUT
+                .saturating_mul(u32::try_from(limit + 1).unwrap_or(u32::MAX));
+            futures::executor::block_on(service_client::drive_service_calls(
+                service_client::requests(events),
+                limit,
+                SERVICE_RESPONSE_TIMEOUT,
+                |data| {
+                    let request = serialize_raw_cdr(&TypedValue {
+                        value: &data,
+                        type_info: &request_info,
+                    });
+                    let client = &client;
+                    async move {
+                        let request = value_or_warn(
+                            request,
                             "dropping Zenoh service request that cannot be serialized",
-                        ) else {
-                            continue;
-                        };
-                        let Some(response) = value_or_warn(
-                            futures::executor::block_on(
-                                client.call(request, SERVICE_RESPONSE_TIMEOUT),
-                            ),
-                            "Zenoh service call failed",
-                        ) else {
-                            continue;
-                        };
-                        let Some(data) = value_or_warn(
-                            deserialize_raw_cdr(&response, response_info.clone(), 64 * 1024 * 1024),
-                            "invalid Zenoh service response",
-                        ) else {
-                            continue;
-                        };
-                        node.send_output(
-                            "response".into(),
-                            Default::default(),
-                            StructArray::from(data),
                         )?;
+                        value_or_warn(
+                            client.call(request, backstop).await,
+                            "Zenoh service call failed",
+                        )
                     }
-                    Event::Stop(_) => break,
-                    _ => {}
-                }
-            }
+                },
+                |parameters, response| {
+                    let Some(response) = response.unwrap_or_else(|| {
+                        tracing::warn!(
+                            "Zenoh service call failed: no response for {SERVICE_RESPONSE_TIMEOUT:?}"
+                        );
+                        None
+                    }) else {
+                        return Ok(());
+                    };
+                    let Some(data) = value_or_warn(
+                        deserialize_raw_cdr(&response, response_info.clone(), 64 * 1024 * 1024),
+                        "invalid Zenoh service response",
+                    ) else {
+                        return Ok(());
+                    };
+                    node.send_output("response".into(), parameters, StructArray::from(data))?;
+                    Ok(())
+                },
+            ))?;
         }
         Ros2Role::Server => {
             let server = Arc::new(futures::executor::block_on(NodeServiceServer::declare(
@@ -770,6 +787,8 @@ enum ZenohActionServerEvent {
     Goal(dora_ros2_bridge::transport::zenoh::service::ServiceRequest),
     ResultRequest(dora_ros2_bridge::transport::zenoh::service::ServiceRequest),
     Cancel(dora_ros2_bridge::transport::zenoh::service::ServiceRequest),
+    /// Time to reject the goals the handler has not answered in time.
+    Tick,
 }
 
 struct ZenohServerGoal {
@@ -800,7 +819,9 @@ fn is_terminal_goal_status(status: ros2_client::action::GoalStatusEnum) -> bool 
 }
 
 /// Decides whether a Zenoh `SendGoal` for goal `key` is accepted, making room
-/// in `goals` first when it is full.
+/// in `goals` first when it is full. Goals still awaiting the handler's
+/// decision (`pending`) count toward the limit, and their
+/// ids are taken.
 ///
 /// Like `rcl_action`, a goal id that is already tracked is rejected and the
 /// table is left untouched: accepting it would overwrite the live goal,
@@ -808,15 +829,17 @@ fn is_terminal_goal_status(status: ros2_client::action::GoalStatusEnum) -> bool 
 /// dora handler a second `goal` for the same id. Otherwise, when the table is
 /// full, finished goals the client never polled are retired so a burst of them
 /// can't permanently reject all future work; running goals are always kept.
-fn zenoh_accept_goal(
+fn zenoh_accept_goal<R>(
     goals: &mut GoalSlots<String, ZenohServerGoal>,
     key: &str,
     has_payload: bool,
+    pending: &PendingGoals<R>,
 ) -> bool {
-    if goals.contains_key(key) {
+    let reserved = pending.len();
+    if goals.contains_key(key) || pending.contains(key) {
         return false;
     }
-    if goals.len() >= MAX_CONCURRENT_GOALS {
+    if goals.len() + reserved >= MAX_CONCURRENT_GOALS {
         let finished: Vec<String> = goals
             .iter()
             .filter(|(_, goal)| is_terminal_goal_status(goal.status))
@@ -826,7 +849,143 @@ fn zenoh_accept_goal(
             goals.remove(&k);
         }
     }
-    has_payload && goals.len() < MAX_CONCURRENT_GOALS
+    has_payload && goals.len() + reserved < MAX_CONCURRENT_GOALS
+}
+
+/// Answer a Zenoh `SendGoal` request, accepting or rejecting the goal.
+/// Returns the acceptance stamp.
+fn reply_send_goal(
+    server: &ZenohActionServer,
+    request_id: dora_ros2_bridge::transport::RequestId,
+    accepted: bool,
+) -> eyre::Result<ros2_client::builtin_interfaces::Time> {
+    let stamp = goal_accept_stamp();
+    let response = serialize_cdr(&ros2_client::action::SendGoalResponse { accepted, stamp })?;
+    if let Err(error) = futures::executor::block_on(server.send_goal.reply(request_id, &response)) {
+        tracing::warn!("failed to reply to Zenoh send-goal request: {error}");
+    }
+    Ok(stamp)
+}
+
+impl ZenohServerGoal {
+    /// A goal just accepted at `stamp`.
+    fn executing(
+        id: ros2_client::action::GoalId,
+        stamp: ros2_client::builtin_interfaces::Time,
+    ) -> Self {
+        Self {
+            id,
+            stamp,
+            status: ros2_client::action::GoalStatusEnum::Executing,
+            result: None,
+            result_requests: Vec::new(),
+        }
+    }
+}
+
+/// The input on which an action server's handler answers each goal: `goal_id`
+/// in the metadata, a one-element boolean array as data. An action server that
+/// declares it waits for the handler's answer; one that does not accepts every
+/// goal on arrival.
+const GOAL_RESPONSE_INPUT: &str = "goal_response";
+
+/// How long a server with a [`GOAL_RESPONSE_INPUT`] waits for the handler's answer before
+/// rejecting the goal, so that the ROS2 client is not left waiting.
+const GOAL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The handler's decision for `goal_id`, `true` to accept. A `goal_response`
+/// that is not a one-element boolean array rejects the goal, with a warning.
+fn handler_accepts(goal_id: &str, data: &DoraArray) -> bool {
+    bool::try_from(data).unwrap_or_else(|error| {
+        tracing::warn!("goal_response for goal {goal_id} is not a boolean: {error}; rejecting it");
+        false
+    })
+}
+
+/// Send `event()` to `tx` every second until the receiver is gone: the clock
+/// that expires [`PendingGoals`]. A tick is skipped when the channel is full,
+/// so ticks never hold up the goal and cancel events that share it.
+fn spawn_ticker<E: Send + 'static>(tx: flume::Sender<E>, event: impl Fn() -> E + Send + 'static) {
+    std::thread::spawn(move || {
+        while !matches!(
+            tx.try_send(event()),
+            Err(flume::TrySendError::Disconnected(_))
+        ) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+/// Goals of an action server with a [`GOAL_RESPONSE_INPUT`] that the handler has not
+/// answered yet, with the request to answer the ROS2 client with (`R`).
+struct PendingGoals<R> {
+    goals: HashMap<String, (R, Instant)>,
+}
+
+impl<R> Default for PendingGoals<R> {
+    fn default() -> Self {
+        Self {
+            goals: HashMap::new(),
+        }
+    }
+}
+
+impl<R> PendingGoals<R> {
+    fn add(&mut self, goal_id: String, request: R, now: Instant) {
+        self.goals.insert(goal_id, (request, now));
+    }
+
+    fn contains(&self, goal_id: &str) -> bool {
+        self.goals.contains_key(goal_id)
+    }
+
+    fn len(&self) -> usize {
+        self.goals.len()
+    }
+
+    /// The handler answered `goal_id`: its request, if it is still pending.
+    fn decide(&mut self, goal_id: &str) -> Option<R> {
+        self.goals.remove(goal_id).map(|(request, _)| request)
+    }
+
+    /// Remove and return every pending goal, e.g. to reject them on shutdown.
+    fn drain(&mut self) -> Vec<(String, R)> {
+        self.goals
+            .drain()
+            .map(|(goal_id, (request, _))| (goal_id, request))
+            .collect()
+    }
+
+    /// Remove and return the goals that have waited [`GOAL_RESPONSE_TIMEOUT`]
+    /// or longer.
+    fn expired(&mut self, now: Instant) -> Vec<(String, R)> {
+        self.goals
+            .extract_if(|_, (_, since)| now.duration_since(*since) >= GOAL_RESPONSE_TIMEOUT)
+            .map(|(goal_id, (request, _))| (goal_id, request))
+            .collect()
+    }
+}
+
+/// Reject the pending goals the handler has not answered in time, with
+/// `reject`, then tell the handler through `cancel`, if declared, since it may
+/// already be working on them. Shared by both transports.
+fn expire_pending<R>(
+    pending: &mut PendingGoals<R>,
+    node: &mut DoraNode,
+    cancel_output: bool,
+    mut reject: impl FnMut(&str, R) -> eyre::Result<()>,
+) -> eyre::Result<()> {
+    for (goal_id, request) in pending.expired(Instant::now()) {
+        tracing::warn!(
+            "the handler did not answer goal {goal_id} within {}s, rejecting it",
+            GOAL_RESPONSE_TIMEOUT.as_secs()
+        );
+        reject(&goal_id, request)?;
+        if cancel_output {
+            send_cancel(node, &goal_id);
+        }
+    }
+    Ok(())
 }
 
 /// Cancel requests are answered by the shared, rcl-conformant
@@ -869,6 +1028,166 @@ struct CancelGoalRequestWire {
     goal_info: ros2_client::action::GoalInfo,
 }
 
+/// The output a YAML action server forwards cancel requests on, if the
+/// dataflow declares it (#4234). Its events carry the goal's `goal_id`.
+const CANCEL_OUTPUT: &str = "cancel";
+
+/// Which goals each DDS cancel request cancels.
+///
+/// A goal is *pending* from just before the client is told it is accepted until
+/// the handler gets it. A client may cancel as soon as the accept arrives,
+/// before the main loop has seen the goal, so a request that names a pending
+/// goal waits for it instead of being answered without it.
+struct DdsCancels<H> {
+    cancel_output: bool,
+    pending: HashSet<String>,
+    /// Goals the handler has been told to cancel, until they end: a goal is
+    /// forwarded once even if several requests name it, as rcl skips goals
+    /// that are already canceling.
+    canceling: HashSet<String>,
+    waiting: Vec<CancelAnswer<H>>,
+}
+
+/// A cancel request to answer now: the handle and the goals it cancels (none
+/// means rejected).
+type CancelAnswer<H> = (H, Vec<ros2_client::action::GoalId>);
+
+impl<H> DdsCancels<H> {
+    fn new(cancel_output: bool) -> Self {
+        Self {
+            cancel_output,
+            pending: HashSet::new(),
+            canceling: HashSet::new(),
+            waiting: Vec::new(),
+        }
+    }
+
+    /// The goal `goal_id` is about to be accepted.
+    fn goal_pending(&mut self, goal_id: &str) {
+        if self.cancel_output {
+            self.pending.insert(goal_id.to_owned());
+        }
+    }
+
+    /// A cancel request for `goals` (the goals ros2-client selected), or
+    /// `None` while one of them is pending.
+    fn request(
+        &mut self,
+        handle: H,
+        goals: Vec<ros2_client::action::GoalId>,
+        running: impl Fn(&str) -> bool,
+    ) -> Option<CancelAnswer<H>> {
+        if self.names_pending(&goals) {
+            self.waiting.push((handle, goals));
+            return None;
+        }
+        Some(self.answer(handle, goals, &running))
+    }
+
+    /// The pending goal `goal_id` reached the handler (`running` says so) or
+    /// was dropped: the waiting requests that can be answered now.
+    fn goal_settled(
+        &mut self,
+        goal_id: &str,
+        running: impl Fn(&str) -> bool,
+    ) -> Vec<CancelAnswer<H>> {
+        if !self.pending.remove(goal_id) {
+            return Vec::new();
+        }
+        let (waiting, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|(_, goals)| self.names_pending(goals));
+        self.waiting = waiting;
+        ready
+            .into_iter()
+            .map(|(handle, goals)| self.answer(handle, goals, &running))
+            .collect()
+    }
+
+    fn names_pending(&self, goals: &[ros2_client::action::GoalId]) -> bool {
+        goals
+            .iter()
+            .any(|goal| self.pending.contains(&goal.uuid.to_string()))
+    }
+
+    /// The goal `goal_id` ended (result sent or aborted).
+    fn goal_ended(&mut self, goal_id: &str) {
+        self.canceling.remove(goal_id);
+    }
+
+    /// Without a `cancel` output nothing could act on a cancel, so none;
+    /// otherwise the running goals that are not canceling yet.
+    fn answer(
+        &mut self,
+        handle: H,
+        goals: Vec<ros2_client::action::GoalId>,
+        running: &impl Fn(&str) -> bool,
+    ) -> CancelAnswer<H> {
+        if !self.cancel_output {
+            return (handle, Vec::new());
+        }
+        let canceling = goals
+            .into_iter()
+            .filter(|goal| {
+                let key = goal.uuid.to_string();
+                running(&key) && self.canceling.insert(key)
+            })
+            .collect();
+        (handle, canceling)
+    }
+}
+
+/// The answer of a native-Zenoh action server to a cancel request. Without a
+/// `cancel` output it is rejected and no goal changes, since nothing could act
+/// on it; otherwise the goals are selected as rcl does.
+fn zenoh_cancel<'a>(
+    goals: impl IntoIterator<Item = &'a mut ZenohServerGoal>,
+    requested: &ros2_client::action::GoalInfo,
+    cancel_output: bool,
+) -> (
+    Vec<ros2_client::action::GoalInfo>,
+    ros2_client::action_msgs::CancelGoalResponseEnum,
+) {
+    if !cancel_output {
+        return (
+            Vec::new(),
+            ros2_client::action_msgs::CancelGoalResponseEnum::Rejected,
+        );
+    }
+    process_cancel_request(goals, requested)
+}
+
+/// Whether the node declares the [`CANCEL_OUTPUT`].
+fn declares_cancel_output(node: &DoraNode) -> bool {
+    node.node_config().outputs.contains(CANCEL_OUTPUT)
+}
+
+/// Whether the node declares the [`GOAL_RESPONSE_INPUT`], which makes the
+/// handler accept or reject each goal.
+fn declares_goal_response_input(node: &DoraNode) -> bool {
+    node.node_config().inputs.contains_key(GOAL_RESPONSE_INPUT)
+}
+
+/// Metadata naming the goal an action server output is about: the handler
+/// correlates `goal`, `cancel`, `feedback` and `result` by it.
+fn goal_parameters(goal_id: &str) -> dora_message::metadata::MetadataParameters {
+    let mut parameters = dora_message::metadata::MetadataParameters::default();
+    parameters.insert(GOAL_ID.to_string(), Parameter::String(goal_id.to_owned()));
+    parameters
+}
+
+/// Tell the handler that the goal `goal_id` is being canceled.
+fn send_cancel(node: &mut DoraNode, goal_id: &str) {
+    let parameters = goal_parameters(goal_id);
+    if let Err(e) = node.send_output(
+        CANCEL_OUTPUT.into(),
+        parameters,
+        arrow::array::NullArray::new(0),
+    ) {
+        tracing::warn!("failed to forward the cancel of goal {goal_id} to the handler: {e}");
+    }
+}
+
 /// Map a result message's `goal_status` metadata parameter to a terminal
 /// [`GoalStatusEnum`](ros2_client::action::GoalStatusEnum) for the Zenoh action
 /// server.
@@ -901,11 +1220,17 @@ fn run_zenoh_action_server(
 ) -> eyre::Result<()> {
     use ros2_client::action::{
         CancelGoalResponse, FeedbackMessage, GetResultRequest, GetResultResponse, GoalStatusEnum,
-        SendGoalRequest, SendGoalResponse,
+        SendGoalRequest,
     };
 
     let server = Arc::new(server);
+    let unknown_goal_response = {
+        let _guard = TypeInfoGuard::serialize(result_type_info.clone());
+        unknown_goal_result_response()?
+    };
     let (mut node, events) = DoraNode::init_from_env()?;
+    let cancel_output = declares_cancel_output(&node);
+    let handler_decides = declares_goal_response_input(&node);
     let (tx, rx) = flume::bounded(MAX_CONCURRENT_GOALS * 4);
     for kind in 0..3 {
         let server = server.clone();
@@ -931,8 +1256,17 @@ fn run_zenoh_action_server(
             });
         });
     }
+    if handler_decides {
+        spawn_ticker(tx.clone(), || ZenohActionServerEvent::Tick);
+    }
     drop(tx);
     let mut goals: GoalSlots<String, ZenohServerGoal> = GoalSlots::new(MAX_CONCURRENT_GOALS);
+    // Goals sent to the handler but not answered yet, with
+    // the request to answer and the goal id.
+    let mut pending: PendingGoals<(
+        dora_ros2_bridge::transport::RequestId,
+        ros2_client::action::GoalId,
+    )> = PendingGoals::default();
     let merged = events.merge_external(Box::pin(rx.into_stream()));
     for event in futures::executor::block_on_stream(merged) {
         match event {
@@ -959,29 +1293,32 @@ fn run_zenoh_action_server(
                     }
                 };
                 let key = decoded.goal_id.uuid.to_string();
-                let accepted = zenoh_accept_goal(&mut goals, &key, decoded.goal.0.is_some());
-                let stamp = goal_accept_stamp();
-                let response = serialize_cdr(&SendGoalResponse { accepted, stamp })?;
-                if let Err(error) =
-                    futures::executor::block_on(server.send_goal.reply(request.id, &response))
+                let accepted =
+                    zenoh_accept_goal(&mut goals, &key, decoded.goal.0.is_some(), &pending);
+                if handler_decides
+                    && accepted
+                    && let Some(data) = decoded.goal.0
                 {
-                    tracing::warn!("failed to reply to Zenoh send-goal request: {error}");
+                    // The handler decides; answer the client once it has.
+                    pending.add(key.clone(), (request.id, decoded.goal_id), Instant::now());
+                    node.send_output(
+                        "goal".into(),
+                        goal_parameters(&key),
+                        StructArray::from(data),
+                    )?;
+                    continue;
                 }
-                if accepted {
-                    let data = decoded.goal.0.expect("accepted goal has payload");
+                let stamp = reply_send_goal(&server, request.id, accepted)?;
+                if accepted && let Some(data) = decoded.goal.0 {
                     goals.insert(
                         key.clone(),
-                        ZenohServerGoal {
-                            id: decoded.goal_id,
-                            stamp,
-                            status: GoalStatusEnum::Executing,
-                            result: None,
-                            result_requests: Vec::new(),
-                        },
+                        ZenohServerGoal::executing(decoded.goal_id, stamp),
                     )?;
-                    let mut metadata = dora_message::metadata::MetadataParameters::default();
-                    metadata.insert(GOAL_ID.into(), Parameter::String(key));
-                    node.send_output("goal".into(), metadata, StructArray::from(data))?;
+                    node.send_output(
+                        "goal".into(),
+                        goal_parameters(&key),
+                        StructArray::from(data),
+                    )?;
                     publish_zenoh_status(&server, &goals)?;
                 }
             }
@@ -1018,11 +1355,14 @@ fn run_zenoh_action_server(
                         }
                     },
                     None => {
+                        // A normal STATUS_UNKNOWN reply, as rclcpp and the typed
+                        // server give: `rmw_zenoh_cpp` drops error replies
+                        // unread, so a `reject` would leave the call hanging.
                         if let Err(error) = futures::executor::block_on(
-                            server.get_result.reject(request.id, "unknown goal"),
+                            server.get_result.reply(request.id, &unknown_goal_response),
                         ) {
                             tracing::warn!(
-                                "failed to reject unknown-goal get-result request: {error}"
+                                "failed to answer unknown-goal get-result request: {error}"
                             );
                         }
                         false
@@ -1034,6 +1374,14 @@ fn run_zenoh_action_server(
                     goals.remove(&key);
                     publish_zenoh_status(&server, &goals)?;
                 }
+            }
+            MergedEvent::External(ZenohActionServerEvent::Tick) => {
+                expire_pending(
+                    &mut pending,
+                    &mut node,
+                    cancel_output,
+                    |_, (request_id, _)| reply_send_goal(&server, request_id, false).map(drop),
+                )?;
             }
             MergedEvent::External(ZenohActionServerEvent::Cancel(request)) => {
                 let Some(decoded): Option<CancelGoalRequestWire> = value_or_warn(
@@ -1049,9 +1397,10 @@ fn run_zenoh_action_server(
                     }
                     continue;
                 };
-                let (goals_canceling, return_code) = process_cancel_request(
+                let (goals_canceling, return_code) = zenoh_cancel(
                     goals.iter_mut().map(|(_, goal)| goal),
                     &decoded.goal_info,
+                    cancel_output,
                 );
                 let response = CancelGoalResponse {
                     return_code,
@@ -1064,6 +1413,9 @@ fn run_zenoh_action_server(
                     tracing::warn!("failed to reply to Zenoh cancel-goal request: {error}");
                 }
                 publish_zenoh_status(&server, &goals)?;
+                for goal in &response.goals_canceling {
+                    send_cancel(&mut node, &goal.goal_id.uuid.to_string());
+                }
             }
             MergedEvent::Dora(Event::Input { id, metadata, data }) => {
                 let Some(goal_key) =
@@ -1072,6 +1424,19 @@ fn run_zenoh_action_server(
                     tracing::warn!("action server input `{id}` missing goal_id metadata");
                     continue;
                 };
+                if id.as_str() == GOAL_RESPONSE_INPUT {
+                    let Some((request_id, goal_id)) = pending.decide(&goal_key) else {
+                        tracing::warn!("goal_response for goal {goal_key}, which is not pending");
+                        continue;
+                    };
+                    let accepted = handler_accepts(&goal_key, &data);
+                    let stamp = reply_send_goal(&server, request_id, accepted)?;
+                    if accepted {
+                        goals.insert(goal_key, ZenohServerGoal::executing(goal_id, stamp))?;
+                        publish_zenoh_status(&server, &goals)?;
+                    }
+                    continue;
+                }
                 let Some(goal) = goals.get_mut(&goal_key) else {
                     tracing::warn!("action input for unknown goal {goal_key}");
                     continue;
@@ -1152,6 +1517,11 @@ fn run_zenoh_action_server(
             MergedEvent::Dora(_) => {}
         }
     }
+    // Answer the goals still waiting for the handler, so their clients are
+    // not left waiting.
+    for (_, (request_id, _)) in pending.drain() {
+        reply_send_goal(&server, request_id, false)?;
+    }
     Ok(())
 }
 
@@ -1185,7 +1555,9 @@ fn run_topic_mode(
 ) -> eyre::Result<()> {
     let topics = resolve_topics(&config)?;
 
-    let (mut ros_node, _pool) = create_ros_node(&config)?;
+    let (mut ros_node, _pool, diagnostics, _) = create_ros_node(&config)?;
+    // The endpoints live until this function returns.
+    let mut watches = Vec::new();
 
     let mut subscribers: Vec<(String, SubscriptionStream)> = Vec::new();
     let mut publishers: Vec<(
@@ -1200,7 +1572,7 @@ fn run_topic_mode(
             .qos
             .as_ref()
             .unwrap_or(&config.qos)
-            .to_rustdds_qos();
+            .to_dds_qos();
 
         let ros_topic = ros_node
             .create_topic(
@@ -1222,6 +1594,7 @@ fn run_topic_mode(
                 let subscription: ros2_client::Subscription<ArrayData> = ros_node
                     .create_subscription(&ros_topic, None)
                     .context("failed to create ROS2 subscription")?;
+                watches.push(diagnostics.watch_topic(&ros_topic, Role::Reader, None));
                 let deserializer = StructDeserializer::new(Cow::Owned(type_info));
                 subscribers.push((
                     output_id,
@@ -1236,6 +1609,7 @@ fn run_topic_mode(
                 let publisher = ros_node
                     .create_publisher::<TypedValue<'static>>(&ros_topic, None)
                     .context("failed to create ROS2 publisher")?;
+                watches.push(diagnostics.watch_topic(&ros_topic, Role::Writer, None));
                 publishers.push((input_id, type_info, publisher));
             }
         }
@@ -1288,37 +1662,58 @@ fn run_service_mode(
         messages: messages.clone(),
     };
 
-    let (mut ros_node, _pool) = create_ros_node(&config)?;
+    let (mut ros_node, _pool, diagnostics, node_name) = create_ros_node(&config)?;
 
     let service_qos = bridge_endpoint_qos(&config);
+    let service_ros2_name = absolute_ros2_name(service_name)?;
+    let is_client = matches!(role, Ros2Role::Client);
 
     match role {
         Ros2Role::Client => {
             let client = ros_node
-                .create_client::<BridgeServiceType>(
+                .create_client::<BridgeMessage, BridgeMessage>(
                     dora_ros2_bridge::detect_service_mapping(),
-                    &absolute_ros2_name(service_name)?,
+                    &service_ros2_name,
                     &ros2_client::ServiceTypeName::new(&package, &type_name),
                     service_qos.clone(),
-                    service_qos,
+                    service_qos.clone(),
                 )
                 .map_err(|e| eyre!("failed to create service client: {e:?}"))?;
+            let _watch = diagnostics.watch_service(
+                &node_name,
+                &service_ros2_name,
+                is_client,
+                &service_qos,
+                &service_qos,
+            );
 
             // Wait for service availability
             wait_for_service(&client, &ros_node)?;
 
-            run_service_client(client, request_type_info, response_type_info)
+            run_service_client(
+                client,
+                service_client_in_flight_limit(&config.qos),
+                request_type_info,
+                response_type_info,
+            )
         }
         Ros2Role::Server => {
             let server = ros_node
-                .create_server::<BridgeServiceType>(
+                .create_server::<BridgeMessage, BridgeMessage>(
                     dora_ros2_bridge::detect_service_mapping(),
-                    &absolute_ros2_name(service_name)?,
+                    &service_ros2_name,
                     &ros2_client::ServiceTypeName::new(&package, &type_name),
                     service_qos.clone(),
-                    service_qos,
+                    service_qos.clone(),
                 )
                 .map_err(|e| eyre!("failed to create service server: {e:?}"))?;
+            let _watch = diagnostics.watch_service(
+                &node_name,
+                &service_ros2_name,
+                is_client,
+                &service_qos,
+                &service_qos,
+            );
 
             run_service_server(server, request_type_info, response_type_info)
         }
@@ -1335,78 +1730,43 @@ const ACTION_GOAL_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTION_RESULT_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn run_service_client(
-    client: ros2_client::Client<BridgeServiceType>,
+    client: ros2_client::Client<BridgeMessage, BridgeMessage>,
+    limit: usize,
     request_type_info: TypeInfo<'static>,
     response_type_info: TypeInfo<'static>,
 ) -> eyre::Result<()> {
     let (mut node, dora_events) = DoraNode::init_from_env()?;
+    let calls =
+        service_client::DdsServiceCalls::new(client, request_type_info, response_type_info)?;
 
-    for event in futures::executor::block_on_stream(dora_events) {
-        match event {
-            Event::Input {
-                id: _,
-                metadata: _,
-                data,
-            } => {
-                let array_data = data.as_array().to_data();
-
-                // A failed or unanswered call fails only this request, as on
-                // the Zenoh transport: one slow or absent ROS2 server must not
-                // tear down the whole bridge node.
-                // Serialize request (guard clears thread-local on drop)
-                let _guard = TypeInfoGuard::serialize(request_type_info.clone());
-                let Some(req_id) = dds_call_or_warn(
-                    client
-                        .send_request(BridgeMessage(Some(array_data)))
-                        .map_err(DdsCallFailure::Write),
-                    "failed to send ROS2 service request",
-                )?
-                else {
-                    continue;
-                };
-
-                // Receive response with timeout
-                let _guard = TypeInfoGuard::deserialize(response_type_info.clone());
-                let Some(response) = dds_call_or_warn(
-                    futures::executor::block_on(async {
-                        let recv = client.async_receive_response(req_id);
-                        futures::pin_mut!(recv);
-                        let timeout = futures_timer::Delay::new(SERVICE_RESPONSE_TIMEOUT);
-                        match futures::future::select(recv, timeout).await {
-                            futures::future::Either::Left((result, _)) => {
-                                result.map_err(DdsCallFailure::Read)
-                            }
-                            futures::future::Either::Right(_) => {
-                                Err(DdsCallFailure::TimedOut(SERVICE_RESPONSE_TIMEOUT))
-                            }
-                        }
-                    }),
-                    "ROS2 service call failed",
-                )?
-                else {
-                    continue;
-                };
-
-                if let Some(resp_data) = response.0 {
-                    node.send_output(
-                        "response".into(),
-                        Default::default(),
-                        StructArray::from(resp_data),
-                    )?;
-                } else {
-                    tracing::warn!("service response contained no data");
+    // A failed or unanswered call fails only this request, as on the Zenoh
+    // transport: one slow or absent ROS2 server must not tear down the whole
+    // bridge node.
+    futures::executor::block_on(service_client::drive_service_calls(
+        service_client::requests(dora_events),
+        limit,
+        SERVICE_RESPONSE_TIMEOUT,
+        |data| calls.call(data.to_data()),
+        |parameters, outcome| {
+            // `None`: the server stopped answering and the call was given up.
+            let outcome =
+                outcome.unwrap_or(Err(DdsCallFailure::TimedOut(SERVICE_RESPONSE_TIMEOUT)));
+            let Some(response) = dds_call_or_warn(outcome, "ROS2 service call failed")? else {
+                return Ok(());
+            };
+            match response.0 {
+                Some(data) => {
+                    node.send_output("response".into(), parameters, StructArray::from(data))?
                 }
+                None => tracing::warn!("service response contained no data"),
             }
-            Event::Stop(_) => break,
-            _ => {}
-        }
-    }
-
-    Ok(())
+            Ok(())
+        },
+    ))
 }
 
 fn run_service_server(
-    server: ros2_client::Server<BridgeServiceType>,
+    server: ros2_client::Server<BridgeMessage, BridgeMessage>,
     request_type_info: TypeInfo<'static>,
     response_type_info: TypeInfo<'static>,
 ) -> eyre::Result<()> {
@@ -1531,7 +1891,7 @@ fn run_action_mode(
     let result_type_info = make_type_info("Result");
     let feedback_type_info = make_type_info("Feedback");
 
-    let (mut ros_node, _pool) = create_ros_node(&config)?;
+    let (mut ros_node, _pool, diagnostics, node_name) = create_ros_node(&config)?;
     let qos = bridge_endpoint_qos(&config);
     let status_qos = action_status_qos(&config.qos);
     let action_ros2_name = absolute_ros2_name(action_name)?;
@@ -1539,48 +1899,57 @@ fn run_action_mode(
 
     match role {
         Ros2Role::Client => {
-            let action_qos = ros2_client::action::ActionClientQosPolicies {
+            // Not `Clone`: built once for ros2-client and once for the diagnostics.
+            let action_qos = || ros2_client::action::ActionClientQosPolicies {
                 goal_service: qos.clone(),
                 result_service: qos.clone(),
                 cancel_service: qos.clone(),
                 feedback_subscription: qos.clone(),
-                status_subscription: status_qos,
+                status_subscription: status_qos.clone(),
             };
 
             let client = ros_node
-                .create_action_client::<BridgeActionType>(
+                .create_action_client::<BridgeMessage, BridgeMessage, BridgeMessage>(
                     dora_ros2_bridge::detect_service_mapping(),
                     &action_ros2_name,
                     &action_type_name,
-                    action_qos,
+                    action_qos(),
                 )
                 .map_err(|e| eyre!("failed to create action client: {e:?}"))?;
+            let _watch =
+                diagnostics.watch_action_client(&node_name, &action_ros2_name, &action_qos());
 
-            // NOTE: ros2_client does not provide a wait_for_action_server API.
-            // The first goal send will time out (ACTION_GOAL_TIMEOUT) if the
-            // action server is not yet available. Start the action server
-            // before this dataflow for reliable operation.
             tracing::info!("action client created, waiting for goals from Dora inputs");
 
-            run_action_client(client, goal_type_info, result_type_info, feedback_type_info)
+            run_action_client(
+                client,
+                &ros_node,
+                &action_ros2_name,
+                goal_type_info,
+                result_type_info,
+                feedback_type_info,
+            )
         }
         Ros2Role::Server => {
-            let action_qos = ros2_client::action::ActionServerQosPolicies {
+            // Not `Clone`: built once for ros2-client and once for the diagnostics.
+            let action_qos = || ros2_client::action::ActionServerQosPolicies {
                 goal_service: qos.clone(),
                 result_service: qos.clone(),
                 cancel_service: qos.clone(),
                 feedback_publisher: qos.clone(),
-                status_publisher: status_qos,
+                status_publisher: status_qos.clone(),
             };
 
             let server = ros_node
-                .create_action_server::<BridgeActionType>(
+                .create_action_server::<BridgeMessage, BridgeMessage, BridgeMessage>(
                     dora_ros2_bridge::detect_service_mapping(),
                     &action_ros2_name,
                     &action_type_name,
-                    action_qos,
+                    action_qos(),
                 )
                 .map_err(|e| eyre!("failed to create action server: {e:?}"))?;
+            let _watch =
+                diagnostics.watch_action_server(&node_name, &action_ros2_name, &action_qos());
 
             let async_server = ros2_client::action::AsyncActionServer::new(server);
             tracing::info!("action server created, waiting for goals from ROS2 clients");
@@ -1596,7 +1965,9 @@ fn run_action_mode(
 }
 
 fn run_action_client(
-    client: ros2_client::action::ActionClient<BridgeActionType>,
+    client: ros2_client::action::ActionClient<BridgeMessage, BridgeMessage, BridgeMessage>,
+    ros_node: &ros2_client::Node,
+    action_name: &ros2_client::Name,
     goal_type_info: TypeInfo<'static>,
     result_type_info: TypeInfo<'static>,
     feedback_type_info: TypeInfo<'static>,
@@ -1614,6 +1985,7 @@ fn run_action_client(
 
     let rx_stream = rx.into_stream();
     let merged = dora_events.merge_external(Box::pin(rx_stream));
+    let mut waited_for_server = false;
 
     for event in futures::executor::block_on_stream(merged) {
         match event {
@@ -1622,6 +1994,27 @@ fn run_action_client(
                 metadata: _,
                 data,
             }) => {
+                // Before the first goal, wait for the server, on both sides of
+                // every match, so the goal is neither dropped nor its response
+                // lost (#4213). The node is registered by now, so the dataflow
+                // is not held up. Without a server the client still runs, as
+                // before: each goal then times out (ACTION_GOAL_TIMEOUT).
+                if !waited_for_server {
+                    waited_for_server = true;
+                    let ready = futures::executor::block_on(dds::wait_until_ready(
+                        dds::SERVER_WAIT_TRIES,
+                        dds::SERVER_WAIT_PERIOD,
+                        || client.wait_for_action_server(ros_node),
+                    ));
+                    if !ready {
+                        tracing::warn!(
+                            "action server `{action_name}` not available after {} s; goals \
+                             will time out until it is",
+                            dds::SERVER_WAIT_TRIES as u64 * dds::SERVER_WAIT_PERIOD.as_secs()
+                        );
+                    }
+                }
+
                 // Cap concurrent in-flight goals
                 let permit = match goal_limit.try_acquire() {
                     Ok(permit) => permit,
@@ -1758,15 +2151,31 @@ enum ServerEvent {
         goal_id: String,
         handle: ros2_client::action::ExecutingGoalHandle<BridgeMessage>,
     },
+    /// A ROS2 client asks to cancel goals.
+    Cancel(ros2_client::action::CancelHandle),
+    /// A goal is about to be accepted: sent before the client learns it is,
+    /// so that its cancel requests come after this.
+    Pending(String),
+    /// A pending goal failed to start and will not reach the main loop.
+    Dropped(String),
+    /// With a [`GOAL_RESPONSE_INPUT`]: a new goal for the handler to accept or reject.
+    GoalRequest {
+        handle: ros2_client::action::NewGoalHandle<BridgeMessage>,
+        data: Option<ArrayData>,
+    },
+    /// Time to reject the goals the handler has not answered in time.
+    Tick,
 }
 
 fn run_action_server(
-    server: ros2_client::action::AsyncActionServer<BridgeActionType>,
+    server: ros2_client::action::AsyncActionServer<BridgeMessage, BridgeMessage, BridgeMessage>,
     goal_type_info: TypeInfo<'static>,
     result_type_info: TypeInfo<'static>,
     feedback_type_info: TypeInfo<'static>,
 ) -> eyre::Result<()> {
     let (mut node, dora_events) = DoraNode::init_from_env()?;
+    let cancel_output = declares_cancel_output(&node);
+    let handler_decides = declares_goal_response_input(&node);
     let server = Arc::new(server);
 
     // Map goal_id -> ExecutingGoalHandle for dispatching feedback/result
@@ -1779,6 +2188,10 @@ fn run_action_server(
     // Bounded to provide backpressure: if the main loop can't keep up,
     // the receive thread will block.
     let (tx, rx) = flume::bounded::<ServerEvent>(MAX_CONCURRENT_GOALS * 2);
+    let cancel_tx = tx.clone();
+    if handler_decides {
+        spawn_ticker(tx.clone(), || ServerEvent::Tick);
+    }
 
     // Background thread: receive goals from ROS2 clients, auto-accept and
     // start executing, then forward to the main loop.
@@ -1796,19 +2209,28 @@ fn run_action_server(
                 };
 
                 let goal_data = server_ref.get_new_goal(new_goal_handle.clone());
-
-                let accepted = match server_ref.accept_goal(new_goal_handle).await {
-                    Ok(h) => h,
-                    Err(e) => {
-                        tracing::warn!("failed to accept goal: {e:?}");
-                        continue;
+                if handler_decides {
+                    // The main loop accepts or rejects it once the handler
+                    // has decided.
+                    let request = ServerEvent::GoalRequest {
+                        handle: new_goal_handle,
+                        data: goal_data.and_then(|goal| goal.0),
+                    };
+                    if tx.send(request).is_err() {
+                        break;
                     }
-                };
+                    continue;
+                }
+                let pending_id = new_goal_handle.goal_id().uuid.to_string();
+                if tx.send(ServerEvent::Pending(pending_id.clone())).is_err() {
+                    break;
+                }
 
-                let executing = match server_ref.start_executing_goal(accepted).await {
+                let executing = match accept_and_start(&server_ref, new_goal_handle).await {
                     Ok(h) => h,
                     Err(e) => {
-                        tracing::warn!("failed to start executing goal: {e:?}");
+                        tracing::warn!("failed to accept goal {pending_id}: {e:?}");
+                        let _ = tx.send(ServerEvent::Dropped(pending_id));
                         continue;
                     }
                 };
@@ -1841,6 +2263,29 @@ fn run_action_server(
         });
     });
 
+    // Background thread: receive cancel requests and pass them to the main
+    // loop, which knows which goals the handler runs.
+    let server_ref = server.clone();
+    std::thread::spawn(move || {
+        futures::executor::block_on(async {
+            loop {
+                match server_ref.receive_cancel_request().await {
+                    Ok(handle) => {
+                        if cancel_tx.send(ServerEvent::Cancel(handle)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => tracing::warn!("failed to receive cancel request: {e:?}"),
+                }
+            }
+        });
+    });
+
+    let mut cancels = DdsCancels::new(cancel_output);
+    // Goals sent to the handler but not answered yet.
+    let mut pending: PendingGoals<ros2_client::action::NewGoalHandle<BridgeMessage>> =
+        PendingGoals::default();
+
     let rx_stream = rx.into_stream();
     let merged = dora_events.merge_external(Box::pin(rx_stream));
 
@@ -1856,6 +2301,26 @@ fn run_action_server(
                 };
 
                 match id.as_str() {
+                    GOAL_RESPONSE_INPUT => {
+                        let Some(handle) = pending.decide(&goal_id) else {
+                            tracing::warn!(
+                                "goal_response for goal {goal_id}, which is not pending"
+                            );
+                            continue;
+                        };
+                        if handler_accepts(&goal_id, &data) {
+                            match start_accepted_goal(&server, handle, &goal_id) {
+                                Some(executing) => {
+                                    executing_goals.insert(goal_id, executing)?;
+                                }
+                                // The handler accepted a goal that will not run.
+                                None if cancel_output => send_cancel(&mut node, &goal_id),
+                                None => {}
+                            }
+                        } else {
+                            reject_new_goal(&server, handle, &goal_id);
+                        }
+                    }
                     "feedback" => {
                         if let Some(handle) = executing_goals.get(&goal_id) {
                             let handle = handle.clone();
@@ -1874,6 +2339,7 @@ fn run_action_server(
                     }
                     "result" => {
                         if let Some(handle) = executing_goals.remove(&goal_id) {
+                            cancels.goal_ended(&goal_id);
                             let array_data = data.as_array().to_data();
                             let status = match get_string_param(&metadata.parameters, GOAL_STATUS) {
                                 Some(s) => match s {
@@ -1926,46 +2392,166 @@ fn run_action_server(
             }
             MergedEvent::Dora(Event::Stop(_)) => break,
             MergedEvent::Dora(_) => {}
-            MergedEvent::External(server_event) => match server_event {
-                ServerEvent::AbortGoal { goal_id, handle } => {
-                    abort_executing_goal(&server, &result_type_info, handle, &goal_id);
-                }
-                ServerEvent::NewGoal {
-                    goal_id,
-                    handle,
-                    data,
-                } => {
-                    if executing_goals.len() >= MAX_CONCURRENT_GOALS {
-                        tracing::warn!(
-                            "max concurrent goals ({MAX_CONCURRENT_GOALS}) reached, \
-                             aborting goal {goal_id}"
-                        );
-                        abort_executing_goal(&server, &result_type_info, handle, &goal_id);
-                        continue;
+            MergedEvent::External(server_event) => {
+                // The pending goal that reached the handler or was dropped, if any.
+                let settled = match server_event {
+                    ServerEvent::GoalRequest { handle, data } => {
+                        let goal_id = handle.goal_id().uuid.to_string();
+                        let room = executing_goals.len() + pending.len() < MAX_CONCURRENT_GOALS;
+                        match data {
+                            // No duplicate-id check: ros2-client drops a new goal
+                            // whose id it already tracks, so none reaches here.
+                            Some(data) if room => {
+                                if let Err(e) = node.send_output(
+                                    "goal".into(),
+                                    goal_parameters(&goal_id),
+                                    StructArray::from(data),
+                                ) {
+                                    tracing::warn!("failed to send goal {goal_id} to handler: {e}");
+                                    reject_new_goal(&server, handle, &goal_id);
+                                } else {
+                                    pending.add(goal_id, handle, Instant::now());
+                                }
+                            }
+                            _ => {
+                                tracing::warn!(
+                                    "rejecting goal {goal_id}: it has no data, or \
+                                     {MAX_CONCURRENT_GOALS} goals are running or pending"
+                                );
+                                reject_new_goal(&server, handle, &goal_id);
+                            }
+                        }
+                        None
                     }
-
-                    let mut parameters = BTreeMap::new();
-                    parameters.insert(GOAL_ID.to_string(), Parameter::String(goal_id.clone()));
-                    if let Err(e) =
-                        node.send_output("goal".into(), parameters, StructArray::from(data))
+                    ServerEvent::Tick => {
+                        expire_pending(
+                            &mut pending,
+                            &mut node,
+                            cancel_output,
+                            |goal_id, handle| {
+                                reject_new_goal(&server, handle, goal_id);
+                                Ok(())
+                            },
+                        )?;
+                        None
+                    }
+                    ServerEvent::Pending(goal_id) => {
+                        cancels.goal_pending(&goal_id);
+                        None
+                    }
+                    ServerEvent::Dropped(goal_id) => Some(goal_id),
+                    ServerEvent::AbortGoal { goal_id, handle } => {
+                        abort_executing_goal(&server, &result_type_info, handle, &goal_id);
+                        Some(goal_id)
+                    }
+                    ServerEvent::Cancel(handle) => {
+                        let goals = handle.goals().collect();
+                        if let Some(answer) = cancels
+                            .request(handle, goals, |goal| executing_goals.contains_key(goal))
+                        {
+                            answer_cancel(&server, &mut node, answer);
+                        }
+                        None
+                    }
+                    ServerEvent::NewGoal {
+                        goal_id,
+                        handle,
+                        data,
+                    } => {
+                        if executing_goals.len() >= MAX_CONCURRENT_GOALS {
+                            tracing::warn!(
+                                "max concurrent goals ({MAX_CONCURRENT_GOALS}) reached, \
+                                 aborting goal {goal_id}"
+                            );
+                            abort_executing_goal(&server, &result_type_info, handle, &goal_id);
+                        } else if let Err(e) = node.send_output(
+                            "goal".into(),
+                            goal_parameters(&goal_id),
+                            StructArray::from(data),
+                        ) {
+                            tracing::warn!("failed to send goal {goal_id} to handler: {e}");
+                            abort_executing_goal(&server, &result_type_info, handle, &goal_id);
+                        } else {
+                            executing_goals.insert(goal_id.clone(), handle)?;
+                        }
+                        Some(goal_id)
+                    }
+                };
+                // Answer the cancel requests that waited for it.
+                if let Some(goal_id) = settled {
+                    for answer in
+                        cancels.goal_settled(&goal_id, |goal| executing_goals.contains_key(goal))
                     {
-                        tracing::warn!("failed to send goal {goal_id} to handler: {e}");
-                        abort_executing_goal(&server, &result_type_info, handle, &goal_id);
-                        continue;
+                        answer_cancel(&server, &mut node, answer);
                     }
-                    executing_goals.insert(goal_id, handle)?;
                 }
-            },
+            }
         }
     }
 
+    // Answer the goals still waiting for the handler, so their clients are
+    // not left waiting.
+    for (goal_id, handle) in pending.drain() {
+        reject_new_goal(&server, handle, &goal_id);
+    }
     Ok(())
+}
+
+/// Reject a DDS goal that the handler did not accept.
+fn reject_new_goal(
+    server: &ros2_client::action::AsyncActionServer<BridgeMessage, BridgeMessage, BridgeMessage>,
+    handle: ros2_client::action::NewGoalHandle<BridgeMessage>,
+    goal_id: &str,
+) {
+    if let Err(e) = futures::executor::block_on(server.reject_goal(handle)) {
+        tracing::warn!("failed to reject goal {goal_id}: {e:?}");
+    }
+}
+
+/// Accept a new DDS goal and start executing it.
+async fn accept_and_start(
+    server: &ros2_client::action::AsyncActionServer<BridgeMessage, BridgeMessage, BridgeMessage>,
+    handle: ros2_client::action::NewGoalHandle<BridgeMessage>,
+) -> Result<
+    ros2_client::action::ExecutingGoalHandle<BridgeMessage>,
+    ros2_client::action::GoalError<()>,
+> {
+    let accepted = server.accept_goal(handle).await?;
+    server.start_executing_goal(accepted).await
+}
+
+/// Accept a DDS goal that the handler accepted and start executing it.
+fn start_accepted_goal(
+    server: &ros2_client::action::AsyncActionServer<BridgeMessage, BridgeMessage, BridgeMessage>,
+    handle: ros2_client::action::NewGoalHandle<BridgeMessage>,
+    goal_id: &str,
+) -> Option<ros2_client::action::ExecutingGoalHandle<BridgeMessage>> {
+    futures::executor::block_on(accept_and_start(server, handle))
+        .inspect_err(|e| tracing::warn!("failed to accept goal {goal_id}: {e:?}"))
+        .ok()
+}
+
+/// Answer a DDS cancel request and tell the handler about each goal it
+/// cancels. An empty list answers the client with Rejected.
+fn answer_cancel(
+    server: &ros2_client::action::AsyncActionServer<BridgeMessage, BridgeMessage, BridgeMessage>,
+    node: &mut DoraNode,
+    (handle, goals): CancelAnswer<ros2_client::action::CancelHandle>,
+) {
+    if let Err(e) = futures::executor::block_on(
+        server.respond_to_cancel_requests(&handle, goals.iter().copied()),
+    ) {
+        tracing::warn!("failed to answer a cancel request: {e:?}");
+    }
+    for goal in &goals {
+        send_cancel(node, &goal.uuid.to_string());
+    }
 }
 
 /// Send an Aborted result response for an executing goal so the ROS2 client
 /// doesn't hang indefinitely.
 fn abort_executing_goal(
-    server: &ros2_client::action::AsyncActionServer<BridgeActionType>,
+    server: &ros2_client::action::AsyncActionServer<BridgeMessage, BridgeMessage, BridgeMessage>,
     result_type_info: &TypeInfo<'static>,
     handle: ros2_client::action::ExecutingGoalHandle<BridgeMessage>,
     goal_id: &str,
@@ -2022,6 +2608,17 @@ fn block_on_result_timeout<F: std::future::Future>(send: F) -> Option<F::Output>
             futures::future::Either::Left((r, _)) => Some(r),
             futures::future::Either::Right(_) => None,
         }
+    })
+}
+
+/// The Zenoh `GetResult` reply for a goal the server doesn't know:
+/// `STATUS_UNKNOWN` with a default result, as rclcpp answers. Not an error
+/// reply, which `rmw_zenoh_cpp` drops unread, leaving the client's call
+/// hanging (#4244). Must run under the result type's `TypeInfoGuard`.
+fn unknown_goal_result_response() -> eyre::Result<Vec<u8>> {
+    serialize_cdr(&ros2_client::action::GetResultResponse {
+        status: ros2_client::action::GoalStatusEnum::Unknown,
+        result: default_result_message(),
     })
 }
 
@@ -2252,22 +2849,32 @@ struct SubscriptionStream {
 
 fn create_ros_node(
     config: &Ros2BridgeConfig,
-) -> eyre::Result<(ros2_client::Node, futures::executor::ThreadPool)> {
+) -> eyre::Result<(
+    ros2_client::Node,
+    futures::executor::ThreadPool,
+    Arc<DdsDiagnostics>,
+    ros2_client::NodeName,
+)> {
     let domain_id = parse_dds_ros_domain_id(std::env::var("ROS_DOMAIN_ID").ok().as_deref())?;
-    let ros_context =
-        create_ros_context(domain_id).map_err(|e| eyre!("failed to create ROS2 context: {e:?}"))?;
+    let context =
+        dora_ros2_bridge::transport::dds::Context::new(domain_id).map_err(|e| eyre!("{e}"))?;
+    // Reports QoS and RMW-mapping mismatches of the endpoints registered with it.
+    let diagnostics = context.diagnostics().clone();
     let node_name = config
         .node_name
         .clone()
         .unwrap_or_else(|| "dora_ros2_bridge".to_string());
     let namespace = &config.namespace;
-    let mut ros_node = ros_context
+    let node_name = ros2_client::NodeName::new(namespace, &node_name)
+        .map_err(|e| eyre!("failed to create ROS2 node name: {e}"))?;
+    // Through the adapter, so the node's endpoints announce their type hash.
+    let mut ros_node = context
         .new_node(
-            ros2_client::NodeName::new(namespace, &node_name)
-                .map_err(|e| eyre!("failed to create ROS2 node name: {e}"))?,
+            node_name.clone(),
             ros2_client::NodeOptions::new().enable_rosout(true),
         )
-        .map_err(|e| eyre!("failed to create ROS2 node: {e:?}"))?;
+        .map_err(|e| eyre!("failed to create ROS2 node: {e}"))?
+        .into_inner();
 
     let pool = futures::executor::ThreadPool::new()?;
     let spinner = ros_node
@@ -2280,11 +2887,7 @@ fn create_ros_node(
     })
     .context("failed to spawn ros2 spinner")?;
 
-    Ok((ros_node, pool))
-}
-
-fn create_ros_context(domain_id: u16) -> rustdds::dds::CreateResult<ros2_client::Context> {
-    ros2_client::Context::with_options(ros2_client::ContextOptions::new().domain_id(domain_id))
+    Ok((ros_node, pool, diagnostics, node_name))
 }
 
 /// Parse `ROS_DOMAIN_ID` for the Zenoh transport.
@@ -2325,27 +2928,22 @@ fn parse_dds_ros_domain_id(value: Option<&str>) -> eyre::Result<u16> {
 /// NOTE: This blocks the main thread and does not respond to Dora Stop events.
 /// If the service never appears, the loop will exhaust its 10 retries and bail.
 fn wait_for_service(
-    client: &ros2_client::Client<BridgeServiceType>,
+    client: &ros2_client::Client<BridgeMessage, BridgeMessage>,
     ros_node: &ros2_client::Node,
 ) -> eyre::Result<()> {
-    let service_ready = async {
-        for _ in 0..10 {
-            let ready = client.wait_for_service(ros_node);
-            futures::pin_mut!(ready);
-            let timeout = futures_timer::Delay::new(Duration::from_secs(2));
-            match futures::future::select(ready, timeout).await {
-                futures::future::Either::Left(((), _)) => {
-                    tracing::info!("service is ready");
-                    return Ok(());
-                }
-                futures::future::Either::Right(_) => {
-                    tracing::info!("timeout waiting for service, retrying");
-                }
-            }
-        }
-        eyre::bail!("service not available after 10 retries");
-    };
-    futures::executor::block_on(service_ready)
+    let ready = futures::executor::block_on(dds::wait_until_ready(
+        dds::SERVER_WAIT_TRIES,
+        dds::SERVER_WAIT_PERIOD,
+        || client.wait_for_service(ros_node),
+    ));
+    if !ready {
+        eyre::bail!(
+            "service not available after {} s",
+            dds::SERVER_WAIT_TRIES as u64 * dds::SERVER_WAIT_PERIOD.as_secs()
+        );
+    }
+    tracing::info!("service is ready");
+    Ok(())
 }
 
 fn load_messages() -> eyre::Result<Arc<HashMap<String, HashMap<String, Message>>>> {
@@ -2448,17 +3046,27 @@ fn resolve_topics(config: &Ros2BridgeConfig) -> eyre::Result<Vec<Ros2TopicConfig
 /// Topic QoS defaults to best effort, but ROS 2 service and action endpoints
 /// require reliable delivery, so `reliable` is always forced on and a
 /// best-effort configuration is ignored.
-fn service_or_action_qos(config: &Ros2QosConfig) -> rustdds::QosPolicies {
+fn service_or_action_qos(config: &Ros2QosConfig) -> ros2_client::QosProfile {
+    service_qos_config(config).to_dds_qos()
+}
+
+/// `config` as a service or action endpoint applies it: reliable, with a
+/// history of 10 unless configured.
+fn service_qos_config(config: &Ros2QosConfig) -> Ros2QosConfig {
     Ros2QosConfig {
         reliable: true,
         keep_last: config.keep_last.or(Some(10)),
         ..config.clone()
     }
-    .to_rustdds_qos()
+}
+
+/// How many requests a YAML service client with `config` keeps in flight.
+fn service_client_in_flight_limit(config: &Ros2QosConfig) -> usize {
+    service_client::in_flight_limit(service_qos_config(config).to_neutral_qos().history)
 }
 
 /// QoS for the service and action endpoints of a bridge config.
-fn bridge_endpoint_qos(config: &Ros2BridgeConfig) -> rustdds::QosPolicies {
+fn bridge_endpoint_qos(config: &Ros2BridgeConfig) -> ros2_client::QosProfile {
     service_or_action_qos(&config.qos)
 }
 
@@ -2467,20 +3075,20 @@ fn bridge_endpoint_qos(config: &Ros2BridgeConfig) -> rustdds::QosPolicies {
 /// ROS 2 action clients subscribe to the status topic with transient-local
 /// durability, so the status publisher and subscription always use reliable,
 /// transient-local delivery regardless of the configured topic QoS.
-fn action_status_qos(config: &Ros2QosConfig) -> rustdds::QosPolicies {
+fn action_status_qos(config: &Ros2QosConfig) -> ros2_client::QosProfile {
     Ros2QosConfig {
         reliable: true,
         keep_last: config.keep_last.or(Some(10)),
         durability: Some("transient_local".to_string()),
         ..config.clone()
     }
-    .to_rustdds_qos()
+    .to_dds_qos()
 }
 
 trait ToNeutralQos {
     fn to_neutral_qos(&self) -> Ros2Qos;
-    fn to_rustdds_qos(&self) -> rustdds::QosPolicies {
-        dora_ros2_bridge::transport::dds::to_rustdds_qos(&self.to_neutral_qos())
+    fn to_dds_qos(&self) -> ros2_client::QosProfile {
+        dora_ros2_bridge::transport::dds::to_qos_profile(&self.to_neutral_qos())
     }
 }
 
@@ -2522,7 +3130,7 @@ impl ToNeutralQos for Ros2QosConfig {
 #[cfg(test)]
 mod dds_call_failure_tests {
     use super::{DdsCallFailure, dds_call_or_warn};
-    use dora_ros2_bridge::rustdds::dds::result::{ReadError, WriteError};
+    use dora_ros2_bridge::ros2_client::{ReadError, WriteError};
     use std::time::Duration;
 
     #[test]
@@ -2563,6 +3171,9 @@ mod dds_call_failure_tests {
             DdsCallFailure::Read(ReadError::Poisoned {
                 reason: "rtps thread panicked".into(),
             }),
+            // The service client's response pump stopped on one of the above:
+            // no call on that client can be answered any more.
+            DdsCallFailure::PumpStopped("rtps thread panicked".into()),
         ];
         for failure in fatal {
             assert!(failure.is_fatal(), "{failure:?} must end the bridge");
@@ -2622,7 +3233,7 @@ mod zenoh_cancel_tests {
     use super::ros2_client::action::{GoalId, GoalInfo, GoalStatusEnum};
     use super::ros2_client::action_msgs::CancelGoalResponseEnum;
     use super::ros2_client::builtin_interfaces::Time;
-    use super::{ZenohServerGoal, process_cancel_request};
+    use super::{DdsCancels, ZenohServerGoal, process_cancel_request, zenoh_cancel};
 
     fn goal(status: GoalStatusEnum) -> ZenohServerGoal {
         ZenohServerGoal {
@@ -2652,6 +3263,132 @@ mod zenoh_cancel_tests {
         requested: GoalInfo,
     ) -> (Vec<GoalInfo>, CancelGoalResponseEnum) {
         process_cancel_request(goals.iter_mut(), &requested)
+    }
+
+    #[test]
+    fn without_a_cancel_output_a_zenoh_cancel_is_rejected_and_no_goal_changes() {
+        let mut goals = [
+            goal(GoalStatusEnum::Executing),
+            goal(GoalStatusEnum::Accepted),
+        ];
+        let (targets, code) = zenoh_cancel(goals.iter_mut(), &all(), false);
+        assert!(targets.is_empty());
+        assert_eq!(code, CancelGoalResponseEnum::Rejected);
+        assert_eq!(goals[0].status, GoalStatusEnum::Executing);
+        assert_eq!(goals[1].status, GoalStatusEnum::Accepted);
+    }
+
+    #[test]
+    fn with_a_cancel_output_a_zenoh_cancel_selects_as_before() {
+        let mut goals = [goal(GoalStatusEnum::Executing)];
+        let (targets, code) = zenoh_cancel(goals.iter_mut(), &all(), true);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(code, CancelGoalResponseEnum::None);
+        assert_eq!(goals[0].status, GoalStatusEnum::Canceling);
+    }
+
+    fn key(goal: GoalId) -> String {
+        goal.uuid.to_string()
+    }
+
+    fn uuids(goals: &[GoalId]) -> Vec<String> {
+        goals.iter().map(|goal| key(*goal)).collect()
+    }
+
+    #[test]
+    fn without_a_cancel_output_no_dds_goal_is_canceled() {
+        let goal = GoalId::new_random();
+        let mut cancels = DdsCancels::new(false);
+        cancels.goal_pending(&key(goal));
+        let (_, canceled) = cancels.request((), vec![goal], |_| true).unwrap();
+        assert!(canceled.is_empty());
+    }
+
+    #[test]
+    fn only_goals_the_handler_runs_are_canceled() {
+        let [running, unknown] = [GoalId::new_random(), GoalId::new_random()];
+        let mut cancels = DdsCancels::new(true);
+        let (_, canceled) = cancels
+            .request((), vec![running, unknown], |goal| goal == key(running))
+            .unwrap();
+        assert_eq!(uuids(&canceled), [key(running)]);
+    }
+
+    // The client may cancel as soon as it is told the goal is accepted, before
+    // the goal reaches the handler.
+    #[test]
+    fn a_cancel_for_a_goal_not_yet_running_waits_for_it() {
+        let goal = GoalId::new_random();
+        let mut cancels = DdsCancels::new(true);
+        cancels.goal_pending(&key(goal));
+        assert!(cancels.request("req", vec![goal], |_| false).is_none());
+        let answers = cancels.goal_settled(&key(goal), |g| g == key(goal));
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].0, "req");
+        assert_eq!(uuids(&answers[0].1), [key(goal)]);
+    }
+
+    #[test]
+    fn a_dropped_pending_goal_releases_its_cancel_with_nothing_canceled() {
+        let goal = GoalId::new_random();
+        let mut cancels = DdsCancels::new(true);
+        cancels.goal_pending(&key(goal));
+        assert!(cancels.request((), vec![goal], |_| false).is_none());
+        let answers = cancels.goal_settled(&key(goal), |_| false);
+        assert_eq!(answers.len(), 1);
+        assert!(answers[0].1.is_empty());
+    }
+
+    #[test]
+    fn a_cancel_waits_for_every_pending_goal_it_names() {
+        let [first, second] = [GoalId::new_random(), GoalId::new_random()];
+        let mut cancels = DdsCancels::new(true);
+        cancels.goal_pending(&key(first));
+        cancels.goal_pending(&key(second));
+        assert!(
+            cancels
+                .request((), vec![first, second], |_| false)
+                .is_none()
+        );
+        assert!(cancels.goal_settled(&key(first), |_| true).is_empty());
+        let answers = cancels.goal_settled(&key(second), |_| true);
+        assert_eq!(uuids(&answers[0].1), [key(first), key(second)]);
+    }
+
+    // The main loop answers with the goals the handler runs, whatever became
+    // of the pending one.
+    #[test]
+    fn a_dropped_pending_goal_still_cancels_the_running_ones_of_its_request() {
+        let [pending, running] = [GoalId::new_random(), GoalId::new_random()];
+        let mut cancels = DdsCancels::new(true);
+        cancels.goal_pending(&key(pending));
+        assert!(
+            cancels
+                .request((), vec![pending, running], |g| g == key(running))
+                .is_none()
+        );
+        let answers = cancels.goal_settled(&key(pending), |g| g == key(running));
+        assert_eq!(uuids(&answers[0].1), [key(running)]);
+    }
+
+    #[test]
+    fn a_goal_is_forwarded_to_cancel_once_until_it_ends() {
+        let goal = GoalId::new_random();
+        let mut cancels = DdsCancels::new(true);
+        let (_, first) = cancels.request((), vec![goal], |_| true).unwrap();
+        let (_, again) = cancels.request((), vec![goal], |_| true).unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(again.is_empty());
+        cancels.goal_ended(&key(goal));
+        let (_, after_end) = cancels.request((), vec![goal], |_| true).unwrap();
+        assert_eq!(after_end.len(), 1);
+    }
+
+    #[test]
+    fn settling_a_goal_that_was_not_pending_answers_nothing() {
+        let goal = GoalId::new_random();
+        let mut cancels: DdsCancels<()> = DdsCancels::new(true);
+        assert!(cancels.goal_settled(&key(goal), |_| true).is_empty());
     }
 
     #[test]
@@ -2759,7 +3496,14 @@ mod zenoh_cancel_tests {
 #[cfg(test)]
 mod zenoh_accept_goal_tests {
     use super::ros2_client::action::{GoalId, GoalStatusEnum};
-    use super::{GoalSlots, MAX_CONCURRENT_GOALS, ZenohServerGoal, zenoh_accept_goal};
+    use super::{
+        GoalSlots, MAX_CONCURRENT_GOALS, PendingGoals, ZenohServerGoal, zenoh_accept_goal,
+    };
+    use std::time::Instant;
+
+    fn none() -> PendingGoals<()> {
+        PendingGoals::default()
+    }
 
     fn insert(goals: &mut GoalSlots<String, ZenohServerGoal>, status: GoalStatusEnum) -> String {
         let id = GoalId::new_random();
@@ -2782,15 +3526,15 @@ mod zenoh_accept_goal_tests {
     #[test]
     fn a_new_goal_is_accepted() {
         let mut goals = GoalSlots::new(MAX_CONCURRENT_GOALS);
-        assert!(zenoh_accept_goal(&mut goals, "new", true));
-        assert!(!zenoh_accept_goal(&mut goals, "no-payload", false));
+        assert!(zenoh_accept_goal(&mut goals, "new", true, &none()));
+        assert!(!zenoh_accept_goal(&mut goals, "no-payload", false, &none()));
     }
 
     #[test]
     fn a_reused_goal_id_is_rejected_and_the_live_goal_is_kept() {
         let mut goals = GoalSlots::new(MAX_CONCURRENT_GOALS);
         let live = insert(&mut goals, GoalStatusEnum::Executing);
-        assert!(!zenoh_accept_goal(&mut goals, &live, true));
+        assert!(!zenoh_accept_goal(&mut goals, &live, true, &none()));
         assert!(matches!(
             goals.get(&live).map(|g| g.status),
             Some(GoalStatusEnum::Executing)
@@ -2804,7 +3548,7 @@ mod zenoh_accept_goal_tests {
         while goals.len() < MAX_CONCURRENT_GOALS {
             insert(&mut goals, GoalStatusEnum::Executing);
         }
-        assert!(!zenoh_accept_goal(&mut goals, &finished, true));
+        assert!(!zenoh_accept_goal(&mut goals, &finished, true, &none()));
         // The finished goal and its stored result must survive: the
         // duplicate must not evict the very goal it collides with.
         assert_eq!(
@@ -2820,8 +3564,29 @@ mod zenoh_accept_goal_tests {
         while goals.len() < MAX_CONCURRENT_GOALS {
             insert(&mut goals, GoalStatusEnum::Executing);
         }
-        assert!(zenoh_accept_goal(&mut goals, "new", true));
+        assert!(zenoh_accept_goal(&mut goals, "new", true, &none()));
         assert!(!goals.contains_key(&finished));
+    }
+
+    #[test]
+    fn goals_awaiting_the_handler_count_toward_the_limit() {
+        let mut goals = GoalSlots::new(MAX_CONCURRENT_GOALS);
+        while goals.len() < MAX_CONCURRENT_GOALS - 1 {
+            insert(&mut goals, GoalStatusEnum::Executing);
+        }
+        assert!(zenoh_accept_goal(&mut goals, "new", true, &none()));
+        let mut pending = none();
+        pending.add("waiting".to_owned(), (), Instant::now());
+        assert!(!zenoh_accept_goal(&mut goals, "new", true, &pending));
+    }
+
+    #[test]
+    fn the_id_of_a_goal_awaiting_the_handler_is_taken() {
+        let mut goals = GoalSlots::new(MAX_CONCURRENT_GOALS);
+        let mut pending = none();
+        pending.add("waiting".to_owned(), (), Instant::now());
+        assert!(!zenoh_accept_goal(&mut goals, "waiting", true, &pending));
+        assert!(zenoh_accept_goal(&mut goals, "other", true, &pending));
     }
 
     #[test]
@@ -2830,8 +3595,55 @@ mod zenoh_accept_goal_tests {
         while goals.len() < MAX_CONCURRENT_GOALS {
             insert(&mut goals, GoalStatusEnum::Executing);
         }
-        assert!(!zenoh_accept_goal(&mut goals, "new", true));
+        assert!(!zenoh_accept_goal(&mut goals, "new", true, &none()));
         assert_eq!(goals.len(), MAX_CONCURRENT_GOALS);
+    }
+}
+
+#[cfg(test)]
+mod goal_response_tests {
+    use super::{GOAL_RESPONSE_TIMEOUT, PendingGoals};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_pending_goal_is_decided_once() {
+        let mut pending = PendingGoals::default();
+        pending.add("a".to_owned(), 1, Instant::now());
+        assert!(pending.contains("a"));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.decide("a"), Some(1));
+        assert_eq!(pending.decide("a"), None);
+        assert_eq!(pending.len(), 0);
+    }
+
+    #[test]
+    fn only_goals_past_the_timeout_expire() {
+        let mut pending = PendingGoals::default();
+        let start = Instant::now();
+        pending.add("old".to_owned(), 1, start);
+        pending.add("new".to_owned(), 2, start + Duration::from_secs(5));
+        assert!(
+            pending
+                .expired(start + GOAL_RESPONSE_TIMEOUT - Duration::from_secs(1))
+                .is_empty()
+        );
+        let expired = pending.expired(start + GOAL_RESPONSE_TIMEOUT);
+        assert_eq!(expired, [("old".to_owned(), 1)]);
+        assert!(pending.contains("new"));
+        assert!(!pending.contains("old"));
+    }
+
+    #[test]
+    fn draining_returns_every_pending_goal_once() {
+        let mut pending = PendingGoals::default();
+        let now = Instant::now();
+        pending.add("a".to_owned(), 1, now);
+        pending.add("b".to_owned(), 2, now);
+        let mut drained = pending.drain();
+        drained.sort();
+        assert_eq!(drained, [("a".to_owned(), 1), ("b".to_owned(), 2)]);
+        assert_eq!(pending.len(), 0);
+        assert!(pending.drain().is_empty());
     }
 }
 
@@ -2978,6 +3790,30 @@ mod abort_result_tests {
         assert_eq!(&payload[4..], &[0, 0, 0, 0]);
     }
 
+    /// A GetResult for a goal the YAML bridge's Zenoh server doesn't know is
+    /// answered with STATUS_UNKNOWN and a default result, which every client
+    /// decodes, rather than an error reply that `rmw_zenoh_cpp` drops (#4244).
+    #[test]
+    fn unknown_goal_result_response_is_status_unknown_with_defaults() {
+        use ros2_client::action::{GetResultResponse, GoalStatusEnum};
+        let payload = {
+            let _guard = TypeInfoGuard::serialize(result_type_info());
+            unknown_goal_result_response().expect("unknown-goal payload")
+        };
+        let _guard = TypeInfoGuard::deserialize(result_type_info());
+        let response: GetResultResponse<BridgeMessage> =
+            deserialize_cdr(&payload).expect("the reply must decode");
+        assert!(matches!(response.status, GoalStatusEnum::Unknown));
+        let result = arrow::array::StructArray::from(response.result.0.expect("a result"));
+        let code = result
+            .column_by_name("code")
+            .expect("the result's member")
+            .as_any()
+            .downcast_ref::<arrow::array::Int32Array>()
+            .expect("int32 code");
+        assert_eq!(code.value(0), 0);
+    }
+
     /// A DDS result the handler sent but that cannot be serialized must end
     /// the goal as Aborted with a default result, not fail inside ros2-client
     /// and leave the client without one (#3813).
@@ -3101,7 +3937,7 @@ mod domain_and_qos_tests {
         Ros2BridgeConfig, Ros2QosConfig, action_status_qos, bridge_endpoint_qos,
         parse_dds_ros_domain_id, parse_ros_domain_id, service_or_action_qos,
     };
-    use dora_ros2_bridge::transport::dds::from_rustdds_qos;
+    use dora_ros2_bridge::transport::dds::from_qos_profile;
     use dora_ros2_bridge::transport::{Durability, History, Liveliness, Reliability, Ros2Qos};
 
     // ---- domain id parsing -------------------------------------------------
@@ -3204,8 +4040,8 @@ mod domain_and_qos_tests {
 
     // ---- service / action endpoint QoS -------------------------------------
 
-    fn neutral(qos: &dora_ros2_bridge::rustdds::QosPolicies) -> Ros2Qos {
-        from_rustdds_qos(qos)
+    fn neutral(qos: &dora_ros2_bridge::ros2_client::QosProfile) -> Ros2Qos {
+        from_qos_profile(qos)
     }
 
     #[test]

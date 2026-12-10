@@ -91,6 +91,25 @@ fn restart_backoff(
     max_delay.map_or(backoff, |max| backoff.min(max))
 }
 
+/// How often a restart backoff re-checks whether the restart was cancelled.
+const RESTART_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Sleep out a restart backoff, returning early once `disable_restart` is set.
+///
+/// A stop sets the flag without waking anyone, and the daemon keeps the node
+/// registered until the restart loop settles, so the flag is re-checked during
+/// the sleep rather than only after it.
+async fn sleep_restart_backoff(backoff: Duration, disable_restart: &AtomicBool) {
+    let cancelled = async {
+        let mut poll = tokio::time::interval(RESTART_CANCEL_POLL_INTERVAL);
+        while !disable_restart.load(atomic::Ordering::Acquire) {
+            poll.tick().await;
+        }
+    };
+    // Elapsing is the normal outcome; either way the caller re-checks the flag.
+    let _ = tokio::time::timeout(backoff, cancelled).await;
+}
+
 /// Truncate a log line to `MAX_LOG_LINE_BYTES`, respecting UTF-8 char boundaries.
 ///
 /// The cut drops the line's `\n`, so the marker ends with one: otherwise the
@@ -233,9 +252,79 @@ pub struct PreparedNode {
     pub(super) ft_stats: Arc<crate::FaultToleranceStats>,
 }
 
+/// Number of cores a `cpu_set_t` can hold (`CPU_SETSIZE`).
+#[cfg(target_os = "linux")]
+const CPU_SET_CAPACITY: usize = std::mem::size_of::<libc::cpu_set_t>() * 8;
+
+/// Rejects a `cpu_affinity` that can never be applied, before the spawn,
+/// where the error can still name the node and the core (#4199).
+#[cfg(target_os = "linux")]
+fn check_cpu_affinity(node_id: &NodeId, cores: &[usize]) -> eyre::Result<()> {
+    if cores.is_empty() {
+        eyre::bail!("cpu_affinity of node {node_id} is empty: list at least one core");
+    }
+    if let Some(core) = cores.iter().find(|core| **core >= CPU_SET_CAPACITY) {
+        eyre::bail!(
+            "cpu_affinity core {core} of node {node_id} is out of range (max {})",
+            CPU_SET_CAPACITY - 1
+        );
+    }
+    Ok(())
+}
+
+/// Pins the calling process to exactly `cores`, or fails the spawn (#4199).
+///
+/// The kernel silently narrows a set that contains an offline core or one
+/// outside the cpuset, so the applied set is read back. Runs in the forked
+/// child before `exec`: must not allocate or panic.
+#[cfg(target_os = "linux")]
+fn apply_cpu_affinity(cores: &[usize]) -> std::io::Result<()> {
+    // SAFETY: cpu_set_t is plain data, and the calls get its size.
+    unsafe {
+        let mut wanted: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut wanted);
+        for &core in cores {
+            // `CPU_SET` would panic past the end of the set.
+            if core >= CPU_SET_CAPACITY {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            libc::CPU_SET(core, &mut wanted);
+        }
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        if libc::sched_setaffinity(0, size, &wanted) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut applied: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, size, &mut applied) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if !libc::CPU_EQUAL(&wanted, &applied) {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+    }
+    Ok(())
+}
+
 impl PreparedNode {
     pub fn node_id(&self) -> &NodeId {
         &self.node.id
+    }
+
+    /// The context for a failed spawn. The `cpu_affinity` hook can only report
+    /// an errno, so an `EINVAL` from a pinned node is attributed to it.
+    fn spawn_error_context(&self, err: &std::io::Error) -> String {
+        #[cfg(target_os = "linux")]
+        if let Some(cores) = &self.node.cpu_affinity
+            && err.raw_os_error() == Some(libc::EINVAL)
+        {
+            return format!(
+                "{}: cpu_affinity {cores:?} of node {} could not be applied exactly \
+                 (each core must exist, be online, and be in the cpuset the daemon runs in)",
+                self.spawn_error_msg, self.node.id
+            );
+        }
+        let _ = err;
+        self.spawn_error_msg.clone()
     }
 
     pub fn dynamic(&self) -> bool {
@@ -246,19 +335,19 @@ impl PreparedNode {
         let (op_tx, op_rx) = flume::bounded(2);
         let (finished_tx, finished_rx) = oneshot::channel();
         let (registered_tx, registered_rx) = oneshot::channel();
+        let pid = Arc::new(AtomicU32::new(0));
         let kind = self
             .clone()
-            .spawn_inner(&mut logger, op_rx, finished_tx)
+            .spawn_inner(&mut logger, op_rx, finished_tx, &pid)
             .await?;
 
         let disable_restart = Arc::new(AtomicBool::new(false));
         let force_restart_next = Arc::new(AtomicBool::new(false));
-        let pid = Arc::new(AtomicU32::new(0));
         let restart_count = Arc::new(AtomicU32::new(0));
         let running_node = RunningNode {
             process: match &kind {
                 NodeKind::Dynamic => None,
-                NodeKind::Spawned { .. } => Some(crate::ProcessHandle::new(op_tx)),
+                NodeKind::Spawned => Some(crate::ProcessHandle::new(op_tx)),
             },
             restart_loop_start: Some(registered_tx),
             _listener_shutdown: Some(self.listener_shutdown.clone()),
@@ -269,12 +358,10 @@ impl PreparedNode {
             disable_restart: disable_restart.clone(),
             force_restart_next: force_restart_next.clone(),
             restart_count: restart_count.clone(),
+            // `spawn_inner` already published the PID.
             pid: match kind {
                 NodeKind::Dynamic => None,
-                NodeKind::Spawned { pid: new_pid } => {
-                    pid.store(new_pid, atomic::Ordering::Release);
-                    Some(pid.clone())
-                }
+                NodeKind::Spawned => Some(pid.clone()),
             },
             last_activity: self.last_activity.clone(),
             spawned_at: self.spawned_at.clone(),
@@ -505,7 +592,7 @@ impl PreparedNode {
                             ),
                         )
                         .await;
-                    tokio::time::sleep(backoff).await;
+                    sleep_restart_backoff(backoff, &disable_restart).await;
                 }
 
                 // Re-check `disable_restart` before committing to a respawn. It
@@ -595,13 +682,12 @@ impl PreparedNode {
                     .store(new_generation, atomic::Ordering::Release);
                 let result = self
                     .clone()
-                    .spawn_inner(&mut logger, op_rx_new, finished_tx)
+                    .spawn_inner(&mut logger, op_rx_new, finished_tx, &pid)
                     .await;
                 match result {
-                    Ok(NodeKind::Spawned { pid: new_pid }) => {
+                    Ok(NodeKind::Spawned) => {
                         finished_rx = finished_rx_new;
                         let new_handle = crate::ProcessHandle::new(op_tx_new);
-                        pid.store(new_pid, atomic::Ordering::Release);
                         // Install the new `ProcessHandle` in
                         // `running_nodes` so subsequent stop/kill
                         // operations target this incarnation.
@@ -661,6 +747,7 @@ impl PreparedNode {
         logger: &mut NodeLogger<'_>,
         op_rx: flume::Receiver<ProcessOperation>,
         finished_tx: oneshot::Sender<NodeProcessFinished>,
+        shared_pid: &AtomicU32,
     ) -> eyre::Result<NodeKind> {
         let mut child = match &mut self.command {
             Some(command) => {
@@ -699,33 +786,12 @@ impl PreparedNode {
                 #[cfg(target_os = "linux")]
                 if let Some(ref cores) = self.node.cpu_affinity {
                     use std::os::unix::process::CommandExt;
+                    check_cpu_affinity(&self.node.id, cores)?;
                     let cores = cores.clone();
-                    // SAFETY: sched_setaffinity is async-signal-safe on Linux.
+                    // SAFETY: apply_cpu_affinity does not allocate and only
+                    // calls async-signal-safe functions.
                     unsafe {
-                        std_command.pre_exec(move || {
-                            let mut set: libc::cpu_set_t = std::mem::zeroed();
-                            libc::CPU_ZERO(&mut set);
-                            const MAX_CPU: usize = std::mem::size_of::<libc::cpu_set_t>() * 8;
-                            for &core in &cores {
-                                if core >= MAX_CPU {
-                                    eprintln!("warning: cpu_affinity core {core} out of range (max {}), skipping", MAX_CPU - 1);
-                                    continue;
-                                }
-                                libc::CPU_SET(core, &mut set);
-                            }
-                            let ret = libc::sched_setaffinity(
-                                0,
-                                std::mem::size_of::<libc::cpu_set_t>(),
-                                &set,
-                            );
-                            if ret != 0 {
-                                eprintln!(
-                                    "warning: sched_setaffinity failed: {}",
-                                    std::io::Error::last_os_error()
-                                );
-                            }
-                            Ok(())
-                        });
+                        std_command.pre_exec(move || apply_cpu_affinity(&cores));
                     }
                 }
 
@@ -833,7 +899,13 @@ impl PreparedNode {
                     }
                 }
 
-                command.spawn().wrap_err(self.spawn_error_msg)?
+                match command.spawn() {
+                    Ok(child) => child,
+                    Err(err) => {
+                        let msg = self.spawn_error_context(&err);
+                        return Err(eyre::Report::new(err).wrap_err(msg));
+                    }
+                }
             }
             None => {
                 return Ok(NodeKind::Dynamic);
@@ -843,6 +915,13 @@ impl PreparedNode {
         let pid = child.id().context(
             "Could not get the pid for the just spawned node and indicate that there is an error",
         )?;
+        // Publish the PID before `spawned_at`: the metrics sampler treats a
+        // non-zero `spawned_at` as "`pid` names the live process", and
+        // `spawn_inner` still awaits on the logger and the log file before
+        // it returns. Storing the PID only after that return left a window
+        // in which a restarted node was sampled under its predecessor's
+        // (possibly recycled) PID (dora-rs/dora#4271).
+        shared_pid.store(pid, atomic::Ordering::Release);
         let now = crate::node_communication::current_millis();
         self.spawned_at.store(now, atomic::Ordering::Release);
         self.startup_kill_sent
@@ -1313,14 +1392,16 @@ impl PreparedNode {
                     .await;
             }
         });
-        Ok(NodeKind::Spawned { pid })
+        Ok(NodeKind::Spawned)
     }
 }
 
 #[must_use]
 enum NodeKind {
     Dynamic,
-    Spawned { pid: u32 },
+    /// The PID is published through the `shared_pid` passed to
+    /// `spawn_inner`.
+    Spawned,
 }
 
 struct NodeProcessFinished {
@@ -1557,10 +1638,15 @@ mod tests {
             let (_op_tx, op_rx) = flume::bounded(2);
             let (finished_tx, finished_rx) = oneshot::channel();
             let kind = node
-                .spawn_inner(&mut test_logger().await, op_rx, finished_tx)
+                .spawn_inner(
+                    &mut test_logger().await,
+                    op_rx,
+                    finished_tx,
+                    &AtomicU32::new(0),
+                )
                 .await
                 .expect("spawn test node");
-            assert!(matches!(kind, NodeKind::Spawned { .. }));
+            assert!(matches!(kind, NodeKind::Spawned));
             // Sent only after the log writer has flushed and finished.
             finished_rx.await.expect("node finished");
         }
@@ -1576,6 +1662,196 @@ mod tests {
             "the respawn truncated the previous incarnation's log: {log}"
         );
         assert!(log.contains("second-incarnation"), "{log}");
+    }
+
+    /// The PID must be published before `spawned_at`: the metrics sampler
+    /// reads a non-zero `spawned_at` as "`pid` names the live process", and
+    /// `spawn_inner` still awaits on the logger and the log file after the
+    /// spawn. A restart used to store the new PID only once `spawn_inner`
+    /// had returned, so a sample in between read the predecessor's
+    /// (possibly recycled) PID (dora-rs/dora#4271).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_inner_publishes_the_pid_with_spawned_at() {
+        use clonable_command::{Command, Stdio};
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let (daemon_tx, _daemon_rx) = tokio::sync::mpsc::channel(64);
+        let mut node = test_prepared_node(daemon_tx, 0, 0.0);
+        node.node_working_dir = tmp.path().to_path_buf();
+        node.command = Some(
+            Command::new("true")
+                .stdin(Stdio::Null)
+                .stdout(Stdio::Piped)
+                .stderr(Stdio::Piped),
+        );
+        let spawned_at = node.spawned_at.clone();
+        // The predecessor's PID, as `restart_loop` leaves it during backoff.
+        let stale_pid = u32::MAX;
+        let shared_pid = AtomicU32::new(stale_pid);
+        let (_op_tx, op_rx) = flume::bounded(2);
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let kind = node
+            .spawn_inner(&mut test_logger().await, op_rx, finished_tx, &shared_pid)
+            .await
+            .expect("spawn test node");
+        assert!(matches!(kind, NodeKind::Spawned));
+        assert_ne!(spawned_at.load(atomic::Ordering::Acquire), 0);
+        let pid = shared_pid.load(atomic::Ordering::Acquire);
+        assert!(
+            pid != stale_pid && pid != 0,
+            "spawned_at was set while the shared pid still named the predecessor"
+        );
+        finished_rx.await.expect("node finished");
+    }
+
+    /// The first core this test process may run on.
+    #[cfg(target_os = "linux")]
+    fn first_allowed_core() -> usize {
+        // SAFETY: cpu_set_t is plain data, and the calls get its size.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::cpu_set_t>();
+            assert_eq!(libc::sched_getaffinity(0, size, &mut set), 0);
+            (0..CPU_SET_CAPACITY)
+                .find(|&core| libc::CPU_ISSET(core, &set))
+                .expect("the test process may run on some core")
+        }
+    }
+
+    /// Fits in a `cpu_set_t` but does not exist on the test machine.
+    #[cfg(target_os = "linux")]
+    const MISSING_CORE: usize = 1023;
+
+    /// Runs `true` with `apply_cpu_affinity` as its `pre_exec` hook, so the
+    /// affinity change lands on the child, not on the test thread.
+    #[cfg(target_os = "linux")]
+    fn run_true_pinned(cores: Vec<usize>) -> std::io::Result<std::process::ExitStatus> {
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new("true");
+        // SAFETY: see the `pre_exec` call in `spawn_inner`.
+        unsafe {
+            command.pre_exec(move || apply_cpu_affinity(&cores));
+        }
+        command.status()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_cpu_affinity_pins_to_an_allowed_core() {
+        let status = run_true_pinned(vec![first_allowed_core()]).expect("spawn pinned child");
+        assert!(status.success());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_cpu_affinity_rejects_a_set_it_can_only_partly_apply() {
+        // The kernel accepts this set and drops the missing core.
+        let err = run_true_pinned(vec![first_allowed_core(), MISSING_CORE])
+            .expect_err("a set with a missing core must fail the spawn");
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_cpu_affinity_rejects_a_core_past_cpu_setsize() {
+        let err = run_true_pinned(vec![CPU_SET_CAPACITY + 1])
+            .expect_err("a core past CPU_SETSIZE must fail the spawn");
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "{err}");
+    }
+
+    /// Spawns `sh -c <script>` with `cpu_affinity: cores` and returns the
+    /// node's log, or the spawn error formatted as the daemon reports it.
+    #[cfg(target_os = "linux")]
+    async fn spawn_pinned_node(cores: Vec<usize>, script: &str) -> Result<String, String> {
+        use clonable_command::{Command, Stdio};
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let (daemon_tx, _daemon_rx) = tokio::sync::mpsc::channel(64);
+        let mut node = test_prepared_node(daemon_tx, 0, 0.0);
+        node.node.cpu_affinity = Some(cores);
+        node.node_working_dir = tmp.path().to_path_buf();
+        node.command = Some(
+            Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .stdin(Stdio::Null)
+                .stdout(Stdio::Piped)
+                .stderr(Stdio::Piped),
+        );
+        let (_op_tx, op_rx) = flume::bounded(2);
+        let (finished_tx, finished_rx) = oneshot::channel();
+        if let Err(err) = node
+            .spawn_inner(
+                &mut test_logger().await,
+                op_rx,
+                finished_tx,
+                &AtomicU32::new(0),
+            )
+            .await
+        {
+            return Err(format!("{err:?}"));
+        }
+        finished_rx.await.expect("node finished");
+        Ok(std::fs::read_to_string(log::log_path(
+            tmp.path(),
+            &uuid::Uuid::nil(),
+            &NodeId::from("test".to_string()),
+        ))
+        .expect("read node log"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_pinned_node_runs_on_exactly_its_cores() {
+        let core = first_allowed_core();
+        // The log is JSON lines, so print a token that needs no escaping.
+        let log = spawn_pinned_node(
+            vec![core],
+            "awk '/^Cpus_allowed_list/ { print \"ALLOWED=\" $2 \"=\" }' /proc/self/status",
+        )
+        .await
+        .expect("a node pinned to an allowed core starts");
+        assert!(
+            log.contains(&format!("ALLOWED={core}=")),
+            "expected the node on core {core} only: {log}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_node_with_an_out_of_range_core_does_not_start() {
+        let err = spawn_pinned_node(vec![0, 5000], "echo started")
+            .await
+            .expect_err("a core past CPU_SETSIZE must stop the node");
+        assert!(
+            err.contains("cpu_affinity core 5000 of node test is out of range"),
+            "{err}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_node_with_a_missing_core_does_not_start() {
+        let core = first_allowed_core();
+        let err = spawn_pinned_node(vec![core, MISSING_CORE], "echo started")
+            .await
+            .expect_err("a core the machine lacks must stop the node, not narrow its affinity");
+        assert!(
+            err.contains(&format!(
+                "cpu_affinity [{core}, {MISSING_CORE}] of node test could not be applied exactly"
+            )),
+            "{err}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_node_with_an_empty_cpu_affinity_does_not_start() {
+        let err = spawn_pinned_node(vec![], "echo started")
+            .await
+            .expect_err("an empty cpu_affinity must stop the node");
+        assert!(err.contains("cpu_affinity of node test is empty"), "{err}");
     }
 
     /// The incarnation that crashes in the abort-path tests below.
@@ -1688,6 +1964,27 @@ mod tests {
         disable_restart.store(true, atomic::Ordering::Release);
 
         expect_terminal_settlement(&mut daemon_rx, loop_task, "a cancelled restart").await;
+    }
+
+    /// A stop must not wait out the rest of the backoff: with an unset
+    /// `max_restart_delay` the backoff grows to `restart_delay * 2^16`, and
+    /// the daemon holds the dataflow open until the loop settles.
+    ///
+    /// Runs on real time on purpose: with paused time tokio auto-advances an
+    /// idle runtime past the backoff, so the test would pass without the fix.
+    #[tokio::test]
+    async fn cancelled_restart_does_not_wait_out_the_backoff() {
+        // An hour-long backoff: settling must not depend on it elapsing.
+        let (mut daemon_rx, loop_task, disable_restart) = announce_restart(3600.0).await;
+
+        disable_restart.store(true, atomic::Ordering::Release);
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            expect_terminal_settlement(&mut daemon_rx, loop_task, "a cancelled restart"),
+        )
+        .await
+        .expect("a stop during restart backoff must settle without waiting out the backoff");
     }
 
     /// The third abort-after-announcement path: the respawn returns

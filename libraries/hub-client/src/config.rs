@@ -169,12 +169,30 @@ impl ResolvedConfig {
     /// Load from the conventional location (`<config_dir>/dora/hub.toml`),
     /// falling back to official-only when the file does not exist. The
     /// `DORA_HUB_CONFIG` environment variable overrides the location
-    /// (integration tests, hermetic CI).
+    /// (integration tests, hermetic CI); unlike the default location, the
+    /// file it names must exist.
     pub fn load_default() -> eyre::Result<Self> {
-        if let Ok(path) = std::env::var("DORA_HUB_CONFIG") {
-            return Self::load_from(Path::new(&path));
+        if let Some(path) = std::env::var_os("DORA_HUB_CONFIG") {
+            return Self::load_override(Path::new(&path));
         }
         Self::load_default_in(dirs::config_dir(), linux_path_to_check(dirs::home_dir()))
+    }
+
+    /// Load the file named by `DORA_HUB_CONFIG`. An explicit override that
+    /// names no file (a typo, an empty value, a file not created yet) is an
+    /// error rather than official-only: falling back would silently drop the
+    /// namespace bindings the override was meant to apply, so a bound
+    /// namespace would resolve against the official index instead. Anything
+    /// readable is accepted, so `/dev/null` still means official-only.
+    fn load_override(path: &Path) -> eyre::Result<Self> {
+        let raw = std::fs::read_to_string(path).with_context(|| {
+            format!(
+                "failed to read `{}` named by DORA_HUB_CONFIG; \
+                 point it at an existing hub.toml or unset it",
+                path.display()
+            )
+        })?;
+        Self::parse(path, &raw)
     }
 
     /// [`Self::load_default`] past the `DORA_HUB_CONFIG` override, with the
@@ -195,16 +213,31 @@ impl ResolvedConfig {
     }
 
     /// Load from an explicit config file path (missing file = official only).
+    ///
+    /// Only a path with nothing at it (or under a parent that is not a
+    /// directory) counts as missing. A file that exists but cannot be read
+    /// (permissions, a directory, a dangling symlink) is an error, since
+    /// treating it as absent would drop its namespace bindings without a word.
     pub fn load_from(path: &Path) -> eyre::Result<Self> {
-        let config_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        if !path.is_file() {
-            return Self::new(Vec::new(), config_dir);
-        }
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read `{}`", path.display()))?;
-        let config: HubConfig = toml::from_str(&raw)
+        let raw = match std::fs::read_to_string(path) {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) && std::fs::symlink_metadata(path).is_err() =>
+            {
+                return Self::new(Vec::new(), config_dir(path));
+            }
+            result => result.with_context(|| format!("failed to read `{}`", path.display()))?,
+        };
+        Self::parse(path, &raw)
+    }
+
+    /// Parse the contents of the hub config at `path`.
+    fn parse(path: &Path, raw: &str) -> eyre::Result<Self> {
+        let config: HubConfig = toml::from_str(raw)
             .with_context(|| format!("invalid hub config `{}`", path.display()))?;
-        Self::new(config.indexes, config_dir)
+        Self::new(config.indexes, config_dir(path))
             .with_context(|| format!("invalid hub config `{}`", path.display()))
     }
 
@@ -217,11 +250,15 @@ impl ResolvedConfig {
         self.binding_for(namespace).is_some()
     }
 
+    /// The index bound to `namespace`, matched ignoring ASCII case (bindings
+    /// are lowercase, enforced when the config loads).
     fn binding_for(&self, namespace: &str) -> Option<usize> {
-        self.bindings
-            .iter()
-            .find(|(bound, _)| bound.eq_ignore_ascii_case(namespace))
-            .map(|(_, index)| *index)
+        let namespace = if namespace.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(namespace.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(namespace)
+        };
+        self.bindings.get(namespace.as_ref()).copied()
     }
 
     /// Whether the config explicitly overrides the official index. If not,
@@ -236,12 +273,28 @@ impl ResolvedConfig {
     }
 
     /// The index a namespace resolves against (spec §7.3).
+    ///
+    /// Bindings are lowercase (enforced when the config loads), and the
+    /// namespace is matched ignoring ASCII case. [`PackageRef::parse`]
+    /// already lowercases it, but not every caller parses one (`hub outdated`
+    /// builds its reference from the lockfile), and an `ACME` that missed the
+    /// `acme` binding would resolve against the official index — where, on a
+    /// case-insensitive filesystem (macOS, Windows), the catalog path
+    /// `ACME/x` opens the public `acme/x` entry.
+    ///
+    /// [`PackageRef::parse`]: crate::reference::PackageRef::parse
     pub fn index_for_namespace(&self, namespace: &str) -> &IndexConfig {
         match self.binding_for(namespace) {
             Some(idx) => &self.indexes[idx],
             None => &self.indexes[self.default_index],
         }
     }
+}
+
+/// The directory relative `path` entries in the hub config at `path` resolve
+/// against.
+fn config_dir(path: &Path) -> PathBuf {
+    path.parent().unwrap_or(Path::new(".")).to_path_buf()
 }
 
 /// The Linux location, `~/.config/dora/hub.toml`, on the platforms that never
@@ -302,7 +355,7 @@ pub(crate) fn validate_index_entry(index: &IndexConfig) -> eyre::Result<()> {
                 .collect::<String>()
         );
     }
-    // bindings match references exactly, and real namespaces are lowercase:
+    // real namespaces are lowercase, and references are matched lowercased:
     // a binding that can never match (`Acme`, `acme `) would silently leave
     // its namespace resolving against the official index
     for namespace in &index.namespaces {
@@ -348,6 +401,64 @@ pub(crate) fn validate_index_entry(index: &IndexConfig) -> eyre::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_missing_override_file_is_an_error_not_official_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let typo = dir.path().join("hub.tmol");
+        let err = ResolvedConfig::load_override(&typo)
+            .expect_err("a DORA_HUB_CONFIG naming no file must not fall back");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("DORA_HUB_CONFIG"), "{msg}");
+        assert!(msg.contains(&typo.display().to_string()), "{msg}");
+
+        let err = ResolvedConfig::load_override(Path::new(""))
+            .expect_err("an empty DORA_HUB_CONFIG must not fall back");
+        assert!(format!("{err:#}").contains("DORA_HUB_CONFIG"), "{err:#}");
+
+        let real = dir.path().join("hub.toml");
+        std::fs::write(
+            &real,
+            "[[index]]\nalias = \"acme\"\npath = \"/srv/acme\"\nnamespaces = [\"acme\"]\n",
+        )
+        .unwrap();
+        let config = ResolvedConfig::load_override(&real).unwrap();
+        assert_eq!(config.index_for_namespace("acme").alias, "acme");
+    }
+
+    /// Anything readable is a valid override, so `/dev/null` still pins the
+    /// official index (and process substitution's `/dev/fd/N` still works).
+    #[cfg(unix)]
+    #[test]
+    fn dev_null_override_is_official_only() {
+        let config = ResolvedConfig::load_override(Path::new("/dev/null")).unwrap();
+        assert_eq!(config.indexes.len(), 1);
+    }
+
+    #[test]
+    fn load_from_falls_back_only_when_nothing_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = ResolvedConfig::load_from(&dir.path().join("hub.toml")).unwrap();
+        assert_eq!(missing.indexes.len(), 1);
+
+        // a directory where the file should be is unreadable, not absent
+        let as_dir = dir.path().join("dir-hub.toml");
+        std::fs::create_dir(&as_dir).unwrap();
+        let err =
+            ResolvedConfig::load_from(&as_dir).expect_err("a directory must not read as absent");
+        assert!(format!("{err:#}").contains("failed to read"), "{err:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_hub_toml_symlink_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("hub.toml");
+        std::os::unix::fs::symlink(dir.path().join("gone.toml"), &link).unwrap();
+        let err = ResolvedConfig::load_from(&link)
+            .expect_err("a dangling symlink must not read as absent");
+        assert!(format!("{err:#}").contains("failed to read"), "{err:#}");
+    }
+
     #[test]
     fn a_hub_toml_at_the_linux_path_is_not_silently_ignored() {
         let home = tempfile::tempdir().unwrap();
@@ -493,6 +604,20 @@ namespaces = ["test"]
         assert_eq!(resolved.index_for_namespace("unbound").alias, "official");
     }
 
+    /// A namespace spelled in another case must still resolve against its
+    /// binding: falling through to the official index would let a
+    /// case-insensitive filesystem serve the public `acme/...` entry for a
+    /// namespace the user bound to a private index.
+    #[test]
+    fn a_binding_matches_the_namespace_in_any_case() {
+        let resolved = config(ACME).unwrap();
+        for namespace in ["ACME", "Acme", "aCmE"] {
+            assert_eq!(resolved.index_for_namespace(namespace).alias, "acme");
+        }
+        assert_eq!(resolved.index_for_namespace("TEST").alias, "fixtures");
+        assert_eq!(resolved.index_for_namespace("UNBOUND").alias, "official");
+    }
+
     #[test]
     fn official_alias_override_is_case_insensitive() {
         // `Official` overrides the built-in entry like `official` does
@@ -548,8 +673,8 @@ namespaces = ["dora-rs"]
         assert!(format!("{err}").contains("official namespace"), "{err}");
     }
 
-    /// Bindings match `PackageRef` namespaces exactly, and real namespaces
-    /// are lowercase. A binding that can never match (`Acme`, `acme `) would
+    /// Bindings match lowercased `PackageRef` namespaces, and real
+    /// namespaces are lowercase. A binding that can never match (`Acme`, `acme `) would
     /// silently leave `acme/...` resolving against the official index — the
     /// dependency-confusion fallback bindings exist to rule out.
     #[test]
