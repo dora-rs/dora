@@ -279,8 +279,8 @@ mod unix_impl {
                 return Err(RecvError::PeerOffline);
             };
             match rings.rx_ring.try_pop(out) {
-                Some(n) => Ok(n),
-                None => {
+                Ok(Some(n)) => Ok(n),
+                Ok(None) => {
                     if read_magic(self.mmap.view_ptr()) != SHM_MAGIC {
                         let last_epoch = rings.epoch;
                         self.phase = LinkPhase::PeerRebooting { last_epoch };
@@ -289,6 +289,7 @@ mod unix_impl {
                         Err(RecvError::Empty)
                     }
                 }
+                Err(err) => Err(RecvError::Transient(format!("skipped SHM rx slot: {err}"))),
             }
         }
 
@@ -687,7 +688,10 @@ mod tests {
                 }
                 .expect("peer tx_ring");
                 let mut got = [0u8; 64];
-                let got_n = peer_tx_reader.try_pop(&mut got).expect("pop host frame");
+                let got_n = peer_tx_reader
+                    .try_pop(&mut got)
+                    .expect("pop ok")
+                    .expect("pop host frame");
                 assert_eq!(got_n, 28);
                 assert_eq!(&got[..4], &[0x31, 0x54, 0x52, 0x44]);
 

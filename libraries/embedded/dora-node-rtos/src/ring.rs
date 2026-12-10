@@ -6,6 +6,31 @@ pub use crate::shm::ShmError;
 
 const SLOT_LEN_PREFIX_BYTES: usize = 4;
 
+/// Error returned by [`SpscSlotRing::try_pop`] when a slot cannot be delivered
+/// and has been skipped (`tail` advanced) to keep the ring from stalling.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RingPopError {
+    /// Slot payload length (`usize`) exceeded the caller's output slice; slot was skipped.
+    BufferTooSmall(usize),
+    /// Slot payload length (`usize`) exceeded `max_frame_bytes()`; slot was skipped.
+    CorruptLength(usize),
+}
+
+impl core::fmt::Display for RingPopError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::BufferTooSmall(len) => {
+                write!(f, "ring slot length {len} exceeds caller output buffer")
+            }
+            Self::CorruptLength(len) => {
+                write!(f, "ring slot length {len} exceeds slot capacity")
+            }
+        }
+    }
+}
+
+impl core::error::Error for RingPopError {}
+
 /// Copies `src` into shared memory `dst` using 4-byte aligned volatile writes
 /// with byte-wise prefix/tail handling for odd lengths and unaligned offsets.
 ///
@@ -264,11 +289,18 @@ impl SpscSlotRing {
         true
     }
 
-    pub fn try_pop(&mut self, out: &mut [u8]) -> Option<usize> {
+    pub fn try_pop(&mut self, out: &mut [u8]) -> Result<Option<usize>, RingPopError> {
         let tail = self.ctrl.tail().load(Ordering::Relaxed);
         let head = self.ctrl.head().load(Ordering::Acquire);
-        if head == tail {
-            return None;
+        let avail = head.wrapping_sub(tail);
+        if avail == 0 {
+            return Ok(None);
+        }
+        if avail > self.slot_count {
+            // Corrupted/stale peer indices: resync tail to head rather than reading stale/corrupt slots.
+            fence(Ordering::SeqCst);
+            self.ctrl.tail().store(head, Ordering::Release);
+            return Ok(None);
         }
 
         fence(Ordering::SeqCst);
@@ -285,10 +317,15 @@ impl SpscSlotRing {
             self.ctrl
                 .tail()
                 .store(tail.wrapping_add(1), Ordering::Release);
-            return None;
+            return Err(RingPopError::CorruptLength(frame_len));
         }
         if frame_len > out.len() {
-            return None;
+            // Skip oversized slot so a smaller output buffer cannot stall the ring forever.
+            fence(Ordering::SeqCst);
+            self.ctrl
+                .tail()
+                .store(tail.wrapping_add(1), Ordering::Release);
+            return Err(RingPopError::BufferTooSmall(frame_len));
         }
 
         // SAFETY: `frame_len <= max_frame_bytes()` and `frame_len <= out.len()`.
@@ -297,7 +334,7 @@ impl SpscSlotRing {
         self.ctrl
             .tail()
             .store(tail.wrapping_add(1), Ordering::Release);
-        Some(frame_len)
+        Ok(Some(frame_len))
     }
 
     pub fn drops(&self) -> u32 {
@@ -503,11 +540,14 @@ mod tests {
                 .map(|b| (idx as u8).wrapping_add(b as u8))
                 .collect();
             assert!(ring.try_push(&payload));
-            let n = ring.try_pop(&mut out).expect("frame should be available");
+            let n = ring
+                .try_pop(&mut out)
+                .expect("pop ok")
+                .expect("frame should be available");
             assert_eq!(n, len);
             assert_eq!(&out[..n], payload.as_slice());
         }
-        assert!(ring.try_pop(&mut out).is_none());
+        assert_eq!(ring.try_pop(&mut out), Ok(None));
 
         // Fill all 4 slots, 5th push must drop and increment drops()
         for i in 0..4u8 {
@@ -516,7 +556,7 @@ mod tests {
         assert!(!ring.try_push(&[0xFF; 5]));
         assert_eq!(ring.drops(), 1);
         for i in 0..4u8 {
-            let n = ring.try_pop(&mut out).expect("FIFO item");
+            let n = ring.try_pop(&mut out).expect("pop ok").expect("FIFO item");
             assert_eq!(n, 5);
             assert_eq!(&out[..5], &[i; 5]);
         }
@@ -558,7 +598,7 @@ mod tests {
                 let mut out = [0u8; 64];
                 for seq in 0..COUNT {
                     let n = loop {
-                        if let Some(n) = consumer.try_pop(&mut out) {
+                        if let Ok(Some(n)) = consumer.try_pop(&mut out) {
                             break n;
                         }
                         std::hint::spin_loop();
@@ -668,15 +708,19 @@ mod tests {
         assert!(!ring.try_push(&[0u8; 29]));
         assert_eq!(ring.drops(), 1);
 
-        // Output slice too small leaves slot unconsumed until adequately sized buffer is passed
+        // Output slice too small skips oversized slot and delivers the next valid frame (no stall!)
         assert!(ring.try_push(b"hello_world"));
+        assert!(ring.try_push(b"next"));
         let mut tiny = [0u8; 4];
-        assert_eq!(ring.try_pop(&mut tiny), None);
-        let mut ok = [0u8; 32];
-        assert_eq!(ring.try_pop(&mut ok), Some(11));
-        assert_eq!(&ok[..11], b"hello_world");
+        assert_eq!(
+            ring.try_pop(&mut tiny),
+            Err(RingPopError::BufferTooSmall(11))
+        );
+        assert_eq!(ring.try_pop(&mut tiny), Ok(Some(4)));
+        assert_eq!(&tiny[..4], b"next");
 
-        // Corrupted frame_len in SHM skips slot without out-of-bounds read
+        // Corrupted frame_len in SHM skips slot without out-of-bounds read, then delivers next valid frame
+        let mut ok = [0u8; 32];
         let next_slot_idx = (ctrl.tail.load(Ordering::Relaxed) & 3) as usize;
         unsafe {
             core::ptr::write_volatile(
@@ -688,11 +732,31 @@ mod tests {
             ctrl.tail.load(Ordering::Relaxed).wrapping_add(1),
             Ordering::Release,
         );
-        assert_eq!(ring.try_pop(&mut ok), None);
+        assert!(ring.try_push(b"after_corrupt"));
+        assert_eq!(
+            ring.try_pop(&mut ok),
+            Err(RingPopError::CorruptLength(9999))
+        );
+        assert_eq!(ring.try_pop(&mut ok), Ok(Some(13)));
+        assert_eq!(&ok[..13], b"after_corrupt");
         assert_eq!(
             ctrl.head.load(Ordering::Relaxed),
             ctrl.tail.load(Ordering::Relaxed)
         );
+
+        // Corrupted SpscSlotRing head - tail > slot_count resyncs tail = head and recovers cleanly
+        ctrl.head.store(100, Ordering::Relaxed);
+        ctrl.tail.store(0, Ordering::Relaxed);
+        assert_eq!(ring.try_pop(&mut ok), Ok(None));
+        assert_eq!(ctrl.tail.load(Ordering::Relaxed), 100);
+        // Also across u32::MAX wraparound (tail = u32::MAX - 1, head = 5 -> diff = 7 > 4)
+        ctrl.tail.store(u32::MAX - 1, Ordering::Relaxed);
+        ctrl.head.store(5, Ordering::Relaxed);
+        assert_eq!(ring.try_pop(&mut ok), Ok(None));
+        assert_eq!(ctrl.tail.load(Ordering::Relaxed), 5);
+        assert!(ring.try_push(b"resynced"));
+        assert_eq!(ring.try_pop(&mut ok), Ok(Some(8)));
+        assert_eq!(&ok[..8], b"resynced");
 
         // Corrupted ByteLogRing head/tail delta > capacity safely resyncs without OOB read
         let mut log_ctrl = SpscControlBlock::new();

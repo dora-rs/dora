@@ -1,15 +1,24 @@
 //! Embedded `#![no_std]` node loop dispatching system control ports and user frames.
 
+use crate::ring::RingPopError;
 use crate::watchdog::{DoraRtosStateSnapshot, FrameAction, LinkState, WatchdogConfig, WatchdogFsm};
 use crate::wire::{
     FLAG_HAS_CRC, FLAG_SAFE_STOP, FrameHeader, HeartbeatPayload, PORT_HEARTBEAT, PORT_SAFE_STOP,
     PORT_STATE_REQ, PORT_STATE_RSP, PORT_USER_BASE, PORT_WATCHDOG_CFG, WatchdogCfgPayload,
-    WireError, decode_frame, encode_frame,
+    WireError, decode_frame_checked, encode_frame,
 };
 
 /// Transport abstraction consumed by [`DoraRtosNode`].
 pub trait RtosLink {
     fn try_recv(&mut self, out: &mut [u8]) -> Option<usize>;
+
+    fn try_recv_checked(&mut self, out: &mut [u8]) -> Result<Option<usize>, RingPopError> {
+        match self.try_recv(out) {
+            Some(n) if n > out.len() => Err(RingPopError::BufferTooSmall(n)),
+            other => Ok(other),
+        }
+    }
+
     fn try_send(&mut self, frame: &[u8]) -> bool;
 
     fn write_log(&mut self, _msg: &[u8]) -> usize {
@@ -35,12 +44,21 @@ pub struct UserInput {
     pub payload_len: usize,
 }
 
+/// Event produced by [`DoraRtosNode::poll_event`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NodeEvent {
+    UserInput(UserInput),
+    SafeStop,
+}
+
 /// Autonomous RTOS-side node handling control ports `0..=4` and forwarding user ports `>= 16`.
 pub struct DoraRtosNode<L: RtosLink, const MAX_FRAME: usize> {
     link: L,
     watchdog: WatchdogFsm,
     tx_seq: u32,
     use_crc: bool,
+    require_crc: bool,
+    safe_stop_pending: bool,
     rtos_ticks: u64,
     tick_jitter_max_ns: u32,
     io_buf: [u8; MAX_FRAME],
@@ -53,6 +71,8 @@ impl<L: RtosLink, const MAX_FRAME: usize> DoraRtosNode<L, MAX_FRAME> {
             watchdog: WatchdogFsm::new(cfg),
             tx_seq: 1,
             use_crc: true,
+            require_crc: true,
+            safe_stop_pending: false,
             rtos_ticks: 0,
             tick_jitter_max_ns: 0,
             io_buf: [0u8; MAX_FRAME],
@@ -64,25 +84,74 @@ impl<L: RtosLink, const MAX_FRAME: usize> DoraRtosNode<L, MAX_FRAME> {
         self
     }
 
-    pub fn poll_input(&mut self, now_ns: u64, payload_out: &mut [u8]) -> Option<UserInput> {
-        loop {
-            let raw_len = self.link.try_recv(&mut self.io_buf)?;
-            if raw_len > MAX_FRAME {
-                self.watchdog.on_bad_len();
-                continue;
-            }
+    pub fn with_require_crc(mut self, require_crc: bool) -> Self {
+        self.require_crc = require_crc;
+        self
+    }
 
-            let (hdr, payload) = match decode_frame(&self.io_buf[..raw_len]) {
-                Ok(decoded) => decoded,
-                Err(WireError::BadCrc { .. }) => {
-                    self.watchdog.on_bad_crc();
-                    continue;
-                }
+    pub fn set_require_crc(&mut self, require_crc: bool) {
+        self.require_crc = require_crc;
+    }
+
+    /// Returns `true` if a safe-stop event (explicit `PORT_SAFE_STOP` or watchdog
+    /// timeout trip) occurred since the last check, clearing the pending latch.
+    pub fn take_safe_stop_triggered(&mut self) -> bool {
+        core::mem::take(&mut self.safe_stop_pending)
+    }
+
+    /// Polls pending safe-stop triggers and incoming link frames, surfacing
+    /// [`NodeEvent::SafeStop`] immediately when triggered and [`NodeEvent::UserInput`]
+    /// for deliverable user-port frames.
+    pub fn poll_event(&mut self, now_ns: u64, payload_out: &mut [u8]) -> Option<NodeEvent> {
+        if self.safe_stop_pending {
+            self.safe_stop_pending = false;
+            return Some(NodeEvent::SafeStop);
+        }
+        self.poll_link_events(now_ns, payload_out, true)
+    }
+
+    /// Convenience wrapper around [`Self::poll_event`] that returns only deliverable
+    /// [`UserInput`] frames. Any `PORT_SAFE_STOP` received while draining is recorded
+    /// for [`Self::take_safe_stop_triggered`] (or the next [`Self::poll_event`] call).
+    pub fn poll_input(&mut self, now_ns: u64, payload_out: &mut [u8]) -> Option<UserInput> {
+        match self.poll_link_events(now_ns, payload_out, false)? {
+            NodeEvent::UserInput(input) => Some(input),
+            NodeEvent::SafeStop => None,
+        }
+    }
+
+    fn poll_link_events(
+        &mut self,
+        now_ns: u64,
+        payload_out: &mut [u8],
+        yield_safe_stop: bool,
+    ) -> Option<NodeEvent> {
+        loop {
+            let raw_len = match self.link.try_recv_checked(&mut self.io_buf) {
+                Ok(Some(n)) => n,
+                Ok(None) => return None,
                 Err(_) => {
                     self.watchdog.on_bad_len();
                     continue;
                 }
             };
+            if raw_len > MAX_FRAME {
+                self.watchdog.on_bad_len();
+                continue;
+            }
+
+            let (hdr, payload) =
+                match decode_frame_checked(&self.io_buf[..raw_len], self.require_crc) {
+                    Ok(decoded) => decoded,
+                    Err(WireError::BadCrc { .. } | WireError::MissingCrc) => {
+                        self.watchdog.on_bad_crc();
+                        continue;
+                    }
+                    Err(_) => {
+                        self.watchdog.on_bad_len();
+                        continue;
+                    }
+                };
 
             match hdr.port_id {
                 PORT_HEARTBEAT => {
@@ -117,6 +186,11 @@ impl<L: RtosLink, const MAX_FRAME: usize> DoraRtosNode<L, MAX_FRAME> {
                 }
                 PORT_SAFE_STOP => {
                     self.watchdog.on_valid_frame(&hdr, now_ns);
+                    if yield_safe_stop {
+                        self.safe_stop_pending = false;
+                        return Some(NodeEvent::SafeStop);
+                    }
+                    self.safe_stop_pending = true;
                 }
                 p if p < PORT_USER_BASE => {
                     self.watchdog.on_valid_frame(&hdr, now_ns);
@@ -129,13 +203,13 @@ impl<L: RtosLink, const MAX_FRAME: usize> DoraRtosNode<L, MAX_FRAME> {
                     }
                     if self.watchdog.on_valid_frame(&hdr, now_ns) == FrameAction::DeliverUser {
                         payload_out[..payload_len].copy_from_slice(payload);
-                        return Some(UserInput {
+                        return Some(NodeEvent::UserInput(UserInput {
                             port_id: hdr.port_id,
                             seq: hdr.seq,
                             flags: hdr.flags,
                             ts_ns: hdr.ts_ns,
                             payload_len,
-                        });
+                        }));
                     }
                 }
             }
@@ -147,7 +221,12 @@ impl<L: RtosLink, const MAX_FRAME: usize> DoraRtosNode<L, MAX_FRAME> {
     }
 
     pub fn tick(&mut self, now_ns: u64) -> bool {
-        self.watchdog.tick(now_ns)
+        if self.watchdog.tick(now_ns) {
+            self.safe_stop_pending = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn log(&mut self, msg: &[u8]) {
@@ -443,6 +522,10 @@ mod tests {
 
         impl RtosLink for ShmPairLink {
             fn try_recv(&mut self, out: &mut [u8]) -> Option<usize> {
+                self.rx_from_host.try_pop(out).ok().flatten()
+            }
+
+            fn try_recv_checked(&mut self, out: &mut [u8]) -> Result<Option<usize>, RingPopError> {
                 self.rx_from_host.try_pop(out)
             }
 
@@ -578,11 +661,17 @@ mod tests {
         node.log(b"shm_online");
         assert!(node.send_output(PORT_USER_BASE + 1, b"odom17", 51 * MS));
 
-        let n_hb = host_rx.try_pop(&mut wire_buf).expect("hb echo");
+        let n_hb = host_rx
+            .try_pop(&mut wire_buf)
+            .expect("ring ok")
+            .expect("hb echo");
         let (h_hb, _) = decode_frame(&wire_buf[..n_hb]).expect("decode hb echo");
         assert_eq!(h_hb.port_id, PORT_HEARTBEAT);
 
-        let n_odom = host_rx.try_pop(&mut wire_buf).expect("odom out");
+        let n_odom = host_rx
+            .try_pop(&mut wire_buf)
+            .expect("ring ok")
+            .expect("odom out");
         let (h_odom, p_odom) = decode_frame(&wire_buf[..n_odom]).expect("decode odom");
         assert_eq!(h_odom.port_id, PORT_USER_BASE + 1);
         assert_eq!(p_odom, b"odom17");
@@ -623,5 +712,216 @@ mod tests {
         assert_eq!(h2.port_id, PORT_STATE_RSP);
         let snap = DoraRtosStateSnapshot::decode(p2).expect("snapshot");
         assert_eq!(snap.valid_frames, 2);
+    }
+
+    #[test]
+    fn node_surfaces_safe_stop_event_immediately_and_via_take_flag() {
+        let mut link = MockLink::default();
+        link.push_rx(PORT_USER_BASE, 1, 0, 10 * MS, &[1, 2]);
+        link.push_rx(PORT_SAFE_STOP, 2, 0, 12 * MS, &[]);
+        link.push_rx(PORT_USER_BASE, 3, 0, 13 * MS, &[3, 4]);
+        link.push_rx(PORT_STATE_REQ, 4, 0, 14 * MS, &[]);
+
+        let mut node = DoraRtosNode::<MockLink, 256>::new(link, WatchdogConfig::default());
+        let mut payload_out = [0u8; 64];
+
+        // 1. User input delivered first
+        assert_eq!(
+            node.poll_event(10 * MS, &mut payload_out),
+            Some(NodeEvent::UserInput(UserInput {
+                port_id: PORT_USER_BASE,
+                seq: 1,
+                flags: FLAG_HAS_CRC,
+                ts_ns: 10 * MS,
+                payload_len: 2,
+            }))
+        );
+        assert_eq!(&payload_out[..2], &[1, 2]);
+
+        // 2. PORT_SAFE_STOP immediately surfaces NodeEvent::SafeStop before later frames
+        assert_eq!(
+            node.poll_event(15 * MS, &mut payload_out),
+            Some(NodeEvent::SafeStop)
+        );
+        assert!(node.watchdog().is_latched());
+        assert_eq!(node.watchdog().state(), LinkState::WatchdogSafeStop);
+        assert!(!node.take_safe_stop_triggered());
+
+        // 3. Subsequent poll_event suppresses stray user frame and answers PORT_STATE_REQ
+        assert_eq!(node.poll_event(16 * MS, &mut payload_out), None);
+        assert_eq!(node.link().tx_queue.len(), 1);
+
+        // 4. poll_input records pending safe-stop for take_safe_stop_triggered()
+        node.link_mut().push_rx(PORT_SAFE_STOP, 5, 0, 20 * MS, &[]);
+        assert_eq!(node.poll_input(20 * MS, &mut payload_out), None);
+        assert!(node.take_safe_stop_triggered());
+        assert!(!node.take_safe_stop_triggered());
+
+        // 5. Clear latch, recover Online, then verify tick() timeout sets safe_stop_pending
+        let cfg = WatchdogCfgPayload {
+            watchdog_timeout_ms: 100,
+            stale_cmd_ms: 0,
+            flags: WDG_CFG_CLEAR_SAFE_STOP_LATCH,
+            recovery_frames: 1,
+        };
+        node.link_mut()
+            .push_rx(PORT_WATCHDOG_CFG, 6, 0, 25 * MS, &cfg.to_le_bytes());
+        node.link_mut().push_rx(PORT_USER_BASE, 7, 0, 30 * MS, &[5]);
+        assert!(matches!(
+            node.poll_event(30 * MS, &mut payload_out),
+            Some(NodeEvent::UserInput(_))
+        ));
+        assert_eq!(node.watchdog().state(), LinkState::Online);
+
+        assert!(node.tick(131 * MS));
+        assert_eq!(
+            node.poll_event(131 * MS, &mut payload_out),
+            Some(NodeEvent::SafeStop)
+        );
+        assert!(!node.take_safe_stop_triggered());
+    }
+
+    #[test]
+    fn node_enforces_require_crc_by_default_and_allows_opt_out() {
+        let mut link = MockLink::default();
+        let no_crc_hdr = FrameHeader::new(PORT_USER_BASE, 1, 0, 0, 10 * MS);
+        let mut buf = [0u8; 64];
+        let n = encode_frame(&no_crc_hdr, &[0xAB, 0xCD], &mut buf).expect("encode");
+        link.rx_queue.push_back(buf[..n].to_vec());
+
+        let mut node = DoraRtosNode::<MockLink, 256>::new(link, WatchdogConfig::default());
+        let mut payload_out = [0u8; 64];
+
+        // Missing FLAG_HAS_CRC rejected as CRC error, never refreshing watchdog or delivering input
+        assert_eq!(node.poll_event(10 * MS, &mut payload_out), None);
+        assert_eq!(node.snapshot().bad_crc_frames, 1);
+        assert_eq!(node.snapshot().valid_frames, 0);
+        assert_eq!(node.watchdog().state(), LinkState::Init);
+
+        // Opt-out via set_require_crc(false) allows unsigned frames
+        node.set_require_crc(false);
+        let no_crc_hdr2 = FrameHeader::new(PORT_USER_BASE, 2, 0, 0, 20 * MS);
+        let n2 = encode_frame(&no_crc_hdr2, &[0xEF], &mut buf).expect("encode");
+        node.link_mut().rx_queue.push_back(buf[..n2].to_vec());
+        assert_eq!(
+            node.poll_event(20 * MS, &mut payload_out),
+            Some(NodeEvent::UserInput(UserInput {
+                port_id: PORT_USER_BASE,
+                seq: 2,
+                flags: 0,
+                ts_ns: 20 * MS,
+                payload_len: 1,
+            }))
+        );
+        assert_eq!(payload_out[0], 0xEF);
+        assert_eq!(node.watchdog().state(), LinkState::Online);
+    }
+
+    #[test]
+    fn node_skips_oversized_shm_slot_without_stalling() {
+        use crate::ring::{SpscControlBlock, SpscSlotRing};
+        use crate::shm::{DoraRtosShmHeader, ShmLayoutConfig, compute_shm_layout, init_shm_region};
+
+        struct OversizeShmLink {
+            rx_from_host: SpscSlotRing,
+            tx_to_host: SpscSlotRing,
+        }
+
+        impl RtosLink for OversizeShmLink {
+            fn try_recv(&mut self, out: &mut [u8]) -> Option<usize> {
+                self.rx_from_host.try_pop(out).ok().flatten()
+            }
+
+            fn try_recv_checked(&mut self, out: &mut [u8]) -> Result<Option<usize>, RingPopError> {
+                self.rx_from_host.try_pop(out)
+            }
+
+            fn try_send(&mut self, frame: &[u8]) -> bool {
+                self.tx_to_host.try_push(frame)
+            }
+        }
+
+        #[repr(C, align(64))]
+        struct AlignedShm([u8; 16 * 1024]);
+
+        let mut mem = AlignedShm([0u8; 16 * 1024]);
+        let cfg = ShmLayoutConfig {
+            tx_slot_count: 8,
+            tx_slot_stride: 128, // max_frame_bytes = 124 > MAX_FRAME (64)
+            rx_slot_count: 8,
+            rx_slot_stride: 128,
+            log_ring_capacity: 256,
+        };
+        let layout = compute_shm_layout(&cfg).expect("layout");
+        unsafe { init_shm_region(mem.0.as_mut_ptr(), mem.0.len(), &cfg, b"oversize") }
+            .expect("init shm");
+        let base = mem.0.as_mut_ptr();
+        let hdr = unsafe { &*(base as *const DoraRtosShmHeader) };
+
+        let mut host_tx = unsafe {
+            SpscSlotRing::from_raw(
+                base.add(layout.tx_ring_offset as usize)
+                    .cast::<SpscControlBlock>(),
+                base.add(layout.tx_slots_offset as usize),
+                hdr.tx_slot_count,
+                hdr.tx_slot_stride,
+            )
+        }
+        .expect("host_tx");
+        let rtos_rx = unsafe {
+            SpscSlotRing::from_raw(
+                base.add(layout.tx_ring_offset as usize)
+                    .cast::<SpscControlBlock>(),
+                base.add(layout.tx_slots_offset as usize),
+                hdr.tx_slot_count,
+                hdr.tx_slot_stride,
+            )
+        }
+        .expect("rtos_rx");
+        let rtos_tx = unsafe {
+            SpscSlotRing::from_raw(
+                base.add(layout.rx_ring_offset as usize)
+                    .cast::<SpscControlBlock>(),
+                base.add(layout.rx_slots_offset as usize),
+                hdr.rx_slot_count,
+                hdr.rx_slot_stride,
+            )
+        }
+        .expect("rtos_tx");
+
+        // Push a valid 80-byte frame (exceeds node MAX_FRAME=64) followed by a 30-byte frame
+        let mut big_wire = [0u8; 120];
+        let n_big = encode_frame(
+            &FrameHeader::new(PORT_USER_BASE, 1, 0, FLAG_HAS_CRC, 10 * MS),
+            &[0x77u8; 54],
+            &mut big_wire,
+        )
+        .expect("encode big");
+        assert_eq!(n_big, 80);
+        assert!(host_tx.try_push(&big_wire[..n_big]));
+
+        let mut small_wire = [0u8; 64];
+        let n_small = encode_frame(
+            &FrameHeader::new(PORT_USER_BASE, 2, 0, FLAG_HAS_CRC, 11 * MS),
+            b"ok!!",
+            &mut small_wire,
+        )
+        .expect("encode small");
+        assert!(host_tx.try_push(&small_wire[..n_small]));
+
+        let mut node = DoraRtosNode::<OversizeShmLink, 64>::new(
+            OversizeShmLink {
+                rx_from_host: rtos_rx,
+                tx_to_host: rtos_tx,
+            },
+            WatchdogConfig::default(),
+        );
+        let mut payload_out = [0u8; 32];
+        let input = node
+            .poll_input(12 * MS, &mut payload_out)
+            .expect("oversized slot skipped without stalling next valid frame");
+        assert_eq!(input.seq, 2);
+        assert_eq!(&payload_out[..input.payload_len], b"ok!!");
+        assert_eq!(node.watchdog().bad_len_frames(), 1);
     }
 }

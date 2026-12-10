@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dora_node_rtos::ring::{ByteLogRing, SpscControlBlock, SpscSlotRing};
+use dora_node_rtos::ring::{ByteLogRing, RingPopError, SpscControlBlock, SpscSlotRing};
 use dora_node_rtos::shm::{
     DEFAULT_LOG_CAPACITY, DEFAULT_SLOT_COUNT, DEFAULT_SLOT_STRIDE, DoraRtosShmHeader, SHM_MAGIC,
     SHM_VERSION, validate_shm_header,
@@ -98,18 +98,21 @@ fn strip_c_comments(src: &str) -> String {
     out
 }
 
-fn find_c_compiler() -> Option<String> {
+fn require_c_compiler() -> String {
     if let Ok(cc) = std::env::var("CC")
+        && !cc.trim().is_empty()
         && Command::new(&cc).arg("--version").output().is_ok()
     {
-        return Some(cc);
+        return cc;
     }
     for candidate in ["cc", "clang", "gcc"] {
         if Command::new(candidate).arg("--version").output().is_ok() {
-            return Some(candidate.to_string());
+            return candidate.to_string();
         }
     }
-    None
+    panic!(
+        "c_abi_parity requires a C99 compiler on Unix ($CC, cc, clang, or gcc), but none was found"
+    );
 }
 
 fn compile_c_object(cc: &str, out_obj: &Path, extra_defs: &[&str]) {
@@ -179,10 +182,7 @@ fn compile_and_link_harness(cc: &str, dir: &Path, harness_src: &str) -> PathBuf 
 
 #[test]
 fn c_sources_compile_freestanding_and_avoid_rmw_and_heap() {
-    let Some(cc) = find_c_compiler() else {
-        eprintln!("skipping c_abi_parity: no C compiler found on PATH");
-        return;
-    };
+    let cc = require_c_compiler();
     let tmp = TempDirGuard::new("freestanding");
     let obj_default = tmp.path().join("dora_rtos.o");
     compile_c_object(&cc, &obj_default, &[]);
@@ -225,10 +225,7 @@ fn c_sources_compile_freestanding_and_avoid_rmw_and_heap() {
 
 #[test]
 fn abi_struct_sizes_offsets_and_constants_match_rust() {
-    let Some(cc) = find_c_compiler() else {
-        eprintln!("skipping c_abi_parity: no C compiler found on PATH");
-        return;
-    };
+    let cc = require_c_compiler();
     let tmp = TempDirGuard::new("abi_layout");
     let harness_src = r#"
 #include <stdio.h>
@@ -491,10 +488,7 @@ int main(void) {
 
 #[test]
 fn crc16_and_odd_length_frame_wire_parity() {
-    let Some(cc) = find_c_compiler() else {
-        eprintln!("skipping c_abi_parity: no C compiler found on PATH");
-        return;
-    };
+    let cc = require_c_compiler();
     let tmp = TempDirGuard::new("wire_parity");
     let rust_to_c_path = tmp.path().join("rust_to_c.bin");
     let c_to_rust_path = tmp.path().join("c_to_rust.bin");
@@ -582,6 +576,9 @@ int main(int argc, char **argv) {
     uint8_t z_buf[24];
     assert(dora_rtos_encode_frame(&z_hdr, NULL, z_buf, sizeof(z_buf), &z_len) == 0);
     assert(z_len == 24U);
+    assert(dora_rtos_decode_frame(z_buf, z_len, &dec_hdr, NULL) == DORA_RTOS_OK);
+    assert(dora_rtos_decode_frame_checked(z_buf, z_len, &dec_hdr, NULL, false) == DORA_RTOS_OK);
+    assert(dora_rtos_decode_frame_checked(z_buf, z_len, &dec_hdr, NULL, true) == DORA_RTOS_ERR_MISSING_CRC);
     assert(dora_rtos_decode_frame(z_buf, 10U, &dec_hdr, NULL) < 0);
 
     FILE *fout = fopen(argv[2], "wb");
@@ -627,10 +624,7 @@ int main(int argc, char **argv) {
 
 #[test]
 fn c_node_shm_spsc_watchdog_safe_stop_and_log_wrap_parity() {
-    let Some(cc) = find_c_compiler() else {
-        eprintln!("skipping c_abi_parity: no C compiler found on PATH");
-        return;
-    };
+    let cc = require_c_compiler();
     let tmp = TempDirGuard::new("node_shm_parity");
     let shm_path = tmp.path().join("shm_region.bin");
 
@@ -1012,7 +1006,10 @@ int main(int argc, char **argv) {
     let mut frame_buf = [0u8; 256];
 
     // 1. PORT_HEARTBEAT echo
-    let n = host_rx.try_pop(&mut frame_buf).expect("hb echo");
+    let n = host_rx
+        .try_pop(&mut frame_buf)
+        .expect("ring ok")
+        .expect("hb echo");
     let (h1, p1) = decode_frame(&frame_buf[..n]).expect("decode hb echo");
     assert_eq!(h1.port_id, PORT_HEARTBEAT);
     assert_eq!(
@@ -1024,28 +1021,40 @@ int main(int argc, char **argv) {
     );
 
     // 2. First PORT_STATE_RSP (in INIT state)
-    let n = host_rx.try_pop(&mut frame_buf).expect("state rsp 1");
+    let n = host_rx
+        .try_pop(&mut frame_buf)
+        .expect("ring ok")
+        .expect("state rsp 1");
     let (h2, p2) = decode_frame(&frame_buf[..n]).expect("decode state rsp 1");
     assert_eq!(h2.port_id, PORT_STATE_RSP);
     let snap1 = DoraRtosStateSnapshot::decode(p2).expect("snap1");
     assert_eq!(snap1.link_state, LinkState::Init as u32);
 
     // 3. Second PORT_STATE_RSP (from 580ms poll, still ONLINE)
-    let n = host_rx.try_pop(&mut frame_buf).expect("state rsp 2");
+    let n = host_rx
+        .try_pop(&mut frame_buf)
+        .expect("ring ok")
+        .expect("state rsp 2");
     let (h3, p3) = decode_frame(&frame_buf[..n]).expect("decode state rsp 2");
     assert_eq!(h3.port_id, PORT_STATE_RSP);
     let snap2 = DoraRtosStateSnapshot::decode(p3).expect("snap2");
     assert_eq!(snap2.link_state, LinkState::Online as u32);
 
     // 4. User output emitted while in WATCHDOG_SAFE_STOP carries FLAG_SAFE_STOP
-    let n = host_rx.try_pop(&mut frame_buf).expect("safe stop output");
+    let n = host_rx
+        .try_pop(&mut frame_buf)
+        .expect("ring ok")
+        .expect("safe stop output");
     let (h4, p4) = decode_frame(&frame_buf[..n]).expect("decode output");
     assert_eq!(h4.port_id, PORT_USER_BASE + 1);
     assert_ne!(h4.flags & FLAG_SAFE_STOP, 0);
     assert_eq!(p4, b"ok!");
 
     // 5. Final PORT_STATE_RSP after recovery_frames=2 recovery
-    let n = host_rx.try_pop(&mut frame_buf).expect("final state rsp");
+    let n = host_rx
+        .try_pop(&mut frame_buf)
+        .expect("ring ok")
+        .expect("final state rsp");
     let (h5, p5) = decode_frame(&frame_buf[..n]).expect("decode final state rsp");
     assert_eq!(h5.port_id, PORT_STATE_RSP);
     assert_eq!(h5.flags & FLAG_SAFE_STOP, 0);
@@ -1057,7 +1066,7 @@ int main(int argc, char **argv) {
     assert_eq!(snap_final.stale_frames, 1);
     assert_eq!(snap_final.rtos_ticks, 77);
     assert_eq!(snap_final.tick_jitter_max_ns, 1250);
-    assert!(host_rx.try_pop(&mut frame_buf).is_none());
+    assert_eq!(host_rx.try_pop(&mut frame_buf), Ok(None));
 
     // 6. Wrapped log ring drained in Rust
     let mut log_out = [0u8; 32];
@@ -1069,10 +1078,7 @@ int main(int argc, char **argv) {
 
 #[test]
 fn c_edge_cases_reset_seq_bad_shm_ring_full_and_hb_refresh() {
-    let Some(cc) = find_c_compiler() else {
-        eprintln!("skipping c_abi_parity: no C compiler found on PATH");
-        return;
-    };
+    let cc = require_c_compiler();
     let tmp = TempDirGuard::new("edge_cases");
     let harness_src = r#"
 #include <assert.h>
@@ -1142,6 +1148,54 @@ int main(void) {
     assert(dora_rtos_shm_init(&shm, shm_mem, sizeof(shm_mem), 4U, 64U, 32U, "edge") == 0);
     assert(dora_rtos_node_init(&node, &shm, 100U, 20U, 1U, NULL, NULL) == 0);
 
+    /* Strict require_crc (default true): frame without FLAG_HAS_CRC is rejected as bad_crc */
+    {
+        uint8_t nocrc_wire[64];
+        size_t nocrc_len = 0U;
+        dora_rtos_frame_hdr_t nh = {
+            DORA_RTOS_FRAME_MAGIC, DORA_RTOS_PROTO_VERSION, DORA_RTOS_PORT_USER_BASE, 1U, 2U, 0U, MS_NS(1)
+        };
+        const uint8_t np[2] = { 0x12U, 0x34U };
+        assert(dora_rtos_encode_frame(&nh, np, nocrc_wire, sizeof(nocrc_wire), &nocrc_len) == 0);
+        push_raw(&shm, nocrc_wire, nocrc_len);
+        uint16_t pid_nc = 0U, olen_nc = 0U;
+        uint32_t seq_nc = 0U;
+        uint64_t ts_nc = 0ULL;
+        uint8_t out_nc[64];
+        assert(dora_rtos_poll_input(&node, MS_NS(5), &pid_nc, &seq_nc, &ts_nc, out_nc, sizeof(out_nc), &olen_nc) == 0);
+        assert(node.bad_crc_frames == 1U);
+        assert(node.state == DORA_RTOS_STATE_INIT);
+        node.bad_crc_frames = 0U;
+    }
+
+    /* Before first heartbeat clock sync, stale_cmd_ms=20 must NOT drop frame with old ts */
+    {
+        uint16_t pid_pre = 0U, olen_pre = 0U;
+        uint32_t seq_pre = 0U;
+        uint64_t ts_pre = 0ULL;
+        uint8_t out_pre[64];
+        const uint8_t pre_p[2] = { 0x55U, 0x66U };
+        assert(!node.clock_synced);
+        push_frame(&shm, DORA_RTOS_PORT_USER_BASE, 1U, DORA_RTOS_FLAG_RESET_SEQ, MS_NS(1), pre_p, 2U);
+        assert(dora_rtos_poll_input(&node, MS_NS(500), &pid_pre, &seq_pre, &ts_pre, out_pre, sizeof(out_pre), &olen_pre) == 1);
+        assert(node.stale_frames == 0U);
+        /* Reset node cleanly before remaining tests */
+        assert(dora_rtos_shm_init(&shm, shm_mem, sizeof(shm_mem), 4U, 64U, 32U, "edge") == 0);
+        assert(dora_rtos_node_init(&node, &shm, 100U, 20U, 1U, NULL, NULL) == 0);
+    }
+
+    /* Corrupted head - tail > slot_count resyncs tail == head without reading stale slots */
+    {
+        uint16_t pid_r = 0U, olen_r = 0U;
+        uint32_t seq_r = 0U;
+        uint64_t ts_r = 0ULL;
+        uint8_t out_r[64];
+        __atomic_store_n(&shm.tx_ctrl->tail, 0U, __ATOMIC_RELAXED);
+        __atomic_store_n(&shm.tx_ctrl->head, 11U, __ATOMIC_RELEASE);
+        assert(dora_rtos_poll_input(&node, MS_NS(8), &pid_r, &seq_r, &ts_r, out_r, sizeof(out_r), &olen_r) == 0);
+        assert(__atomic_load_n(&shm.tx_ctrl->tail, __ATOMIC_RELAXED) == 11U);
+    }
+
     /* Corrupt slot length in SHM tx_ring is skipped cleanly without wedging */
     {
         uint32_t head = __atomic_load_n(&shm.tx_ctrl->head, __ATOMIC_RELAXED);
@@ -1174,7 +1228,7 @@ int main(void) {
     assert(node.bad_len_frames == 1U);
     assert(snap.link_state == DORA_RTOS_STATE_ONLINE);
 
-    /* Explicit SAFE_STOP latched, then cleared directly by user frame with FLAG_RESET_SEQ */
+    /* Explicit SAFE_STOP latched; FLAG_RESET_SEQ only resets rx_seq and NEVER clears latch */
     push_frame(&shm, DORA_RTOS_PORT_SAFE_STOP, 5U, 0U, 0ULL, NULL, 0U);
     push_frame(&shm, DORA_RTOS_PORT_USER_BASE, 6U, 0U, 0ULL, in_p, 3U);
     uint16_t pid = 0U, olen = 0U;
@@ -1184,14 +1238,40 @@ int main(void) {
     assert(dora_rtos_poll_input(&node, MS_NS(20), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
     dora_rtos_get_snapshot(&node, &snap);
     assert(snap.link_state == DORA_RTOS_STATE_WATCHDOG_SAFE_STOP);
+    assert(node.safe_stop_latched);
 
-    /* Sequence jump with FLAG_RESET_SEQ clears latch AND avoids seq_gaps increment */
+    /* Sequence jump with FLAG_RESET_SEQ avoids seq_gaps increment, but keeps latch active */
     uint32_t gaps_before = snap.seq_gaps;
+    {
+        uint8_t keep_cfg[16];
+        write_le32(keep_cfg + 0, 100U);
+        write_le32(keep_cfg + 4, 20U);
+        write_le32(keep_cfg + 8, 0U);
+        write_le32(keep_cfg + 12, 1U);
+        push_frame(&shm, DORA_RTOS_PORT_WATCHDOG_CFG, 99U, DORA_RTOS_FLAG_RESET_SEQ, 0ULL, keep_cfg, 16U);
+    }
     push_frame(&shm, DORA_RTOS_PORT_USER_BASE, 100U, DORA_RTOS_FLAG_RESET_SEQ, 0ULL, in_p, 3U);
-    assert(dora_rtos_poll_input(&node, MS_NS(30), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 1);
+    assert(dora_rtos_poll_input(&node, MS_NS(30), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
     dora_rtos_get_snapshot(&node, &snap);
-    assert(snap.link_state == DORA_RTOS_STATE_ONLINE);
+    assert(snap.link_state == DORA_RTOS_STATE_WATCHDOG_SAFE_STOP);
+    assert(node.safe_stop_latched);
     assert(snap.seq_gaps == gaps_before);
+    assert(snap.last_rx_seq == 100U);
+
+    /* Only explicit WDG_CFG_CLEAR_SAFE_STOP_LATCH clears safe_stop_latched */
+    {
+        uint8_t clr_cfg[16];
+        write_le32(clr_cfg + 0, 100U);
+        write_le32(clr_cfg + 4, 20U);
+        write_le32(clr_cfg + 8, DORA_RTOS_WDG_CFG_CLEAR_SAFE_STOP_LATCH);
+        write_le32(clr_cfg + 12, 1U);
+        push_frame(&shm, DORA_RTOS_PORT_WATCHDOG_CFG, 101U, 0U, 0ULL, clr_cfg, 16U);
+        push_frame(&shm, DORA_RTOS_PORT_USER_BASE, 102U, 0U, 0ULL, in_p, 3U);
+        assert(dora_rtos_poll_input(&node, MS_NS(35), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 1);
+        dora_rtos_get_snapshot(&node, &snap);
+        assert(snap.link_state == DORA_RTOS_STATE_ONLINE);
+        assert(!node.safe_stop_latched);
+    }
 
     /* WDG_CFG_HEARTBEAT_REFRESHES + WDG_CFG_RESET_STATS + negative clock offset stale check */
     uint8_t cfg[16];
@@ -1199,22 +1279,23 @@ int main(void) {
     write_le32(cfg + 4, 20U);
     write_le32(cfg + 8, DORA_RTOS_WDG_CFG_HEARTBEAT_REFRESHES | DORA_RTOS_WDG_CFG_RESET_STATS);
     write_le32(cfg + 12, 0U); /* keep current recovery_frames == 1 */
-    push_frame(&shm, DORA_RTOS_PORT_WATCHDOG_CFG, 101U, 0U, 0ULL, cfg, 16U);
+    push_frame(&shm, DORA_RTOS_PORT_WATCHDOG_CFG, 103U, 0U, 0ULL, cfg, 16U);
     /* Negative offset: host_ts=100ms, local=1000ms -> offset=-900ms */
     uint8_t hb[16];
     write_le64(hb + 0, MS_NS(100));
     write_le64(hb + 8, 0ULL);
-    push_frame(&shm, DORA_RTOS_PORT_HEARTBEAT, 102U, 0U, 0ULL, hb, 16U);
+    push_frame(&shm, DORA_RTOS_PORT_HEARTBEAT, 104U, 0U, 0ULL, hb, 16U);
     assert(dora_rtos_poll_input(&node, MS_NS(1000), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
     assert(node.clock_offset_ns == -(int64_t)MS_NS(900));
+    assert(node.clock_synced);
     dora_rtos_get_snapshot(&node, &snap);
     /* valid_frames == 1 (only the heartbeat after RESET_STATS), seq_gaps == 0 */
     assert(snap.valid_frames == 1U);
     assert(snap.seq_gaps == 0U);
 
     /* At local=1050ms -> est_host=150ms. ts=120ms (30ms old > 20ms) is stale; ts=135ms (15ms) delivers */
-    push_frame(&shm, DORA_RTOS_PORT_USER_BASE, 103U, 0U, MS_NS(120), in_p, 1U);
-    push_frame(&shm, DORA_RTOS_PORT_USER_BASE, 104U, 0U, MS_NS(135), in_p, 1U);
+    push_frame(&shm, DORA_RTOS_PORT_USER_BASE, 105U, 0U, MS_NS(120), in_p, 1U);
+    push_frame(&shm, DORA_RTOS_PORT_USER_BASE, 106U, 0U, MS_NS(135), in_p, 1U);
     assert(dora_rtos_poll_input(&node, MS_NS(1050), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 1);
     dora_rtos_get_snapshot(&node, &snap);
     assert(snap.stale_frames == 1U);
@@ -1229,14 +1310,49 @@ int main(void) {
     dora_rtos_get_snapshot(&node, &snap);
     assert(snap.tx_drops == 1U);
 
-    /* timeout_ms == 0 disables watchdog timeout trips */
-    write_le32(cfg + 0, 0U);
+    /* Host cannot disable (timeout=0) or loosen (> max_timeout_ms=100) firmware watchdog */
+    write_le32(cfg + 0, 50U); /* tighten 100 -> 50 allowed */
     write_le32(cfg + 4, 0U);
     write_le32(cfg + 8, 0U);
     write_le32(cfg + 12, 1U);
-    push_frame(&shm, DORA_RTOS_PORT_WATCHDOG_CFG, 105U, 0U, 0ULL, cfg, 16U);
+    push_frame(&shm, DORA_RTOS_PORT_WATCHDOG_CFG, 107U, 0U, 0ULL, cfg, 16U);
     assert(dora_rtos_poll_input(&node, MS_NS(1070), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
-    assert(!dora_rtos_tick(&node, MS_NS(50000), 999ULL, 500U));
+    assert(node.watchdog_timeout_ms == 50U);
+
+    write_le32(cfg + 0, 0U); /* attempt disable -> ignored, remains 50 */
+    push_frame(&shm, DORA_RTOS_PORT_WATCHDOG_CFG, 108U, 0U, 0ULL, cfg, 16U);
+    assert(dora_rtos_poll_input(&node, MS_NS(1071), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
+    assert(node.watchdog_timeout_ms == 50U);
+
+    write_le32(cfg + 0, 9999U); /* attempt loosen > 100 -> clamped to 100 */
+    push_frame(&shm, DORA_RTOS_PORT_WATCHDOG_CFG, 109U, 0U, 0ULL, cfg, 16U);
+    assert(dora_rtos_poll_input(&node, MS_NS(1072), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
+    assert(node.watchdog_timeout_ms == 100U);
+    /* Still trips autonomously after 100ms */
+    assert(dora_rtos_tick(&node, MS_NS(1200), 999ULL, 500U));
+
+    /* set_require_crc(false) allows unsigned frames when explicitly configured */
+    dora_rtos_node_set_require_crc(&node, false);
+    {
+        uint8_t nocrc_wire[64];
+        size_t nocrc_len = 0U;
+        dora_rtos_frame_hdr_t nh = {
+            DORA_RTOS_FRAME_MAGIC, DORA_RTOS_PROTO_VERSION, DORA_RTOS_PORT_USER_BASE, 110U, 1U, 0U, 0ULL
+        };
+        assert(dora_rtos_encode_frame(&nh, in_p, nocrc_wire, sizeof(nocrc_wire), &nocrc_len) == 0);
+        push_raw(&shm, nocrc_wire, nocrc_len);
+        assert(dora_rtos_poll_input(&node, MS_NS(1210), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 1);
+    }
+
+    /* Firmware explicitly initialized with timeout=0 allows unbounded tick */
+    {
+        dora_rtos_node_t unbounded;
+        assert(dora_rtos_shm_init(&shm, shm_mem, sizeof(shm_mem), 4U, 64U, 32U, "unbounded") == 0);
+        assert(dora_rtos_node_init(&unbounded, &shm, 0U, 0U, 1U, NULL, NULL) == 0);
+        push_frame(&shm, DORA_RTOS_PORT_USER_BASE, 1U, 0U, 0ULL, in_p, 1U);
+        assert(dora_rtos_poll_input(&unbounded, MS_NS(10), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 1);
+        assert(!dora_rtos_tick(&unbounded, MS_NS(50000), 1000ULL, 0U));
+    }
 
     return 0;
 }
@@ -1247,6 +1363,137 @@ int main(void) {
     assert!(
         out.status.success(),
         "edge case harness failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn spsc_oversized_slot_skip_and_resync_parity() {
+    let cc = require_c_compiler();
+    let tmp = TempDirGuard::new("ring_skip_resync");
+
+    // Verify Rust SpscSlotRing skips slot > out.len() and delivers next valid frame on 4096B stride SHM,
+    // matching C spsc_try_pop when slot length > DORA_RTOS_MAX_FRAME_BYTES (2048).
+    let mut mem = AlignedBuf([0u8; 32 * 1024]);
+    let cfg = dora_node_rtos::shm::ShmLayoutConfig {
+        tx_slot_count: 4,
+        tx_slot_stride: 4096,
+        rx_slot_count: 4,
+        rx_slot_stride: 256,
+        log_ring_capacity: 64,
+    };
+    let layout = dora_node_rtos::shm::compute_shm_layout(&cfg).expect("layout");
+    unsafe {
+        dora_node_rtos::shm::init_shm_region(mem.0.as_mut_ptr(), mem.0.len(), &cfg, b"skip-parity")
+    }
+    .expect("init shm");
+    let base = mem.0.as_mut_ptr();
+    let mut producer = unsafe {
+        SpscSlotRing::from_raw(
+            base.add(layout.tx_ring_offset as usize)
+                .cast::<SpscControlBlock>(),
+            base.add(layout.tx_slots_offset as usize),
+            cfg.tx_slot_count,
+            cfg.tx_slot_stride,
+        )
+    }
+    .expect("producer");
+    let mut consumer = unsafe {
+        SpscSlotRing::from_raw(
+            base.add(layout.tx_ring_offset as usize)
+                .cast::<SpscControlBlock>(),
+            base.add(layout.tx_slots_offset as usize),
+            cfg.tx_slot_count,
+            cfg.tx_slot_stride,
+        )
+    }
+    .expect("consumer");
+
+    assert!(producer.try_push(&[0xABu8; 2100]));
+    assert!(producer.try_push(b"ok"));
+    let mut small_buf = [0u8; 2048];
+    assert_eq!(
+        consumer.try_pop(&mut small_buf),
+        Err(RingPopError::BufferTooSmall(2100))
+    );
+    assert_eq!(consumer.try_pop(&mut small_buf), Ok(Some(2)));
+    assert_eq!(&small_buf[..2], b"ok");
+
+    let harness_src = r#"
+#include <assert.h>
+#include <string.h>
+#include "dora_rtos.h"
+
+static void write_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+int main(void) {
+    static uint8_t shm_mem[32768] __attribute__((aligned(64)));
+    dora_rtos_shm_ctx_t shm;
+    dora_rtos_node_t node;
+
+    /* tx/rx slot_stride = 4096 > DORA_RTOS_MAX_FRAME_BYTES (2048) */
+    assert(dora_rtos_shm_init(&shm, shm_mem, sizeof(shm_mem), 2U, 4096U, 64U, "c-skip") == 0);
+    assert(dora_rtos_node_init(&node, &shm, 100U, 0U, 1U, NULL, NULL) == 0);
+
+    /* Push valid-for-ring 2100B slot (> DORA_RTOS_MAX_FRAME_BYTES=2048), followed by valid user frame */
+    {
+        uint32_t head = __atomic_load_n(&shm.tx_ctrl->head, __ATOMIC_RELAXED);
+        uint32_t idx = head & (shm.tx_slot_count - 1U);
+        uint8_t *slot = shm.tx_slots + ((size_t)idx * (size_t)shm.tx_slot_stride);
+        write_le32(slot, 2100U);
+        memset(slot + 4U, 0xCD, 2100U);
+        DORA_RTOS_DMB();
+        __atomic_store_n(&shm.tx_ctrl->head, head + 1U, __ATOMIC_RELEASE);
+    }
+    {
+        uint8_t wire[64];
+        size_t wlen = 0U;
+        dora_rtos_frame_hdr_t hdr = {
+            DORA_RTOS_FRAME_MAGIC, DORA_RTOS_PROTO_VERSION, DORA_RTOS_PORT_USER_BASE, 1U, 3U,
+            DORA_RTOS_FLAG_HAS_CRC, 0ULL
+        };
+        const uint8_t p[3] = { 1U, 2U, 3U };
+        assert(dora_rtos_encode_frame(&hdr, p, wire, sizeof(wire), &wlen) == 0);
+        uint32_t head = __atomic_load_n(&shm.tx_ctrl->head, __ATOMIC_RELAXED);
+        uint32_t idx = head & (shm.tx_slot_count - 1U);
+        uint8_t *slot = shm.tx_slots + ((size_t)idx * (size_t)shm.tx_slot_stride);
+        write_le32(slot, (uint32_t)wlen);
+        memcpy(slot + 4U, wire, wlen);
+        DORA_RTOS_DMB();
+        __atomic_store_n(&shm.tx_ctrl->head, head + 1U, __ATOMIC_RELEASE);
+    }
+
+    uint16_t pid = 0U, olen = 0U;
+    uint32_t seq = 0U;
+    uint64_t ts = 0ULL;
+    uint8_t out_p[64];
+    assert(dora_rtos_poll_input(&node, 1000000ULL, &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 1);
+    assert(pid == DORA_RTOS_PORT_USER_BASE);
+    assert(olen == 3U);
+    assert(out_p[0] == 1U && out_p[1] == 2U && out_p[2] == 3U);
+    assert(node.bad_len_frames == 1U);
+
+    /* Wraparound head - tail > slot_count resyncs cleanly */
+    __atomic_store_n(&shm.tx_ctrl->tail, UINT32_MAX, __ATOMIC_RELAXED);
+    __atomic_store_n(&shm.tx_ctrl->head, 4U, __ATOMIC_RELEASE); /* diff = 5 > slot_count(2) */
+    assert(dora_rtos_poll_input(&node, 2000000ULL, &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
+    assert(__atomic_load_n(&shm.tx_ctrl->tail, __ATOMIC_RELAXED) == 4U);
+    return 0;
+}
+"#;
+
+    let bin = compile_and_link_harness(&cc, tmp.path(), harness_src);
+    let out = Command::new(&bin)
+        .output()
+        .expect("run ring skip parity harness");
+    assert!(
+        out.status.success(),
+        "ring skip parity harness failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 }

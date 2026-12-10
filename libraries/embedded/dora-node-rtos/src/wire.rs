@@ -80,6 +80,8 @@ pub enum WireError {
     BadMagic(u32),
     UnsupportedVersion(u16),
     Truncated,
+    /// Frame is missing [`FLAG_HAS_CRC`] when strict CRC checking is enabled.
+    MissingCrc,
     /// CRC mismatch: `expected` is computed from header+payload; `actual` was read from trailer.
     BadCrc {
         expected: u16,
@@ -95,6 +97,7 @@ impl core::fmt::Display for WireError {
             Self::BadMagic(m) => write!(f, "bad frame magic: 0x{m:08x}"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported protocol version: {v}"),
             Self::Truncated => write!(f, "truncated frame"),
+            Self::MissingCrc => write!(f, "frame missing required CRC flag"),
             Self::BadCrc { expected, actual } => {
                 write!(
                     f,
@@ -240,8 +243,11 @@ pub fn encode_frame(hdr: &FrameHeader, payload: &[u8], out: &mut [u8]) -> Result
     Ok(total_len)
 }
 
-/// Decodes and validates a wire frame from `buf`, returning `(header, payload_slice)`.
-pub fn decode_frame(buf: &[u8]) -> Result<(FrameHeader, &[u8]), WireError> {
+/// Decodes and validates a wire frame from `buf`, optionally requiring [`FLAG_HAS_CRC`].
+pub fn decode_frame_checked(
+    buf: &[u8],
+    require_crc: bool,
+) -> Result<(FrameHeader, &[u8]), WireError> {
     if buf.len() < FRAME_HEADER_LEN {
         return Err(WireError::Truncated);
     }
@@ -271,6 +277,10 @@ pub fn decode_frame(buf: &[u8]) -> Result<(FrameHeader, &[u8]), WireError> {
         return Err(WireError::Truncated);
     }
 
+    if require_crc && !has_crc {
+        return Err(WireError::MissingCrc);
+    }
+
     if has_crc {
         let actual = u16::from_le_bytes([buf[frame_without_crc], buf[frame_without_crc + 1]]);
         let expected = crc16_ccitt(&buf[..frame_without_crc]);
@@ -280,6 +290,11 @@ pub fn decode_frame(buf: &[u8]) -> Result<(FrameHeader, &[u8]), WireError> {
     }
 
     Ok((hdr, &buf[FRAME_HEADER_LEN..frame_without_crc]))
+}
+
+/// Decodes and validates a wire frame from `buf`, returning `(header, payload_slice)`.
+pub fn decode_frame(buf: &[u8]) -> Result<(FrameHeader, &[u8]), WireError> {
+    decode_frame_checked(buf, false)
 }
 
 #[cfg(test)]
@@ -354,6 +369,14 @@ mod tests {
         let (dec, payload) = decode_frame(&buf[..total]).expect("decode without CRC");
         assert_eq!(dec, hdr);
         assert!(payload.is_empty());
+        assert_eq!(
+            decode_frame_checked(&buf[..total], true),
+            Err(WireError::MissingCrc)
+        );
+        assert_eq!(
+            decode_frame_checked(&buf[..total], false),
+            Ok((dec, payload))
+        );
 
         // Truncated header
         assert_eq!(decode_frame(&buf[..10]), Err(WireError::Truncated));
@@ -384,6 +407,14 @@ mod tests {
         let n = encode_frame(&hdr_crc, &[1, 2, 3], &mut buf_crc).expect("encode with CRC");
         assert_eq!(n, 29);
         assert_eq!(decode_frame(&buf_crc[..n - 1]), Err(WireError::Truncated));
+        assert_eq!(
+            decode_frame_checked(&buf_crc[..n - 1], true),
+            Err(WireError::Truncated)
+        );
+        assert_eq!(
+            decode_frame_checked(&buf_crc[..n], true),
+            Ok((hdr_crc, &[1, 2, 3][..]))
+        );
     }
 
     #[test]

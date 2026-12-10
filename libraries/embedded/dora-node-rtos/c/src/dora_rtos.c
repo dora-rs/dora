@@ -186,7 +186,14 @@ static int spsc_try_pop(
     volatile uint32_t *tail_ptr = spsc_field_ptr(ctrl, offsetof(dora_rtos_spsc_ctrl_t, tail));
     uint32_t tail = __atomic_load_n(tail_ptr, __ATOMIC_RELAXED);
     uint32_t head = __atomic_load_n(head_ptr, __ATOMIC_ACQUIRE);
-    if (head == tail) {
+    uint32_t avail = (uint32_t)(head - tail);
+    if (avail == 0U) {
+        return 0;
+    }
+    if (avail > slot_count) {
+        /* Corrupted/stale peer indices: resync tail to head rather than reading stale slots. */
+        DORA_RTOS_DMB();
+        __atomic_store_n(tail_ptr, head, __ATOMIC_RELEASE);
         return 0;
     }
 
@@ -269,7 +276,7 @@ static void fsm_track_seq(dora_rtos_node_t *node, uint32_t seq, bool reset_seq) 
 }
 
 static bool fsm_is_stale(const dora_rtos_node_t *node, uint64_t frame_ts_ns, uint64_t local_now_ns) {
-    if (node->stale_cmd_ms == 0U || frame_ts_ns == 0ULL) {
+    if (!node->clock_synced || node->stale_cmd_ms == 0U || frame_ts_ns == 0ULL) {
         return false;
     }
     uint64_t max_age_ns = (uint64_t)node->stale_cmd_ms * DORA_RTOS_NS_PER_MS;
@@ -366,9 +373,6 @@ static frame_action_t fsm_on_valid_frame(
     }
 
     if (hdr->port_id < DORA_RTOS_PORT_USER_BASE) {
-        if (reset_seq) {
-            node->safe_stop_latched = false;
-        }
         return FRAME_ACT_SYSTEM_HANDLED;
     }
 
@@ -378,11 +382,8 @@ static frame_action_t fsm_on_valid_frame(
     }
 
     if (node->safe_stop_latched) {
-        if (reset_seq) {
-            node->safe_stop_latched = false;
-        } else {
-            return FRAME_ACT_SUPPRESS_LATCHED;
-        }
+        /* DORA_RTOS_FLAG_RESET_SEQ only resets sequence baseline; it never clears latch. */
+        return FRAME_ACT_SUPPRESS_LATCHED;
     }
 
     return fsm_refresh_liveness(node, now_ns) ? FRAME_ACT_DELIVER_USER
@@ -397,6 +398,7 @@ static void fsm_on_heartbeat(dora_rtos_node_t *node, uint64_t host_ts_ns, uint64
         uint64_t diff = local_now_ns - host_ts_ns;
         node->clock_offset_ns = (diff > (uint64_t)INT64_MAX) ? INT64_MIN : -(int64_t)diff;
     }
+    node->clock_synced = true;
 
     if (node->shm != NULL && node->shm->hdr != NULL) {
         shm_write_le64_aligned(&node->shm->hdr->heartbeat_ts_ns, local_now_ns);
@@ -409,7 +411,16 @@ static void fsm_on_heartbeat(dora_rtos_node_t *node, uint64_t host_ts_ns, uint64
 }
 
 static void fsm_apply_watchdog_cfg(dora_rtos_node_t *node, const dora_rtos_watchdog_cfg_t *cfg) {
-    node->watchdog_timeout_ms = cfg->watchdog_timeout_ms;
+    if (node->max_timeout_ms > 0U) {
+        /* Host may tighten timeout, but never disable (0) or exceed firmware max_timeout_ms. */
+        if (cfg->watchdog_timeout_ms > 0U) {
+            node->watchdog_timeout_ms = (cfg->watchdog_timeout_ms < node->max_timeout_ms)
+                                            ? cfg->watchdog_timeout_ms
+                                            : node->max_timeout_ms;
+        }
+    } else {
+        node->watchdog_timeout_ms = cfg->watchdog_timeout_ms;
+    }
     node->stale_cmd_ms = cfg->stale_cmd_ms;
     if (cfg->recovery_frames > 0U) {
         node->recovery_frames = cfg->recovery_frames;
@@ -541,11 +552,12 @@ int dora_rtos_encode_frame(
     return DORA_RTOS_OK;
 }
 
-int dora_rtos_decode_frame(
+int dora_rtos_decode_frame_checked(
     const uint8_t *buf,
     size_t buf_len,
     dora_rtos_frame_hdr_t *hdr_out,
-    const uint8_t **payload_out
+    const uint8_t **payload_out,
+    bool require_crc
 ) {
     if (buf == NULL || hdr_out == NULL) {
         return DORA_RTOS_ERR_INVALID_ARG;
@@ -577,6 +589,10 @@ int dora_rtos_decode_frame(
         return DORA_RTOS_ERR_TRUNCATED;
     }
 
+    if (require_crc && !has_crc) {
+        return DORA_RTOS_ERR_MISSING_CRC;
+    }
+
     if (has_crc) {
         uint16_t actual = read_le16(buf + frame_without_crc);
         uint16_t expected = dora_rtos_crc16_ccitt(buf, frame_without_crc);
@@ -590,6 +606,15 @@ int dora_rtos_decode_frame(
         *payload_out = buf + DORA_RTOS_FRAME_HDR_LEN;
     }
     return DORA_RTOS_OK;
+}
+
+int dora_rtos_decode_frame(
+    const uint8_t *buf,
+    size_t buf_len,
+    dora_rtos_frame_hdr_t *hdr_out,
+    const uint8_t **payload_out
+) {
+    return dora_rtos_decode_frame_checked(buf, buf_len, hdr_out, payload_out, false);
 }
 
 int dora_rtos_shm_init(
@@ -730,15 +755,24 @@ int dora_rtos_node_init(
     node->on_safe_stop = on_safe_stop;
     node->user_ctx = user_ctx;
     node->watchdog_timeout_ms = watchdog_timeout_ms;
+    node->max_timeout_ms = watchdog_timeout_ms;
     node->stale_cmd_ms = stale_cmd_ms;
     node->recovery_frames = (recovery_frames == 0U) ? 1U : recovery_frames;
     node->heartbeat_refreshes_watchdog = false;
     node->use_crc = true;
+    node->require_crc = true;
+    node->clock_synced = false;
     node->state = DORA_RTOS_STATE_INIT;
     node->tx_seq = 1U;
 
     sync_shm_state(node);
     return DORA_RTOS_OK;
+}
+
+void dora_rtos_node_set_require_crc(dora_rtos_node_t *node, bool require_crc) {
+    if (node != NULL) {
+        node->require_crc = require_crc;
+    }
 }
 
 int dora_rtos_poll_input(
@@ -783,8 +817,10 @@ int dora_rtos_poll_input(
 
         dora_rtos_frame_hdr_t hdr;
         const uint8_t *payload = NULL;
-        int dec_rc = dora_rtos_decode_frame(node->io_buf, raw_len, &hdr, &payload);
-        if (dec_rc == DORA_RTOS_ERR_BAD_CRC) {
+        int dec_rc = dora_rtos_decode_frame_checked(
+            node->io_buf, raw_len, &hdr, &payload, node->require_crc
+        );
+        if (dec_rc == DORA_RTOS_ERR_BAD_CRC || dec_rc == DORA_RTOS_ERR_MISSING_CRC) {
             node->bad_crc_frames += 1U;
             continue;
         }

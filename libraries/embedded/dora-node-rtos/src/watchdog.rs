@@ -136,11 +136,13 @@ pub enum FrameAction {
 #[derive(Clone, Debug)]
 pub struct WatchdogFsm {
     cfg: WatchdogConfig,
+    max_timeout_ms: u32,
     state: LinkState,
     safe_stop_latched: bool,
     last_refresh_ns: Option<u64>,
     trip_ts_ns: Option<u64>,
     recovery_count: u32,
+    clock_synced: bool,
     clock_offset_ns: i64,
     has_rx_seq: bool,
     last_rx_seq: u32,
@@ -157,13 +159,16 @@ pub struct WatchdogFsm {
 impl WatchdogFsm {
     pub fn new(mut cfg: WatchdogConfig) -> Self {
         cfg.recovery_frames = cfg.recovery_frames.max(1);
+        let max_timeout_ms = cfg.timeout_ms;
         Self {
             cfg,
+            max_timeout_ms,
             state: LinkState::Init,
             safe_stop_latched: false,
             last_refresh_ns: None,
             trip_ts_ns: None,
             recovery_count: 0,
+            clock_synced: false,
             clock_offset_ns: 0,
             has_rx_seq: false,
             last_rx_seq: 0,
@@ -188,11 +193,8 @@ impl WatchdogFsm {
         }
 
         if hdr.port_id < PORT_USER_BASE {
-            // Reconnect frames carrying FLAG_RESET_SEQ clear any prior latch, while
-            // management ports themselves still never recover or refresh the watchdog.
-            if (hdr.flags & FLAG_RESET_SEQ) != 0 {
-                self.safe_stop_latched = false;
-            }
+            // Management ports never clear safe_stop_latched (except explicit
+            // WDG_CFG_CLEAR_SAFE_STOP_LATCH in apply_watchdog_cfg) or refresh the watchdog.
             return FrameAction::SystemHandled;
         }
 
@@ -202,11 +204,8 @@ impl WatchdogFsm {
         }
 
         if self.safe_stop_latched {
-            if (hdr.flags & FLAG_RESET_SEQ) != 0 {
-                self.safe_stop_latched = false;
-            } else {
-                return FrameAction::SuppressLatched;
-            }
+            // FLAG_RESET_SEQ only resets sequence baseline; it must never unlatch safe-stop.
+            return FrameAction::SuppressLatched;
         }
 
         if self.refresh_liveness(now_ns) {
@@ -237,7 +236,15 @@ impl WatchdogFsm {
     }
 
     pub fn apply_watchdog_cfg(&mut self, cfg: &WatchdogCfgPayload) {
-        self.cfg.timeout_ms = cfg.watchdog_timeout_ms;
+        if self.max_timeout_ms > 0 {
+            // Host may tighten the watchdog timeout, but never disable (0) or loosen
+            // past the firmware's configured safety bound (`max_timeout_ms`).
+            if cfg.watchdog_timeout_ms > 0 {
+                self.cfg.timeout_ms = cfg.watchdog_timeout_ms.min(self.max_timeout_ms);
+            }
+        } else {
+            self.cfg.timeout_ms = cfg.watchdog_timeout_ms;
+        }
         self.cfg.stale_cmd_ms = cfg.stale_cmd_ms;
         if cfg.recovery_frames > 0 {
             self.cfg.recovery_frames = cfg.recovery_frames;
@@ -262,6 +269,7 @@ impl WatchdogFsm {
     pub fn on_heartbeat(&mut self, host_ts_ns: u64, local_now_ns: u64) {
         let diff = (host_ts_ns as i128) - (local_now_ns as i128);
         self.clock_offset_ns = diff.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        self.clock_synced = true;
 
         if self.cfg.heartbeat_refreshes_watchdog && !self.safe_stop_latched {
             let _ = self.refresh_liveness(local_now_ns);
@@ -334,6 +342,14 @@ impl WatchdogFsm {
         self.clock_offset_ns
     }
 
+    pub fn is_clock_synced(&self) -> bool {
+        self.clock_synced
+    }
+
+    pub fn max_timeout_ms(&self) -> u32 {
+        self.max_timeout_ms
+    }
+
     pub fn config(&self) -> &WatchdogConfig {
         &self.cfg
     }
@@ -351,7 +367,7 @@ impl WatchdogFsm {
     }
 
     fn is_stale(&self, frame_ts_ns: u64, local_now_ns: u64) -> bool {
-        if self.cfg.stale_cmd_ms == 0 || frame_ts_ns == 0 {
+        if !self.clock_synced || self.cfg.stale_cmd_ms == 0 || frame_ts_ns == 0 {
             return false;
         }
         let est_host_now_ns = (local_now_ns as i128) + (self.clock_offset_ns as i128);
@@ -571,7 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_safe_stop_latches_until_clear_or_reset_seq() {
+    fn explicit_safe_stop_latches_against_reset_seq_until_explicit_clear() {
         let mut fsm = WatchdogFsm::new(WatchdogConfig::default());
         assert_eq!(
             fsm.on_valid_frame(&user_hdr(1, 0, 0), 10 * MS),
@@ -597,17 +613,29 @@ mod tests {
         assert_eq!(fsm.state(), LinkState::WatchdogSafeStop);
         assert!(fsm.is_latched());
 
-        // User port 16 with FLAG_RESET_SEQ -> clears latch & recovers
+        // Management frame with FLAG_RESET_SEQ resets rx_seq only; does NOT clear latch
+        let cfg_reset_hdr =
+            FrameHeader::new(PORT_WATCHDOG_CFG, 100, 16, FLAG_HAS_CRC | FLAG_RESET_SEQ, 0);
+        assert_eq!(
+            fsm.on_valid_frame(&cfg_reset_hdr, 35 * MS),
+            FrameAction::SystemHandled
+        );
+        assert!(fsm.is_latched());
+        assert_eq!(fsm.state(), LinkState::WatchdogSafeStop);
+        assert_eq!(fsm.snapshot(0, 0, 0, 0).last_rx_seq, 100);
+        assert_eq!(fsm.snapshot(0, 0, 0, 0).seq_gaps, 0);
+
+        // User port 16 with FLAG_RESET_SEQ resets rx_seq only; still suppressed while latched!
         assert_eq!(
             fsm.on_valid_frame(&user_hdr(1, FLAG_RESET_SEQ, 0), 40 * MS),
-            FrameAction::DeliverUser
+            FrameAction::SuppressLatched
         );
-        assert_eq!(fsm.state(), LinkState::Online);
-        assert!(!fsm.is_latched());
-
-        // Re-latch via explicit safe stop, then clear via PORT_WATCHDOG_CFG CLEAR_SAFE_STOP_LATCH
-        assert!(fsm.on_explicit_safe_stop(50 * MS));
+        assert_eq!(fsm.state(), LinkState::WatchdogSafeStop);
         assert!(fsm.is_latched());
+        assert_eq!(fsm.snapshot(0, 0, 0, 0).last_rx_seq, 1);
+        assert_eq!(fsm.snapshot(0, 0, 0, 0).seq_gaps, 0);
+
+        // Clear ONLY via explicit WDG_CFG_CLEAR_SAFE_STOP_LATCH in PORT_WATCHDOG_CFG
         let cfg_hdr = FrameHeader::new(PORT_WATCHDOG_CFG, 2, 16, FLAG_HAS_CRC, 0);
         assert_eq!(
             fsm.on_valid_frame(&cfg_hdr, 60 * MS),
@@ -700,20 +728,29 @@ mod tests {
             heartbeat_refreshes_watchdog: false,
         });
 
+        // Before first heartbeat clock sync, stale_cmd_ms must NOT drop commands against offset=0
+        assert!(!fsm.is_clock_synced());
+        assert_eq!(
+            fsm.on_valid_frame(&user_hdr(1, 0, MS), 490 * MS),
+            FrameAction::DeliverUser
+        );
+        assert_eq!(fsm.snapshot(0, 0, 0, 0).stale_frames, 0);
+
         // Sync clock via PORT_HEARTBEAT(host_ts_ns=1_000ms, local=500ms) -> offset=+500ms
         fsm.on_heartbeat(1_000 * MS, 500 * MS);
+        assert!(fsm.is_clock_synced());
         assert_eq!(fsm.clock_offset_ns(), 500 * MS as i64);
 
-        // Fresh frame puts link Online at local=500ms (est_host=1_000ms, frame.ts=995ms -> 5ms old)
+        // Fresh frame keeps link Online at local=500ms (est_host=1_000ms, frame.ts=995ms -> 5ms old)
         assert_eq!(
-            fsm.on_valid_frame(&user_hdr(1, 0, 995 * MS), 500 * MS),
+            fsm.on_valid_frame(&user_hdr(2, 0, 995 * MS), 500 * MS),
             FrameAction::DeliverUser
         );
         assert_eq!(fsm.state(), LinkState::Online);
 
         // At local=580ms (est_host=1_080ms), frame with ts_ns 50ms old (1_030ms) > stale_cmd_ms=20ms
         assert_eq!(
-            fsm.on_valid_frame(&user_hdr(2, 0, 1_030 * MS), 580 * MS),
+            fsm.on_valid_frame(&user_hdr(3, 0, 1_030 * MS), 580 * MS),
             FrameAction::DropStale
         );
         assert_eq!(fsm.snapshot(0, 0, 0, 0).stale_frames, 1);
@@ -730,7 +767,7 @@ mod tests {
 
         // Recover with ts_ns == 0 ("timestamp unavailable") when stale_cmd_ms > 0
         assert_eq!(
-            fsm.on_valid_frame(&user_hdr(3, 0, 0), 620 * MS),
+            fsm.on_valid_frame(&user_hdr(4, 0, 0), 620 * MS),
             FrameAction::DeliverUser
         );
         assert_eq!(fsm.state(), LinkState::Online);
@@ -740,13 +777,13 @@ mod tests {
         assert_eq!(fsm.clock_offset_ns(), -900 * MS as i64);
         // At local=1_050ms -> est_host=150ms. Frame ts=120ms is 30ms old (> 20ms) -> DropStale
         assert_eq!(
-            fsm.on_valid_frame(&user_hdr(4, 0, 120 * MS), 1_050 * MS),
+            fsm.on_valid_frame(&user_hdr(5, 0, 120 * MS), 1_050 * MS),
             FrameAction::DropStale
         );
         assert_eq!(fsm.snapshot(0, 0, 0, 0).stale_frames, 2);
         // Fresh frame ts=135ms is 15ms old (<= 20ms) -> DeliverUser
         assert_eq!(
-            fsm.on_valid_frame(&user_hdr(5, 0, 135 * MS), 1_050 * MS),
+            fsm.on_valid_frame(&user_hdr(6, 0, 135 * MS), 1_050 * MS),
             FrameAction::DeliverUser
         );
     }
@@ -782,19 +819,60 @@ mod tests {
         assert_eq!(snap.seq_gaps, 1);
         assert_eq!(snap.last_rx_seq, 2);
 
-        // Enable heartbeat_refreshes_watchdog and disable timeout_ms (0), keep recovery_frames (0)
+        // Host can tighten timeout (100 -> 40), cannot disable (0), and clamps > max_timeout_ms (500 -> 100)
+        assert_eq!(fsm.max_timeout_ms(), 100);
         fsm.apply_watchdog_cfg(&WatchdogCfgPayload {
-            watchdog_timeout_ms: 0,
+            watchdog_timeout_ms: 40,
             stale_cmd_ms: 15,
             flags: WDG_CFG_HEARTBEAT_REFRESHES | WDG_CFG_RESET_STATS,
             recovery_frames: 0,
         });
-        let cleared = fsm.snapshot(0, 0, 0, 0);
-        assert_eq!(cleared.valid_frames, 0);
-        assert_eq!(cleared.seq_gaps, 0);
-        assert_eq!(cleared.watchdog_timeout_ms, 0);
-        assert_eq!(cleared.stale_cmd_ms, 15);
-        assert!(!fsm.tick(10_000 * MS));
+        let tightened = fsm.snapshot(0, 0, 0, 0);
+        assert_eq!(tightened.valid_frames, 0);
+        assert_eq!(tightened.seq_gaps, 0);
+        assert_eq!(tightened.watchdog_timeout_ms, 40);
+        assert_eq!(tightened.stale_cmd_ms, 15);
+
+        // Attempt to disable with timeout=0 -> ignored, timeout remains 40
+        fsm.apply_watchdog_cfg(&WatchdogCfgPayload {
+            watchdog_timeout_ms: 0,
+            stale_cmd_ms: 15,
+            flags: WDG_CFG_HEARTBEAT_REFRESHES,
+            recovery_frames: 1,
+        });
+        assert_eq!(fsm.config().timeout_ms, 40);
+        assert!(fsm.tick(100 * MS));
+        assert_eq!(fsm.state(), LinkState::WatchdogSafeStop);
+
+        // Attempt to loosen past firmware max_timeout_ms (500 > 100) -> clamped to 100
+        fsm.apply_watchdog_cfg(&WatchdogCfgPayload {
+            watchdog_timeout_ms: 500,
+            stale_cmd_ms: 15,
+            flags: WDG_CFG_HEARTBEAT_REFRESHES,
+            recovery_frames: 1,
+        });
+        assert_eq!(fsm.config().timeout_ms, 100);
+
+        // Firmware explicitly initialized with timeout_ms=0 has no compiled-in bound
+        let mut unbounded_fsm = WatchdogFsm::new(WatchdogConfig {
+            timeout_ms: 0,
+            stale_cmd_ms: 0,
+            recovery_frames: 1,
+            heartbeat_refreshes_watchdog: false,
+        });
+        assert_eq!(
+            unbounded_fsm.on_valid_frame(&user_hdr(1, 0, 0), 10 * MS),
+            FrameAction::DeliverUser
+        );
+        assert!(!unbounded_fsm.tick(10_000 * MS));
+        unbounded_fsm.apply_watchdog_cfg(&WatchdogCfgPayload {
+            watchdog_timeout_ms: 50,
+            stale_cmd_ms: 0,
+            flags: 0,
+            recovery_frames: 1,
+        });
+        assert_eq!(unbounded_fsm.config().timeout_ms, 50);
+        assert!(unbounded_fsm.tick(61 * MS));
 
         // Heartbeat refreshes watchdog when opted in, unless safe_stop_latched is active
         let mut hb_fsm = WatchdogFsm::new(WatchdogConfig {

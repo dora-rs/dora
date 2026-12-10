@@ -803,6 +803,7 @@ outputs:
         let mut frame_buf = [0u8; 512];
         let n1 = tx_ring
             .try_pop(&mut frame_buf)
+            .expect("ring ok")
             .expect("watchdog cfg on epoch 1");
         let (h1, p1) = decode_frame(&frame_buf[..n1]).expect("decode wdg cfg 1");
         assert_eq!(h1.port_id, PORT_WATCHDOG_CFG);
@@ -859,6 +860,7 @@ outputs:
         .unwrap();
         let n2 = tx_ring2
             .try_pop(&mut frame_buf)
+            .expect("ring ok")
             .expect("watchdog cfg resent on epoch 2");
         let (h2, _) = decode_frame(&frame_buf[..n2]).expect("decode wdg cfg 2");
         assert_eq!(h2.port_id, PORT_WATCHDOG_CFG);
@@ -1194,7 +1196,7 @@ inputs:
 
         let mut frames = Vec::new();
         let mut buf = [0u8; 512];
-        while let Some(n) = tx_ring2.try_pop(&mut buf) {
+        while let Some(n) = tx_ring2.try_pop(&mut buf).expect("ring ok") {
             let (hdr, payload) = decode_frame(&buf[..n]).expect("valid frame");
             frames.push((hdr, payload.to_vec()));
         }
@@ -1263,7 +1265,7 @@ inputs:
         }
         .unwrap();
         let mut hb_frames = Vec::new();
-        while let Some(n) = tx_ring3.try_pop(&mut buf) {
+        while let Some(n) = tx_ring3.try_pop(&mut buf).expect("ring ok") {
             let (hdr, _) = decode_frame(&buf[..n]).expect("valid frame");
             hb_frames.push(hdr);
         }
@@ -1285,7 +1287,7 @@ inputs:
                 .any(|e| matches!(e, BridgeEvent::PeerEpochChanged(4)))
         );
         let mut req_frames = Vec::new();
-        while let Some(n) = tx_ring3.try_pop(&mut buf) {
+        while let Some(n) = tx_ring3.try_pop(&mut buf).expect("ring ok") {
             let (hdr, _) = decode_frame(&buf[..n]).expect("valid frame");
             req_frames.push(hdr);
         }
@@ -1308,7 +1310,7 @@ inputs:
                 .any(|e| matches!(e, BridgeEvent::PeerEpochChanged(5)))
         );
         let mut wdg_frames = Vec::new();
-        while let Some(n) = tx_ring3.try_pop(&mut buf) {
+        while let Some(n) = tx_ring3.try_pop(&mut buf).expect("ring ok") {
             let (hdr, _) = decode_frame(&buf[..n]).expect("valid frame");
             wdg_frames.push(hdr);
         }

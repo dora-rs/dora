@@ -3,6 +3,7 @@
 use crate::config::SafetyConfig;
 use crate::transport::{PeerMeta, RecvError, RtosTransport};
 use dora_node_rtos::node::{DoraRtosNode, RtosLink, UserInput};
+use dora_node_rtos::ring::RingPopError;
 use dora_node_rtos::watchdog::{DoraRtosStateSnapshot, LinkState, WatchdogConfig};
 use dora_node_rtos::wire::{CRC_LEN, FRAME_HEADER_LEN, FrameHeader};
 use std::collections::{HashMap, VecDeque};
@@ -24,10 +25,18 @@ struct LoopbackLink {
 
 impl RtosLink for LoopbackLink {
     fn try_recv(&mut self, out: &mut [u8]) -> Option<usize> {
-        let front = self.rx_queue.pop_front()?;
-        let n = front.len().min(out.len());
-        out[..n].copy_from_slice(&front[..n]);
-        Some(n)
+        self.try_recv_checked(out).ok().flatten()
+    }
+
+    fn try_recv_checked(&mut self, out: &mut [u8]) -> Result<Option<usize>, RingPopError> {
+        let Some(front) = self.rx_queue.pop_front() else {
+            return Ok(None);
+        };
+        if front.len() > out.len() {
+            return Err(RingPopError::BufferTooSmall(front.len()));
+        }
+        out[..front.len()].copy_from_slice(&front);
+        Ok(Some(front.len()))
     }
 
     fn try_send(&mut self, frame: &[u8]) -> bool {
@@ -60,9 +69,17 @@ macro_rules! with_node {
 impl LoopbackNode {
     fn new(max_payload: usize, link: LoopbackLink, cfg: WatchdogConfig, use_crc: bool) -> Self {
         if max_payload <= SMALL_NODE_MAX_PAYLOAD {
-            Self::Small(Box::new(DoraRtosNode::new(link, cfg).with_crc(use_crc)))
+            Self::Small(Box::new(
+                DoraRtosNode::new(link, cfg)
+                    .with_crc(use_crc)
+                    .with_require_crc(use_crc),
+            ))
         } else {
-            Self::Large(Box::new(DoraRtosNode::new(link, cfg).with_crc(use_crc)))
+            Self::Large(Box::new(
+                DoraRtosNode::new(link, cfg)
+                    .with_crc(use_crc)
+                    .with_require_crc(use_crc),
+            ))
         }
     }
 

@@ -44,7 +44,7 @@ Dora's RTOS bridge enables mixed-mode deployments where Linux runs high-level pe
 ## Safety & Watchdog Semantics
 
 - **User-port refresh by default (`heartbeat_refreshes_watchdog: false`)**: Only valid user ports (`port_id >= 16`) refresh the watchdog timer and drive `INIT -> ONLINE` or timeout recovery. Management ports (`PORT_STATE_REQ`, `PORT_WATCHDOG_CFG`) never refresh or recover the watchdog, so a crashed Linux controller node still trips `WATCHDOG_SAFE_STOP` on the RTOS core even if the bridge stays alive.
-- **Explicit latched `PORT_SAFE_STOP`**: When Dora stops the dataflow (`Event::Stop`), `dora-rtos-bridge-node` halts user TX and heartbeats first, then transmits `PORT_SAFE_STOP`. The RTOS enters `WATCHDOG_SAFE_STOP` and latches against normal user frames until explicitly cleared (`CLEAR_SAFE_STOP_LATCH` or fresh host reconnect with `FLAG_RESET_SEQ`).
+- **Explicit latched `PORT_SAFE_STOP`**: When Dora stops the dataflow (`Event::Stop`), `dora-rtos-bridge-node` halts user TX and heartbeats first, then transmits `PORT_SAFE_STOP`. The RTOS enters `WATCHDOG_SAFE_STOP` and latches against all user frames (including host reconnect frames carrying `FLAG_RESET_SEQ`, which only reset the sequence baseline) until explicitly cleared via `PORT_WATCHDOG_CFG` (`WDG_CFG_CLEAR_SAFE_STOP_LATCH`) or an RTOS reboot.
 - **Cold-boot resynchronization**: On RTOS reboot, `dora_rtos_shm_init` clears `magic`, increments `rtos_boot_epoch`, resets rings, and publishes `magic = 0x44525348` (`"DRSH"`) last. `ShmRingTransport` treats missing `magic` as transient `PeerOffline` (emitting `rtos_status` with `peer_online: false`) and automatically re-syncs when the new epoch appears.
 
 ## New-Board Bring-Up Checklist
@@ -61,6 +61,7 @@ Dora's RTOS bridge enables mixed-mode deployments where Linux runs high-level pe
    - Add `libraries/embedded/dora-node-rtos/c/include/dora_rtos.h` and `c/src/dora_rtos.c` (or depend on the `#![no_std]` Rust crate `dora-node-rtos`).
    - Map the SHM carveout as Non-Cacheable Inner-Shareable on the RTOS core.
    - Call `dora_rtos_shm_init()` → `dora_rtos_node_init()` (passing your `on_safe_stop` actuator-zeroing callback), poll user ports with `dora_rtos_poll_input()`, publish telemetry with `dora_rtos_send_output()`, and call `dora_rtos_tick()` from a high-priority watchdog task.
+   - **Serialize `dora_rtos_node_t` access**: `dora_rtos_node_t` is **not** internally synchronized. All RTOS-side calls on a single `dora_rtos_node_t` (`dora_rtos_poll_input()`, `dora_rtos_send_output()`, `dora_rtos_tick()`, `dora_rtos_get_snapshot()`) must be serialized by the firmware (e.g., called from a single task or wrapped in `taskENTER_CRITICAL()`/`taskEXIT_CRITICAL()` or a mutex).
    - See [examples/rtos-bridge/ok3588-freertos/rtos_app.c](../examples/rtos-bridge/ok3588-freertos/rtos_app.c) for a complete reference.
 4. **Write your bridge YAML configuration**:
    - Configure `transport`, `safety`, `status_output: rtos_status`, and `inputs`/`outputs` (`port_id >= 16`, `encoding: bytes` or `encoding: pod` with `packed: true|false` and field list).

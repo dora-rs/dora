@@ -78,6 +78,7 @@ extern "C" {
 #define DORA_RTOS_ERR_BAD_CRC           (-7)
 #define DORA_RTOS_ERR_UNALIGNED         (-8)
 #define DORA_RTOS_ERR_RING_FULL         (-9)
+#define DORA_RTOS_ERR_MISSING_CRC       (-10)
 
 /* 24-byte canonical little-endian wire frame header */
 typedef struct {
@@ -174,22 +175,35 @@ typedef struct {
     uint32_t boot_epoch;
 } dora_rtos_shm_ctx_t;
 
-/* Autonomous RTOS-side node state */
+/* Autonomous RTOS-side node state.
+ *
+ * Thread-safety / concurrency contract:
+ * `dora_rtos_node_t` is NOT internally synchronized (no mutex/spinlock is embedded).
+ * While the underlying SHM SPSC rings support lock-free cross-core host <-> RTOS
+ * access, ALL RTOS-side calls on a single `dora_rtos_node_t` instance
+ * (`dora_rtos_poll_input`, `dora_rtos_send_output`, `dora_rtos_tick`,
+ * `dora_rtos_get_snapshot`, `dora_rtos_node_set_require_crc`) MUST be serialized
+ * by the firmware (e.g., executed from a single task, or wrapped in
+ * `taskENTER_CRITICAL()` / `taskEXIT_CRITICAL()` or a mutex).
+ * `dora_rtos_log()` likewise assumes a single concurrent RTOS producer on `log_ctrl`. */
 typedef struct {
     dora_rtos_shm_ctx_t *shm;
     void (*on_safe_stop)(void *user_ctx);
     void *user_ctx;
     uint32_t watchdog_timeout_ms;
+    uint32_t max_timeout_ms;
     uint32_t stale_cmd_ms;
     uint32_t recovery_frames;
     bool heartbeat_refreshes_watchdog;
     bool use_crc;
+    bool require_crc;
     uint32_t state;
     bool safe_stop_latched;
     bool has_refresh;
     bool has_trip;
     bool has_rx_seq;
     bool has_tick_jitter;
+    bool clock_synced;
     uint64_t last_refresh_ns;
     uint64_t trip_ts_ns;
     uint32_t recovery_count;
@@ -224,7 +238,20 @@ int dora_rtos_encode_frame(
     size_t *out_len
 );
 
-/* Validates and decodes a wire frame from `buf`.
+/* Validates and decodes a wire frame from `buf`, optionally requiring
+ * `DORA_RTOS_FLAG_HAS_CRC`.
+ * Returns DORA_RTOS_OK (0) on success, DORA_RTOS_ERR_MISSING_CRC if `require_crc`
+ * is true and the frame lacks `DORA_RTOS_FLAG_HAS_CRC`, or another negative error code. */
+int dora_rtos_decode_frame_checked(
+    const uint8_t *buf,
+    size_t buf_len,
+    dora_rtos_frame_hdr_t *hdr_out,
+    const uint8_t **payload_out,
+    bool require_crc
+);
+
+/* Validates and decodes a wire frame from `buf` (equivalent to
+ * `dora_rtos_decode_frame_checked(..., false)`).
  * Returns DORA_RTOS_OK (0) on success or negative error code on failure. */
 int dora_rtos_decode_frame(
     const uint8_t *buf,
@@ -246,6 +273,8 @@ int dora_rtos_shm_init(
 );
 
 /* Initializes an RTOS node bound to an initialized SHM context.
+ * Enables strict CRC checking on receive (`require_crc = true`) by default and
+ * locks `max_timeout_ms = watchdog_timeout_ms` when `watchdog_timeout_ms > 0`.
  * Returns DORA_RTOS_OK (0) on success or negative error code on failure. */
 int dora_rtos_node_init(
     dora_rtos_node_t *node,
@@ -256,6 +285,15 @@ int dora_rtos_node_init(
     void (*on_safe_stop)(void *user_ctx),
     void *user_ctx
 );
+
+/* Configures whether incoming frames on `node` must carry `DORA_RTOS_FLAG_HAS_CRC`
+ * (default: true). Must be serialized with other calls on `node`. */
+void dora_rtos_node_set_require_crc(dora_rtos_node_t *node, bool require_crc);
+
+/* NOTE: All operations below on the same `dora_rtos_node_t *node`
+ * (`dora_rtos_poll_input`, `dora_rtos_send_output`, `dora_rtos_tick`,
+ * `dora_rtos_get_snapshot`) are NOT internally synchronized and MUST be
+ * serialized by the caller (single task, `taskENTER_CRITICAL()`, or mutex). */
 
 /* Drains control frames internally and delivers the next valid user frame (>= 16).
  * Returns 1 if a user frame was written to `payload_out`, 0 if none is available,
