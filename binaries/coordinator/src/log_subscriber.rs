@@ -49,7 +49,11 @@ impl LogBacklog {
     /// the caller logs a single "buffer full" warning.
     pub(crate) fn push(&mut self, message: LogMessage) -> bool {
         let size = approx_size(&message);
-        if self.messages.len() < MAX_BUFFERED_LOG_MESSAGES
+        // Once a line is dropped, drop every later one too, even one that
+        // would still fit: the replay must stay an unbroken start of the run,
+        // since nothing tells the subscriber where a gap was.
+        if !self.dropped
+            && self.messages.len() < MAX_BUFFERED_LOG_MESSAGES
             && self.bytes + size <= MAX_BUFFERED_LOG_BYTES
         {
             self.bytes += size;
@@ -320,6 +324,18 @@ mod tests {
             .count();
         assert_eq!(warnings, 1, "the full warning fires once");
         assert_eq!(backlog.take().len(), MAX_BUFFERED_LOG_MESSAGES);
+    }
+
+    /// A short line after a dropped long one is dropped too, so the replay
+    /// has no silent gap in the middle.
+    #[test]
+    fn backlog_keeps_no_line_after_a_dropped_one() {
+        let mut backlog = LogBacklog::default();
+        let almost_full = "x".repeat(MAX_BUFFERED_LOG_BYTES - 10);
+        assert!(!backlog.push(line(almost_full)));
+        assert!(backlog.push(line("y".repeat(100))), "does not fit: dropped");
+        assert!(!backlog.push(line("z".into())), "warns only once");
+        assert_eq!(backlog.take().len(), 1);
     }
 
     /// Taking the backlog for a subscriber empties it, so it can fill (and
