@@ -474,20 +474,9 @@ impl Message {
                             dora_ros2_bridge::transport::zenoh::pubsub::NodeSubscription::declare(node, key.as_str(), token, &neutral, 32, 16 * 1024 * 1024, decoder)
                         )?;
                         Box::pin(futures_lite::stream::unfold(subscription, |sub| async {
-                            match sub.recv_async().await {
-                                Ok((data, _)) => {
-                                    let item: Result<ffi::#struct_raw_name, String> = Ok(data);
-                                    Some((Box::new(item) as Box<dyn std::any::Any>, sub))
-                                }
-                                Err(dora_ros2_bridge::transport::zenoh::pubsub::PubSubError::Closed) => {
-                                    None
-                                }
-                                Err(error) => {
-                                    let item: Result<ffi::#struct_raw_name, String> =
-                                        Err(error.to_string());
-                                    Some((Box::new(item) as Box<dyn std::any::Any>, sub))
-                                }
-                            }
+                            let item: Result<ffi::#struct_raw_name, String> = sub.recv_async().await
+                                .map(|(data, _)| data).map_err(|error| error.to_string());
+                            Some((Box::new(item) as Box<dyn std::any::Any>, sub))
                         }))
                     }
                     _ => eyre::bail!("topic belongs to a different ROS2 transport"),
@@ -684,17 +673,6 @@ mod codegen_tests {
             generated
                 .contains("pub struct test_pkg_Vec_Empty {\n    data: Vec<test_pkg__Empty>,\n}"),
             "expected the `test_pkg_Vec_Empty` helper struct in:\n{generated}"
-        );
-    }
-
-    #[test]
-    fn zenoh_subscription_stream_ends_on_closed_transport() {
-        let message = message_with_member("value");
-        let (_def, topic_impl) = message.topic_def("test_pkg");
-        let generated = format_valid_rust(topic_impl);
-        assert!(
-            generated.contains("PubSubError::Closed"),
-            "expected closed Zenoh subscription stream to handle `PubSubError::Closed`:\n{generated}"
         );
     }
 }

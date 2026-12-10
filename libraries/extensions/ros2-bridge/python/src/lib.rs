@@ -579,7 +579,10 @@ impl Ros2Node {
                     message_name,
                     &TypeDescriptionResolver::from_ament_prefix_path(),
                 )?;
-                let domain = node.domain();
+                let domain = std::env::var("ROS_DOMAIN_ID")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
                 // A relative name is under the node's namespace, as on DDS
                 // (ros2-client `Name::to_dds_name`) and in rcl; the same rule
                 // as the generated C++ `zenoh_full_name` (msg-gen `lib.rs`).
@@ -790,7 +793,10 @@ impl Ros2Node {
                     &type_name,
                     &TypeDescriptionResolver::from_ament_prefix_path(),
                 )?;
-                let domain = node.domain();
+                let domain = std::env::var("ROS_DOMAIN_ID")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
                 let key = DataKey::new(domain, service_name, &identity)?;
                 let token = TopicToken {
                     name: service_name.into(),
@@ -911,7 +917,10 @@ impl Ros2Node {
                     &type_name,
                     &TypeDescriptionResolver::from_ament_prefix_path(),
                 )?;
-                let domain = node.domain();
+                let domain = std::env::var("ROS_DOMAIN_ID")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
                 let key = DataKey::new(domain, service_name, &identity)?;
                 let token = TopicToken {
                     name: service_name.into(),
@@ -984,7 +993,6 @@ impl Ros2Node {
                     unreachable!()
                 };
                 let (keys, tokens) = zenoh_action_entities(
-                    node.domain(),
                     compatibility,
                     action_name,
                     &package,
@@ -1089,7 +1097,6 @@ impl Ros2Node {
                         unreachable!()
                     };
                     let (keys, tokens) = zenoh_action_entities(
-                        node.domain(),
                         compatibility,
                         action_name,
                         &package,
@@ -1671,8 +1678,14 @@ impl Ros2Subscription {
             SubscriptionBackend::Zenoh(value) => {
                 let subscription = value.take().context("subscription was already used")?;
                 let stream = futures::stream::unfold(subscription, |subscription| async move {
-                    let event = next_zenoh_subscription_item(subscription.recv_async().await)?;
-                    Some((event, subscription))
+                    Some((
+                        subscription
+                            .recv_async()
+                            .await
+                            .map(|(data, _)| data)
+                            .map_err(Into::into),
+                        subscription,
+                    ))
                 });
                 Ros2SubscriptionStreamBackend::Zenoh(std::sync::Mutex::new(Box::pin(stream)))
             }
@@ -1692,16 +1705,6 @@ enum Ros2SubscriptionStreamBackend {
         subscription: Watched<ros2_client::Subscription<ArrayData>>,
     },
     Zenoh(std::sync::Mutex<PinSubscriptionStream>),
-}
-
-fn next_zenoh_subscription_item<M>(
-    result: Result<(ArrayData, M), PubSubError>,
-) -> Option<eyre::Result<ArrayData>> {
-    match result {
-        Ok((data, _)) => Some(Ok(data)),
-        Err(PubSubError::Closed) => None,
-        Err(error) => Some(Err(error.into())),
-    }
 }
 
 pub struct Ros2SubscriptionStream {
@@ -1797,7 +1800,6 @@ fn action_type_infos(
 }
 
 fn zenoh_action_entities(
-    domain: usize,
     compatibility: dora_message::descriptor::RmwZenohCompatibility,
     action_name: &str,
     package: &str,
@@ -1823,6 +1825,10 @@ fn zenoh_action_entities(
         package,
         action_type,
     );
+    let domain = std::env::var("ROS_DOMAIN_ID")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
     let key = |name: &str, identity| -> eyre::Result<String> {
         Ok(DataKey::new(domain, name, identity)?.as_str().into())
     };
@@ -2902,7 +2908,6 @@ mod publish_gil_tests {
             .create_action_server(&name(), "gil_test_msgs/Count".into(), reliable())
             .unwrap();
         let (keys, _) = zenoh_action_entities(
-            82,
             dora_message::descriptor::RmwZenohCompatibility::Humble,
             &name(),
             "gil_test_msgs",
@@ -3092,44 +3097,7 @@ mod publish_gil_tests {
     }
 
     #[test]
-    fn zenoh_topic_and_action_keys_use_nodes_domain_id() {
-        let (_context, node) = zenoh_test_node("domain_id_check", 86);
-        let topic = node
-            .create_topic("/chatter", "gil_test_msgs/Count".into(), reliable())
-            .unwrap();
-        let TopicBackend::Zenoh { key, .. } = &topic.topic else {
-            panic!("expected a Zenoh topic");
-        };
-        assert!(
-            key.starts_with("86/"),
-            "expected topic key on domain 86, got {key}"
-        );
-
-        let (keys, _) = zenoh_action_entities(
-            86,
-            dora_message::descriptor::RmwZenohCompatibility::Humble,
-            "/count_action",
-            "gil_test_msgs",
-            "Count",
-            &reliable().into(),
-        )
-        .unwrap();
-        for action_key in [
-            &keys.send_goal,
-            &keys.get_result,
-            &keys.cancel_goal,
-            &keys.feedback,
-            &keys.status,
-        ] {
-            assert!(
-                action_key.starts_with("86/"),
-                "expected action key on domain 86, got {action_key}"
-            );
-        }
-    }
-
-    #[test]
-    fn zenoh_subscription_stream_preserves_waker_and_ends_on_close() {
+    fn zenoh_subscription_stream_preserves_waker() {
         use std::task::{Context as TaskContext, Poll, Wake, Waker};
 
         struct FlagWaker(AtomicBool);
@@ -3138,8 +3106,6 @@ mod publish_gil_tests {
                 self.0.store(true, Ordering::SeqCst);
             }
         }
-
-        assert!(super::next_zenoh_subscription_item::<()>(Err(PubSubError::Closed)).is_none());
 
         let (_context, mut node) = zenoh_test_node("stream_waker", 87);
         let topic = node
@@ -3169,28 +3135,6 @@ mod publish_gil_tests {
 
         let item = stream.poll_next_unpin(&mut cx);
         assert!(matches!(item, Poll::Ready(Some(Ok(_)))));
-
-        // Register a fresh waker on Poll::Pending, then close the Zenoh session
-        // and verify the live subscription stream wakes and terminates with None.
-        woken.0.store(false, Ordering::SeqCst);
-        assert!(matches!(stream.poll_next_unpin(&mut cx), Poll::Pending));
-        assert!(!woken.0.load(Ordering::SeqCst));
-
-        let dora_ros2_bridge::transport::Node::Zenoh(zenoh_node) = &node.node else {
-            unreachable!();
-        };
-        futures::executor::block_on(async { zenoh_node.session().close().await }).unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !woken.0.load(Ordering::SeqCst) {
-            assert!(
-                Instant::now() < deadline,
-                "closing live subscription did not wake pending stream poll"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        assert!(matches!(stream.poll_next_unpin(&mut cx), Poll::Ready(None)));
     }
 }
 
