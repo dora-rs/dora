@@ -339,7 +339,12 @@ pub fn validate_shm_header(hdr: &DoraRtosShmHeader, mapped_len: usize) -> Result
 /// Initializes an SHM region with the cold-boot epoch bump and publish-`magic`-last sequence.
 ///
 /// # Safety
-/// `base` must point to at least `region_len` writable bytes, aligned to `DoraRtosShmHeader`.
+/// - `base` must point to at least `region_len` writable bytes, aligned to `DoraRtosShmHeader`.
+/// - No live Rust [`SpscSlotRing`](crate::ring::SpscSlotRing) or [`ByteLogRing`](crate::ring::ByteLogRing)
+///   handles (or other Rust `&AtomicU32` references) may concurrently access `base[..region_len]`
+///   while `init_shm_region` clears `magic` and zeroes the control blocks with non-atomic volatile
+///   writes. In cross-core AMP deployments, only the owning RTOS core calls `init_shm_region` at
+///   boot/reboot while the peer obeys the `magic == 0` quiesce protocol.
 pub unsafe fn init_shm_region(
     base: *mut u8,
     region_len: usize,
