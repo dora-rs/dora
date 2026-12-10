@@ -114,11 +114,17 @@ pub struct DataflowRecord {
     /// an unnamed daemon), not its machine id.
     ///
     /// Recovery after a coordinator restart or an orphan reclaim rebuilds the
-    /// live assignment from the nodes each reconnecting daemon reports. This
-    /// field still places the nodes no daemon reported, for example ones that
-    /// already exited: it tells the coordinator which daemons to wait for
-    /// before giving up on them, whether the dataflow runs on a single
-    /// machine, and which daemon an upstream node last ran on.
+    /// live assignment from the nodes each reconnecting daemon reports, but
+    /// this field is still read wherever no daemon has reported a node:
+    ///
+    /// - to place the nodes no reconnecting daemon reported (for example ones
+    ///   that already exited), which decides the daemons to wait for before
+    ///   giving up on them, whether the dataflow runs on a single machine,
+    ///   and the daemon an upstream node last ran on;
+    /// - to find the daemon that owns a `path: dynamic` node when a resent
+    ///   finish report settles a recovered dataflow;
+    /// - to route `dora logs` for a recovered dataflow after it finishes, to
+    ///   the daemon holding each node's log file.
     #[serde(default)]
     pub node_to_daemon: BTreeMap<String, String>,
     /// Whether the dataflow was started with Python UV support.
