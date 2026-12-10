@@ -4,8 +4,8 @@ use arrow::{
     array::{
         Array, ArrayRef, AsArray, GenericBinaryArray, OffsetSizeTrait, PrimitiveArray, UInt8Array,
     },
-    buffer::ScalarBuffer,
-    datatypes::{self, ArrowPrimitiveType, UInt8Type},
+    buffer::{Buffer, ScalarBuffer},
+    datatypes::{self, ArrowPrimitiveType, DataType, UInt8Type},
 };
 use dora_ros2_bridge_msg_gen::types::primitives::{BasicType, GenericString, NestableType};
 use serde::ser::SerializeSeq;
@@ -32,12 +32,7 @@ impl serde::Serialize for SequenceSerializeWrapper<'_> {
         S: serde::Serializer,
     {
         // `entry` is the flat array of sequence elements, so `entry.len()` is
-        // the element count the `BoundedSequence` bound is checked against. A
-        // `Binary`-like column holds the elements as the bytes of its single
-        // row, so it is turned into a zero-copy `UInt8` array over those bytes
-        // (#2816). A `List` whose items are binary rows (`List<Binary>`) is
-        // not unwrapped twice: its entry is not a `u8` array and is rejected
-        // by the element serializers (#4503).
+        // the element count the `BoundedSequence` bound is checked against.
         let entry: ArrayRef = if let Some(list) = self.column.as_list_opt::<i32>() {
             check_single_element(list.len(), "list")?;
             list.value(0)
@@ -48,29 +43,17 @@ impl serde::Serialize for SequenceSerializeWrapper<'_> {
             // e.g. a row of a 2-D numpy array or a Polars `Array` column (#4149).
             check_single_element(list.len(), "fixed-size list")?;
             list.value(0)
-        } else if let Some(binary) = self.column.as_binary_opt::<i32>() {
-            check_single_element(binary.len(), "binary")?;
-            binary_row_bytes(binary)
-        } else if let Some(binary) = self.column.as_binary_opt::<i64>() {
-            check_single_element(binary.len(), "large binary")?;
-            binary_row_bytes(binary)
-        } else if let Some(binary) = self.column.as_fixed_size_binary_opt() {
+        } else if is_binary_like(self.column.data_type()) {
             // e.g. `pa.binary(16)` into `uint8[]`; accepted by the fixed-array
             // path too, so both take the same byte representations (#4149).
-            check_single_element(binary.len(), "fixed-size binary")?;
-            // A sliced `FixedSizeBinaryArray` slices its buffer, so row 0
-            // starts at byte 0.
-            let len = binary.value_size();
-            Arc::new(UInt8Array::new(
-                ScalarBuffer::new(binary.values().clone(), 0, len),
-                None,
-            ))
+            self.column.clone()
         } else {
             return Err(error(format!(
                 "value is not compatible with expected sequence type: {:?}",
                 self.column
             )));
         };
+        let entry = binary_row_as_bytes(entry)?;
         let seq_len = entry.len();
         // Enforce BoundedSequence max_size
         if let Some(max) = self.max_size
@@ -268,15 +251,46 @@ where
     }
 }
 
-/// The bytes of row 0 of `binary` as a zero-copy `UInt8` array.
-fn binary_row_bytes<O: OffsetSizeTrait>(binary: &GenericBinaryArray<O>) -> ArrayRef {
+fn is_binary_like(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Binary | DataType::LargeBinary | DataType::FixedSizeBinary(_)
+    )
+}
+
+/// A `Binary`-like array holds a byte sequence as the bytes of its single row:
+/// turn it into a zero-copy `UInt8` array over those bytes, so that its length
+/// is the element count (#2816). This covers both a top-level `Binary` column
+/// and the item array of a `List<Binary>`; for the latter, anything but exactly
+/// one non-null row is rejected instead of sending only the first row (#4503).
+/// Any other array is returned unchanged.
+fn binary_row_as_bytes<E: serde::ser::Error>(entry: ArrayRef) -> Result<ArrayRef, E> {
+    if !is_binary_like(entry.data_type()) {
+        return Ok(entry);
+    }
+    check_single_element(entry.len(), &entry.data_type().to_string())?;
+    reject_null_element(entry.as_ref(), "binary")?;
+    let (buffer, start, len) = if let Some(binary) = entry.as_binary_opt::<i32>() {
+        row_0_range(binary)
+    } else if let Some(binary) = entry.as_binary_opt::<i64>() {
+        row_0_range(binary)
+    } else {
+        // A sliced `FixedSizeBinaryArray` slices its buffer, so row 0 starts
+        // at byte 0.
+        let binary = entry.as_fixed_size_binary();
+        (binary.values(), 0, binary.value_size())
+    };
+    Ok(Arc::new(UInt8Array::new(
+        ScalarBuffer::new(buffer.clone(), start, len),
+        None,
+    )))
+}
+
+/// The value buffer of `binary` with the byte offset and length of row 0.
+fn row_0_range<O: OffsetSizeTrait>(binary: &GenericBinaryArray<O>) -> (&Buffer, usize, usize) {
     let offsets = binary.value_offsets();
     let start = offsets[0].as_usize();
-    let len = offsets[1].as_usize() - start;
-    Arc::new(UInt8Array::new(
-        ScalarBuffer::new(binary.values().clone(), start, len),
-        None,
-    ))
+    (binary.values(), start, offsets[1].as_usize() - start)
 }
 
 struct ByteSequence<'a> {
@@ -339,7 +353,7 @@ mod tests {
     use arrow::{
         array::{
             ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray,
-            Int32Array, ListArray, StringArray, StructArray, UInt8Array,
+            Int32Array, LargeBinaryArray, ListArray, StringArray, StructArray, UInt8Array,
         },
         buffer::{NullBuffer, OffsetBuffer},
         datatypes::{DataType, Field},
@@ -669,10 +683,12 @@ mod tests {
 
     /// Regression test for #4503: a byte sequence given as `List<Binary>`
     /// (or `List<FixedSizeBinary>`) used to send only the first inner row and
-    /// check `BoundedSequence` `max_size` against the number of rows. It must
-    /// be rejected instead of being truncated or bypassing the bound.
+    /// check `BoundedSequence` `max_size` against the number of rows. Exactly
+    /// one inner row is still accepted, with the same wire bytes as a plain
+    /// `Binary` column and the bound checked against its bytes. Anything else
+    /// is rejected instead of being truncated.
     #[test]
-    fn byte_sequence_list_of_binary_is_rejected() {
+    fn byte_sequence_list_of_binary() {
         let encode = |messages, value: &ArrayRef| {
             let type_info = TypeInfo {
                 package_name: Cow::Borrowed("test_msgs"),
@@ -684,23 +700,69 @@ mod tests {
                 type_info: &type_info,
             })
         };
-        let over: Vec<u8> = vec![0xAB; 100];
+
+        // One inner row: same bytes as a `Binary` column.
+        let expected = encode(
+            byte_seq_then_int32_message(),
+            &build_byte_value_binary(&[1, 2, 3], 7),
+        )
+        .unwrap();
+        let one_row: Vec<ArrayRef> = vec![
+            Arc::new(BinaryArray::from_vec(vec![&[1u8, 2, 3][..]])),
+            Arc::new(LargeBinaryArray::from_vec(vec![&[1u8, 2, 3][..]])),
+            Arc::new(FixedSizeBinaryArray::try_from_iter([[1u8, 2, 3]].into_iter()).unwrap()),
+            // A sliced inner array must still read its own row.
+            Arc::new(BinaryArray::from_vec(vec![&[9u8][..], &[1, 2, 3]]).slice(1, 1)),
+        ];
+        for inner in one_row {
+            let name = inner.data_type().to_string();
+            let value = build_byte_value_list_of(inner, 7);
+            let bytes = encode(byte_seq_then_int32_message(), &value)
+                .unwrap_or_else(|e| panic!("one-row List<{name}> must serialize: {e}"));
+            assert_eq!(
+                bytes, expected,
+                "List<{name}> wire bytes differ from Binary"
+            );
+        }
+
+        // The bound is checked against the bytes of that row, not the rows.
+        let over =
+            build_byte_value_list_of(Arc::new(BinaryArray::from_vec(vec![&[0xAB; 100][..]])), 7);
+        let err = encode(bounded_byte_seq_then_int32_message(4), &over)
+            .expect_err("100 bytes for uint8[<=4] must be rejected");
+        assert!(
+            err.to_string()
+                .contains("sequence length 100 exceeds BoundedSequence max_size 4"),
+            "unexpected error: {err}"
+        );
+
+        // Zero, several, or a null inner row: rejected, not truncated.
         let empty: Vec<&[u8]> = vec![];
-        let cases: Vec<(&str, ArrayRef)> = vec![
+        let rejected: Vec<(&str, ArrayRef, &str)> = vec![
             (
                 "two rows",
                 Arc::new(BinaryArray::from_vec(vec![&[1u8, 2][..], &[3, 4, 5]])),
+                "got length 2",
             ),
-            ("empty list", Arc::new(BinaryArray::from_vec(empty))),
-            ("one row", Arc::new(BinaryArray::from_vec(vec![&over[..]]))),
             (
-                "fixed-size binary",
+                "empty list",
+                Arc::new(BinaryArray::from_vec(empty)),
+                "got length 0",
+            ),
+            (
+                "two fixed-size rows",
                 Arc::new(
                     FixedSizeBinaryArray::try_from_iter([[1u8, 2], [3, 4]].into_iter()).unwrap(),
                 ),
+                "got length 2",
+            ),
+            (
+                "null row",
+                Arc::new(BinaryArray::from_opt_vec(vec![None])),
+                "is null",
             ),
         ];
-        for (name, inner) in cases {
+        for (name, inner, expected_err) in rejected {
             let value = build_byte_value_list_of(inner, 7);
             for messages in [
                 byte_seq_then_int32_message(),
@@ -709,7 +771,7 @@ mod tests {
                 let err = encode(messages, &value)
                     .expect_err(&format!("List<Binary> ({name}) must be rejected"));
                 assert!(
-                    err.to_string().contains("not a primitive"),
+                    err.to_string().contains(expected_err),
                     "unexpected error for {name}: {err}"
                 );
             }
