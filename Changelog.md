@@ -4,6 +4,8 @@
 
 ### Upgrade notes
 
+- **Windows nodes stop with their own process group and job** ([#4463](https://github.com/dora-rs/dora/pull/4463)). Ctrl-C in the `dora run` console now reaches the daemon, which sends Ctrl-Break to stop the nodes. On both `dora run` and `dora up`, when a node exits the daemon ends any processes still in its job. If `dora run` is killed outright, Windows ends the node jobs it owns.
+
 - **ROS 2 `.msg`/`.srv`/`.action` files are read the way rosidl reads them: a `#` always starts a comment** ([#4431](https://github.com/dora-rs/dora/issues/4431), [#4432](https://github.com/dora-rs/dora/issues/4432)). In 1.2.0, a `#` inside a quoted `string`/`wstring` default or constant was kept. rosidl cuts every line at the first `#`, so rclcpp and rclpy got a different default from the same file. A string default or constant is also unquoted the way rosidl does it: outer quotes are removed only when the value both starts and ends with one. A file that relied on a quoted `#` now gets the truncated default rclcpp/rclpy see (`string greeting "a#b"` defaults to `"a`), or a parse error for a string array, the same as with colcon.
 
 ## v1.2.0 (2026-12-03)
