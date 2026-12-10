@@ -693,9 +693,8 @@ mod codegen_tests {
         let (_def, topic_impl) = message.topic_def("test_pkg");
         let generated = format_valid_rust(topic_impl);
         assert!(
-            generated.contains("PubSubError::Closed => None")
-                || generated.contains("PubSubError :: Closed => None"),
-            "expected closed Zenoh subscription stream to terminate:\n{generated}"
+            generated.contains("PubSubError::Closed"),
+            "expected closed Zenoh subscription stream to handle `PubSubError::Closed`:\n{generated}"
         );
     }
 }

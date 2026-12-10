@@ -1663,65 +1663,36 @@ impl Ros2Subscription {
     }
 
     pub fn into_stream(&mut self) -> eyre::Result<Ros2SubscriptionStream> {
-        let (stream, stop): (PinSubscriptionStream, Option<flume::Sender<()>>) =
-            match &mut self.subscription {
-                SubscriptionBackend::Dds(value) => {
-                    let subscription = value.take().context("subscription was already used")?;
-                    let deserializer = self.deserializer.clone();
-                    let (tx, rx) = flume::bounded::<eyre::Result<ArrayData>>(32);
-                    let (stop, stopped) = flume::bounded::<()>(1);
-                    std::thread::Builder::new()
-                        .name(format!("ros2-subscription {}", self.topic_name))
-                        .spawn(move || {
-                            futures::executor::block_on(async move {
-                                use futures::FutureExt;
+        let backend = match &mut self.subscription {
+            SubscriptionBackend::Dds(value) => Ros2SubscriptionStreamBackend::Dds {
+                deserializer: self.deserializer.clone(),
+                subscription: value.take().context("subscription was already used")?,
+            },
+            SubscriptionBackend::Zenoh(value) => {
+                let subscription = value.take().context("subscription was already used")?;
+                let stream = futures::stream::unfold(subscription, |subscription| async move {
+                    let event = next_zenoh_subscription_item(subscription.recv_async().await)?;
+                    Some((event, subscription))
+                });
+                Ros2SubscriptionStreamBackend::Zenoh(std::sync::Mutex::new(Box::pin(stream)))
+            }
+        };
 
-                                let mut stopped = stopped.recv_async().fuse();
-                                let stream = subscription
-                                    .async_stream_seed(deserializer)
-                                    .map(|result| result.map(|(data, _)| data).map_err(Into::into))
-                                    .fuse();
-                                futures::pin_mut!(stream);
-                                loop {
-                                    let item = futures::select_biased! {
-                                        _ = stopped => return,
-                                        item = stream.next() => match item {
-                                            Some(item) => item,
-                                            None => return,
-                                        },
-                                    };
-                                    let send = tx.send_async(item).fuse();
-                                    futures::pin_mut!(send);
-                                    futures::select_biased! {
-                                        _ = stopped => return,
-                                        res = send => if res.is_err() { return; },
-                                    }
-                                }
-                            });
-                        })
-                        .map_err(|error| {
-                            eyre!("failed to start ROS2 subscription stream thread: {error}")
-                        })?;
-                    (Box::pin(rx.into_stream()), Some(stop))
-                }
-                SubscriptionBackend::Zenoh(value) => {
-                    let subscription = value.take().context("subscription was already used")?;
-                    let stream = futures::stream::unfold(subscription, |subscription| async move {
-                        let event = next_zenoh_subscription_item(subscription.recv_async().await)?;
-                        Some((event, subscription))
-                    });
-                    (Box::pin(stream), None)
-                }
-            };
-
-        Ok(Ros2SubscriptionStream {
-            stream: std::sync::Mutex::new(stream),
-            _stop: stop,
-        })
+        Ok(Ros2SubscriptionStream { backend })
     }
 }
 
 type PinSubscriptionStream = std::pin::Pin<Box<dyn Stream<Item = eyre::Result<ArrayData>> + Send>>;
+
+// One per subscription; the size difference between the backends does not matter.
+#[allow(clippy::large_enum_variant)]
+enum Ros2SubscriptionStreamBackend {
+    Dds {
+        deserializer: StructDeserializer<'static>,
+        subscription: Watched<ros2_client::Subscription<ArrayData>>,
+    },
+    Zenoh(std::sync::Mutex<PinSubscriptionStream>),
+}
 
 fn next_zenoh_subscription_item<M>(
     result: Result<(ArrayData, M), PubSubError>,
@@ -1734,8 +1705,7 @@ fn next_zenoh_subscription_item<M>(
 }
 
 pub struct Ros2SubscriptionStream {
-    stream: std::sync::Mutex<PinSubscriptionStream>,
-    _stop: Option<flume::Sender<()>>,
+    backend: Ros2SubscriptionStreamBackend,
 }
 
 impl Ros2SubscriptionStream {
@@ -1743,14 +1713,38 @@ impl Ros2SubscriptionStream {
         &self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<eyre::Result<ArrayData>>> {
-        self.stream
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .poll_next_unpin(cx)
+        match &self.backend {
+            Ros2SubscriptionStreamBackend::Dds {
+                deserializer,
+                subscription,
+            } => {
+                let stream = subscription
+                    .async_stream_seed(deserializer.clone())
+                    .map(|result| result.map(|(data, _)| data).map_err(Into::into));
+                futures::pin_mut!(stream);
+                stream.poll_next_unpin(cx)
+            }
+            Ros2SubscriptionStreamBackend::Zenoh(stream) => stream
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .poll_next_unpin(cx),
+        }
     }
 
     pub fn as_stream(&self) -> std::pin::Pin<Box<dyn Stream<Item = eyre::Result<ArrayData>> + '_>> {
-        Box::pin(futures::stream::poll_fn(|cx| self.poll_stream(cx)))
+        match &self.backend {
+            Ros2SubscriptionStreamBackend::Dds {
+                deserializer,
+                subscription,
+            } => Box::pin(
+                subscription
+                    .async_stream_seed(deserializer.clone())
+                    .map(|result| result.map(|(data, _)| data).map_err(Into::into)),
+            ),
+            Ros2SubscriptionStreamBackend::Zenoh(_) => {
+                Box::pin(futures::stream::poll_fn(|cx| self.poll_stream(cx)))
+            }
+        }
     }
 }
 
@@ -3175,6 +3169,28 @@ mod publish_gil_tests {
 
         let item = stream.poll_next_unpin(&mut cx);
         assert!(matches!(item, Poll::Ready(Some(Ok(_)))));
+
+        // Register a fresh waker on Poll::Pending, then close the Zenoh session
+        // and verify the live subscription stream wakes and terminates with None.
+        woken.0.store(false, Ordering::SeqCst);
+        assert!(matches!(stream.poll_next_unpin(&mut cx), Poll::Pending));
+        assert!(!woken.0.load(Ordering::SeqCst));
+
+        let dora_ros2_bridge::transport::Node::Zenoh(zenoh_node) = &node.node else {
+            unreachable!();
+        };
+        futures::executor::block_on(zenoh_node.session().close()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !woken.0.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "closing live subscription did not wake pending stream poll"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(matches!(stream.poll_next_unpin(&mut cx), Poll::Ready(None)));
     }
 }
 
