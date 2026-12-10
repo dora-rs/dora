@@ -1,5 +1,6 @@
 mod diff;
 mod export;
+mod info;
 
 use std::io::Read;
 
@@ -14,6 +15,9 @@ pub enum Recording {
     Export(export::Export),
     /// Compare the messages of two recordings, output by output
     Diff(diff::Diff),
+    /// Show what a recording holds: its length, outputs, and each output's
+    /// message count and size
+    Info(info::Info),
 }
 
 impl Executable for Recording {
@@ -21,6 +25,7 @@ impl Executable for Recording {
         match self {
             Recording::Export(cmd) => cmd.execute(),
             Recording::Diff(cmd) => cmd.execute(),
+            Recording::Info(cmd) => cmd.execute(),
         }
     }
 }
