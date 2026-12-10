@@ -115,12 +115,19 @@ impl Daemon {
                 let Some(timeout) = node.health_check_timeout else {
                     continue;
                 };
+                // Only a node without outputs is spared while parked. A node
+                // with outputs reports every send over its control channel,
+                // direct-zenoh sends included, so its outputs keep
+                // `last_activity` fresh while it runs and stop when it hangs.
+                // Sparing it while parked would only hide that hang.
+                //
                 // Read before `last_activity`: leaving the wait stamps it
                 // before clearing the flag (`node_communication::Parked`).
-                let parked = dataflow
-                    .drain_signals
-                    .get(node_id)
-                    .is_some_and(|drained| drained.parked.load(atomic::Ordering::Acquire));
+                let parked = node.node_config.run_config.outputs.is_empty()
+                    && dataflow
+                        .drain_signals
+                        .get(node_id)
+                        .is_some_and(|drained| drained.parked.load(atomic::Ordering::Acquire));
                 let Some(last) = health_check_silence_since(
                     dataflow.dataflow_started,
                     parked,

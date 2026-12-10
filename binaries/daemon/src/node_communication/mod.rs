@@ -61,15 +61,16 @@ const BACKPRESSURE_STALL_TICK: Duration = Duration::from_secs(1);
 
 /// Marks a node as parked in `NextEvent` while it lives: the daemon has no
 /// event for it yet, so its silence is not a hang (see
-/// [`DrainSignal::parked`]).
+/// [`DrainSignal::parked`]). The health check spares only parked nodes
+/// without outputs; a node with outputs is kept alive by reporting them.
 ///
-/// Without this, a node with no daemon-delivered input — a sink whose data
-/// arrives over the direct zenoh path, or one whose inputs come less often
-/// than its `health_check_timeout` — was SIGKILLed by the health check while
-/// running normally. A node whose own code hangs is still caught once its
-/// event thread stops asking for events, which happens when the node's
-/// event buffer fills because nothing drains it — the same signal the check
-/// already relied on for a node whose inputs come faster than its timeout.
+/// Without this, a sink with no daemon-delivered input — fed over the direct
+/// zenoh path, or with inputs less often than its `health_check_timeout` —
+/// was SIGKILLed by the health check while running normally. A sink whose
+/// own code hangs is still caught once its event thread stops asking for
+/// events, which happens when its event buffer fills because nothing drains
+/// it — the same signal the check already relied on for a sink whose inputs
+/// come faster than its timeout.
 ///
 /// `last_activity` itself is left alone while parked, so the finish-straggler
 /// watchdog still sees a waiting node as silent.
