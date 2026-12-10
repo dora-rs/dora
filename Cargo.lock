@@ -6750,6 +6750,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtos-bridge-loopback-tester"
+version = "1.2.0"
+dependencies = [
+ "arrow 59.3.3",
+ "dora-node-api",
+ "eyre",
+]
+
+[[package]]
 name = "rust-dataflow-example-node"
 version = "1.2.0"
 dependencies = [

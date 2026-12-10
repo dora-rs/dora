@@ -10,7 +10,7 @@ use dora_node_api::arrow_v59::array::{Array, ArrayRef};
 use dora_node_api::dora_core::config::DataId;
 use dora_node_api::{DoraNode, Event, MetadataParameters};
 use dora_rtos_bridge::config::{BridgeConfig, TransportConfig, parse_config_yaml};
-use dora_rtos_bridge::transport::{RtosTransport, open_transport};
+use dora_rtos_bridge::transport::{RecvError, RtosTransport, open_transport};
 use dora_rtos_bridge::{BridgeError, BridgeEvent, RtosBridge};
 use eyre::{Context, Result, bail, eyre};
 use std::env::VarError;
@@ -71,17 +71,12 @@ enum ErrorDisposition {
 
 fn classify_bridge_error(err: &BridgeError) -> ErrorDisposition {
     match err {
-        BridgeError::Transport(msg) => {
-            if msg == "RTOS peer offline" {
-                ErrorDisposition::PeerOffline
-            } else if msg == "no frame available" {
-                ErrorDisposition::Silent
-            } else if msg.starts_with("transient transport error:") {
-                ErrorDisposition::Transient
-            } else {
-                ErrorDisposition::Fatal
-            }
-        }
+        BridgeError::Transport(recv_err) => match recv_err {
+            RecvError::Empty => ErrorDisposition::Silent,
+            RecvError::PeerOffline => ErrorDisposition::PeerOffline,
+            RecvError::Transient(_) => ErrorDisposition::Transient,
+            RecvError::Fatal(_) => ErrorDisposition::Fatal,
+        },
         BridgeError::Codec(_) | BridgeError::Wire(_) => ErrorDisposition::Transient,
         BridgeError::Config(_) | BridgeError::Io(_) => ErrorDisposition::Fatal,
     }
@@ -307,7 +302,7 @@ fn run_reader<T: RtosTransport>(
         let mut outgoing: Vec<(DataId, ArrayRef)> = Vec::new();
         let mut saw_rx_events = false;
 
-        {
+        let (events, peer_online, next_log_poll_at, watchdog_status_opt) = {
             let mut guard = shared
                 .inner
                 .lock()
@@ -347,61 +342,64 @@ fn run_reader<T: RtosTransport>(
             };
 
             let peer_online = guard.bridge.peer_meta().peer_online;
-            if peer_online {
-                connect_deadline = None;
-            } else if let Some(deadline) = connect_deadline
-                && now >= deadline
-            {
-                bail!("timed out after {connect_timeout_ms} ms waiting for RTOS peer");
-            }
+            let next_log_poll_at = guard.bridge.next_log_poll_at();
+            let status_arrow = status_due_now.then(|| guard.bridge.build_status_arrow());
+            (events, peer_online, next_log_poll_at, status_arrow)
+        };
 
-            let mut saw_status_event = false;
-            for ev in events {
-                match ev {
-                    BridgeEvent::UserOutput { dora_id, array } => {
-                        saw_rx_events = true;
-                        outgoing.push((DataId::from(dora_id), array));
-                    }
-                    BridgeEvent::Status(array) => {
-                        saw_rx_events = true;
-                        saw_status_event = true;
-                        if let Some(status_id) = &status_output {
-                            outgoing.push((status_id.clone(), array));
-                        }
-                    }
-                    BridgeEvent::RtosLog(_) => {
-                        // Already logged via tracing::info!(target: "rtos_log", ...) inside RtosBridge.
-                        saw_rx_events = true;
-                    }
-                    BridgeEvent::PeerEpochChanged(epoch) => {
-                        saw_rx_events = true;
-                        tracing::info!(epoch, "RTOS peer epoch changed");
+        if peer_online {
+            connect_deadline = None;
+        } else if let Some(deadline) = connect_deadline
+            && now >= deadline
+        {
+            bail!("timed out after {connect_timeout_ms} ms waiting for RTOS peer");
+        }
+
+        let mut saw_status_event = false;
+        for ev in events {
+            match ev {
+                BridgeEvent::UserOutput { dora_id, array } => {
+                    saw_rx_events = true;
+                    outgoing.push((DataId::from(dora_id), array));
+                }
+                BridgeEvent::Status(array) => {
+                    saw_rx_events = true;
+                    saw_status_event = true;
+                    if let Some(status_id) = &status_output {
+                        outgoing.push((status_id.clone(), array));
                     }
                 }
+                BridgeEvent::RtosLog(_) => {
+                    // Already logged via tracing::info!(target: "rtos_log", ...) inside RtosBridge.
+                    saw_rx_events = true;
+                }
+                BridgeEvent::PeerEpochChanged(epoch) => {
+                    saw_rx_events = true;
+                    tracing::info!(epoch, "RTOS peer epoch changed");
+                }
             }
+        }
 
-            if let (Some(status_id), Some(period)) = (&status_output, status_period) {
-                if saw_status_event {
-                    pending_state_req_since = None;
-                    last_status_emitted = Some(now);
-                } else if status_due_now {
-                    if peer_online {
-                        if let Some(pending_since) = pending_state_req_since
-                            && now.duration_since(pending_since) >= period
-                        {
-                            outgoing.push((status_id.clone(), guard.bridge.build_status_arrow()));
-                            last_status_emitted = Some(now);
-                            pending_state_req_since = Some(now);
-                        } else {
-                            pending_state_req_since.get_or_insert(now);
-                        }
-                    } else if last_status_emitted
-                        .is_none_or(|prev| now.duration_since(prev) >= period)
+        if let (Some(status_id), Some(period)) = (&status_output, status_period) {
+            if saw_status_event {
+                pending_state_req_since = None;
+                last_status_emitted = Some(now);
+            } else if let Some(arr) = watchdog_status_opt {
+                if peer_online {
+                    if let Some(pending_since) = pending_state_req_since
+                        && now.duration_since(pending_since) >= period
                     {
-                        outgoing.push((status_id.clone(), guard.bridge.build_status_arrow()));
+                        outgoing.push((status_id.clone(), arr));
                         last_status_emitted = Some(now);
-                        pending_state_req_since = None;
+                        pending_state_req_since = Some(now);
+                    } else {
+                        pending_state_req_since.get_or_insert(now);
                     }
+                } else if last_status_emitted.is_none_or(|prev| now.duration_since(prev) >= period)
+                {
+                    outgoing.push((status_id.clone(), arr));
+                    last_status_emitted = Some(now);
+                    pending_state_req_since = None;
                 }
             }
         }
@@ -425,6 +423,9 @@ fn run_reader<T: RtosTransport>(
                     wake_at = wake_at.min(due);
                 }
                 if let Some(due) = next_status_req_at {
+                    wake_at = wake_at.min(due);
+                }
+                if let Some(due) = next_log_poll_at {
                     wake_at = wake_at.min(due);
                 }
                 if let Some(sleep_dur) = wake_at.checked_duration_since(Instant::now())
@@ -1022,27 +1023,21 @@ outputs:
     #[test]
     fn classify_bridge_error_and_rate_limiter_contract() {
         assert_eq!(
-            classify_bridge_error(&BridgeError::Transport(RecvError::PeerOffline.to_string())),
+            classify_bridge_error(&BridgeError::Transport(RecvError::PeerOffline)),
             ErrorDisposition::PeerOffline
         );
         assert_eq!(
-            classify_bridge_error(&BridgeError::Transport(RecvError::Empty.to_string())),
+            classify_bridge_error(&BridgeError::Transport(RecvError::Empty)),
             ErrorDisposition::Silent
         );
         assert_eq!(
-            classify_bridge_error(&BridgeError::Transport(
-                RecvError::Transient("full".to_string()).to_string()
-            )),
+            classify_bridge_error(&BridgeError::Transport(RecvError::Transient(
+                "full".to_string()
+            ))),
             ErrorDisposition::Transient
         );
         assert_eq!(
-            classify_bridge_error(&BridgeError::Transport(
-                RecvError::Fatal("eof".to_string()).to_string()
-            )),
-            ErrorDisposition::Fatal
-        );
-        assert_eq!(
-            classify_bridge_error(&BridgeError::Transport("raw fatal".to_string())),
+            classify_bridge_error(&BridgeError::Transport(RecvError::Fatal("eof".to_string()))),
             ErrorDisposition::Fatal
         );
         assert_eq!(

@@ -42,6 +42,18 @@ nodes:
             fields:
               - { name: vx, type: f32 }
               - { name: wz, type: f32 }
+    inputs:
+      cmd_vel: loopback-tester/cmd_vel
     outputs:
       - odom_echo
       - rtos_status
+
+  - id: loopback-tester
+    build: cargo build -p rtos-bridge-loopback-tester
+    path: ../../target/debug/rtos-bridge-loopback-tester
+    inputs:
+      tick: dora/timer/millis/40
+      odom_echo: rtos-bridge/odom_echo
+      rtos_status: rtos-bridge/rtos_status
+    outputs:
+      - cmd_vel

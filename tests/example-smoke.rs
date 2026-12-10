@@ -1877,7 +1877,13 @@ fn smoke_local_mavlink2_bridge_python() {
 fn ensure_rtos_bridge_nodes_built() {
     BUILD_RTOS_BRIDGE_NODES.call_once(|| {
         let status = Command::new("cargo")
-            .args(["build", "-p", "dora-rtos-bridge-node"])
+            .args([
+                "build",
+                "-p",
+                "dora-rtos-bridge-node",
+                "-p",
+                "rtos-bridge-loopback-tester",
+            ])
             .status()
             .expect("failed to run cargo build for rtos-bridge example");
         assert!(status.success(), "failed to build rtos-bridge nodes");

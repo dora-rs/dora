@@ -245,18 +245,21 @@ impl Drop for ChildGuard {
     }
 }
 
-fn find_c_compiler() -> Option<String> {
+fn require_c_compiler() -> String {
     if let Ok(cc) = std::env::var("CC")
+        && !cc.trim().is_empty()
         && Command::new(&cc).arg("--version").output().is_ok()
     {
-        return Some(cc);
+        return cc;
     }
     for candidate in ["cc", "clang", "gcc"] {
         if Command::new(candidate).arg("--version").output().is_ok() {
-            return Some(candidate.to_string());
+            return candidate.to_string();
         }
     }
-    None
+    panic!(
+        "c_abi_interop requires a C99 compiler on Unix ($CC, cc, clang, or gcc), but none was found"
+    );
 }
 
 fn compile_c_simulator(cc: &str, dir: &Path) -> PathBuf {
@@ -402,10 +405,7 @@ fn query_status(
 
 #[test]
 fn c99_rust_cross_process_shm_interop() {
-    let Some(cc) = find_c_compiler() else {
-        eprintln!("skipping c_abi_interop: no C compiler found on PATH");
-        return;
-    };
+    let cc = require_c_compiler();
 
     let tmp_dir = TempDir::new().expect("tempdir");
     let sim_bin = compile_c_simulator(&cc, tmp_dir.path());

@@ -1,5 +1,6 @@
 //! Error types for `dora-rtos-bridge`.
 
+use crate::transport::RecvError;
 use dora_node_rtos::wire::WireError;
 use thiserror::Error;
 
@@ -17,7 +18,7 @@ pub enum BridgeError {
     Wire(#[from] WireError),
 
     #[error("transport error: {0}")]
-    Transport(String),
+    Transport(#[from] RecvError),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

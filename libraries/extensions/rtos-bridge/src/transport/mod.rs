@@ -131,9 +131,9 @@ pub fn open_transport(config: &BridgeConfig) -> Result<Box<dyn RtosTransport>, B
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = (device, max_payload);
-                Err(BridgeError::Transport(
+                Err(BridgeError::Transport(RecvError::Fatal(
                     "rpmsg transport is only supported on Linux".to_string(),
-                ))
+                )))
             }
         }
     }

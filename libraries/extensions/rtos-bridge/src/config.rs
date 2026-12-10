@@ -141,6 +141,7 @@ impl BridgeConfig {
     /// Validates transport parameters, port uniqueness, reserved port IDs, and POD schemas.
     pub fn validate(&self) -> Result<(), BridgeError> {
         validate_transport(&self.transport)?;
+        validate_safety(&self.safety)?;
         if let Some(status_out) = &self.status_output
             && status_out.trim().is_empty()
         {
@@ -191,6 +192,11 @@ fn validate_transport(transport: &TransportConfig) -> Result<(), BridgeError> {
                     "shm_ring map_size ({map_size}) must be at least SHM_HEADER_LEN ({SHM_HEADER_LEN})"
                 )));
             }
+            if !map_offset.is_multiple_of(8) {
+                return Err(BridgeError::Config(format!(
+                    "shm_ring map_offset ({map_offset}) must be 8-byte aligned"
+                )));
+            }
             if map_offset.checked_add(*map_size).is_none() {
                 return Err(BridgeError::Config(
                     "shm_ring map_offset + map_size overflows usize".to_string(),
@@ -199,6 +205,20 @@ fn validate_transport(transport: &TransportConfig) -> Result<(), BridgeError> {
             Ok(())
         }
     }
+}
+
+fn validate_safety(safety: &SafetyConfig) -> Result<(), BridgeError> {
+    if safety.watchdog_timeout_ms == 0 {
+        return Err(BridgeError::Config(
+            "safety.watchdog_timeout_ms must be > 0".to_string(),
+        ));
+    }
+    if safety.stale_cmd_ms > 0 && safety.heartbeat_hz == 0 {
+        return Err(BridgeError::Config(
+            "safety.stale_cmd_ms > 0 requires safety.heartbeat_hz > 0".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_max_payload(max_payload: usize, kind: &str) -> Result<(), BridgeError> {
@@ -597,6 +617,41 @@ transport:
 "#;
         assert!(matches!(
             parse_config_yaml(tiny_shm),
+            Err(BridgeError::Config(_))
+        ));
+
+        let unaligned_offset_shm = r#"
+transport:
+  kind: shm_ring
+  device: /dev/shm0
+  map_size: 131072
+  map_offset: 4
+"#;
+        assert!(matches!(
+            parse_config_yaml(unaligned_offset_shm),
+            Err(BridgeError::Config(_))
+        ));
+
+        let zero_watchdog = r#"
+transport:
+  kind: loopback
+safety:
+  watchdog_timeout_ms: 0
+"#;
+        assert!(matches!(
+            parse_config_yaml(zero_watchdog),
+            Err(BridgeError::Config(_))
+        ));
+
+        let stale_without_hb = r#"
+transport:
+  kind: loopback
+safety:
+  heartbeat_hz: 0
+  stale_cmd_ms: 50
+"#;
+        assert!(matches!(
+            parse_config_yaml(stale_without_hb),
             Err(BridgeError::Config(_))
         ));
     }

@@ -10,15 +10,103 @@ mod unix_impl {
     use dora_node_rtos::ring::{ByteLogRing, SpscControlBlock, SpscSlotRing, shm_copy_from};
     use dora_node_rtos::shm::{DoraRtosShmHeader, SHM_HEADER_LEN, SHM_MAGIC, validate_shm_header};
     use dora_node_rtos::wire::{CRC_LEN, FRAME_HEADER_LEN};
-    use std::fs::OpenOptions;
+    use std::collections::HashSet;
+    use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{LazyLock, Mutex};
+
+    static OPEN_SHM_INODES: LazyLock<Mutex<HashSet<(u64, u64)>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+
+    struct InodeGuard(Option<(u64, u64)>);
+
+    impl InodeGuard {
+        fn acquire(dev_ino: (u64, u64)) -> Result<Self, BridgeError> {
+            let mut open = OPEN_SHM_INODES
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !open.insert(dev_ino) {
+                return Err(BridgeError::Transport(RecvError::Fatal(
+                    "SHM region is already locked by another transport".to_string(),
+                )));
+            }
+            Ok(Self(Some(dev_ino)))
+        }
+
+        fn disarm(&mut self) -> (u64, u64) {
+            self.0.take().unwrap_or((0, 0))
+        }
+    }
+
+    impl Drop for InodeGuard {
+        fn drop(&mut self) {
+            if let Some(dev_ino) = self.0.take() {
+                let mut open = OPEN_SHM_INODES
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                open.remove(&dev_ino);
+            }
+        }
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn fstat_dev_ino(file: &File) -> Result<(u64, u64), BridgeError> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `file.as_raw_fd()` is an open descriptor and `stat.as_mut_ptr()` is valid.
+        if unsafe { libc::fstat(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(BridgeError::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `libc::fstat` returned 0, so `stat` is fully initialized.
+        let stat = unsafe { stat.assume_init() };
+        Ok((stat.st_dev as u64, stat.st_ino as u64))
+    }
+
+    fn acquire_exclusive_flock(file: &File) -> Result<(), BridgeError> {
+        loop {
+            // SAFETY: `file.as_raw_fd()` is an open descriptor and `LOCK_EX | LOCK_NB` is valid.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if matches!(
+                err.raw_os_error(),
+                Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
+            ) {
+                return Err(BridgeError::Transport(RecvError::Fatal(
+                    "SHM region is already locked by another transport".to_string(),
+                )));
+            }
+            if matches!(
+                err.raw_os_error(),
+                Some(code)
+                    if code == libc::EOPNOTSUPP
+                        || code == libc::ENOTSUP
+                        || code == libc::ENOTTY
+                        || code == libc::EINVAL
+            ) {
+                tracing::debug!(
+                    "flock(LOCK_EX | LOCK_NB) unsupported on SHM device ({err}); relying on process-local inode guard"
+                );
+                return Ok(());
+            }
+            return Err(BridgeError::Io(err));
+        }
+    }
 
     struct MmapRegion {
         map_ptr: *mut u8,
         map_len: usize,
         view_offset: usize,
         view_len: usize,
+        dev_ino: (u64, u64),
+        // Kept open for the entire lifetime of the mapping; dropped in `Drop::drop`
+        // right after `munmap` and before releasing `OPEN_SHM_INODES`.
+        file: Option<File>,
     }
 
     // SAFETY: `MmapRegion` owns a unique `mmap` mapping handle and only mutates
@@ -32,27 +120,36 @@ mod unix_impl {
                     "shm_ring map_size ({map_size}) must be at least SHM_HEADER_LEN ({SHM_HEADER_LEN})"
                 )));
             }
+            if !map_offset.is_multiple_of(8) {
+                return Err(BridgeError::Config(format!(
+                    "shm_ring map_offset ({map_offset}) must be 8-byte aligned"
+                )));
+            }
             let end_offset = map_offset.checked_add(map_size).ok_or_else(|| {
                 BridgeError::Config("shm_ring map_offset + map_size overflows usize".to_string())
             })?;
 
             let file = OpenOptions::new().read(true).write(true).open(path)?;
+            let raw_dev_ino = fstat_dev_ino(&file)?;
+            let mut inode_guard = InodeGuard::acquire(raw_dev_ino)?;
+            acquire_exclusive_flock(&file)?;
+
             let meta = file.metadata()?;
             if meta.file_type().is_file() && meta.len() < end_offset as u64 {
-                return Err(BridgeError::Transport(format!(
+                return Err(BridgeError::Transport(RecvError::Fatal(format!(
                     "SHM backing file '{}' is {} bytes, smaller than required {} bytes (map_offset {map_offset} + map_size {map_size})",
                     path.display(),
                     meta.len(),
                     end_offset
-                )));
+                ))));
             }
 
             // SAFETY: `_SC_PAGESIZE` is a standard read-only POSIX sysconf query.
             let raw_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             if raw_page <= 0 {
-                return Err(BridgeError::Transport(
+                return Err(BridgeError::Transport(RecvError::Fatal(
                     "OS reported invalid page size from sysconf(_SC_PAGESIZE)".to_string(),
-                ));
+                )));
             }
             let page_size = raw_page as usize;
             let view_offset = map_offset % page_size;
@@ -81,11 +178,14 @@ mod unix_impl {
                 return Err(BridgeError::Io(std::io::Error::last_os_error()));
             }
 
+            let dev_ino = inode_guard.disarm();
             Ok(Self {
                 map_ptr: raw_ptr.cast::<u8>(),
                 map_len,
                 view_offset,
                 view_len: map_size,
+                dev_ino,
+                file: Some(file),
             })
         }
 
@@ -105,6 +205,13 @@ mod unix_impl {
             unsafe {
                 libc::munmap(self.map_ptr.cast::<libc::c_void>(), self.map_len);
             }
+            // Drop `File` after `munmap` (releasing the OS advisory `flock`) and before
+            // releasing the process-local inode guard so a concurrent `open` cannot race.
+            drop(self.file.take());
+            let mut open = OPEN_SHM_INODES
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            open.remove(&self.dev_ino);
         }
     }
 
@@ -143,9 +250,7 @@ mod unix_impl {
             };
 
             if read_magic(transport.mmap.view_ptr()) == SHM_MAGIC {
-                transport
-                    .refresh_state()
-                    .map_err(|err| BridgeError::Transport(err.to_string()))?;
+                transport.refresh_state()?;
             }
 
             Ok(transport)
@@ -448,9 +553,9 @@ mod non_unix_impl {
             _map_size: usize,
             _map_offset: usize,
         ) -> Result<Self, BridgeError> {
-            Err(BridgeError::Transport(
+            Err(BridgeError::Transport(RecvError::Fatal(
                 "shm_ring transport is only supported on Unix platforms".to_string(),
-            ))
+            )))
         }
     }
 
@@ -726,6 +831,73 @@ mod tests {
                     libc::munmap(raw_map, map_size + delta);
                 }
             }
+        }
+
+        #[test]
+        fn shm_ring_enforces_exclusive_ownership_and_offset_alignment() {
+            let map_size = 128 * 1024;
+            let map_offset = 0x10000;
+            let f = create_backing_file(map_offset + map_size);
+
+            // Unaligned map_offset must be rejected immediately.
+            let unaligned_err = ShmRingTransport::open(f.path(), map_size, 4)
+                .err()
+                .expect("unaligned map_offset must fail");
+            assert!(matches!(unaligned_err, BridgeError::Config(_)));
+
+            // Open first transport -> succeeds.
+            let tp1 = ShmRingTransport::open(f.path(), map_size, map_offset)
+                .expect("first ShmRingTransport::open succeeds");
+
+            // Second open on same file while first is alive -> deterministically rejected.
+            let dup_err = ShmRingTransport::open(f.path(), map_size, map_offset)
+                .err()
+                .expect("second open while first is alive must fail");
+            assert!(
+                matches!(dup_err, BridgeError::Transport(RecvError::Fatal(_))),
+                "unexpected error variant: {dup_err:?}"
+            );
+            assert!(
+                dup_err
+                    .to_string()
+                    .contains("SHM region is already locked by another transport"),
+                "unexpected error message: {dup_err}"
+            );
+
+            // Drop first transport -> subsequent open on the same file succeeds.
+            drop(tp1);
+            let tp2 = ShmRingTransport::open(f.path(), map_size, map_offset)
+                .expect("open after drop must succeed");
+            drop(tp2);
+
+            // Also verify external OS flock contention (cross-process simulation) is rejected
+            // and released cleanly once the external lock fd drops.
+            let ext_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(f.path())
+                .expect("open ext file");
+            let rc = unsafe {
+                libc::flock(
+                    std::os::fd::AsRawFd::as_raw_fd(&ext_file),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+            };
+            assert_eq!(rc, 0, "external flock should succeed");
+
+            let flock_err = ShmRingTransport::open(f.path(), map_size, map_offset)
+                .err()
+                .expect("open under external flock must fail");
+            assert!(
+                flock_err
+                    .to_string()
+                    .contains("SHM region is already locked by another transport"),
+                "unexpected flock error: {flock_err}"
+            );
+
+            drop(ext_file);
+            let _tp3 = ShmRingTransport::open(f.path(), map_size, map_offset)
+                .expect("open after external flock released must succeed");
         }
     }
 }

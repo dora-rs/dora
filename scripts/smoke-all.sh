@@ -424,8 +424,11 @@ if [ "$RUN_RUST" = true ]; then
         -p mavlink2-bridge-example-telemetry-printer-rust \
         2>&1 | tail -1
 
-    echo "Building rtos-bridge example node..."
-    cargo build -p dora-rtos-bridge-node 2>&1 | tail -1
+    echo "Building rtos-bridge example nodes..."
+    cargo build \
+        -p dora-rtos-bridge-node \
+        -p rtos-bridge-loopback-tester \
+        2>&1 | tail -1
 fi
 
 # ---------------------------------------------------------------------------

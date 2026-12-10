@@ -2,7 +2,7 @@
 //! epoch re-sync, log draining, and 21-field `rtos_status` Arrow `StructArray`.
 
 use crate::codec::CompiledPortCodec;
-use crate::config::BridgeConfig;
+use crate::config::{BridgeConfig, SafetyConfig};
 use crate::error::BridgeError;
 use crate::transport::{PeerMeta, RecvError, RtosTransport};
 use arrow::array::{Array, ArrayRef, BooleanArray, StructArray, UInt32Array, UInt64Array};
@@ -12,16 +12,18 @@ use dora_node_rtos::wire::{
     CRC_LEN, FLAG_HAS_CRC, FLAG_RESET_SEQ, FRAME_HEADER_LEN, FrameHeader, HeartbeatPayload,
     PORT_HEARTBEAT, PORT_SAFE_STOP, PORT_STATE_REQ, PORT_STATE_RSP, PORT_USER_BASE,
     PORT_WATCHDOG_CFG, WDG_CFG_CLEAR_SAFE_STOP_LATCH, WDG_CFG_HEARTBEAT_REFRESHES,
-    WDG_CFG_RESET_STATS, WatchdogCfgPayload, WireError, decode_frame, encode_frame, frame_wire_len,
+    WDG_CFG_RESET_STATS, WatchdogCfgPayload, WireError, decode_frame_checked, encode_frame,
+    frame_wire_len,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_POLL_FRAMES_PER_CALL: usize = 1024;
 const MAX_LOG_DRAIN_PASSES: usize = 16;
 const LOG_SCRATCH_BYTES: usize = 4096;
 const MAX_LOG_ACCUM_BYTES: usize = 16_384;
+const MIN_LIVENESS_TIMEOUT: Duration = Duration::from_millis(150);
 
 static STATUS_FIELDS: LazyLock<Fields> = LazyLock::new(|| {
     Fields::from(vec![
@@ -71,6 +73,9 @@ pub struct RtosBridge<T: RtosTransport> {
     next_reset_seq: bool,
     peer_online: bool,
     known_epoch: Option<u32>,
+    last_live_at: Instant,
+    last_observed_rtos_ticks: u64,
+    last_log_drain_at: Option<Instant>,
     last_meta: PeerMeta,
     last_snapshot: DoraRtosStateSnapshot,
     has_snapshot: bool,
@@ -120,6 +125,9 @@ impl<T: RtosTransport> RtosBridge<T> {
             next_reset_seq: true,
             peer_online: false,
             known_epoch: None,
+            last_live_at: Instant::now(),
+            last_observed_rtos_ticks: 0,
+            last_log_drain_at: None,
             last_meta: PeerMeta::default(),
             last_snapshot: DoraRtosStateSnapshot::default(),
             has_snapshot: false,
@@ -178,30 +186,64 @@ impl<T: RtosTransport> RtosBridge<T> {
                     tracing::warn!("transient transport RX error: {msg}");
                     break;
                 }
-                Err(RecvError::Fatal(msg)) => return Err(BridgeError::Transport(msg)),
+                Err(RecvError::Fatal(msg)) => {
+                    return Err(BridgeError::Transport(RecvError::Fatal(msg)));
+                }
             };
 
-            let (hdr, payload_len) = match decode_frame(&self.rx_buf[..n]) {
-                Ok((hdr, payload)) => (hdr, payload.len()),
-                Err(WireError::BadCrc { expected, actual }) => {
-                    self.host_crc_errors += 1;
-                    tracing::warn!(
-                        "host RX CRC mismatch (expected 0x{expected:04x}, got 0x{actual:04x})"
-                    );
-                    continue;
-                }
-                Err(err) => {
-                    tracing::warn!("host RX malformed wire frame: {err}");
-                    continue;
-                }
-            };
+            let (hdr, payload_len) =
+                match decode_frame_checked(&self.rx_buf[..n], self.config.safety.crc) {
+                    Ok((hdr, payload)) => (hdr, payload.len()),
+                    Err(WireError::MissingCrc) => {
+                        self.host_crc_errors += 1;
+                        tracing::warn!("host RX frame missing required CRC flag");
+                        continue;
+                    }
+                    Err(WireError::BadCrc { expected, actual }) => {
+                        self.host_crc_errors += 1;
+                        tracing::warn!(
+                            "host RX CRC mismatch (expected 0x{expected:04x}, got 0x{actual:04x})"
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::warn!("host RX malformed wire frame: {err}");
+                        continue;
+                    }
+                };
 
             self.host_rx_frames += 1;
             self.handle_decoded_frame(hdr, payload_len, &mut events);
         }
 
-        self.drain_log_events(&mut events);
+        if self.should_drain_logs() {
+            self.drain_log_events(&mut events);
+        }
         Ok(events)
+    }
+
+    /// Immediately drains available RTOS log bytes into [`BridgeEvent::RtosLog`] events,
+    /// resetting the `safety.log_poll_ms` throttle timestamp.
+    pub fn drain_logs_now(&mut self) -> Vec<BridgeEvent> {
+        let mut events = Vec::new();
+        self.drain_log_events(&mut events);
+        events
+    }
+
+    /// Returns the next [`Instant`] at which [`Self::poll_once`] will drain RTOS logs,
+    /// or `None` when log draining is unthrottled (`log_poll_ms == 0`) or immediately due.
+    pub fn next_log_poll_at(&self) -> Option<Instant> {
+        if self.config.safety.log_poll_ms == 0 {
+            return None;
+        }
+        self.last_log_drain_at
+            .map(|last| last + Duration::from_millis(self.config.safety.log_poll_ms))
+    }
+
+    /// Returns the configured peer liveness timeout derived from `safety.heartbeat_hz`
+    /// and `safety.watchdog_timeout_ms`.
+    pub fn liveness_timeout(&self) -> Duration {
+        liveness_timeout_for(&self.config.safety)
     }
 
     /// Sends a `PORT_HEARTBEAT` frame containing the current monotonic host timestamp.
@@ -237,8 +279,9 @@ impl<T: RtosTransport> RtosBridge<T> {
     /// Builds a 1-row 21-field Arrow `StructArray` representing `rtos_status`.
     pub fn build_status_arrow(&self) -> ArrayRef {
         let snap = &self.last_snapshot;
+        let peer_online = self.is_peer_live();
         let columns: Vec<ArrayRef> = vec![
-            Arc::new(BooleanArray::from(vec![self.peer_online])),
+            Arc::new(BooleanArray::from(vec![peer_online])),
             Arc::new(UInt32Array::from(vec![self.last_meta.rtos_boot_epoch])),
             Arc::new(UInt32Array::from(vec![snap.link_state])),
             Arc::new(UInt32Array::from(vec![snap.watchdog_timeout_ms])),
@@ -325,8 +368,13 @@ impl<T: RtosTransport> RtosBridge<T> {
             self.last_snapshot = DoraRtosStateSnapshot::default();
             self.has_snapshot = false;
         }
+        if newly_attached || meta.rtos_ticks != self.last_observed_rtos_ticks {
+            self.last_observed_rtos_ticks = meta.rtos_ticks;
+            self.last_live_at = Instant::now();
+        }
         self.peer_online = true;
         self.last_meta = meta.clone();
+        self.last_meta.peer_online = self.is_peer_live();
         if !self.has_snapshot {
             self.last_snapshot.rtos_ticks = meta.rtos_ticks;
             self.last_snapshot.tick_jitter_max_ns = meta.tick_jitter_max_ns;
@@ -422,7 +470,7 @@ impl<T: RtosTransport> RtosBridge<T> {
                     self.peer_online = false;
                     self.last_meta.peer_online = false;
                 }
-                BridgeError::Transport(err.to_string())
+                BridgeError::Transport(err)
             })?;
 
         self.tx_seq = self.tx_seq.wrapping_add(1);
@@ -441,6 +489,7 @@ impl<T: RtosTransport> RtosBridge<T> {
         match hdr.port_id {
             PORT_HEARTBEAT => match HeartbeatPayload::decode(payload) {
                 Ok(hb) => {
+                    self.note_peer_live();
                     let now_ns = self.host_now_ns();
                     if hb.host_ts_ns > 0 && now_ns >= hb.host_ts_ns {
                         let rtt_us = (now_ns - hb.host_ts_ns) / 1_000;
@@ -453,6 +502,7 @@ impl<T: RtosTransport> RtosBridge<T> {
             },
             PORT_STATE_RSP => match DoraRtosStateSnapshot::decode(payload) {
                 Ok(snap) => {
+                    self.note_peer_live();
                     self.last_snapshot = snap;
                     self.has_snapshot = true;
                     events.push(BridgeEvent::Status(self.build_status_arrow()));
@@ -464,18 +514,17 @@ impl<T: RtosTransport> RtosBridge<T> {
             p if p < PORT_USER_BASE => {
                 tracing::debug!("ignoring unhandled system port_id {p}");
             }
-            user_port => match self.output_by_port.get(&user_port) {
-                Some(&idx) => {
-                    let codec = &self.outputs[idx];
-                    match codec.decode_to_arrow(payload) {
-                        Ok(array) => events.push(BridgeEvent::UserOutput {
-                            dora_id: codec.dora_id().to_string(),
-                            array,
-                        }),
+            user_port => match self.output_by_port.get(&user_port).copied() {
+                Some(idx) => {
+                    let dora_id = self.outputs[idx].dora_id().to_string();
+                    match self.outputs[idx].decode_to_arrow(payload) {
+                        Ok(array) => {
+                            self.note_peer_live();
+                            events.push(BridgeEvent::UserOutput { dora_id, array });
+                        }
                         Err(err) => {
                             tracing::warn!(
-                                "failed to decode output port '{}' ({user_port}): {err}",
-                                codec.dora_id()
+                                "failed to decode output port '{dora_id}' ({user_port}): {err}"
                             );
                         }
                     }
@@ -487,7 +536,26 @@ impl<T: RtosTransport> RtosBridge<T> {
         }
     }
 
+    fn is_peer_live(&self) -> bool {
+        self.peer_online && self.last_live_at.elapsed() <= self.liveness_timeout()
+    }
+
+    fn note_peer_live(&mut self) {
+        self.last_live_at = Instant::now();
+        self.last_meta.peer_online = self.peer_online;
+    }
+
+    fn should_drain_logs(&self) -> bool {
+        if self.config.safety.log_poll_ms == 0 {
+            return true;
+        }
+        self.last_log_drain_at.is_none_or(|last| {
+            last.elapsed() >= Duration::from_millis(self.config.safety.log_poll_ms)
+        })
+    }
+
     fn drain_log_events(&mut self, events: &mut Vec<BridgeEvent>) {
+        self.last_log_drain_at = Some(Instant::now());
         for _ in 0..MAX_LOG_DRAIN_PASSES {
             let n = self.transport.drain_logs(&mut self.log_scratch);
             if n == 0 {
@@ -514,6 +582,16 @@ impl<T: RtosTransport> RtosBridge<T> {
             emit_log_line(&tail, events);
         }
     }
+}
+
+fn liveness_timeout_for(safety: &SafetyConfig) -> Duration {
+    let hb_window = if safety.heartbeat_hz > 0 {
+        Duration::from_nanos(3_000_000_000u64 / u64::from(safety.heartbeat_hz))
+    } else {
+        Duration::ZERO
+    };
+    let wdg_window = Duration::from_millis(u64::from(safety.watchdog_timeout_ms).saturating_mul(3));
+    hb_window.max(wdg_window).max(MIN_LIVENESS_TIMEOUT)
 }
 
 fn validate_direction_pod_capacities(
@@ -1444,5 +1522,365 @@ inputs:
         assert_eq!(status_u32(st2, "recoveries"), 0);
         assert_eq!(status_u64(st2, "rtos_ticks"), 17);
         assert_eq!(status_u32(st2, "tick_jitter_max_ns"), 321);
+    }
+
+    #[test]
+    fn poll_once_strict_crc_rejects_missing_crc_flag() {
+        use dora_node_rtos::wire::{FLAG_HAS_CRC, FrameHeader, encode_frame};
+        use std::collections::VecDeque;
+
+        struct MockRxTransport {
+            rx_frames: VecDeque<Vec<u8>>,
+        }
+
+        impl RtosTransport for MockRxTransport {
+            fn send_raw(&mut self, _frame: &[u8]) -> Result<(), RecvError> {
+                Ok(())
+            }
+
+            fn try_recv_raw(&mut self, out: &mut [u8]) -> Result<usize, RecvError> {
+                let Some(frame) = self.rx_frames.pop_front() else {
+                    return Err(RecvError::Empty);
+                };
+                out[..frame.len()].copy_from_slice(&frame);
+                Ok(frame.len())
+            }
+
+            fn poll_peer_meta(&mut self) -> PeerMeta {
+                PeerMeta {
+                    peer_online: true,
+                    rtos_boot_epoch: 1,
+                    banner: "mock-crc".to_string(),
+                    tick_jitter_max_ns: 0,
+                    rtos_ticks: 1,
+                }
+            }
+
+            fn max_frame_bytes(&self) -> usize {
+                512
+            }
+        }
+
+        let make_cfg = |crc: bool| {
+            parse_config_yaml(&format!(
+                r#"
+transport:
+  kind: loopback
+  max_payload: 256
+safety:
+  crc: {crc}
+status_output: rtos_status
+outputs:
+  - dora_id: odom_echo
+    port_id: 17
+    encoding: pod
+    packed: true
+    fields:
+      - {{ name: vx, type: f32 }}
+      - {{ name: wz, type: f32 }}
+"#
+            ))
+            .expect("parse cfg")
+        };
+
+        let mut payload = [0u8; 8];
+        payload[..4].copy_from_slice(&1.25f32.to_le_bytes());
+        payload[4..8].copy_from_slice(&(-0.5f32).to_le_bytes());
+
+        let mut buf = [0u8; 128];
+        let un_crc_hdr = FrameHeader::new(17, 1, 0, 0, 1_000_000);
+        let n_nocrc = encode_frame(&un_crc_hdr, &payload, &mut buf).expect("encode no-crc");
+        let nocrc_frame = buf[..n_nocrc].to_vec();
+
+        let crc_hdr = FrameHeader::new(17, 2, 0, FLAG_HAS_CRC, 2_000_000);
+        let n_crc = encode_frame(&crc_hdr, &payload, &mut buf).expect("encode crc");
+        let crc_frame = buf[..n_crc].to_vec();
+
+        // 1. Strict CRC enabled (`safety.crc == true`): frame missing FLAG_HAS_CRC is rejected.
+        let tp_strict = MockRxTransport {
+            rx_frames: VecDeque::from([nocrc_frame.clone(), crc_frame]),
+        };
+        let mut bridge_strict = RtosBridge::new(make_cfg(true), tp_strict).expect("bridge strict");
+        let evs = bridge_strict.poll_once().expect("poll strict");
+        let user_outputs: Vec<_> = evs
+            .iter()
+            .filter(|e| matches!(e, BridgeEvent::UserOutput { .. }))
+            .collect();
+        assert_eq!(
+            user_outputs.len(),
+            1,
+            "only the CRC-protected frame should be accepted"
+        );
+        let st_arr = bridge_strict.build_status_arrow();
+        let st = st_arr.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(status_u64(st, "host_crc_errors"), 1);
+        assert_eq!(status_u64(st, "host_rx_frames"), 1);
+
+        // 2. Strict CRC disabled (`safety.crc == false`): un-CRC'd frame is accepted.
+        let tp_relaxed = MockRxTransport {
+            rx_frames: VecDeque::from([nocrc_frame]),
+        };
+        let mut bridge_relaxed =
+            RtosBridge::new(make_cfg(false), tp_relaxed).expect("bridge relaxed");
+        let evs_relaxed = bridge_relaxed.poll_once().expect("poll relaxed");
+        assert!(
+            evs_relaxed
+                .iter()
+                .any(|e| matches!(e, BridgeEvent::UserOutput { .. }))
+        );
+        let st_rel_arr = bridge_relaxed.build_status_arrow();
+        let st_rel = st_rel_arr.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(status_u64(st_rel, "host_crc_errors"), 0);
+        assert_eq!(status_u64(st_rel, "host_rx_frames"), 1);
+    }
+
+    #[test]
+    fn shm_ring_detects_hung_rtos_core_when_ticks_freeze_and_recovers_on_tick_advance() {
+        let map_size = 128 * 1024;
+        let map_offset = 0x10000;
+        let f = NamedTempFile::new().expect("tempfile");
+        f.as_file()
+            .set_len((map_offset + map_size) as u64)
+            .expect("set_len");
+
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let delta = map_offset % page;
+        let raw_map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_size + delta,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                std::os::fd::AsRawFd::as_raw_fd(f.as_file()),
+                (map_offset - delta) as libc::off_t,
+            )
+        };
+        assert_ne!(raw_map, libc::MAP_FAILED);
+        let shm_base = unsafe { raw_map.cast::<u8>().add(delta) };
+
+        let epoch = unsafe {
+            init_shm_region(
+                shm_base,
+                map_size,
+                &ShmLayoutConfig::default(),
+                b"liveness-peer",
+            )
+        }
+        .expect("init shm");
+        assert_eq!(epoch, 1);
+
+        let yaml = format!(
+            r#"
+transport:
+  kind: shm_ring
+  device: {}
+  map_size: {}
+  map_offset: {}
+safety:
+  watchdog_timeout_ms: 50
+  heartbeat_hz: 50
+status_output: rtos_status
+"#,
+            f.path().display(),
+            map_size,
+            map_offset
+        );
+        let cfg = parse_config_yaml(&yaml).expect("parse cfg");
+        let tp = ShmRingTransport::open(f.path(), map_size, map_offset).expect("open shm");
+        let mut bridge = RtosBridge::new(cfg, tp).expect("bridge new");
+        assert_eq!(bridge.liveness_timeout(), Duration::from_millis(150));
+
+        // Initially peer is online and live.
+        let evs0 = bridge.poll_once().expect("poll0");
+        assert!(
+            evs0.iter()
+                .any(|e| matches!(e, BridgeEvent::PeerEpochChanged(1)))
+        );
+        let st0 = bridge.build_status_arrow();
+        let st0 = st0.as_any().downcast_ref::<StructArray>().unwrap();
+        assert!(status_bool(st0, "peer_online"));
+
+        // Freeze rtos_ticks at 0 and sleep past liveness_timeout (150 ms).
+        std::thread::sleep(Duration::from_millis(175));
+        let evs1 = bridge.poll_once().expect("poll hung");
+        assert!(
+            !evs1
+                .iter()
+                .any(|e| matches!(e, BridgeEvent::PeerEpochChanged(_))),
+            "hung peer must not spuriously re-emit PeerEpochChanged"
+        );
+        let st1 = bridge.build_status_arrow();
+        let st1 = st1.as_any().downcast_ref::<StructArray>().unwrap();
+        assert!(
+            !status_bool(st1, "peer_online"),
+            "hung peer with frozen rtos_ticks must report peer_online=false"
+        );
+        assert!(!bridge.peer_meta().peer_online);
+
+        // Advance rtos_ticks at header offset 0x38 -> peer_online flips back to true.
+        let new_ticks = 42u64.to_le_bytes();
+        unsafe { dora_node_rtos::ring::shm_copy_to(shm_base.add(0x38), &new_ticks) };
+
+        let evs2 = bridge.poll_once().expect("poll recovered");
+        assert!(
+            !evs2
+                .iter()
+                .any(|e| matches!(e, BridgeEvent::PeerEpochChanged(_))),
+            "resumed tick advance on same epoch must not re-emit PeerEpochChanged"
+        );
+        let st2 = bridge.build_status_arrow();
+        let st2 = st2.as_any().downcast_ref::<StructArray>().unwrap();
+        assert!(
+            status_bool(st2, "peer_online"),
+            "advancing rtos_ticks must restore peer_online=true"
+        );
+        assert_eq!(status_u64(st2, "rtos_ticks"), 42);
+
+        // Freeze rtos_ticks at 42 again and sleep past liveness_timeout -> drops back to false.
+        std::thread::sleep(Duration::from_millis(175));
+        let _ = bridge.poll_once().expect("poll hung again");
+        let st3 = bridge.build_status_arrow();
+        let st3 = st3.as_any().downcast_ref::<StructArray>().unwrap();
+        assert!(!status_bool(st3, "peer_online"));
+
+        // Inject a valid PORT_HEARTBEAT frame into rx_ring with rtos_ticks still frozen -> recovers!
+        let layout = dora_node_rtos::shm::compute_shm_layout(&ShmLayoutConfig::default()).unwrap();
+        let mut rx_ring = unsafe {
+            SpscSlotRing::from_raw(
+                shm_base
+                    .add(layout.rx_ring_offset as usize)
+                    .cast::<SpscControlBlock>(),
+                shm_base.add(layout.rx_slots_offset as usize),
+                64,
+                512,
+            )
+        }
+        .unwrap();
+        let hb = dora_node_rtos::wire::HeartbeatPayload {
+            host_ts_ns: 1_000_000_000,
+            rtos_ts_ns: 500,
+        };
+        let hb_hdr = dora_node_rtos::wire::FrameHeader::new(
+            dora_node_rtos::wire::PORT_HEARTBEAT,
+            1,
+            0,
+            dora_node_rtos::wire::FLAG_HAS_CRC,
+            500,
+        );
+        let mut hb_buf = [0u8; 64];
+        let hb_n =
+            dora_node_rtos::wire::encode_frame(&hb_hdr, &hb.to_le_bytes(), &mut hb_buf).unwrap();
+        assert!(rx_ring.try_push(&hb_buf[..hb_n]));
+
+        let _ = bridge.poll_once().expect("poll recovered via heartbeat");
+        let st4 = bridge.build_status_arrow();
+        let st4 = st4.as_any().downcast_ref::<StructArray>().unwrap();
+        assert!(
+            status_bool(st4, "peer_online"),
+            "valid RX frame must restore peer_online=true even while rtos_ticks is unchanged"
+        );
+
+        unsafe {
+            libc::munmap(raw_map, map_size + delta);
+        }
+    }
+
+    #[test]
+    fn log_poll_ms_throttles_log_draining() {
+        use std::collections::VecDeque;
+
+        struct MockLogTransport {
+            logs: VecDeque<u8>,
+            drain_calls: usize,
+        }
+
+        impl RtosTransport for MockLogTransport {
+            fn send_raw(&mut self, _frame: &[u8]) -> Result<(), RecvError> {
+                Ok(())
+            }
+
+            fn try_recv_raw(&mut self, _out: &mut [u8]) -> Result<usize, RecvError> {
+                Err(RecvError::Empty)
+            }
+
+            fn drain_logs(&mut self, out: &mut [u8]) -> usize {
+                self.drain_calls += 1;
+                let n = out.len().min(self.logs.len());
+                for slot in &mut out[..n] {
+                    if let Some(b) = self.logs.pop_front() {
+                        *slot = b;
+                    }
+                }
+                n
+            }
+
+            fn poll_peer_meta(&mut self) -> PeerMeta {
+                PeerMeta {
+                    peer_online: true,
+                    rtos_boot_epoch: 1,
+                    banner: "log-mock".to_string(),
+                    tick_jitter_max_ns: 0,
+                    rtos_ticks: 1,
+                }
+            }
+
+            fn max_frame_bytes(&self) -> usize {
+                256
+            }
+        }
+
+        let cfg = parse_config_yaml(
+            r#"
+transport:
+  kind: loopback
+safety:
+  log_poll_ms: 80
+"#,
+        )
+        .expect("parse cfg");
+
+        let mut tp = MockLogTransport {
+            logs: VecDeque::new(),
+            drain_calls: 0,
+        };
+        tp.logs.extend(b"boot line\n");
+        let mut bridge = RtosBridge::new(cfg, tp).expect("bridge new");
+
+        // First poll drains immediately (`last_log_drain_at == None`).
+        let evs1 = bridge.poll_once().expect("poll 1");
+        assert!(
+            evs1.iter()
+                .any(|e| matches!(e, BridgeEvent::RtosLog(s) if s == "boot line"))
+        );
+        let calls_after_first = bridge.transport().drain_calls;
+        assert!(calls_after_first >= 1);
+        assert!(bridge.next_log_poll_at().is_some());
+
+        // Write a second log line and poll immediately (< 80 ms) -> throttled, must not drain.
+        bridge.transport_mut().logs.extend(b"second line\n");
+        let evs2 = bridge.poll_once().expect("poll 2 throttled");
+        assert!(
+            !evs2.iter().any(|e| matches!(e, BridgeEvent::RtosLog(_))),
+            "log draining should be throttled within log_poll_ms"
+        );
+        assert_eq!(bridge.transport().drain_calls, calls_after_first);
+
+        // Sleep past log_poll_ms -> next poll drains the queued log line.
+        std::thread::sleep(Duration::from_millis(90));
+        let evs3 = bridge.poll_once().expect("poll 3 after interval");
+        assert!(
+            evs3.iter()
+                .any(|e| matches!(e, BridgeEvent::RtosLog(s) if s == "second line"))
+        );
+        assert!(bridge.transport().drain_calls > calls_after_first);
+
+        // Immediate helper bypasses throttle.
+        bridge.transport_mut().logs.extend(b"forced line\n");
+        let forced = bridge.drain_logs_now();
+        assert!(
+            forced
+                .iter()
+                .any(|e| matches!(e, BridgeEvent::RtosLog(s) if s == "forced line"))
+        );
     }
 }
