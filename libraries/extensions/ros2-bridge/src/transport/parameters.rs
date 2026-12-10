@@ -209,7 +209,7 @@ impl ParameterClient {
         timeout: Duration,
     ) -> Result<Vec<Option<ParameterValue>>, ParameterClientError> {
         let service = ParameterService::Get;
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let values = per_name(self.target(), service, names, |names| async move {
             let response: rcl::GetParametersResponse = dispatch!(
                 self,
@@ -238,7 +238,7 @@ impl ParameterClient {
         timeout: Duration,
     ) -> Result<Vec<u8>, ParameterClientError> {
         let service = ParameterService::GetTypes;
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let types = per_name(self.target(), service, names, |names| async move {
             let response: rcl::GetParameterTypesResponse = dispatch!(
                 self,
@@ -324,7 +324,7 @@ impl ParameterClient {
         timeout: Duration,
     ) -> Result<Vec<Option<raw::ParameterDescriptor>>, ParameterClientError> {
         let service = ParameterService::Describe;
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let descriptors = per_name(self.target(), service, names, |names| async move {
             let response: rcl::DescribeParametersResponse = dispatch!(
                 self,
@@ -381,6 +381,18 @@ impl ParameterClient {
             .await
             .map_err(|error| self.events_error(error))
     }
+}
+
+/// How far ahead [`deadline_after`] puts a deadline whose timeout does not
+/// fit in an `Instant`, the same as `futures_timer` uses for that case.
+const FAR_FUTURE: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+
+/// The deadline `timeout` from now. A timeout too long for an `Instant`,
+/// such as `Duration::MAX` for "no timeout", gives a deadline
+/// [`FAR_FUTURE`] from now instead of panicking on the overflow.
+pub(crate) fn deadline_after(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout).unwrap_or_else(|| now + FAR_FUTURE)
 }
 
 /// The time left until `deadline`, for one of several calls sharing a
@@ -796,6 +808,15 @@ mod tests {
     };
 
     use super::ParameterChange;
+
+    /// `Duration::MAX` ("no timeout") gives a far deadline instead of
+    /// overflowing `Instant`.
+    #[test]
+    fn an_unbounded_timeout_gives_a_far_deadline() {
+        let before = std::time::Instant::now();
+        let deadline = super::deadline_after(std::time::Duration::MAX);
+        assert!(deadline >= before + super::FAR_FUTURE);
+    }
 
     fn parameter(name: &str, value: ParameterValue) -> raw::Parameter {
         raw::Parameter {
