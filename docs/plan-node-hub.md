@@ -13,8 +13,8 @@
 > to that design (P2.3 index bootstrap, category curation, P4.1 web).
 >
 > **Update (2026-11):** The client can resolve `hub:` through the HTTP
-> registry, but that path is **opt-in**: set `DORA_HUB_REGISTRY_URL` (for
-> example `https://dora.pub`) to use it; without it, unbound namespaces keep
+> registry, but that path is **opt-in** and there is no built-in registry: set
+> `DORA_HUB_REGISTRY_URL` to a registry's base URL to use it; without it, unbound namespaces keep
 > resolving through the configured/default git index. `dora hub login/token`
 > and registry publishing speak that registry. Git/path catalogs configured
 > through `hub.toml` remain supported for explicit namespace bindings. The
@@ -24,7 +24,7 @@
 > **Security hardening (2026-11):** registry archive fallbacks are accepted only
 > when their SHA-256 matches the checksum pinned in the lockfile; `--offline`
 > skips the hosting-source probe and the fallback; lockfile sources are
-> revalidated before git; publishing to the public registry requires
+> revalidated before git; publishing to a (non-loopback) registry requires
 > confirmation (`--yes` non-interactively); Hub checkout caches are project-keyed
 > and plain `git:` nodes keep their historical project-local path; token
 > variables are scrubbed from spawned nodes/build scripts. See

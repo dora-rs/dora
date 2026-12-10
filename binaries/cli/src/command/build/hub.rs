@@ -24,7 +24,7 @@ use dora_hub_client::{
     config::ResolvedConfig,
     index::{IndexCatalog, current_platform},
     reference::PackageRef,
-    registry::{REGISTRY_URL_ENV, RegistryClient},
+    registry::{REGISTRY_URL_ENV, RegistryClient, configured_registry_url},
     transport::IndexFetcher,
 };
 use dora_message::{
@@ -101,14 +101,15 @@ fn manifest_digest(manifest: &NodeManifest) -> eyre::Result<String> {
         .collect())
 }
 
-/// The single source of truth for "should this namespace use the HTTP
-/// registry?". It must stay in lock-step with `HubContext::registry_mode_for`.
+/// "Should this namespace use the HTTP registry?" — delegates to the shared
+/// rule in `ResolvedConfig::registry_enabled_for` (also used by the `dora hub`
+/// discovery, publish and yank commands).
 fn registry_resolution_enabled(
     namespace: &str,
     config: &dora_hub_client::config::ResolvedConfig,
-    registry_override: bool,
+    registry_configured: bool,
 ) -> bool {
-    !config.is_bound(namespace) && !config.official_explicit() && registry_override
+    config.registry_enabled_for(namespace, registry_configured)
 }
 
 /// Resolve and desugar every `hub:` node in `dataflow`.
@@ -592,11 +593,12 @@ pub fn resolve_hub_nodes(
 
     let config = ResolvedConfig::load_default().context("failed to load hub configuration")?;
     let mut fetcher = IndexFetcher::new(offline)?;
-    // Registry resolution is opt-in: only `DORA_HUB_REGISTRY_URL` enables
-    // the HTTP transport for unbound namespaces. Without it the configured
-    // default git index remains the source, matching `registry_mode_for` in
-    // the discovery commands. Explicit `[[index]]` bindings always win.
-    let registry_override = std::env::var_os(REGISTRY_URL_ENV).is_some();
+    // Registry resolution is opt-in and there is no built-in registry: only a
+    // non-blank `DORA_HUB_REGISTRY_URL` enables the HTTP transport for
+    // unbound namespaces. Without it the configured default git index remains
+    // the source, matching `registry_mode_for` in the discovery commands.
+    // Explicit `[[index]]` bindings always win.
+    let registry_configured = configured_registry_url().is_some();
     let mut registry_client: Option<RegistryClient> = None;
     let mut registry_noted = false;
 
@@ -721,15 +723,16 @@ pub fn resolve_hub_nodes(
         }
 
         let via_registry =
-            registry_resolution_enabled(&reference.namespace, &config, registry_override);
+            registry_resolution_enabled(&reference.namespace, &config, registry_configured);
         let catalog_dir = if via_registry {
-            if registry_client.is_none() {
-                registry_client = Some(RegistryClient::new(offline)?);
-            }
-            let registry = registry_client.as_mut().expect("initialized above");
+            let registry = match registry_client.take() {
+                Some(registry) => registry,
+                None => RegistryClient::new(offline)?,
+            };
+            let registry = registry_client.insert(registry);
             if !registry_noted {
                 resolution.notes.push(format!(
-                    "using registry {} (override with {REGISTRY_URL_ENV})",
+                    "using registry {} (from {REGISTRY_URL_ENV})",
                     registry.base_url()
                 ));
                 registry_noted = true;

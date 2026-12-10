@@ -261,10 +261,21 @@ impl ResolvedConfig {
         self.bindings.get(namespace.as_ref()).copied()
     }
 
-    /// Whether the config explicitly overrides the official index. If not,
-    /// unbound namespaces resolve through the HTTP registry.
+    /// Whether the config explicitly overrides the official git index. When it
+    /// does, the opt-in HTTP registry is not used for unbound namespaces.
     pub fn official_explicit(&self) -> bool {
         self.official_explicit
+    }
+
+    /// Whether `namespace` resolves through the opt-in HTTP registry.
+    ///
+    /// True only when a registry is configured (`registry_configured`, i.e.
+    /// `DORA_HUB_REGISTRY_URL` is set), the namespace has no `hub.toml`
+    /// binding, and `hub.toml` does not override the official git index.
+    /// This is the single rule behind build resolution, `hub info/fetch/
+    /// outdated`, and the env-only opt-in of `hub publish/yank`.
+    pub fn registry_enabled_for(&self, namespace: &str, registry_configured: bool) -> bool {
+        registry_configured && !self.official_explicit && !self.is_bound(namespace)
     }
 
     /// Whether `hub.toml` configured any custom index at all.
@@ -616,6 +627,28 @@ namespaces = ["test"]
         }
         assert_eq!(resolved.index_for_namespace("TEST").alias, "fixtures");
         assert_eq!(resolved.index_for_namespace("UNBOUND").alias, "official");
+    }
+
+    /// The opt-in registry needs a configured URL, and never takes over a
+    /// bound namespace or a config that overrides the official git index.
+    #[test]
+    fn registry_is_only_enabled_for_unbound_namespaces_when_configured() {
+        let resolved = config(ACME).unwrap();
+        assert!(!resolved.registry_enabled_for("unbound", false));
+        assert!(resolved.registry_enabled_for("unbound", true));
+        assert!(!resolved.registry_enabled_for("acme", true));
+        assert!(!resolved.registry_enabled_for("ACME", true));
+
+        let official_override = config(
+            r#"
+[[index]]
+alias = "official"
+git = "https://mirror.example.com/dora-index"
+namespaces = ["dora-rs"]
+"#,
+        )
+        .unwrap();
+        assert!(!official_override.registry_enabled_for("unbound", true));
     }
 
     #[test]

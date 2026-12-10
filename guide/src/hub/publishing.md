@@ -1,8 +1,9 @@
 # Publishing a Node
 
 Publishing makes your node installable with `hub: <namespace>/<name>@<version>`.
-By default `dora hub publish` keeps the legacy index-entry workflow. Set
-`DORA_HUB_REGISTRY_URL` (for example `https://dora.pub`) or pass `--registry`
+By default `dora hub publish` keeps the legacy index-entry workflow. There is no
+built-in registry: set `DORA_HUB_REGISTRY_URL` (for example
+`https://hub.example.com`) or pass `--registry`
 to upload the committed source archive and metadata to a registry, which
 stores an append-only version and a pinned source commit. A `hub.toml`
 namespace **explicitly bound to a local/git index** keeps the legacy path.
@@ -19,19 +20,21 @@ registry's fallback when the host is unreachable.
    read from `[package].version` (Cargo) / `[project].version` (pyproject) at the
    pinned commit, or supplied with `--version`. (Adding `version:` to the
    manifest is rejected — it uses `deny_unknown_fields`.)
-2. A registry account and a publish token. Create the token on the Hub website
-   (<https://dora.pub/account/tokens>), then save it locally:
+2. A registry account and a publish token. Create the token on the registry's
+   website (`<registry>/account/tokens`), then save it locally:
 
    ```bash
+   export DORA_HUB_REGISTRY_URL=https://hub.example.com   # or pass --registry
    dora hub login                 # paste the token at the prompt
    dora hub token                 # inspect the saved token
    ```
 
-   The token is cached at `~/.config/dora/hub-token` (mode `0600`) for the
-   official registry. A custom `--registry`/`DORA_HUB_REGISTRY_URL` gets a
-   registry-keyed file, so an official token is not sent to a mirror. For a
-   one-off command, pass `--token` or set `DORA_HUB_TOKEN` for the official
-   registry only. Do not export that variable while building untrusted
+   The token is cached in a registry-keyed file
+   (`~/.config/dora/hub-token-<hash>`, mode `0600`), so a token saved for one
+   registry is never sent to another. For a one-off command, pass `--token`,
+   or set `DORA_HUB_TOKEN` (or `DORA_HUB_TOKEN_FILE`) together with
+   `DORA_HUB_REGISTRY_URL`; these variables are ignored when `--registry`
+   names a different registry. Do not export the token while building untrusted
    packages; spawned nodes and build scripts do not inherit it, but the saved
    token file is still readable by the same user.
 3. A git repository so `publish` can package the committed tree (a dirty
@@ -58,7 +61,7 @@ Useful flags:
 | `--version <semver>` | the native manifest's version at the commit | override the published version |
 | `--index <alias>` | the index bound to your namespace | target a specific `hub.toml` index (legacy) |
 | `--registry <url>` | — (explicit override) | upload to a specific registry; an env-only opt-in does not override a `hub.toml` binding |
-| `--token <token>` | saved token (or `DORA_HUB_TOKEN` for the official registry) | registry API token |
+| `--token <token>` | saved token (or `DORA_HUB_TOKEN` when the target is `DORA_HUB_REGISTRY_URL`) | registry API token |
 | `--description`, `--license`, `--repository` | manifest / empty | registry metadata |
 | `--dry-run` | — | validate + preview, don't upload |
 
@@ -68,20 +71,21 @@ or version bump is an error, not a silently-published entry. Commit first.
 
 ## Publishing to a registry
 
-Registry publishing is opt-in. The official registry is public: publishing
-uploads the committed source tree for anyone to download, so run `--dry-run`
-first. The CLI prints the destination and asks for confirmation; non-interactive
+Registry publishing is opt-in. Publishing uploads the committed source tree for
+anyone with access to the registry to download, and a published version is
+immutable, so run `--dry-run` first. For any non-loopback registry the CLI
+prints the destination and source and asks for confirmation; non-interactive
 runs must pass `--yes`:
 
 ```bash
 dora hub publish --dry-run
 
-# opt in to the official registry
-export DORA_HUB_REGISTRY_URL=https://dora.pub
+# opt in to a registry
+export DORA_HUB_REGISTRY_URL=https://hub.example.com
 dora hub publish                  # prompt before uploading
 dora hub publish --yes            # CI, after reviewing the dry run
 
-# local/test registry (keyed token file; separate from the official token)
+# local/test registry (own keyed token file; no confirmation prompt)
 export DORA_HUB_REGISTRY_URL=http://127.0.0.1:8080
 dora hub publish
 ```
@@ -122,7 +126,7 @@ publishing, yanking a git-backed index is a small flag-flip PR.
   `namespace/name`.
 - A namespace resolves against **exactly one** index (no search order, so no
   dependency-confusion). The official `dora-rs` namespace always resolves to the
-  official registry.
+  official index.
 - Each package carries an **owners** list (`package.yml`). The catalog's
   auto-merge only applies to a routine publish authored by an owner of the
   package's namespace; a new namespace, an owners change, or a yank by a
@@ -145,7 +149,7 @@ overwrite an existing version) instead of printing PR instructions. See
 dora hub init                      # scaffold dora-node.yml (if you haven't)
 dora validate --node-manifest dora-node.yml   # manifest is well-formed
 # commit dora-node.yml + the version bump
-dora hub login                     # save a publish token created on dora.pub
+dora hub login                     # save a publish token created on the registry website
 dora hub publish --dry-run         # validate + preview
 dora hub publish                   # upload to the registry (or append to a local index)
 ```

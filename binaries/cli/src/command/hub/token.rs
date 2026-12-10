@@ -8,8 +8,9 @@ use crate::command::Executable;
 #[derive(Debug, clap::Args)]
 /// Show or clear the saved registry token.
 pub struct Token {
-    /// Registry base URL. Defaults to DORA_HUB_REGISTRY_URL or https://dora.pub.
-    #[clap(long, env = "DORA_HUB_REGISTRY_URL", value_name = "URL")]
+    /// Registry base URL. Defaults to DORA_HUB_REGISTRY_URL; there is no
+    /// built-in registry.
+    #[clap(long, value_name = "URL")]
     registry: Option<String>,
     /// Print the full token (use with care).
     #[clap(long, action)]
@@ -21,7 +22,7 @@ pub struct Token {
 
 impl Executable for Token {
     fn execute(self) -> eyre::Result<()> {
-        let registry_url = self.registry.unwrap_or_else(registry::registry_url);
+        let registry_url = registry::resolve_registry_url(self.registry.as_deref())?;
         let path = registry::token_file_for(&registry_url);
         if self.clear {
             registry::clear_saved_token_for(&registry_url)

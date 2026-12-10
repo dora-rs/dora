@@ -1,15 +1,15 @@
 //! Client for the Dora Hub package index (docs/plan-node-hub.md §7).
 //!
 //! A catalog maps `namespace/name@version` to a node manifest plus a source
-//! pointer. Catalogs can be git-hosted indexes or the HTTP registry
-//! (<https://dora.pub>, overridable with `DORA_HUB_REGISTRY_URL`). This crate
+//! pointer. Catalogs can be git-hosted indexes or an opt-in HTTP registry
+//! (no built-in default; set `DORA_HUB_REGISTRY_URL`). This crate
 //! provides:
 //!
 //! - [`reference`]: parsing `[<namespace>/]<name>@<semver-req>` references,
 //! - [`index`]: the on-disk catalog format and semver/yank resolution,
 //! - [`config`]: `hub.toml` multi-index configuration with namespace binding,
 //! - [`transport`]: sparse-clone fetch and refresh of remote indexes,
-//! - [`registry`]: HTTP sparse-index/registry client (default `https://dora.pub`).
+//! - [`registry`]: opt-in HTTP sparse-index/registry client (`DORA_HUB_REGISTRY_URL`).
 //!
 //! Everything network-facing lives in [`transport`]; the rest are pure
 //! functions over parsed data, usable against fixture directories in tests.

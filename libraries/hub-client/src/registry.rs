@@ -1,8 +1,9 @@
-//! HTTP registry transport (default: <https://dora.pub>).
+//! HTTP registry transport (opt-in; there is no built-in registry).
 //!
-//! The official deployment is not live yet, so the URL is overridable with
-//! `DORA_HUB_REGISTRY_URL` (local tests, enterprise mirrors, preview
-//! environments). The registry speaks the same sparse-index protocol as the
+//! The registry base URL comes from `DORA_HUB_REGISTRY_URL` (or a CLI
+//! `--registry` override). Without one, nothing talks to an HTTP registry and
+//! unbound namespaces keep resolving through the git index. The registry speaks
+//! the same sparse-index protocol as the
 //! static catalogs: `<base>/index/<namespace>/<prefix>/<name>` returns JSON
 //! lines, one per version, each embedding the node manifest.
 //!
@@ -37,17 +38,17 @@ use crate::{
     transport::git_command,
 };
 
-/// Official registry. The website is not launched yet; this is the default
-/// that `dora build/run` and `dora hub publish` use when no override is set.
-pub const DEFAULT_REGISTRY_URL: &str = "https://dora.pub";
-/// Overrides the registry for local tests, mirrors and preview deployments.
+/// Registry base URL. There is no built-in default: setting it (to a non-blank
+/// value) opts unbound namespaces into the HTTP registry.
 pub const REGISTRY_URL_ENV: &str = "DORA_HUB_REGISTRY_URL";
 /// Explicit opt-in for cleartext HTTP to a non-loopback registry (LAN mirror).
 pub const ALLOW_INSECURE_REGISTRY_ENV: &str = "DORA_HUB_ALLOW_INSECURE_REGISTRY";
 /// Token file override (shared with the `dora-hub` client in hub-registry).
+/// Only honored for the registry named by `DORA_HUB_REGISTRY_URL`.
 pub const TOKEN_FILE_ENV: &str = "DORA_HUB_TOKEN_FILE";
-/// One-off token environment variable. Only honored for the official registry;
-/// a mirror must receive a `--token` or its own saved per-registry token.
+/// One-off token environment variable. Only honored for the registry named by
+/// `DORA_HUB_REGISTRY_URL`; any other `--registry` target must receive a
+/// `--token` or its own saved per-registry token.
 pub const TOKEN_ENV: &str = "DORA_HUB_TOKEN";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -62,16 +63,61 @@ const MAX_ERROR_BYTES: u64 = 64 * 1024;
 /// Upper bound on archive entries, in addition to the expanded-size limit.
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 
-/// The effective registry URL: env override or the official default.
-pub fn registry_url() -> String {
+/// The registry configured through `DORA_HUB_REGISTRY_URL`, if any. An unset
+/// or blank value means "no registry": there is no built-in default.
+pub fn configured_registry_url() -> Option<String> {
     registry_url_from(std::env::var(REGISTRY_URL_ENV).ok().as_deref())
 }
 
-fn registry_url_from(value: Option<&str>) -> String {
-    match value {
-        Some(value) if !value.trim().is_empty() => value.trim().trim_end_matches('/').to_string(),
-        _ => DEFAULT_REGISTRY_URL.to_string(),
+fn registry_url_from(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.trim_end_matches('/').to_string())
+}
+
+/// The registry to use: a non-blank CLI `--registry` override, else
+/// `DORA_HUB_REGISTRY_URL`. Errors when neither is set.
+pub fn resolve_registry_url(cli_override: Option<&str>) -> eyre::Result<String> {
+    registry_url_from(cli_override)
+        .or_else(configured_registry_url)
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "no Hub registry is configured: set {REGISTRY_URL_ENV}=<url> \
+                 (or pass `--registry <url>`)"
+            )
+        })
+}
+
+/// Canonical form of a registry URL for identity comparisons and token-file
+/// keys (lowercased host, default port dropped, no trailing slash), so
+/// `https://Hub.example.com/` and `https://hub.example.com` are one registry.
+fn registry_identity(url: &str) -> String {
+    let trimmed = url.trim();
+    match Url::parse(trimmed) {
+        Ok(parsed) => parsed.as_str().trim_end_matches('/').to_string(),
+        Err(_) => trimmed.trim_end_matches('/').to_string(),
     }
+}
+
+/// Whether `registry_url` is the registry named by `DORA_HUB_REGISTRY_URL`.
+///
+/// Process-global credentials (`DORA_HUB_TOKEN`, `DORA_HUB_TOKEN_FILE`) are
+/// paired with the process-global registry URL: they are never sent to a
+/// different `--registry` target.
+pub fn is_env_registry(registry_url: &str) -> bool {
+    configured_registry_url()
+        .is_some_and(|env| registry_identity(&env) == registry_identity(registry_url))
+}
+
+/// Whether `registry_url` points at this machine (local test registries).
+pub fn is_loopback_registry(registry_url: &str) -> bool {
+    Url::parse(registry_url.trim()).is_ok_and(|url| match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    })
 }
 
 /// Validate a registry base URL before it is used for network requests.
@@ -119,8 +165,10 @@ pub struct RegistryClient {
 }
 
 impl RegistryClient {
+    /// Client for the registry named by `DORA_HUB_REGISTRY_URL`. Errors when
+    /// no registry is configured; there is no built-in default.
     pub fn new(offline: bool) -> eyre::Result<Self> {
-        let base = registry_url();
+        let base = resolve_registry_url(None)?;
         let cache_root = default_cache_root(&base)?;
         Self::with_base(&base, cache_root, offline)
     }
@@ -587,7 +635,7 @@ fn default_cache_root(base: &str) -> eyre::Result<PathBuf> {
 
 fn cache_key(base: &str) -> String {
     // Hash the full URL. Sanitizing characters can collide
-    // (`https://dora.pub` vs `https://dorap.ub`); an offline cache hit from the
+    // (`https://hub.example` vs `https://hubex.ample`); an offline cache hit from the
     // wrong host would then feed manifests and git pins across trust domains.
     let digest = sha256_hex(base.as_bytes());
     format!("registry-{}", &digest[..32])
@@ -633,39 +681,25 @@ fn json_response(response: reqwest::blocking::Response) -> eyre::Result<Value> {
     })
 }
 
-/// Path to the saved publish token for the *official* registry.
-///
-/// Kept for compatibility with the standalone `dora-hub` client. Use
-/// [`token_file_for`] whenever a specific `--registry`/env target matters: a
-/// token saved for dora.pub must not be sent to a mirror.
-pub fn token_file() -> PathBuf {
-    token_file_for(DEFAULT_REGISTRY_URL)
-}
-
 /// Path to the token file for `registry_url`.
 ///
-/// The official registry keeps the historical `~/.config/dora/hub-token` path
-/// (shared with the server's `dora-hub` client). Other registries get a
-/// registry-keyed file so switching `DORA_HUB_REGISTRY_URL` cannot leak an
-/// official token to a test mirror. `DORA_HUB_TOKEN_FILE` still overrides all
-/// registries explicitly.
+/// Every registry gets its own registry-keyed file
+/// (`<config_dir>/dora/hub-token-<hash>`), so a token saved for one registry
+/// is never sent to another. `DORA_HUB_TOKEN_FILE` overrides the location, but
+/// only for the registry named by `DORA_HUB_REGISTRY_URL`: the variable is
+/// process-global, and honoring it for any `--registry` target would hand that
+/// token to whichever registry the command happens to talk to.
 pub fn token_file_for(registry_url: &str) -> PathBuf {
     if let Ok(path) = std::env::var(TOKEN_FILE_ENV)
         && !path.trim().is_empty()
+        && is_env_registry(registry_url)
     {
         return PathBuf::from(path);
     }
-    let base = registry_url.trim().trim_end_matches('/');
+    let identity = registry_identity(registry_url);
     let config_dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    if base.is_empty() || base.eq_ignore_ascii_case(DEFAULT_REGISTRY_URL) {
-        return config_dir.join("dora").join("hub-token");
-    }
-    let key = &sha256_hex(base.as_bytes())[..16];
+    let key = &sha256_hex(identity.as_bytes())[..16];
     config_dir.join("dora").join(format!("hub-token-{key}"))
-}
-
-pub fn read_saved_token() -> eyre::Result<Option<String>> {
-    read_saved_token_for(&registry_url())
 }
 
 pub fn read_saved_token_for(registry_url: &str) -> eyre::Result<Option<String>> {
@@ -680,23 +714,19 @@ pub fn read_saved_token_for(registry_url: &str) -> eyre::Result<Option<String>> 
     }
 }
 
-/// Read `DORA_HUB_TOKEN`, but only for the official registry.
+/// Read `DORA_HUB_TOKEN`, but only for the registry named by
+/// `DORA_HUB_REGISTRY_URL`.
 ///
-/// The environment is process-global: honoring it for an arbitrary mirror
-/// would send the official token to whatever `DORA_HUB_REGISTRY_URL` points at.
+/// The environment is process-global: honoring the token for an arbitrary
+/// `--registry` target would send it to whatever registry that flag names.
 pub fn read_env_token_for(registry_url: &str) -> Option<String> {
-    let base = registry_url.trim().trim_end_matches('/');
-    if !base.eq_ignore_ascii_case(DEFAULT_REGISTRY_URL) {
+    if !is_env_registry(registry_url) {
         return None;
     }
     std::env::var(TOKEN_ENV)
         .ok()
         .map(|token| token.trim().to_string())
         .filter(|token| !token.is_empty())
-}
-
-pub fn save_token(token: &str) -> eyre::Result<PathBuf> {
-    save_token_for(DEFAULT_REGISTRY_URL, token)
 }
 
 pub fn save_token_for(registry_url: &str, token: &str) -> eyre::Result<PathBuf> {
@@ -745,10 +775,6 @@ fn write_private_token_file(path: &Path, token: &str) -> eyre::Result<()> {
             .with_context(|| format!("failed to write `{}`", path.display()))?;
     }
     Ok(())
-}
-
-pub fn clear_saved_token() -> eyre::Result<()> {
-    clear_saved_token_for(&registry_url())
 }
 
 pub fn clear_saved_token_for(registry_url: &str) -> eyre::Result<()> {
@@ -1155,22 +1181,48 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn default_url_is_official() {
-        assert_eq!(registry_url_from(None), DEFAULT_REGISTRY_URL);
-        assert_eq!(registry_url_from(Some("  ")), DEFAULT_REGISTRY_URL);
+    fn there_is_no_default_registry() {
+        assert_eq!(registry_url_from(None), None);
+        assert_eq!(registry_url_from(Some("")), None);
+        assert_eq!(registry_url_from(Some("  ")), None);
         assert_eq!(
-            registry_url_from(Some("http://127.0.0.1:8080/")),
-            "http://127.0.0.1:8080"
+            registry_url_from(Some("http://127.0.0.1:8080/")).as_deref(),
+            Some("http://127.0.0.1:8080")
         );
     }
 
     #[test]
+    fn registry_identity_ignores_host_case_and_trailing_slash() {
+        assert_eq!(
+            registry_identity("https://Hub.Example.com/"),
+            registry_identity("https://hub.example.com")
+        );
+        assert_eq!(
+            registry_identity("https://hub.example.com:443"),
+            registry_identity("https://hub.example.com")
+        );
+        assert_ne!(
+            registry_identity("https://hub.example.com"),
+            registry_identity("https://mirror.example.com")
+        );
+    }
+
+    #[test]
+    fn detects_loopback_registries() {
+        assert!(is_loopback_registry("http://127.0.0.1:8080"));
+        assert!(is_loopback_registry("http://localhost:8080/"));
+        assert!(is_loopback_registry("http://[::1]:8080"));
+        assert!(!is_loopback_registry("https://hub.example.com"));
+        assert!(!is_loopback_registry("not a url"));
+    }
+
+    #[test]
     fn validates_https_and_loopback_http() {
-        assert!(validate_registry_url("https://dora.pub").is_ok());
+        assert!(validate_registry_url("https://hub.example.com").is_ok());
         assert!(validate_registry_url("http://127.0.0.1:8080").is_ok());
         assert!(validate_registry_url("http://localhost:8080").is_ok());
         assert!(validate_registry_url("http://example.com").is_err());
-        assert!(validate_registry_url("ftp://dora.pub").is_err());
+        assert!(validate_registry_url("ftp://hub.example.com").is_err());
     }
 
     #[test]
@@ -1197,7 +1249,7 @@ mod tests {
         let source = json!({
             "kind": "hosted",
             "artifact": {
-                "url": "https://dora.pub/api/v1/packages/acme/hello/1.0.0/download",
+                "url": "https://hub.example.com/api/v1/packages/acme/hello/1.0.0/download",
                 "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 "platforms": ["linux-x86_64"]
             }
@@ -1450,7 +1502,10 @@ mod tests {
 
     #[test]
     fn cache_keys_do_not_collide_on_punctuation() {
-        assert_ne!(cache_key("https://dora.pub"), cache_key("https://dorap.ub"));
+        assert_ne!(
+            cache_key("https://hub.example"),
+            cache_key("https://hubex.ample")
+        );
     }
 
     #[test]

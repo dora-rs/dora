@@ -3,7 +3,7 @@
 use dora_hub_client::{
     config::{IndexConfig, ResolvedConfig},
     index::IndexCatalog,
-    registry::{REGISTRY_URL_ENV, RegistryClient, RegistryPackage},
+    registry::{RegistryClient, RegistryPackage, configured_registry_url},
     transport::IndexFetcher,
 };
 use eyre::Context;
@@ -100,39 +100,37 @@ impl HubContext {
     /// Whether `namespace` resolves through the HTTP registry rather than a
     /// configured git/path index.
     pub fn registry_mode_for(&self, namespace: &str) -> bool {
-        // The HTTP registry is opt-in. Without an explicit env override,
-        // unbound namespaces keep resolving through the configured/default
-        // git index until maintainers decide to flip the default.
-        !self.config.is_bound(namespace)
-            && !self.config.official_explicit()
-            && std::env::var_os(REGISTRY_URL_ENV).is_some()
+        // The HTTP registry is opt-in and has no built-in default: without
+        // `DORA_HUB_REGISTRY_URL`, unbound namespaces keep resolving through
+        // the configured/default git index.
+        self.config
+            .registry_enabled_for(namespace, configured_registry_url().is_some())
     }
 
     /// Search should use the registry unless the user explicitly configured
     /// local/git catalogs (those are still the source for hermetic setups).
     pub fn registry_search_enabled(&self) -> bool {
-        std::env::var_os(REGISTRY_URL_ENV).is_some() && !self.config.official_explicit()
+        configured_registry_url().is_some() && !self.config.official_explicit()
+    }
+
+    /// The registry client, created on first use.
+    fn registry_client(&mut self) -> eyre::Result<&mut RegistryClient> {
+        let registry = match self.registry.take() {
+            Some(registry) => registry,
+            None => RegistryClient::new(self.offline)?,
+        };
+        Ok(self.registry.insert(registry))
     }
 
     /// Materialize `namespace/name` from the registry and open its catalog.
     pub fn registry_catalog(&mut self, namespace: &str, name: &str) -> eyre::Result<IndexCatalog> {
-        if self.registry.is_none() {
-            self.registry = Some(RegistryClient::new(self.offline)?);
-        }
-        let registry = self.registry.as_mut().expect("initialized above");
-        let dir = registry.catalog_dir(namespace, name)?;
+        let dir = self.registry_client()?.catalog_dir(namespace, name)?;
         IndexCatalog::open(&dir)
     }
 
     /// Query the registry's package search endpoint.
     pub fn registry_search(&mut self, query: &str) -> eyre::Result<Vec<RegistryPackage>> {
-        if self.registry.is_none() {
-            self.registry = Some(RegistryClient::new(self.offline)?);
-        }
-        self.registry
-            .as_ref()
-            .expect("initialized above")
-            .search(query)
+        self.registry_client()?.search(query)
     }
 
     /// Print any accumulated transport warnings (e.g. index rollback).

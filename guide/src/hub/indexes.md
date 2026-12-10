@@ -1,7 +1,8 @@
 # Custom & Enterprise Indexes
 
-By default unbound namespaces use the configured/default git index. Set
-`DORA_HUB_REGISTRY_URL` (for example `https://dora.pub`) to opt into the HTTP
+By default unbound namespaces use the configured/default git index; there is no
+built-in registry. Set `DORA_HUB_REGISTRY_URL` (for example
+`https://hub.example.com`) to opt into the HTTP
 registry for unbound namespaces. A `hub.toml` can add private or mirrored
 **git/path catalogs** and bind namespaces to them — for an internal node
 registry, an air-gapped mirror, or an enterprise fork. Explicit namespace
@@ -58,7 +59,7 @@ prevents dependency-confusion attacks:
   registry only when `DORA_HUB_REGISTRY_URL` is set; otherwise it uses the
   default git index.
 - Binding the same namespace to two indexes is a **config error**.
-- The official `dora-rs` namespace always resolves to the official registry (or an explicit `official` mirror); a
+- The official `dora-rs` namespace always resolves to the official index (or an explicit `official` mirror); a
   custom index cannot claim it.
 
 So `hub: acme/lidar` in the config above resolves from the `acme` index, while

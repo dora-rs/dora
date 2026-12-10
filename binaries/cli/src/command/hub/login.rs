@@ -1,13 +1,12 @@
 //! `dora hub login` — save a registry API token created on the Hub website.
 //!
 //! This follows `cargo login` rather than an in-CLI username/password sign-in:
-//! you create a scoped token at <https://dora.pub/account/tokens>, paste it at
-//! the prompt (or pass it as an argument), and the CLI stores it. The token is
-//! written to the per-registry token file (0600; the official registry keeps
-//! the historical `~/.config/dora/hub-token` shared with the `dora-hub` client).
+//! you create a scoped token on the registry's website
+//! (`<registry>/account/tokens`), paste it at the prompt (or pass it as an
+//! argument), and the CLI stores it in a per-registry token file (0600).
 //!
-//! The registry defaults to <https://dora.pub>; `DORA_HUB_REGISTRY_URL`
-//! overrides it (local tests, mirrors). It selects both the website the prompt
+//! There is no default registry: pass `--registry <url>` or set
+//! `DORA_HUB_REGISTRY_URL`. The registry selects both the website the prompt
 //! points at and the token file, so a token saved for one registry is not sent
 //! to another.
 
@@ -21,19 +20,19 @@ use crate::command::Executable;
 #[derive(Debug, clap::Args)]
 /// Save a registry API token created on the Hub website.
 pub struct Login {
-    /// Registry base URL. Defaults to DORA_HUB_REGISTRY_URL or https://dora.pub.
-    #[clap(long, env = "DORA_HUB_REGISTRY_URL", value_name = "URL")]
+    /// Registry base URL. Defaults to DORA_HUB_REGISTRY_URL; there is no
+    /// built-in registry.
+    #[clap(long, value_name = "URL")]
     registry: Option<String>,
-    /// API token created on the Hub website (default:
-    /// https://dora.pub/account/tokens). Omit to paste it at the prompt, which
-    /// keeps it out of shell history.
+    /// API token created on the registry website (`<registry>/account/tokens`).
+    /// Omit to paste it at the prompt, which keeps it out of shell history.
     #[clap(value_name = "TOKEN")]
     token: Option<String>,
 }
 
 impl Executable for Login {
     fn execute(self) -> eyre::Result<()> {
-        let registry_url = self.registry.unwrap_or_else(registry::registry_url);
+        let registry_url = registry::resolve_registry_url(self.registry.as_deref())?;
         let tokens_url = format!("{}/account/tokens", registry_url.trim_end_matches('/'));
 
         let token = match self.token {

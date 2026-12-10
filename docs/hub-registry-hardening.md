@@ -6,11 +6,13 @@ guide, and PR description stay aligned.
 
 ## Decisions
 
-- **Registry resolution is opt-in.** Without `DORA_HUB_REGISTRY_URL`, unbound
-  namespaces keep using the configured/default git index. Setting the variable
-  (for example to `https://dora.pub`) opts into registry resolution. The build
-  resolver and the discovery commands use the same predicate. Changing the
-  project-wide default is a separate maintainer decision.
+- **Registry resolution is opt-in, and there is no default registry.** Without
+  `DORA_HUB_REGISTRY_URL` (unset or blank), unbound namespaces keep using the
+  configured/default git index, and nothing talks to an HTTP registry —
+  including the archive fallback. Setting the variable to a registry's base URL
+  opts into registry resolution. The build resolver, the discovery commands and
+  publish/yank use the same predicate (`ResolvedConfig::registry_enabled_for`).
+  Shipping a project-wide default registry is a separate maintainer decision.
 - **Registry publishing is opt-in.** `dora hub publish` keeps the legacy
   index-entry path unless `--registry` or `DORA_HUB_REGISTRY_URL` is used.
   A namespace explicitly bound in `hub.toml`, or an explicit `official` index,
@@ -23,12 +25,19 @@ guide, and PR description stay aligned.
 - **The frozen wire `HubProvenance` is unchanged.** The registry archive
   checksum is stored in a separate top-level `hub_archive_sha256` lockfile map,
   not in the dora-message wire type.
-- **Only the official registry accepts `DORA_HUB_TOKEN`.** A custom/mirror
-  registry must receive `--token` or a saved per-registry token. The variable
-  is not attached to clap help, and it is removed from spawned nodes/build
-  scripts.
-- **Publishing to the public registry asks for confirmation.** Non-interactive
-  runs must pass `--yes`; `--dry-run` remains the way to inspect the payload.
+- **Account commands need an explicit registry.** `dora hub login/token/
+  logout` use `--registry` or `DORA_HUB_REGISTRY_URL` and fail when neither is
+  set.
+- **Environment credentials are paired with the environment registry.**
+  `DORA_HUB_TOKEN` and `DORA_HUB_TOKEN_FILE` are honored only when the target
+  registry is the one named by `DORA_HUB_REGISTRY_URL` (compared after URL
+  normalization). A `--registry` pointing elsewhere must receive `--token` or
+  its own saved per-registry token. The variables are not attached to clap
+  help, and they are removed from spawned nodes/build scripts.
+- **Publishing asks for confirmation.** Every upload to a non-loopback registry
+  shows the registry URL, source repository and commit and asks for
+  confirmation. Non-interactive runs must pass `--yes`; `--dry-run` remains the
+  way to inspect the payload.
 
 ## Security and reliability behavior
 

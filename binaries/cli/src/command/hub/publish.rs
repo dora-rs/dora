@@ -43,7 +43,8 @@ pub struct Publish {
     /// Validate and print the index entry without writing it or opening a PR.
     #[clap(long, action)]
     dry_run: bool,
-    /// Skip the confirmation prompt when publishing to the public dora.pub registry.
+    /// Skip the confirmation prompt shown before uploading to a (non-loopback)
+    /// registry. Required in non-interactive runs.
     #[clap(long, action)]
     yes: bool,
     /// Git ref (tag, branch, or commit) to pin as the source. Defaults to the
@@ -66,11 +67,11 @@ pub struct Publish {
     index: Option<String>,
     /// HTTP registry URL. Setting this forces a registry upload. Without it,
     /// `DORA_HUB_REGISTRY_URL` opts an *unbound* namespace into the registry;
-    /// an explicit `hub.toml` binding still wins.
+    /// an explicit `hub.toml` binding still wins. There is no default registry.
     #[clap(long, value_name = "URL")]
     registry: Option<String>,
     /// Registry API token. Defaults to the saved token from `dora hub login`
-    /// (or `DORA_HUB_TOKEN` for the official registry only).
+    /// (or `DORA_HUB_TOKEN`, only when the target is `DORA_HUB_REGISTRY_URL`).
     #[clap(long, value_name = "TOKEN")]
     token: Option<String>,
     /// One-line description stored in the registry (defaults to the manifest).
@@ -176,17 +177,18 @@ impl Executable for Publish {
 
         // Registry publishing is opt-in: explicit `--registry`, or
         // `DORA_HUB_REGISTRY_URL` for an unbound namespace. Without one of
-        // those, keep the legacy local/git index publish path; flipping the
-        // default destination to the public registry is a separate decision.
+        // those, keep the legacy local/git index publish path; there is no
+        // built-in registry to fall back to.
         let config = ResolvedConfig::load_default().context("failed to load hub configuration")?;
         // `--registry` is an explicit override and may target a bound namespace.
         // The environment variable is only the opt-in for unbound namespaces;
         // if clap consumed it into `registry`, a private `hub.toml` binding
         // would be silently skipped.
         let registry_opt_in = self.registry.is_some()
-            || (std::env::var_os(hub_registry::REGISTRY_URL_ENV).is_some()
-                && !config.is_bound(&namespace)
-                && !config.official_explicit());
+            || config.registry_enabled_for(
+                &namespace,
+                hub_registry::configured_registry_url().is_some(),
+            );
         let use_registry = self.index.is_none() && registry_opt_in;
         if use_registry {
             return publish_to_registry(
@@ -338,9 +340,7 @@ fn publish_to_registry(
     dry_run: bool,
     yes: bool,
 ) -> eyre::Result<()> {
-    let registry_url = registry_override
-        .map(str::to_string)
-        .unwrap_or_else(hub_registry::registry_url);
+    let registry_url = hub_registry::resolve_registry_url(registry_override)?;
     let client = RegistryClient::with_url(&registry_url, false)
         .context("invalid hub registry configuration")?;
     let metadata = PublishMetadata {
@@ -386,9 +386,12 @@ fn publish_to_registry(
         return Ok(());
     }
 
-    if !yes && registry_url.trim_end_matches('/') == hub_registry::DEFAULT_REGISTRY_URL {
-        confirm_public_publish(
+    // Every upload is permanent and readable by whoever can reach the
+    // registry, so confirm it. Loopback registries are local test servers.
+    if !yes && !hub_registry::is_loopback_registry(&registry_url) {
+        confirm_publish(
             &registry_url,
+            repo,
             namespace,
             name,
             &version.to_string(),
@@ -401,10 +404,13 @@ fn publish_to_registry(
         Some(token) if !token.trim().is_empty() => token.trim().to_string(),
         _ => hub_registry::read_saved_token_for(&registry_url)?
             .or_else(|| hub_registry::read_env_token_for(&registry_url))
-            .context(
-                "no registry token: run `dora hub login`, pass `--token`, or set \
-                 DORA_HUB_TOKEN for the official registry",
-            )?,
+            .with_context(|| {
+                format!(
+                    "no token for registry {registry_url}: run `dora hub login`, pass \
+                     `--token`, or set DORA_HUB_TOKEN together with \
+                     DORA_HUB_REGISTRY_URL={registry_url}"
+                )
+            })?,
     };
     let response = client
         .publish(&token, &metadata, &archive)
@@ -416,8 +422,9 @@ fn publish_to_registry(
     Ok(())
 }
 
-fn confirm_public_publish(
+fn confirm_publish(
     registry_url: &str,
+    repo: &str,
     namespace: &str,
     name: &str,
     version: &str,
@@ -425,13 +432,15 @@ fn confirm_public_publish(
     commit: &str,
 ) -> eyre::Result<()> {
     eprintln!(
-        "about to publish `{namespace}/{name}` v{version} to the PUBLIC registry \
-         {registry_url}\n  archive: {archive_len} bytes from commit {commit}\n  \
-         anyone will be able to download the committed source tree"
+        "about to publish `{namespace}/{name}` v{version} to the registry {registry_url}\n  \
+         source: {repo} @ {commit}\n  \
+         archive: {archive_len} bytes\n  \
+         published versions are immutable, and anyone with access to the registry \
+         can download the committed source tree"
     );
     if !io::stdin().is_terminal() {
         eyre::bail!(
-            "refusing to publish to the public registry without confirmation\n  \
+            "refusing to publish to {registry_url} without confirmation\n  \
              pass `--yes` in non-interactive runs, or `--dry-run` to preview"
         );
     }

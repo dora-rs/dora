@@ -28,8 +28,8 @@ nodes:
 You still write the node's `inputs`/`outputs` wiring as usual; the *types* of
 those ports come from the published manifest.
 
-By default resolution uses the configured git index. Set
-`DORA_HUB_REGISTRY_URL=https://dora.pub` (or a mirror) to opt into registry
+By default resolution uses the configured git index; there is no built-in
+registry. Set `DORA_HUB_REGISTRY_URL=<registry-url>` to opt into registry
 resolution for unbound namespaces. Namespaces explicitly bound in `hub.toml`
 keep using their configured index.
 

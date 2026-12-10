@@ -30,8 +30,9 @@ The Hub is a **package manager for dora nodes**, deliberately cargo-style:
   to the YAML and `dora build` resolves it. (`dora hub install` exists only to
   point you at this.)
 - **An opt-in HTTP registry.** By default `hub:` keeps resolving through the
-  configured git index. Opting in with
-  `DORA_HUB_REGISTRY_URL=https://dora.pub` (or a mirror) makes unbound
+  configured git index; dora has no built-in registry. Opting in with
+  `DORA_HUB_REGISTRY_URL=<registry-url>` (your own or an enterprise registry)
+  makes unbound
   namespaces resolve through the registry's sparse index; `hub.toml` can still
   bind a namespace to a git/path catalog for enterprise and hermetic setups.
   Publishing uploads the committed source archive and metadata; the registry
@@ -51,26 +52,30 @@ The Hub is a **package manager for dora nodes**, deliberately cargo-style:
 
 ## Registry URL
 
-Registry resolution is opt-in. Without `DORA_HUB_REGISTRY_URL`, unbound
-namespaces continue to use the configured/default git index:
+Registry resolution is opt-in and there is **no default registry**. Without
+`DORA_HUB_REGISTRY_URL` (or with it set to an empty value), unbound namespaces
+continue to use the configured/default git index:
 
 ```bash
 # keep the existing git-index default
 dora build dataflow.yml
 
-# opt in to the official registry
-DORA_HUB_REGISTRY_URL=https://dora.pub dora build dataflow.yml
+# opt in to a registry
+DORA_HUB_REGISTRY_URL=https://hub.example.com dora build dataflow.yml
 
-# local registry or enterprise mirror
+# local registry
 DORA_HUB_REGISTRY_URL=http://127.0.0.1:8080 dora build dataflow.yml
 ```
 
 `DORA_HUB_REGISTRY_URL` is honored by `dora build/run/validate`, `dora hub
 search/info`, `dora hub publish`, `dora hub login/token/logout` and `dora hub
-yank`. Explicit `[[index]]` bindings in `hub.toml` still win for their
-namespaces. Plain HTTP is accepted for loopback hosts (local tests); for a
-trusted LAN mirror, set `DORA_HUB_ALLOW_INSECURE_REGISTRY=1`. `DORA_HUB_TOKEN`
-is honored only for the official registry; use `--token` for a mirror.
+yank`; the account and publish commands also accept `--registry <url>`, and
+fail with an error when neither is set. Explicit `[[index]]` bindings in
+`hub.toml` still win for their namespaces. Plain HTTP is accepted for loopback
+hosts (local tests); for a trusted LAN registry, set
+`DORA_HUB_ALLOW_INSECURE_REGISTRY=1`. `DORA_HUB_TOKEN` and
+`DORA_HUB_TOKEN_FILE` apply only to the registry named by
+`DORA_HUB_REGISTRY_URL`; pass `--token` when `--registry` targets another one.
 
 ## Hub source cache
 
