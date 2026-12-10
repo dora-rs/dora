@@ -1656,8 +1656,14 @@ impl Daemon {
         task: &mut ReconnectTask,
     ) -> eyre::Result<()> {
         let Some(sender) = self.coordinator_sender.clone() else {
-            tracing::info!("coordinator disconnected, keeping the result for the next connection");
-            self.pending_coordinator_results.push_back(event);
+            if reconnect.is_some() {
+                tracing::info!(
+                    "coordinator disconnected, keeping the result for the next connection"
+                );
+                self.pending_coordinator_results.push_back(event);
+            }
+            // Without a reconnect config this is `dora run`: there is no
+            // coordinator to report to and no later connection to replay onto.
             return Ok(());
         };
         let stamped = Timestamped {

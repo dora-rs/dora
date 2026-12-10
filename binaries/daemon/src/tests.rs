@@ -803,6 +803,15 @@ async fn results_while_disconnected_are_reported_after_reconnect() {
 
     let build_id = BuildId::generate();
     let dataflow_id = Uuid::new_v4();
+    let reconnect = ReconnectConfig {
+        coordinator_ws_addr: "127.0.0.1:1".parse().expect("valid address"),
+        machine_id: None,
+        labels: BTreeMap::new(),
+        zenoh_bind: ZenohBind::Derived(LOCALHOST),
+        bound_listen_endpoint: None,
+        reserved_listen_endpoint: None,
+        clock: clock.clone(),
+    };
     let external_events = futures::stream::iter([
         Timestamped {
             inner: Event::BuildDataflowResult {
@@ -827,7 +836,7 @@ async fn results_while_disconnected_are_reported_after_reconnect() {
     let (_dora_events_tx, mut dora_events_rx) = mpsc::channel(1);
 
     let err = daemon
-        .run_inner(external_events, &mut dora_events_rx, None, None)
+        .run_inner(external_events, &mut dora_events_rx, None, Some(reconnect))
         .await
         .expect_err("the second Ctrl-C exits the loop");
     assert!(format!("{err}").contains("second ctrl-c"), "{err:?}");
@@ -874,6 +883,42 @@ async fn results_while_disconnected_are_reported_after_reconnect() {
     assert!(
         daemon.pending_coordinator_results.is_empty(),
         "a reported result must be dropped from the queue"
+    );
+}
+
+/// `dora run` passes no reconnect config, so there is no later connection a
+/// result could be replayed onto. It must not be kept, and the missing
+/// connection must not read like an outage (dora-rs/dora#4123 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn results_without_reconnect_config_are_dropped() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let clock = Arc::new(HLC::default());
+    let mut daemon = daemon_reporting_to(coordinator_sender, clock.clone()).await;
+    daemon.coordinator_sender = None;
+
+    let external_events = futures::stream::iter([
+        Timestamped {
+            inner: Event::SpawnDataflowResult {
+                dataflow_id: Uuid::new_v4(),
+                result: Ok(()),
+            },
+            timestamp: clock.new_timestamp(),
+        },
+        Timestamped {
+            inner: Event::SecondCtrlC,
+            timestamp: clock.new_timestamp(),
+        },
+    ]);
+    let (_dora_events_tx, mut dora_events_rx) = mpsc::channel(1);
+
+    let err = daemon
+        .run_inner(external_events, &mut dora_events_rx, None, None)
+        .await
+        .expect_err("the second Ctrl-C exits the loop");
+    assert!(format!("{err}").contains("second ctrl-c"), "{err:?}");
+    assert!(
+        daemon.pending_coordinator_results.is_empty(),
+        "`dora run` has no connection to replay a result onto"
     );
 }
 
