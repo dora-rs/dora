@@ -15,7 +15,7 @@
 #                                extras are laptop-only)
 #   --tier1                      back-compat alias for --deep
 #   --nightly         ~3-4 hours   Full parity with .github/workflows/nightly.yml
-#                                (deep + proptest@1000 + miri + example-smoke +
+#                                (deep + proptest@1000 + miri + shuttle + example-smoke +
 #                                hub-smoke + ci-nightly-jobs). nightly.yml has
 #                                29 test jobs (source of truth; see CLAUDE.md
 #                                "Nightly CI"): example-smoke covers 4
@@ -182,7 +182,9 @@ For overnight runs on a powerful machine. Will run:
   15.    mutants (diff-scoped)                  -- same as qa-deep
   16.    breaking-changes                       -- cargo-semver-checks + snapshot freshness
   17.    proptest @ 1000 cases per property     (vs 50 cases in Tier 1)
-  18.    miri                                   -- undefined-behavior check (SKIP if cargo +nightly miri missing)
+  18.    miri, shuttle                          -- undefined-behavior check (miri SKIPs if
+                                                   cargo +nightly miri is missing), then
+                                                   randomized thread interleavings (shuttle)
   19.    example-smoke                          -- tests/example-smoke.rs (52 tests;
                                                    covers GHA smoke-suite + log-sinks
                                                    + service-action + streaming).
@@ -361,6 +363,10 @@ case "$MODE" in
     # Crates that link zenoh / shared-memory-server can't run under miri
     # wholesale, so targets are added one at a time after a verified run.
     run_optional "miri" "cargo +nightly miri --version" scripts/qa/miri.sh
+
+    # shuttle: randomized thread interleavings of the lock-and-atomic code
+    # listed in scripts/qa/shuttle.sh. Stable Rust, own target dir.
+    run "shuttle" scripts/qa/shuttle.sh
 
     # Ambient Python venv for example-smoke. CI smoke jobs all set one up
     # with `uv pip install -e apis/python/node` before running cargo test;

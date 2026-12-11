@@ -66,7 +66,7 @@
         qa-package-includes qa-lockfile \
         qa-ci-reporting qa-ci-reporting-selftest qa-clippy qa-test qa-test-python \
         qa-test-python-node qa-coverage qa-mutants qa-semver qa-breaking qa-breaking-update \
-        qa-adversarial qa-kani qa-miri qa-pgo qa-install qa-pgo-install qa-kani-install qa-miri-install \
+        qa-adversarial qa-kani qa-miri qa-shuttle qa-pgo qa-install qa-pgo-install qa-kani-install qa-miri-install \
         qa-verify-release
 
 qa: qa-fast
@@ -290,6 +290,11 @@ qa-kani:
 # `make qa-miri-install`.
 qa-miri:
 	@scripts/qa/miri.sh
+
+# Randomized concurrency tests (Shuttle); see docs/qa-runbook.md. A few minutes
+# cold. qa-nightly and the nightly CI shuttle job run the same set.
+qa-shuttle:
+	@scripts/qa/shuttle.sh
 
 # Profile-Guided Optimization measurement. Build dora-cli with cargo-pgo
 # (instrument -> train on examples/benchmark -> optimize), then run the
