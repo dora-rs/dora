@@ -52,28 +52,28 @@ dora up
 dora start dataflow.yml --attach
 
 # 2b. Or start detached and query logs separately
-dora start dataflow.yml
+dora start dataflow.yml --detach
 ```
 
 Once running, use `dora logs` to query any node:
 
 ```bash
 # Stream live logs from sensor
-dora logs <dataflow-id> sensor --follow
+dora logs <dataflow-id> --node sensor --follow
 
 # Stream only warnings and above from sensor
-dora logs <dataflow-id> sensor --follow --level warn
+dora logs <dataflow-id> --node sensor --follow --level warn
 
 # Last 20 lines from all nodes
 dora logs <dataflow-id> --all-nodes --tail 20
 
 # Search for specific patterns
-dora logs <dataflow-id> processor --grep "error" --since 5m
+dora logs <dataflow-id> --node processor --grep "error" --since 5m
 
 # Multiple terminals for targeted monitoring:
-#   Terminal 1: dora logs <id> sensor --follow --level warn
-#   Terminal 2: dora logs <id> processor --follow --level error
-#   Terminal 3: dora logs <id> monitor --follow
+#   Terminal 1: dora logs <id> --node sensor --follow --level warn
+#   Terminal 2: dora logs <id> --node processor --follow --level error
+#   Terminal 3: dora logs <id> --node monitor --follow
 ```
 
 When done:
@@ -92,7 +92,7 @@ Works the same for both direct and distributed mode:
 dora logs --local --all-nodes --tail 20
 
 # Search sensor warnings
-dora logs --local sensor --grep "high temp"
+dora logs --local --node sensor --grep "high temp"
 
 # Time-filtered errors
 dora logs --local --all-nodes --since 10s --level error

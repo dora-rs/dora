@@ -58,7 +58,7 @@ Now the receiver sees both:
 ### Step 4: Remove the filter
 
 ```bash
-dora node remove demo filter
+dora node remove --dataflow demo filter
 ```
 
 The filter node stops. The receiver continues receiving from the sender
