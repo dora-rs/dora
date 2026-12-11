@@ -59,6 +59,47 @@ const BACKPRESSURE_STALL_LIMIT: Duration = Duration::from_secs(60);
 /// it, not because it hung, and the health check must not kill it for that.
 const BACKPRESSURE_STALL_TICK: Duration = Duration::from_secs(1);
 
+/// Marks a node as parked in `NextEvent` while it lives: the daemon has no
+/// event for it yet, so its silence is not a hang (see
+/// [`DrainSignal::parked`]). The health check spares only parked nodes
+/// without outputs; a node with outputs is kept alive by reporting them.
+///
+/// Without this, a sink with no daemon-delivered input — fed over the direct
+/// zenoh path, or with inputs less often than its `health_check_timeout` —
+/// was SIGKILLed by the health check while running normally. A sink whose
+/// own code hangs is still caught once its event thread stops asking for
+/// events, which happens when its event buffer fills because nothing drains
+/// it — the same signal the check already relied on for a sink whose inputs
+/// come faster than its timeout.
+///
+/// `last_activity` itself is left alone while parked, so the finish-straggler
+/// watchdog still sees a waiting node as silent.
+struct Parked<'a> {
+    drained: &'a DrainSignal,
+    last_activity: &'a AtomicU64,
+}
+
+impl<'a> Parked<'a> {
+    fn new(drained: &'a DrainSignal, last_activity: &'a AtomicU64) -> Self {
+        drained.parked.store(true, Ordering::Release);
+        Self {
+            drained,
+            last_activity,
+        }
+    }
+}
+
+impl Drop for Parked<'_> {
+    fn drop(&mut self) {
+        // Stamp before clearing the flag, so the health check (which reads
+        // the flag first) never sees the node unparked with the stamp from
+        // before a long wait.
+        self.last_activity
+            .store(current_millis(), Ordering::Release);
+        self.drained.parked.store(false, Ordering::Release);
+    }
+}
+
 /// Milliseconds for the daemon's liveness bookkeeping (`last_activity`,
 /// `spawned_at`, `started_at_millis`) and the watchdogs that compare them.
 ///
@@ -520,7 +561,11 @@ impl Listener {
                     "Ignoring event request because no subscribe message was sent yet".into(),
                 ));
             };
-            let Some(event) = events.recv().await else {
+            let event = {
+                let _parked = Parked::new(&self.drained, &self.last_activity);
+                events.recv().await
+            };
+            let Some(event) = event else {
                 return DaemonReply::NextEvents(vec![]);
             };
             if let Some(counter) = &self.pending_counter {
@@ -1123,6 +1168,45 @@ mod tests {
             event,
         };
         (delivery, pending)
+    }
+
+    /// A node whose `NextEvent` waits on an empty channel is waiting on the
+    /// daemon, not hung: it is marked parked for the health check while it
+    /// waits, and comes out with a fresh `last_activity`. A sink fed over the
+    /// direct zenoh path sat here forever and was SIGKILLed after
+    /// `health_check_timeout` while running normally.
+    #[tokio::test(start_paused = true)]
+    async fn next_event_wait_marks_the_node_parked() {
+        let (mut listener, tx) = listener();
+        let drained = listener.drained.clone();
+        let last_activity = listener.last_activity.clone();
+        assert!(!drained.parked.load(Ordering::Acquire));
+
+        let clock = listener.clock.clone();
+        let wait = listener.wait_for_next_events();
+        tokio::pin!(wait);
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        assert!(
+            drained.parked.load(Ordering::Acquire),
+            "a NextEvent waiting on an empty channel must be marked parked"
+        );
+        assert_eq!(
+            last_activity.load(Ordering::Acquire),
+            0,
+            "parking leaves last_activity alone for the straggler watchdog"
+        );
+
+        tx.try_send(input(&clock, 0)).unwrap();
+        match wait.await {
+            DaemonReply::NextEvents(batch) => assert_eq!(batch.len(), 1),
+            other => panic!("expected NextEvents, got {other:?}"),
+        }
+        assert!(!drained.parked.load(Ordering::Acquire));
+        assert_ne!(
+            last_activity.load(Ordering::Acquire),
+            0,
+            "leaving the wait stamps last_activity"
+        );
     }
 
     /// Listener teardown closes the receiver's event channel and wakes the

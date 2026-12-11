@@ -134,13 +134,15 @@ The `health_check_interval` is a **dataflow-level** setting that controls how of
 
 The daemon runs a health check sweep at the configured `health_check_interval` (via a tokio interval stream emitting `Event::NodeHealthCheckInterval`).
 
-Each `RunningNode` has a `last_activity: Arc<AtomicU64>` field storing the timestamp (milliseconds since epoch) of the last communication. This is updated atomically by the node's communication handler (`node_communication/mod.rs`) every time the node sends any request to the daemon (event subscriptions, output sends, etc.).
+Each `RunningNode` has a `last_activity: Arc<AtomicU64>` field storing the timestamp (milliseconds since epoch) of the last communication. This is updated atomically by the node's communication handler (`node_communication/mod.rs`) every time the node sends any request to the daemon (event subscriptions, output sends, etc.). A node **without outputs** (a sink) whose `NextEvent` request is waiting for an event the daemon does not have yet is marked *parked*, and the health check skips it: it is waiting on the daemon, not hung. Without this, a sink fed over the direct zenoh path, or one whose inputs come less often than its `health_check_timeout`, was killed while running normally. A node with outputs is not spared this way: every output it sends, direct-zenoh sends included, is reported to the daemon and refreshes `last_activity`, so its outputs are what keeps it alive and what stops when it hangs.
+
+The node API asks for events on a background thread, so for a parked sink the check watches that thread: a sink whose own code hangs is caught once its event buffer (at least 64 events, or the sum of its inputs' `queue_size`) fills and the thread stops asking for more. A hung sink whose inputs are sparse, or that is fed only over the direct zenoh path, is therefore caught late or not at all; such a sink used to be killed after `health_check_timeout` whether it was hung or healthy.
 
 The health check function (`check_node_health`) iterates all running nodes:
 
 1. Skip nodes without `health_check_timeout` set
 2. Skip nodes that have not connected yet (not in `connected_nodes`)
-3. Skip nodes whose dataflow has not started yet; otherwise compute `elapsed_ms = now - max(last_activity, dataflow start)`
+3. Skip sinks parked in `NextEvent` (see above) and nodes whose dataflow has not started yet; otherwise compute `elapsed_ms = now - max(last_activity, dataflow start)`
 4. If `elapsed_ms > timeout_ms`, log a warning and **kill** the node process
 
 After killing, the normal exit handling runs, which evaluates the restart policy. This means `health_check_timeout` combined with `restart_policy: on-failure` automatically recovers hung nodes.

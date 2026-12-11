@@ -643,6 +643,70 @@ async fn health_check_timeout_spares_node_parked_at_startup_barrier() {
     );
 }
 
+/// A node waiting for input that has not arrived yet is not killed by its
+/// health check.
+///
+/// While the daemon has no event for a node, the node's `NextEvent` waits
+/// and it sends nothing else, so a watchdog that measured silence from its
+/// last request SIGKILLed it once `health_check_timeout` passed. That hit
+/// every node whose inputs come less often than the timeout, and every sink
+/// fed over the direct zenoh path, whose data never passes through the
+/// daemon at all.
+///
+/// Fixture: `health-check-idle-input.yml`. `observer` has
+/// `health_check_timeout: 1.0` and one input from `silent-source`, which
+/// stays alive but never sends. `stop_after` comes after several timeouts.
+#[tokio::test(flavor = "multi_thread")]
+async fn health_check_timeout_spares_node_waiting_for_input() {
+    let status = std::process::Command::new("cargo")
+        .args([
+            "build",
+            "-p",
+            "silent-source-node",
+            "-p",
+            "input-closed-observer-node",
+        ])
+        .status()
+        .expect("failed to build fixture nodes");
+    assert!(status.success(), "fixture node build failed");
+
+    let marker = Path::new("/tmp/dora-health-check-idle-input.log");
+    let _ = std::fs::remove_file(marker);
+
+    let dataflow_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dataflows/health-check-idle-input.yml");
+
+    let result = Daemon::run_dataflow(
+        &dataflow_path,
+        None,
+        None,
+        SessionId::generate(),
+        false,
+        LogDestination::Tracing,
+        None,
+        Some(Duration::from_secs(5)),
+        false,
+        None,
+        None,
+    )
+    .await;
+    let _ = std::fs::remove_file(marker);
+
+    let dr = result.expect("dataflow should complete");
+    for (id, r) in &dr.node_results {
+        eprintln!("  {id}: {r:?}");
+    }
+    let node_result = dr
+        .node_results
+        .get(&"observer".to_string().into())
+        .expect("observer should be in node_results");
+    assert!(
+        node_result.is_ok(),
+        "`observer` should have exited cleanly on `Stop`, got {node_result:?} \
+         (Signal(9) means the health check killed it while it waited for input)"
+    );
+}
+
 /// A node hanging before init_from_env is killed on startup_timeout (#3022).
 #[tokio::test(flavor = "multi_thread")]
 async fn node_killed_on_startup_timeout_unwedges_dataflow() {
