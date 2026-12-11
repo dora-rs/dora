@@ -95,11 +95,22 @@ pub struct ResolvedConfig {
     pub config_dir: PathBuf,
     bindings: BTreeMap<String, usize>,
     default_index: usize,
+    /// Whether the user explicitly configured an `official` index (e.g. an
+    /// enterprise mirror). When false, unbound namespaces use the HTTP
+    /// registry instead of the legacy official git index.
+    official_explicit: bool,
+    /// Whether the user configured any `[[index]]` entries at all.
+    explicit_indexes: bool,
 }
 
 impl ResolvedConfig {
     /// Build from parsed entries, enforcing the binding rules.
     pub fn new(mut indexes: Vec<IndexConfig>, config_dir: PathBuf) -> eyre::Result<Self> {
+        // Remember whether `official` was explicit before injecting the
+        // default: an explicit official entry opts out of the HTTP registry
+        // for unbound namespaces (enterprise mirror / air-gapped use).
+        let explicit_indexes = !indexes.is_empty();
+        let official_explicit = indexes.iter().any(|i| i.alias == OFFICIAL_INDEX_ALIAS);
         // the official index is always present; an explicit `official` alias
         // entry may override its location (e.g. an enterprise mirror)
         if !indexes.iter().any(IndexConfig::is_official) {
@@ -150,6 +161,8 @@ impl ResolvedConfig {
             config_dir,
             bindings,
             default_index,
+            official_explicit,
+            explicit_indexes,
         })
     }
 
@@ -228,6 +241,48 @@ impl ResolvedConfig {
             .with_context(|| format!("invalid hub config `{}`", path.display()))
     }
 
+    /// Whether `namespace` has an explicit `[[index]]` binding.
+    ///
+    /// Namespace matching is ASCII-case-insensitive, matching #4159's
+    /// `index_for_namespace` behavior; otherwise a lockfile-derived `ACME/x`
+    /// would look unbound and could fall through to the registry.
+    pub fn is_bound(&self, namespace: &str) -> bool {
+        self.binding_for(namespace).is_some()
+    }
+
+    /// The index bound to `namespace`, matched ignoring ASCII case (bindings
+    /// are lowercase, enforced when the config loads).
+    fn binding_for(&self, namespace: &str) -> Option<usize> {
+        let namespace = if namespace.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(namespace.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(namespace)
+        };
+        self.bindings.get(namespace.as_ref()).copied()
+    }
+
+    /// Whether the config explicitly overrides the official git index. When it
+    /// does, the opt-in HTTP registry is not used for unbound namespaces.
+    pub fn official_explicit(&self) -> bool {
+        self.official_explicit
+    }
+
+    /// Whether `namespace` resolves through the opt-in HTTP registry.
+    ///
+    /// True only when a registry is configured (`registry_configured`, i.e.
+    /// `DORA_HUB_REGISTRY_URL` is set), the namespace has no `hub.toml`
+    /// binding, and `hub.toml` does not override the official git index.
+    /// This is the single rule behind build resolution, `hub info/fetch/
+    /// outdated`, and the env-only opt-in of `hub publish/yank`.
+    pub fn registry_enabled_for(&self, namespace: &str, registry_configured: bool) -> bool {
+        registry_configured && !self.official_explicit && !self.is_bound(namespace)
+    }
+
+    /// Whether `hub.toml` configured any custom index at all.
+    pub fn has_explicit_indexes(&self) -> bool {
+        self.explicit_indexes
+    }
+
     /// The index a namespace resolves against (spec §7.3).
     ///
     /// Bindings are lowercase (enforced when the config loads), and the
@@ -240,13 +295,8 @@ impl ResolvedConfig {
     ///
     /// [`PackageRef::parse`]: crate::reference::PackageRef::parse
     pub fn index_for_namespace(&self, namespace: &str) -> &IndexConfig {
-        let namespace = if namespace.bytes().any(|b| b.is_ascii_uppercase()) {
-            std::borrow::Cow::Owned(namespace.to_ascii_lowercase())
-        } else {
-            std::borrow::Cow::Borrowed(namespace)
-        };
-        match self.bindings.get(namespace.as_ref()) {
-            Some(&idx) => &self.indexes[idx],
+        match self.binding_for(namespace) {
+            Some(idx) => &self.indexes[idx],
             None => &self.indexes[self.default_index],
         }
     }
@@ -537,9 +587,29 @@ namespaces = ["test"]
     }
 
     #[test]
+    fn registry_mode_is_reported_for_unbound_namespaces() {
+        let resolved = ResolvedConfig::new(Vec::new(), PathBuf::from(".")).unwrap();
+        assert!(!resolved.is_bound("acme"));
+        assert!(!resolved.official_explicit());
+        assert!(!resolved.has_explicit_indexes());
+
+        let bound = config(ACME).unwrap();
+        assert!(bound.is_bound("test"));
+        assert!(!bound.is_bound("unbound"));
+        assert!(bound.has_explicit_indexes());
+
+        let official =
+            config("[[index]]\nalias = \"official\"\ngit = \"https://example.com/mirror\"\n")
+                .unwrap();
+        assert!(official.official_explicit());
+    }
+
+    #[test]
     fn explicit_bindings_win_and_official_takes_the_rest() {
         let resolved = config(ACME).unwrap();
         assert_eq!(resolved.index_for_namespace("acme").alias, "acme");
+        assert_eq!(resolved.index_for_namespace("ACME").alias, "acme");
+        assert!(resolved.is_bound("ACME"));
         assert_eq!(resolved.index_for_namespace("test").alias, "fixtures");
         assert_eq!(resolved.index_for_namespace("dora-rs").alias, "official");
         assert_eq!(resolved.index_for_namespace("unbound").alias, "official");
@@ -557,6 +627,28 @@ namespaces = ["test"]
         }
         assert_eq!(resolved.index_for_namespace("TEST").alias, "fixtures");
         assert_eq!(resolved.index_for_namespace("UNBOUND").alias, "official");
+    }
+
+    /// The opt-in registry needs a configured URL, and never takes over a
+    /// bound namespace or a config that overrides the official git index.
+    #[test]
+    fn registry_is_only_enabled_for_unbound_namespaces_when_configured() {
+        let resolved = config(ACME).unwrap();
+        assert!(!resolved.registry_enabled_for("unbound", false));
+        assert!(resolved.registry_enabled_for("unbound", true));
+        assert!(!resolved.registry_enabled_for("acme", true));
+        assert!(!resolved.registry_enabled_for("ACME", true));
+
+        let official_override = config(
+            r#"
+[[index]]
+alias = "official"
+git = "https://mirror.example.com/dora-index"
+namespaces = ["dora-rs"]
+"#,
+        )
+        .unwrap();
+        assert!(!official_override.registry_enabled_for("unbound", true));
     }
 
     #[test]

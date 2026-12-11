@@ -17,9 +17,16 @@ serde_yaml = { workspace = true }
 tracing = { workspace = true }
 toml = "1.1"
 dirs = "6"
-
-[dev-dependencies]
+flate2 = "1.1"
+tar = "0.4"
 tempfile = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde_json = { workspace = true }
+sha2 = "0.11"
+url = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # Outside the 1.x guarantee (docs/api-rust.md, "Stability scope at 1.0"):
 # the Rust Semantic Review page shows its breaking changes as allowed.
