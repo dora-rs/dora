@@ -1670,44 +1670,14 @@ impl Ros2Subscription {
     }
 
     pub fn into_stream(&mut self) -> eyre::Result<Ros2SubscriptionStream> {
-        let subscription = match &mut self.subscription {
-            SubscriptionBackend::Dds(value) => Ros2SubscriptionStreamBackend::Dds(
-                value.take().context("subscription was already used")?,
-            ),
-            SubscriptionBackend::Zenoh(value) => Ros2SubscriptionStreamBackend::Zenoh(
-                value.take().context("subscription was already used")?,
-            ),
-        };
-
-        Ok(Ros2SubscriptionStream {
-            deserializer: self.deserializer.clone(),
-            subscription,
-        })
-    }
-}
-
-pub struct Ros2SubscriptionStream {
-    deserializer: StructDeserializer<'static>,
-    subscription: Ros2SubscriptionStreamBackend,
-}
-
-// One per subscription; the size difference between the backends does not matter.
-#[allow(clippy::large_enum_variant)]
-enum Ros2SubscriptionStreamBackend {
-    Dds(Watched<ros2_client::Subscription<ArrayData>>),
-    Zenoh(NodeSubscription<ArrayData>),
-}
-
-impl Ros2SubscriptionStream {
-    pub fn as_stream(&self) -> std::pin::Pin<Box<dyn Stream<Item = eyre::Result<ArrayData>> + '_>> {
-        match &self.subscription {
-            Ros2SubscriptionStreamBackend::Dds(subscription) => Box::pin(
-                subscription
-                    .async_stream_seed(self.deserializer.clone())
-                    .map(|result| result.map(|(data, _)| data).map_err(Into::into)),
-            ),
-            Ros2SubscriptionStreamBackend::Zenoh(subscription) => Box::pin(
-                futures::stream::unfold(subscription, |subscription| async move {
+        let backend = match &mut self.subscription {
+            SubscriptionBackend::Dds(value) => Ros2SubscriptionStreamBackend::Dds {
+                deserializer: self.deserializer.clone(),
+                subscription: value.take().context("subscription was already used")?,
+            },
+            SubscriptionBackend::Zenoh(value) => {
+                let subscription = value.take().context("subscription was already used")?;
+                let stream = futures::stream::unfold(subscription, |subscription| async move {
                     Some((
                         subscription
                             .recv_async()
@@ -1716,8 +1686,67 @@ impl Ros2SubscriptionStream {
                             .map_err(Into::into),
                         subscription,
                     ))
-                }),
+                });
+                Ros2SubscriptionStreamBackend::Zenoh(std::sync::Mutex::new(Box::pin(stream)))
+            }
+        };
+
+        Ok(Ros2SubscriptionStream { backend })
+    }
+}
+
+type PinSubscriptionStream = std::pin::Pin<Box<dyn Stream<Item = eyre::Result<ArrayData>> + Send>>;
+
+// One per subscription; the size difference between the backends does not matter.
+#[allow(clippy::large_enum_variant)]
+enum Ros2SubscriptionStreamBackend {
+    Dds {
+        deserializer: StructDeserializer<'static>,
+        subscription: Watched<ros2_client::Subscription<ArrayData>>,
+    },
+    Zenoh(std::sync::Mutex<PinSubscriptionStream>),
+}
+
+pub struct Ros2SubscriptionStream {
+    backend: Ros2SubscriptionStreamBackend,
+}
+
+impl Ros2SubscriptionStream {
+    fn poll_stream(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<eyre::Result<ArrayData>>> {
+        match &self.backend {
+            Ros2SubscriptionStreamBackend::Dds {
+                deserializer,
+                subscription,
+            } => {
+                let stream = subscription
+                    .async_stream_seed(deserializer.clone())
+                    .map(|result| result.map(|(data, _)| data).map_err(Into::into));
+                futures::pin_mut!(stream);
+                stream.poll_next_unpin(cx)
+            }
+            Ros2SubscriptionStreamBackend::Zenoh(stream) => stream
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .poll_next_unpin(cx),
+        }
+    }
+
+    pub fn as_stream(&self) -> std::pin::Pin<Box<dyn Stream<Item = eyre::Result<ArrayData>> + '_>> {
+        match &self.backend {
+            Ros2SubscriptionStreamBackend::Dds {
+                deserializer,
+                subscription,
+            } => Box::pin(
+                subscription
+                    .async_stream_seed(deserializer.clone())
+                    .map(|result| result.map(|(data, _)| data).map_err(Into::into)),
             ),
+            Ros2SubscriptionStreamBackend::Zenoh(_) => {
+                Box::pin(futures::stream::poll_fn(|cx| self.poll_stream(cx)))
+            }
         }
     }
 }
@@ -1729,9 +1758,7 @@ impl Stream for Ros2SubscriptionStream {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        let s = self.as_stream();
-        futures::pin_mut!(s);
-        s.poll_next_unpin(cx)
+        self.poll_stream(cx)
     }
 }
 
@@ -3067,6 +3094,47 @@ mod publish_gil_tests {
             assert_eq!(relative.1, absolute);
             assert_eq!(relative, key_and_name(node, absolute));
         }
+    }
+
+    #[test]
+    fn zenoh_subscription_stream_preserves_waker() {
+        use std::task::{Context as TaskContext, Poll, Wake, Waker};
+
+        struct FlagWaker(AtomicBool);
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (_context, mut node) = zenoh_test_node("stream_waker", 87);
+        let topic = node
+            .create_topic(&name(), "gil_test_msgs/Count".into(), reliable())
+            .unwrap();
+        let publisher = node.create_publisher(&topic, None).unwrap();
+        let mut subscription = node.create_subscription(&topic, None).unwrap();
+        let mut stream = subscription.into_stream().unwrap();
+
+        let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(woken.clone());
+        let mut cx = TaskContext::from_waker(&waker);
+
+        assert!(matches!(stream.poll_next_unpin(&mut cx), Poll::Pending));
+        assert!(!woken.0.load(Ordering::SeqCst));
+
+        Python::attach(|py| publisher.publish_array_data(py, count_data(42)).unwrap());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !woken.0.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "waker was lost across Poll::Pending"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let item = stream.poll_next_unpin(&mut cx);
+        assert!(matches!(item, Poll::Ready(Some(Ok(_)))));
     }
 }
 
