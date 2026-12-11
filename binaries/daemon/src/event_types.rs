@@ -9,7 +9,7 @@ use std::{
 use dora_core::uhlc::HLC;
 use dora_message::{
     BuildId, DataflowId, SessionId,
-    common::{DataMessage, LogMessage},
+    common::{DaemonId, DataMessage, LogMessage},
     daemon_to_node::{DaemonReply, NodeEvent},
     id::{DataId, NodeId},
     metadata,
@@ -55,6 +55,14 @@ pub enum Event {
     StopAfter(Duration),
     SecondCtrlC,
     DaemonError(eyre::Report),
+    /// A background reconnect attempt established a new coordinator
+    /// connection. The daemon adopts it from inside the event loop, so running
+    /// dataflows keep ticking through the outage (dora-rs/dora#4123).
+    CoordinatorConnected(CoordinatorHandshake),
+    /// The background reconnect gave up: the coordinator stayed unreachable
+    /// past `COORDINATOR_RECONNECT_RETRY_WINDOW`. The event loop exits rather
+    /// than run on without a coordinator (dora-rs/dora#1996).
+    CoordinatorReconnectFailed(eyre::Report),
     SpawnNodeResult {
         dataflow_id: DataflowId,
         node_id: NodeId,
@@ -112,6 +120,8 @@ impl Event {
             Event::StopAfter(_) => "StopAfter",
             Event::SecondCtrlC => "SecondCtrlC",
             Event::DaemonError(_) => "DaemonError",
+            Event::CoordinatorConnected(_) => "CoordinatorConnected",
+            Event::CoordinatorReconnectFailed(_) => "CoordinatorReconnectFailed",
             Event::SpawnNodeResult { .. } => "SpawnNodeResult",
             Event::BuildDataflowResult { .. } => "BuildDataflowResult",
             Event::SpawnDataflowResult { .. } => "SpawnDataflowResult",
@@ -119,6 +129,18 @@ impl Event {
             Event::DebugTopicData { .. } => "DebugTopicData",
         }
     }
+}
+
+/// The parts of a freshly re-established coordinator connection that the
+/// daemon adopts from inside its event loop (dora-rs/dora#4123). The
+/// connection's inbound event stream is pumped into the daemon's own event
+/// channel by the reconnect task, so it is not part of this value.
+#[derive(Debug)]
+pub struct CoordinatorHandshake {
+    /// The id the coordinator assigned to this connection. It differs from the
+    /// previous one, and every event on the connection must carry it.
+    pub daemon_id: DaemonId,
+    pub sender: crate::coordinator::CoordinatorSender,
 }
 
 /// Point-in-time values for one subscription. Share the immutable payloads

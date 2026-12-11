@@ -104,6 +104,12 @@ fn read_pids(path: &Path) -> Vec<u32> {
         .collect()
 }
 
+fn count_lines(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .map(|contents| contents.lines().count())
+        .unwrap_or(0)
+}
+
 /// Send `signal` (e.g. `-STOP`, `-CONT`) to `pid` via `kill(1)`.
 fn signal(pid: u32, sig: &str) {
     let _ = Command::new("kill")
@@ -212,7 +218,8 @@ impl Drop for Cleanup {
 }
 
 /// A node survives a coordinator drop+restore: same pid, still alive, dataflow
-/// re-adopted. Regression test for dora-rs/dora#2029.
+/// re-adopted, and its timer inputs keep ticking throughout the outage
+/// (dora-rs/dora#2029, dora-rs/dora#4123).
 #[test]
 fn node_survives_coordinator_reconnect() {
     ensure_built();
@@ -222,6 +229,7 @@ fn node_survives_coordinator_reconnect() {
 
     let tmp = tempfile::tempdir().expect("create tempdir");
     let pid_file = tmp.path().join("survivor.pid");
+    let ticks_file = tmp.path().join("survivor.ticks");
     let redb = tmp.path().join("coordinator.redb");
     let coord_log = tmp.path().join("coordinator.log");
     let daemon_log = tmp.path().join("daemon.log");
@@ -236,9 +244,11 @@ fn node_survives_coordinator_reconnect() {
              inputs:\n      \
              tick: dora/timer/millis/300\n    \
              env:\n      \
-             DORA_TEST_PID_FILE: {pid}\n",
+             DORA_TEST_PID_FILE: {pid}\n      \
+             DORA_TEST_TICKS_FILE: {ticks}\n",
             node = node.display(),
             pid = pid_file.display(),
+            ticks = ticks_file.display(),
         ),
     )
     .expect("write dataflow yml");
@@ -327,7 +337,9 @@ fn node_survives_coordinator_reconnect() {
     //    disconnect (heartbeat send fails within ~5s) and enter its reconnect
     //    loop. The node must stay alive throughout — it is a separate process
     //    driven by the daemon's local timers, independent of the coordinator.
+    let ticks_at_kill = count_lines(&ticks_file);
     std::thread::sleep(Duration::from_secs(12));
+    let ticks_after_outage = count_lines(&ticks_file);
     assert!(
         pid_alive(node_pid),
         "node pid {node_pid} must stay alive while the coordinator is down"
@@ -336,6 +348,15 @@ fn node_survives_coordinator_reconnect() {
         read_pids(&pid_file),
         vec![node_pid],
         "node must not be killed + respawned while the coordinator is down"
+    );
+    // dora-rs/dora#4123: the daemon must keep running its event loop while the
+    // coordinator is gone, so the 300 ms timer keeps producing inputs. A loop
+    // that stops at the first failed heartbeat send delivers at most one
+    // 5 s heartbeat period of ticks; 12 s of a 300 ms timer is ~40.
+    assert!(
+        ticks_after_outage >= ticks_at_kill + 24,
+        "timer ticks must keep arriving during the outage, got {ticks_at_kill} -> \
+         {ticks_after_outage}"
     );
 
     // 5. Restart the coordinator on the same port; the daemon reconnects within
