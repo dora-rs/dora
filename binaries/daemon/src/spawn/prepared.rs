@@ -216,6 +216,30 @@ fn run_parent_marker(command: &std::process::Command) -> Option<&std::ffi::OsStr
         .and_then(|(_, value)| value)
 }
 
+/// Waits for the node's own process to exit.
+///
+/// On Unix this deliberately skips `ProcessGroupChild::wait`, which after the
+/// leader also waits for every process of the group that is a child of the
+/// daemon. Leftovers become the daemon's children when it is pid 1 (a
+/// container started with `dora run` or `dora daemon` as its entrypoint) or a
+/// subreaper, and that wait would then last until they exited by themselves,
+/// so the leftover cleanup after it would never run. The group is reaped
+/// once the cleanup has ended it.
+fn wait_for_node_process(
+    child: &mut dyn process_wrap::tokio::ChildWrapper,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send + '_>,
+> {
+    #[cfg(unix)]
+    {
+        child.inner_mut().wait()
+    }
+    #[cfg(not(unix))]
+    {
+        child.wait()
+    }
+}
+
 #[derive(Clone, Default)]
 struct RestartConfig {
     max_restarts: u32,
@@ -333,12 +357,13 @@ impl PreparedNode {
 
     pub async fn spawn(self, mut logger: NodeLogger<'static>) -> eyre::Result<RunningNode> {
         let (op_tx, op_rx) = flume::bounded(2);
+        let process_state = Arc::new(crate::ProcessState::default());
         let (finished_tx, finished_rx) = oneshot::channel();
         let (registered_tx, registered_rx) = oneshot::channel();
         let pid = Arc::new(AtomicU32::new(0));
         let kind = self
             .clone()
-            .spawn_inner(&mut logger, op_rx, finished_tx, &pid)
+            .spawn_inner(&mut logger, op_rx, process_state.clone(), finished_tx, &pid)
             .await?;
 
         let disable_restart = Arc::new(AtomicBool::new(false));
@@ -347,7 +372,7 @@ impl PreparedNode {
         let running_node = RunningNode {
             process: match &kind {
                 NodeKind::Dynamic => None,
-                NodeKind::Spawned => Some(crate::ProcessHandle::new(op_tx)),
+                NodeKind::Spawned => Some(crate::ProcessHandle::with_state(op_tx, process_state)),
             },
             restart_loop_start: Some(registered_tx),
             _listener_shutdown: Some(self.listener_shutdown.clone()),
@@ -668,6 +693,7 @@ impl PreparedNode {
                 // reach the new process — closes the race in
                 // dora-rs/adora#152.
                 let (op_tx_new, op_rx_new) = flume::bounded(2);
+                let process_state_new = Arc::new(crate::ProcessState::default());
                 let (finished_tx, finished_rx_new) = oneshot::channel();
                 // Mint the successor's generation BEFORE the spawn and
                 // publish it to the listener's shared counter: the new
@@ -682,12 +708,19 @@ impl PreparedNode {
                     .store(new_generation, atomic::Ordering::Release);
                 let result = self
                     .clone()
-                    .spawn_inner(&mut logger, op_rx_new, finished_tx, &pid)
+                    .spawn_inner(
+                        &mut logger,
+                        op_rx_new,
+                        process_state_new.clone(),
+                        finished_tx,
+                        &pid,
+                    )
                     .await;
                 match result {
                     Ok(NodeKind::Spawned) => {
                         finished_rx = finished_rx_new;
-                        let new_handle = crate::ProcessHandle::new(op_tx_new);
+                        let new_handle =
+                            crate::ProcessHandle::with_state(op_tx_new, process_state_new);
                         // Install the new `ProcessHandle` in
                         // `running_nodes` so subsequent stop/kill
                         // operations target this incarnation.
@@ -746,6 +779,7 @@ impl PreparedNode {
         mut self,
         logger: &mut NodeLogger<'_>,
         op_rx: flume::Receiver<ProcessOperation>,
+        process_state: Arc<crate::ProcessState>,
         finished_tx: oneshot::Sender<NodeProcessFinished>,
         shared_pid: &AtomicU32,
     ) -> eyre::Result<NodeKind> {
@@ -1090,24 +1124,71 @@ impl PreparedNode {
 
         let (log_finish_tx, log_finish_rx) = oneshot::channel();
         let dataflow_id = self.dataflow_id;
+        #[cfg(unix)]
+        let mut logger_w = logger.try_clone().await?;
 
         tokio::spawn(async move {
+            // Whether the stop ladder has already signalled the node's group.
+            #[cfg(unix)]
+            let mut signalled = super::leftovers::Signalled::Nothing;
             let exit_status: NodeExitStatus = loop {
                 tokio::select! {
-                    status = child.wait() => {
+                    status = wait_for_node_process(child.as_mut()) => {
                         break status.into();
                     }
                     result = op_rx.recv_async() => {
                         match result {
-                            Ok(op) => op.execute(child.as_mut()),
+                            Ok(op) => {
+                                #[cfg(unix)]
+                                signalled.record(&op);
+                                op.execute(child.as_mut());
+                            }
                             Err(_) => {
                                 // Sender dropped
-                                break child.wait().await.into();
+                                break wait_for_node_process(child.as_mut()).await.into();
                             }
                         }
                     }
                 }
             };
+
+            // From here on, an operation that still arrives is no sign that
+            // the daemon signalled a running node.
+            process_state.mark_exited();
+
+            // The node's own process has exited. End whatever it left running
+            // in its process group before reporting it finished, so leftovers
+            // neither outlive the node nor overlap a restarted incarnation.
+            // This also has to come before waiting for the log readers: a
+            // leftover that inherited the node's stdout or stderr keeps them
+            // from reaching EOF.
+            #[cfg(unix)]
+            {
+                if signalled == super::leftovers::Signalled::Nothing
+                    && process_state.stop_requested()
+                {
+                    signalled = super::leftovers::Signalled::StopPending;
+                }
+                if let Some((level, what)) =
+                    super::leftovers::end_leftover_group(pid, signalled, &op_rx)
+                        .await
+                        .report()
+                {
+                    logger_w
+                        .log(
+                            level,
+                            Some("spawner".into()),
+                            format!("node exited with processes still running in its process group; {what}"),
+                        )
+                        .await;
+                }
+                // Reap what is left of the group. When the daemon is pid 1 or
+                // a subreaper, the leftovers were reparented to it, and this
+                // collects their zombies. The group is empty or was sent
+                // `SIGKILL` by now, so this returns quickly; the timeout only
+                // covers members the daemon may not signal.
+                let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+            }
 
             let _ = log_finish_rx.await;
             // Drop `op_rx` here so any grace-kill task still holding
@@ -1641,6 +1722,7 @@ mod tests {
                 .spawn_inner(
                     &mut test_logger().await,
                     op_rx,
+                    Arc::default(),
                     finished_tx,
                     &AtomicU32::new(0),
                 )
@@ -1692,7 +1774,13 @@ mod tests {
         let (_op_tx, op_rx) = flume::bounded(2);
         let (finished_tx, finished_rx) = oneshot::channel();
         let kind = node
-            .spawn_inner(&mut test_logger().await, op_rx, finished_tx, &shared_pid)
+            .spawn_inner(
+                &mut test_logger().await,
+                op_rx,
+                Arc::default(),
+                finished_tx,
+                &shared_pid,
+            )
             .await
             .expect("spawn test node");
         assert!(matches!(kind, NodeKind::Spawned));
@@ -1703,6 +1791,264 @@ mod tests {
             "spawned_at was set while the shared pid still named the predecessor"
         );
         finished_rx.await.expect("node finished");
+    }
+
+    /// Runs `sh -c <script>` as a node through `spawn_inner`, in `dir`, and
+    /// returns how long it took until the node was reported finished.
+    #[cfg(unix)]
+    async fn run_shell_node(dir: &Path, script: &str) -> Duration {
+        use clonable_command::{Command, Stdio};
+
+        let (daemon_tx, _daemon_rx) = tokio::sync::mpsc::channel(64);
+        let mut node = test_prepared_node(daemon_tx, 0, 0.0);
+        node.node_working_dir = dir.to_path_buf();
+        node.command = Some(
+            Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .stdin(Stdio::Null)
+                .stdout(Stdio::Piped)
+                .stderr(Stdio::Piped),
+        );
+        let (_op_tx, op_rx) = flume::bounded(2);
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let started = std::time::Instant::now();
+        let kind = node
+            .spawn_inner(
+                &mut test_logger().await,
+                op_rx,
+                Arc::default(),
+                finished_tx,
+                &AtomicU32::new(0),
+            )
+            .await
+            .expect("spawn test node");
+        assert!(matches!(kind, NodeKind::Spawned));
+        tokio::time::timeout(Duration::from_secs(30), finished_rx)
+            .await
+            .expect("the node was not reported finished within 30 s")
+            .expect("node finished");
+        started.elapsed()
+    }
+
+    /// A node script that starts a grandchild appending to `heartbeat` every
+    /// 100 ms, waits until it has written once, and exits. `grandchild_prelude`
+    /// runs in the grandchild first. The grandchild inherits the node's stdout
+    /// and stderr.
+    #[cfg(unix)]
+    fn node_leaving_a_grandchild(heartbeat: &Path, grandchild_prelude: &str) -> String {
+        let heartbeat = heartbeat.display();
+        format!(
+            "({grandchild_prelude} while :; do echo x >> '{heartbeat}'; sleep 0.1; done) & \
+             while [ ! -s '{heartbeat}' ]; do sleep 0.05; done; exit 0"
+        )
+    }
+
+    /// Fails if `heartbeat` keeps growing, which means its writer still runs.
+    #[cfg(unix)]
+    async fn assert_writer_stopped(heartbeat: &Path) {
+        let len = || std::fs::metadata(heartbeat).map_or(0, |m| m.len());
+        let before = len();
+        assert!(before > 0, "the grandchild never wrote");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            before,
+            len(),
+            "the grandchild the node left behind is still running"
+        );
+    }
+
+    /// When a node's own process exits, the processes it left in its process
+    /// group are ended before it is reported finished. The grandchild here
+    /// also holds the node's stdout and stderr open, so before this the node
+    /// was never reported finished at all: the log readers waited for EOF.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_node_exit_ends_the_grandchild_it_left_behind() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let heartbeat = tmp.path().join("heartbeat");
+        run_shell_node(tmp.path(), &node_leaving_a_grandchild(&heartbeat, "")).await;
+        assert_writer_stopped(&heartbeat).await;
+    }
+
+    /// When the daemon is pid 1 or a subreaper, the leftovers are reparented
+    /// to it. Waiting for the whole group before the cleanup then lasted
+    /// until they exited by themselves, so the node was never reported
+    /// finished. The scenario runs as a subreaper, which reparents the same
+    /// way pid 1 does. That flag applies to a whole process and cannot be
+    /// undone safely while other tests run, so the test re-runs itself alone
+    /// in a child process and sets it there.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_node_exit_ends_its_leftovers_when_the_daemon_is_a_subreaper() {
+        const CHILD_ENV: &str = "DORA_TEST_SUBREAPER_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let status = tokio::process::Command::new(
+                std::env::current_exe().expect("locate the test binary"),
+            )
+            .args([
+                "--exact",
+                "spawn::prepared::tests::a_node_exit_ends_its_leftovers_when_the_daemon_is_a_subreaper",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .status()
+            .await
+            .expect("run the subreaper scenario in a child process");
+            assert!(status.success(), "the subreaper scenario failed: {status}");
+            return;
+        }
+
+        // SAFETY: `prctl` with `PR_SET_CHILD_SUBREAPER` takes no pointers.
+        // This process runs only this test.
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) },
+            0,
+            "make the test process a subreaper"
+        );
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let heartbeat = tmp.path().join("heartbeat");
+        run_shell_node(tmp.path(), &node_leaving_a_grandchild(&heartbeat, "")).await;
+        assert_writer_stopped(&heartbeat).await;
+    }
+
+    /// A leftover that ignores SIGTERM is killed once the grace period ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_node_exit_kills_a_leftover_that_ignores_sigterm() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let heartbeat = tmp.path().join("heartbeat");
+        let elapsed = run_shell_node(
+            tmp.path(),
+            &node_leaving_a_grandchild(&heartbeat, "trap '' TERM;"),
+        )
+        .await;
+        assert!(
+            elapsed >= super::super::leftovers::LEFTOVER_TERM_GRACE,
+            "finished after {elapsed:?}, before the SIGTERM grace period ended"
+        );
+        assert_writer_stopped(&heartbeat).await;
+    }
+
+    /// How a node in [`leftover_follows_the_stop_ladder`] leaves.
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    enum StoppedNodeExit {
+        /// On the cooperative `Stop` event, before the ladder signals
+        /// anything; here simply right away, with the stop already marked.
+        OnStopEvent,
+        /// On the ladder's `SoftKill`, before the process it started.
+        OnSoftKill,
+    }
+
+    /// Spawns a node that leaves a grandchild behind which records every
+    /// SIGTERM it gets and keeps running, stops the node the way `exit` says,
+    /// and checks that the grandchild follows the stop ladder: exactly one
+    /// SIGTERM, never a second one (which makes many runtimes skip their
+    /// cleanup), no SIGKILL after the fixed leftover grace period, and the end
+    /// only with the ladder's `Kill`. Operations that reach the process task
+    /// after the node's own process exited must not count as signalling it.
+    #[cfg(unix)]
+    async fn leftover_follows_the_stop_ladder(exit: StoppedNodeExit) {
+        use clonable_command::{Command, Stdio};
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let heartbeat = tmp.path().join("heartbeat");
+        let terms = tmp.path().join("terms");
+        let (daemon_tx, _daemon_rx) = tokio::sync::mpsc::channel(64);
+        let mut node = test_prepared_node(daemon_tx, 0, 0.0);
+        node.node_working_dir = tmp.path().to_path_buf();
+        let mut script = node_leaving_a_grandchild(
+            &heartbeat,
+            &format!("trap 'echo term >> {}' TERM;", terms.display()),
+        );
+        if let StoppedNodeExit::OnSoftKill = exit {
+            // The leader waits on a foreground `sleep`, so the group's
+            // SIGTERM ends it at once.
+            script = script.replace("exit 0", "sleep 60");
+        }
+        node.command = Some(
+            Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .stdin(Stdio::Null)
+                .stdout(Stdio::Piped)
+                .stderr(Stdio::Piped),
+        );
+        let (op_tx, op_rx) = flume::bounded(2);
+        let process_state = Arc::new(crate::ProcessState::default());
+        let process = crate::ProcessHandle::with_state(op_tx, process_state.clone());
+        if let StoppedNodeExit::OnStopEvent = exit {
+            process.mark_stop_requested();
+        }
+        let (finished_tx, mut finished_rx) = oneshot::channel();
+        let kind = node
+            .spawn_inner(
+                &mut test_logger().await,
+                op_rx,
+                process_state,
+                finished_tx,
+                &AtomicU32::new(0),
+            )
+            .await
+            .expect("spawn test node");
+        assert!(matches!(kind, NodeKind::Spawned));
+        while std::fs::metadata(&heartbeat).map_or(0, |m| m.len()) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let terms_received = || std::fs::read_to_string(&terms).unwrap_or_default();
+        let len = || std::fs::metadata(&heartbeat).map_or(0, |m| m.len());
+        let leftover_grace = super::super::leftovers::LEFTOVER_TERM_GRACE;
+
+        if let StoppedNodeExit::OnStopEvent = exit {
+            // The leftover gets its SIGTERM right away, not with the SoftKill.
+            tokio::time::sleep(leftover_grace + Duration::from_secs(1)).await;
+            assert_eq!(terms_received(), "term\n");
+            assert!(finished_rx.try_recv().is_err());
+            assert!(!process.submit_to_running(ProcessOperation::SoftKill));
+        } else {
+            assert!(process.submit_to_running(ProcessOperation::SoftKill));
+        }
+        tokio::time::sleep(leftover_grace + Duration::from_secs(1)).await;
+        assert!(
+            finished_rx.try_recv().is_err(),
+            "the node was reported finished before the ladder's Kill"
+        );
+        let before = len();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            len() > before,
+            "the leftover was killed before the stop's grace period ended"
+        );
+        assert_eq!(
+            terms_received(),
+            "term\n",
+            "the leftover should get exactly one SIGTERM"
+        );
+
+        // The node's own process has exited, so the ladder's Kill does not
+        // count as the daemon killing it.
+        assert!(!process.submit_to_running(ProcessOperation::Kill));
+        tokio::time::timeout(Duration::from_secs(10), finished_rx)
+            .await
+            .expect("the node was not reported finished after Kill")
+            .expect("node finished");
+        assert_writer_stopped(&heartbeat).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_leftover_of_a_node_killed_by_the_stop_follows_the_ladder() {
+        leftover_follows_the_stop_ladder(StoppedNodeExit::OnSoftKill).await;
+    }
+
+    /// A node that exits on the cooperative `Stop` event, before the ladder
+    /// signals anything, must not cut its leftovers' grace down to the fixed
+    /// leftover grace period either.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_leftover_of_a_node_that_exits_on_stop_follows_the_ladder() {
+        leftover_follows_the_stop_ladder(StoppedNodeExit::OnStopEvent).await;
     }
 
     /// The first core this test process may run on.
@@ -1785,6 +2131,7 @@ mod tests {
             .spawn_inner(
                 &mut test_logger().await,
                 op_rx,
+                Arc::default(),
                 finished_tx,
                 &AtomicU32::new(0),
             )
