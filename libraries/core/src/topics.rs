@@ -996,6 +996,85 @@ pub async fn open_zenoh_session_with_listen(
     Ok((zenoh_session, effective_listen_endpoint))
 }
 
+/// The config for a zenoh *client* session that links to `endpoint` only, as
+/// `dora topic` uses to read a daemon's samples directly.
+///
+/// It starts from the same operator settings the daemons and nodes use, so
+/// TLS, authentication, access control or a `namespace` set there reach this
+/// session too: the file named by [`ZENOH_CONFIG_PATH_ENV`], or else the
+/// default with the [`DORA_ZENOH_CONFIG_OVERLAY_ENV`] overlay applied. Setting
+/// both is the same error as in [`open_zenoh_session_with_listen`].
+///
+/// Then it forces what makes this a single-link client: client mode, `endpoint`
+/// as the only peer to dial, no listener and no multicast scouting. The
+/// overlay's endpoint lists are left out for that reason: a client links to
+/// one of its connect endpoints, so adding a router there could take the place
+/// of the daemon this session is meant to reach.
+#[cfg(feature = "zenoh")]
+pub fn client_zenoh_config(
+    endpoint: &str,
+    connect_timeout: std::time::Duration,
+) -> eyre::Result<zenoh::Config> {
+    let config_file = match std::env::var(zenoh::Config::DEFAULT_CONFIG_PATH_ENV) {
+        Ok(path) => Some(path),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => eyre::bail!(
+            "{} env variable is not valid unicode",
+            zenoh::Config::DEFAULT_CONFIG_PATH_ENV
+        ),
+    };
+    client_zenoh_config_from(
+        config_file.as_deref(),
+        ZenohOverlay::from_env()?.as_ref(),
+        endpoint,
+        connect_timeout,
+    )
+}
+
+/// [`client_zenoh_config`] with the environment already read.
+#[cfg(feature = "zenoh")]
+fn client_zenoh_config_from(
+    config_file: Option<&str>,
+    overlay: Option<&ZenohOverlay>,
+    endpoint: &str,
+    connect_timeout: std::time::Duration,
+) -> eyre::Result<zenoh::Config> {
+    use eyre::{Context, eyre};
+
+    let mut config = match (config_file, overlay) {
+        (Some(_), Some(_)) => eyre::bail!(
+            "both {} and {} are set; keep one",
+            zenoh::Config::DEFAULT_CONFIG_PATH_ENV,
+            DORA_ZENOH_CONFIG_OVERLAY_ENV,
+        ),
+        (Some(path), None) => zenoh::Config::from_file(path)
+            .map_err(|e| eyre!(e))
+            .wrap_err_with(|| format!("failed to read zenoh config from {path}"))?,
+        (None, overlay) => {
+            let mut config = zenoh::Config::default();
+            if let Some(overlay) = overlay {
+                overlay.apply(&mut config)?;
+            }
+            config
+        }
+    };
+    // Serialized rather than interpolated: the endpoint came over the wire.
+    let endpoints = endpoint_array_json(&[endpoint.to_owned()]);
+    let timeout_ms = connect_timeout.as_millis().to_string();
+    for (key, value) in [
+        ("mode", r#""client""#),
+        ("connect/endpoints", endpoints.as_str()),
+        ("listen/endpoints", "[]"),
+        ("connect/timeout_ms", timeout_ms.as_str()),
+        ("scouting/multicast/enabled", "false"),
+    ] {
+        config
+            .insert_json5(key, value)
+            .map_err(|e| eyre!("invalid zenoh config `{key}`: {e}"))?;
+    }
+    Ok(config)
+}
+
 /// Render endpoints as a JSON array for `insert_json5`, escaping each one.
 ///
 /// `serde_json` output is valid JSON5, and escaping is what keeps a hostile or
@@ -1833,6 +1912,72 @@ mod tests {
             *built_overlay.config.transport().unicast().open_timeout(),
             4000
         );
+    }
+
+    // `dora topic`'s direct session must carry the deployment's settings (a
+    // namespace here stands in for TLS, auth and the rest), but still dial only
+    // the daemon it was given.
+    #[cfg(feature = "zenoh")]
+    #[test]
+    fn a_client_config_keeps_the_overlay_but_dials_only_its_endpoint() {
+        let overlay = ZenohOverlay::parse(
+            r#"{ namespace: "site-a", connect: { endpoints: ["tcp/10.0.0.1:7447"] } }"#,
+        )
+        .expect("valid overlay");
+        let config = client_zenoh_config_from(
+            None,
+            Some(&overlay),
+            "tcp/10.0.0.9:5456",
+            std::time::Duration::from_secs(3),
+        )
+        .expect("builds");
+
+        let get = |key| config.get_json(key).expect(key);
+        assert_eq!(get("namespace"), r#""site-a""#);
+        assert_eq!(get("mode"), r#""client""#);
+        assert_eq!(get("connect/endpoints"), r#"["tcp/10.0.0.9:5456"]"#);
+        assert_eq!(get("scouting/multicast/enabled"), "false");
+    }
+
+    #[cfg(feature = "zenoh")]
+    #[test]
+    fn a_client_config_starts_from_the_zenoh_config_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("zenoh.json5");
+        std::fs::write(
+            &path,
+            r#"{
+                mode: "peer",
+                namespace: "site-b",
+                connect: { endpoints: ["tcp/10.0.0.1:7447"] },
+                listen: { endpoints: ["tcp/0.0.0.0:7447"] },
+            }"#,
+        )
+        .expect("write config");
+        let path = path.to_str().expect("utf-8 path");
+        let config = client_zenoh_config_from(
+            Some(path),
+            None,
+            "tcp/10.0.0.9:5456",
+            std::time::Duration::from_secs(3),
+        )
+        .expect("builds");
+
+        let get = |key| config.get_json(key).expect(key);
+        assert_eq!(get("namespace"), r#""site-b""#);
+        assert_eq!(get("mode"), r#""client""#);
+        assert_eq!(get("connect/endpoints"), r#"["tcp/10.0.0.9:5456"]"#);
+        assert_eq!(get("listen/endpoints"), "[]");
+
+        let overlay = ZenohOverlay::parse("{}").expect("valid overlay");
+        let err = client_zenoh_config_from(
+            Some(path),
+            Some(&overlay),
+            "tcp/10.0.0.9:5456",
+            std::time::Duration::from_secs(3),
+        )
+        .expect_err("both set is ambiguous");
+        assert!(err.to_string().contains("keep one"), "{err}");
     }
 
     #[cfg(feature = "zenoh")]
