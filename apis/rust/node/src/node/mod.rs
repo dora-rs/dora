@@ -2437,6 +2437,10 @@ impl DoraNode {
     ///
     /// Like [`log`](Self::log), but accepts additional structured fields that
     /// are included in the JSON payload and preserved through `send_logs_as`.
+    ///
+    /// So the entry stays a structured log line, a `message` whose JSON form is
+    /// over 768 KiB (16 KiB for `target`) is cut and ends in
+    /// `... [truncated]`, and `fields` over 60 KB are dropped.
     pub fn log_with_fields(
         &self,
         level: &str,
@@ -2444,34 +2448,7 @@ impl DoraNode {
         target: Option<&str>,
         fields: Option<&std::collections::BTreeMap<String, String>>,
     ) {
-        let level_str = match level.to_lowercase().as_str() {
-            "error" => "error",
-            "warn" | "warning" => "warn",
-            "info" => "info",
-            "debug" => "debug",
-            "trace" => "trace",
-            _ => "info",
-        };
-        let timestamp = chrono::Utc::now().to_rfc3339();
-        let mut entry = serde_json::json!({
-            "timestamp": timestamp,
-            "level": level_str,
-            "node_id": self.id.to_string(),
-            "message": message,
-        });
-        if let Some(target) = target {
-            entry["target"] = serde_json::Value::String(target.to_string());
-        }
-        if let Some(fields) = fields {
-            match log_fields_within_budget(fields, Self::MAX_LOG_FIELDS_BYTES) {
-                Some(value) => entry["fields"] = value,
-                None => {
-                    eprintln!("dora log: fields too large, dropping fields");
-                    entry["fields_dropped"] = serde_json::Value::Bool(true);
-                }
-            }
-        }
-        match serde_json::to_string(&entry) {
+        match log_entry_json(&self.id, level, message, target, fields) {
             Ok(json) => println!("{json}"),
             Err(e) => eprintln!("dora log serialization error: {e}"),
         }
@@ -2742,6 +2719,100 @@ impl DoraNode {
         self.control_channel
             .extension_request(namespace.into(), payload)
     }
+}
+
+/// Maximum serialized size of a log `message` (768 KiB) before it is cut.
+///
+/// With [`MAX_LOG_TARGET_BYTES`], [`DoraNode::MAX_LOG_FIELDS_BYTES`] and the
+/// fixed envelope, this keeps the whole JSONL entry under the daemon's 1 MiB
+/// per-line limit. A longer line is cut by the daemon, no longer parses, and
+/// is then forwarded as plain stdout: its level is lost, so `min_log_level`
+/// no longer filters it and an error log is routed as stdout.
+const MAX_LOG_MESSAGE_BYTES: usize = 768 * 1024;
+
+/// Maximum serialized size of a log `target` (16 KiB) before it is cut. See
+/// [`MAX_LOG_MESSAGE_BYTES`].
+const MAX_LOG_TARGET_BYTES: usize = 16 * 1024;
+
+/// Appended to a cut log message or target; the marker the daemon appends to
+/// a cut line.
+const LOG_TRUNCATION_MARKER: &str = "... [truncated]";
+
+/// Build the JSONL line [`DoraNode::log_with_fields`] prints, sized to stay
+/// under the daemon's per-line limit (see [`MAX_LOG_MESSAGE_BYTES`]).
+fn log_entry_json(
+    node_id: &NodeId,
+    level: &str,
+    message: &str,
+    target: Option<&str>,
+    fields: Option<&std::collections::BTreeMap<String, String>>,
+) -> serde_json::Result<String> {
+    let level_str = match level.to_lowercase().as_str() {
+        "error" => "error",
+        "warn" | "warning" => "warn",
+        "info" => "info",
+        "debug" => "debug",
+        "trace" => "trace",
+        _ => "info",
+    };
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let mut entry = serde_json::json!({
+        "timestamp": timestamp,
+        "level": level_str,
+        "node_id": node_id.to_string(),
+    });
+    // Assigned rather than written in `json!`, which would copy an
+    // already-owned truncated message once more.
+    entry["message"] = truncate_log_text(message, MAX_LOG_MESSAGE_BYTES).into();
+    if let Some(target) = target {
+        entry["target"] = truncate_log_text(target, MAX_LOG_TARGET_BYTES).into();
+    }
+    if let Some(fields) = fields {
+        match log_fields_within_budget(fields, DoraNode::MAX_LOG_FIELDS_BYTES) {
+            Some(value) => entry["fields"] = value,
+            None => {
+                eprintln!("dora log: fields too large, dropping fields");
+                entry["fields_dropped"] = serde_json::Value::Bool(true);
+            }
+        }
+    }
+    serde_json::to_string(&entry)
+}
+
+/// `text` unchanged if its JSON-escaped form (without the quotes) fits
+/// `limit` bytes, else its longest prefix that fits together with a
+/// `... [truncated]` marker, the one the daemon appends to a cut line.
+///
+/// Measured on the escaped form because escaping can grow a string up to 6x
+/// (`\u00XX` for a control character), so a raw byte count can pass a text
+/// whose serialized form is far over the limit.
+fn truncate_log_text(text: &str, limit: usize) -> std::borrow::Cow<'_, str> {
+    /// The bytes `serde_json` writes for `c` inside a JSON string.
+    fn json_escaped_len(c: char) -> usize {
+        match c {
+            '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+            c if c < ' ' => 6,
+            c => c.len_utf8(),
+        }
+    }
+    // Nothing can escape to more than 6 bytes per input byte, so a short text
+    // fits without a scan.
+    if text.len().saturating_mul(6) <= limit {
+        return text.into();
+    }
+    let keep_limit = limit.saturating_sub(LOG_TRUNCATION_MARKER.len());
+    let mut escaped = 0;
+    let mut cut = 0;
+    for (index, c) in text.char_indices() {
+        escaped += json_escaped_len(c);
+        if escaped > limit {
+            return format!("{}{LOG_TRUNCATION_MARKER}", &text[..cut]).into();
+        }
+        if escaped <= keep_limit {
+            cut = index + c.len_utf8();
+        }
+    }
+    text.into()
 }
 
 /// Return the serialized log `fields` object when it fits `limit`, else `None`.
@@ -3956,6 +4027,48 @@ mod tests {
         big.insert("k".to_string(), "\u{1}".repeat(20 * 1024));
         assert!(big.values().map(String::len).sum::<usize>() < limit);
         assert!(log_fields_within_budget(&big, limit).is_none());
+    }
+
+    /// The daemon cuts a stdout line at 1 MiB, and a cut entry no longer
+    /// parses, so it is forwarded as plain stdout with its level lost. Every
+    /// entry must therefore stay under that limit and parse back with its
+    /// level, whatever the size or escaping of message, target and fields.
+    #[test]
+    fn log_entry_stays_under_daemon_line_limit() {
+        use std::collections::BTreeMap;
+        const DAEMON_LINE_LIMIT: usize = 1024 * 1024;
+        let node_id = NodeId::from("n".repeat(200));
+        let fields = BTreeMap::from([("k".to_string(), "\"".repeat(25 * 1024))]);
+        for big in [
+            "x".repeat(2 * DAEMON_LINE_LIMIT),
+            "\"".repeat(DAEMON_LINE_LIMIT),
+            "\u{1}".repeat(DAEMON_LINE_LIMIT),
+            "é".repeat(DAEMON_LINE_LIMIT),
+        ] {
+            let json = log_entry_json(&node_id, "error", &big, Some(&big), Some(&fields)).unwrap();
+            // Strictly less, leaving room for the newline `println!` adds.
+            assert!(json.len() < DAEMON_LINE_LIMIT, "{} bytes", json.len());
+            let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed["level"], "error");
+            assert!(parsed.get("fields").is_some());
+            let message = parsed["message"].as_str().unwrap();
+            let kept = message.strip_suffix(LOG_TRUNCATION_MARKER).unwrap();
+            assert!(big.starts_with(kept));
+        }
+    }
+
+    #[test]
+    fn truncate_log_text_keeps_text_that_fits() {
+        assert!(matches!(
+            truncate_log_text("hello", 5),
+            std::borrow::Cow::Borrowed("hello")
+        ));
+        // Exactly at the limit once escaped: two `"` escape to four bytes.
+        assert_eq!(truncate_log_text("ab\"\"", 6), "ab\"\"");
+        let quotes = "\"".repeat(100);
+        let cut = truncate_log_text(&quotes, 40);
+        assert_eq!(cut, format!("{}{LOG_TRUNCATION_MARKER}", "\"".repeat(12)));
+        assert!(serde_json::to_string(&cut).unwrap().len() <= 40 + 2);
     }
 
     #[test]
