@@ -94,6 +94,38 @@ fn restart_backoff(
 /// How often a restart backoff re-checks whether the restart was cancelled.
 const RESTART_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// The restarts a node has used in its current `restart_window`.
+///
+/// The window opens at the first restart in it, not at spawn:
+/// `docs/fault-tolerance.md` measures it "from the first restart in the
+/// current window". With a spawn anchor, a node that ran for most of a window
+/// and then crash-looped spent part of its budget in that window and got a
+/// fresh one moments later, so a burst could get up to twice `max_restarts`
+/// restarts.
+#[derive(Debug, Default)]
+struct RestartWindow {
+    start: Option<tokio::time::Instant>,
+    count: u32,
+}
+
+impl RestartWindow {
+    /// Count a restart at `now` and return the number of restarts in the
+    /// current window, this one included.
+    ///
+    /// Without a `window`, the count never resets.
+    fn record(&mut self, now: tokio::time::Instant, window: Option<Duration>) -> u32 {
+        if let (Some(window), Some(start)) = (window, self.start)
+            && now.saturating_duration_since(start) > window
+        {
+            self.start = None;
+            self.count = 0;
+        }
+        self.start.get_or_insert(now);
+        self.count += 1;
+        self.count
+    }
+}
+
 /// Sleep out a restart backoff, returning early once `disable_restart` is set.
 ///
 /// A stop sets the flag without waking anyone, and the daemon keeps the node
@@ -470,7 +502,7 @@ impl PreparedNode {
         let mut generation = self.generation;
         let config = self.restart_config();
         let mut restart_count: u32 = 0;
-        let mut window_start = tokio::time::Instant::now();
+        let mut restart_window = RestartWindow::default();
         let mut window_count: u32 = 0;
 
         loop {
@@ -534,14 +566,8 @@ impl PreparedNode {
 
             // Check restart limits before committing to restart
             let restart = if restart {
-                // Reset window if expired
-                if let Some(window) = config.restart_window
-                    && window_start.elapsed() > window
-                {
-                    window_count = 0;
-                    window_start = tokio::time::Instant::now();
-                }
-                window_count += 1;
+                window_count =
+                    restart_window.record(tokio::time::Instant::now(), config.restart_window);
 
                 // Check max restarts
                 if config.max_restarts > 0 && window_count > config.max_restarts {
@@ -1449,6 +1475,47 @@ mod tests {
         assert_eq!(restart_backoff(base, 16, Some(max)), max);
         assert_eq!(restart_backoff(base, 16, None), Duration::MAX);
         assert_eq!(restart_backoff(Duration::MAX, 2, None), Duration::MAX);
+    }
+
+    fn restart_counts(
+        window: Option<Duration>,
+        offsets_ms: impl IntoIterator<Item = u64>,
+    ) -> Vec<u32> {
+        let spawn = tokio::time::Instant::now();
+        let mut restart_window = RestartWindow::default();
+        offsets_ms
+            .into_iter()
+            .map(|ms| restart_window.record(spawn + Duration::from_millis(ms), window))
+            .collect()
+    }
+
+    /// `restart_window: 3.0`: a node that runs for 2.7 s and then crash-loops
+    /// every 200 ms must not get a fresh window 3 s after spawn. With the
+    /// window anchored at spawn, the counts were `[1, 2, 1, 2, 3, 4]`, so
+    /// `max_restarts: 3` let five restarts through in 0.8 s.
+    #[test]
+    fn restart_window_opens_at_the_first_restart_not_at_spawn() {
+        let window = Some(Duration::from_secs(3));
+        assert_eq!(
+            restart_counts(window, [2_700, 2_900, 3_100, 3_300, 3_500, 3_700]),
+            [1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[test]
+    fn restart_window_resets_once_it_has_elapsed_since_its_first_restart() {
+        let window = Some(Duration::from_secs(3));
+        // A new window opens at 3_100 (3.1 s after the first restart), and
+        // 5_900 is still inside it. 6_200 is 3.1 s after 3_100.
+        assert_eq!(
+            restart_counts(window, [0, 2_900, 3_100, 5_900, 6_200]),
+            [1, 2, 1, 2, 1]
+        );
+    }
+
+    #[test]
+    fn restart_count_never_resets_without_a_window() {
+        assert_eq!(restart_counts(None, [0, 10_000, 1_000_000]), [1, 2, 3]);
     }
 
     #[test]
