@@ -896,3 +896,69 @@ async fn a_parameter_client_reaches_another_nodes_parameters() {
     assert_eq!(change.changed.len(), 2);
     assert!(client.try_next_change().unwrap().is_none());
 }
+
+/// `Duration::MAX` (no timeout) is a valid timeout for every
+/// `ParameterClient` call. The client turns it into a deadline, which must
+/// not overflow `Instant`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parameter_client_accepts_an_unbounded_timeout() {
+    use dora_ros2_bridge::transport::{
+        parameters::ParameterClient, zenoh::parameters::ParameterClient as ZenohParameterClient,
+    };
+
+    let context = Context::open(ContextOptions {
+        domain_id: 49,
+        config_uri: None,
+    })
+    .await
+    .unwrap();
+    let types = ParameterTypes::resolve(RmwZenohCompatibility::Humble, &resolver()).unwrap();
+    let arm = context
+        .create_node("zid", "arm", "/", "/robot", "arm")
+        .await
+        .unwrap();
+    let _server = ParameterServer::declare(
+        &arm,
+        &NodeName::new("/robot", "arm").unwrap(),
+        &types,
+        vec![("speed".into(), ParameterValue::Double(1.5))],
+        None,
+    )
+    .await
+    .unwrap();
+
+    let tuner = context
+        .create_node("zid", "tuner", "/", "/tools", "tuner")
+        .await
+        .unwrap();
+    let zenoh_client = ZenohParameterClient::declare(&tuner, NODE, &types)
+        .await
+        .unwrap();
+    zenoh_client
+        .wait_for_services(&tuner, Duration::MAX)
+        .await
+        .unwrap();
+    let client = ParameterClient::Zenoh(Box::new(zenoh_client));
+
+    let speed = vec!["speed".to_string()];
+    assert_eq!(
+        client.get(&speed, Duration::MAX).await.unwrap(),
+        [Some(ParameterValue::Double(1.5))]
+    );
+    assert_eq!(
+        client.get_types(&speed, Duration::MAX).await.unwrap(),
+        [raw::ParameterType::DOUBLE]
+    );
+    let described = client.describe(&speed, Duration::MAX).await.unwrap();
+    assert_eq!(described.len(), 1);
+    assert_eq!(
+        client
+            .set(
+                vec![("speed".into(), ParameterValue::Double(2.0))],
+                Duration::MAX
+            )
+            .await
+            .unwrap(),
+        [Ok(())]
+    );
+}
