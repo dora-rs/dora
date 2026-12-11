@@ -544,8 +544,18 @@ pub fn pydict_to_metadata(dict: Option<Bound<'_, PyDict>>) -> Result<MetadataPar
                 && value.len()? > 0
                 && value.get_item(0)?.is_exact_instance_of::<PyInt>()
             {
-                let list: Vec<i64> = value.extract()?;
-                parameters.insert(key, Parameter::ListInt(list))
+                // A float list may start with an int, e.g. `[0, 0.5]`.
+                let mut has_float = false;
+                for item in value.try_iter()? {
+                    has_float |= item?.is_instance_of::<PyFloat>();
+                }
+                if has_float {
+                    let list: Vec<f64> = value.extract()?;
+                    parameters.insert(key, Parameter::ListFloat(list))
+                } else {
+                    let list: Vec<i64> = value.extract()?;
+                    parameters.insert(key, Parameter::ListInt(list))
+                }
             } else if (value.is_instance_of::<PyTuple>() || value.is_instance_of::<PyList>())
                 && value.len()? > 0
                 && value.get_item(0)?.is_exact_instance_of::<PyFloat>()
@@ -954,6 +964,26 @@ mod tests {
                 .unwrap_or_else(|_| panic!("{name} waits for its own thread forever"));
             assert!(panicked, "{name} took a value this thread holds");
         }
+    }
+
+    /// A `list[float]` whose first element is an int, like `[0, 0.5]`, is
+    /// read as a float list instead of failing as an int list.
+    #[test]
+    fn metadata_float_list_may_start_with_an_int() {
+        use dora_node_api::Parameter;
+        use pyo3::Python;
+
+        Python::initialize();
+        Python::attach(|py| {
+            let dict = py
+                .eval(c"{'bbox': [0, 0.5, 2], 'ids': [1, 2]}", None, None)
+                .unwrap()
+                .cast_into()
+                .unwrap();
+            let metadata = super::pydict_to_metadata(Some(dict)).unwrap();
+            assert_eq!(metadata["bbox"], Parameter::ListFloat(vec![0.0, 0.5, 2.0]));
+            assert_eq!(metadata["ids"], Parameter::ListInt(vec![1, 2]));
+        });
     }
 
     // Regression tests for dora-rs/adora#147: Python event conversion used
