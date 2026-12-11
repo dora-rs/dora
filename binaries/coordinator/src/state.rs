@@ -1,10 +1,13 @@
-use crate::{log_subscriber::LogSubscriber, topic_subscriber::TopicSubscriber};
+use crate::{
+    log_subscriber::{LogBacklog, LogSubscriber},
+    topic_subscriber::TopicSubscriber,
+};
 use dora_coordinator_store::{CoordinatorStore, DataflowRecord, DataflowStatus};
 use dora_core::config::NodeId;
 use dora_message::{
     BuildId, DataflowId, SessionId,
     common::DaemonId,
-    coordinator_to_cli::{ControlRequestReply, LogMessage},
+    coordinator_to_cli::ControlRequestReply,
     coordinator_to_daemon::{StateCatchUpEntry, StateCatchUpOperation},
     daemon_to_coordinator::{FaultToleranceSnapshot, NodeMetrics},
     descriptor::{Deploy, Descriptor, ResolvedNode},
@@ -558,7 +561,7 @@ pub(crate) struct RunningBuild {
     pub(crate) build_result: CachedResult,
 
     /// Buffer for log messages that were sent before there were any subscribers.
-    pub(crate) buffered_log_messages: Vec<LogMessage>,
+    pub(crate) buffered_log_messages: LogBacklog,
     pub(crate) log_subscribers: Vec<LogSubscriber>,
 
     pub(crate) pending_build_results: BTreeSet<DaemonId>,
@@ -649,7 +652,7 @@ pub(crate) struct RunningDataflow {
     pub(crate) stop_reply_senders: Vec<oneshot::Sender<eyre::Result<ControlRequestReply>>>,
 
     /// Buffer for log messages that were sent before there were any subscribers.
-    pub(crate) buffered_log_messages: Vec<LogMessage>,
+    pub(crate) buffered_log_messages: LogBacklog,
     pub(crate) log_subscribers: Vec<LogSubscriber>,
     pub(crate) topic_subscribers: BTreeMap<Uuid, TopicSubscriber>,
 
@@ -981,7 +984,7 @@ impl RunningDataflow {
                 })),
             },
             stop_reply_senders: Vec::new(),
-            buffered_log_messages: Vec::new(),
+            buffered_log_messages: Default::default(),
             log_subscribers: Vec::new(),
             topic_subscribers: BTreeMap::new(),
             pending_spawn_results: BTreeSet::new(),
