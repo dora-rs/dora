@@ -1146,8 +1146,19 @@ EOF
     fi
 
     echo "=== dora start (record across m1/m2/m3) ==="
-    if ! dora start "$WORK/cluster.dataflow.yml" --detach --name cluster-record 2>&1; then
+    local start_out record_uuid
+    if ! start_out=$(dora start "$WORK/cluster.dataflow.yml" --detach --name cluster-record 2>&1); then
+      echo "$start_out"
       echo "ERROR: dora start failed"
+      exit 1
+    fi
+    echo "$start_out"
+    # Poll by uuid, not by name: `dora list` also shows finished dataflows of
+    # earlier runs that are still in the persistent store, and an earlier
+    # `cluster-record` would match the name too.
+    record_uuid=$(echo "$start_out" | sed -nE 's/^dataflow started( and finished)?: ([0-9a-f-]+).*/\2/p' | tail -1)
+    if [ -z "$record_uuid" ]; then
+      echo "ERROR: could not parse the dataflow uuid from dora start output"
       exit 1
     fi
 
@@ -1155,7 +1166,7 @@ EOF
     # node exits when its inputs close. If the inter-daemon data plane were
     # broken, the record node on m3 would never see the m1/m2 outputs close
     # and this poll would time out.
-    poll_dataflow_finished cluster-record || exit 1
+    poll_dataflow_finished "$record_uuid" || exit 1
 
     echo "=== dora stop --name cluster-record ==="
     dora stop --name cluster-record 2>&1 || echo "(dora stop returned non-zero; dataflow may have already finished)"

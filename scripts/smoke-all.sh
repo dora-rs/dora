@@ -258,6 +258,20 @@ run_networked() {
     fi
     printf ' ok | running'
 
+    # Judge only the dataflow this start created. `dora list` also shows
+    # finished and failed dataflows from earlier coordinators that are still in
+    # the persistent store (~/.dora/coordinator.redb), so a status anywhere in
+    # the list may belong to an earlier example or an earlier run.
+    local uuid
+    uuid=$(sed -nE 's/^dataflow started( and finished)?: ([0-9a-f-]+).*/\2/p' "$logfile" | tail -1)
+    if [ -z "$uuid" ]; then
+        echo " FAIL"
+        dump_tail "$logfile"
+        log_fail "$name (dora start printed no dataflow uuid)"
+        cleanup_stale
+        return
+    fi
+
     # Poll until dataflow finishes or timeout. Emit a heartbeat dot + elapsed
     # count every 2s so the developer can see it's alive. The line is rewritten
     # in place via \r so it doesn't flood stdout.
@@ -272,12 +286,13 @@ run_networked() {
         # `--format json`. The JSON entries carry a "status":"Running"/"Failed"
         # field, so parse stdout only, matching the authoritative Rust suite
         # (tests/example-smoke.rs, which uses .output().ok() and ignores status).
-        list_out=$("$DORA" list --format json 2>/dev/null || true)
+        # One JSON object per line, so grep keeps only this dataflow's entry.
+        list_out=$("$DORA" list --format json 2>/dev/null | grep -F "\"$uuid\"" || true)
         if echo "$list_out" | grep -q "Failed"; then
             failed=true
             break
         fi
-        # Nothing left Running (empty list or all Finished) -> done.
+        # Not Running any more (no longer listed or Finished) -> done.
         if ! echo "$list_out" | grep -q "Running"; then
             break
         fi
