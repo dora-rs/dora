@@ -579,10 +579,6 @@ impl Ros2Node {
                     message_name,
                     &TypeDescriptionResolver::from_ament_prefix_path(),
                 )?;
-                let domain = std::env::var("ROS_DOMAIN_ID")
-                    .ok()
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(0);
                 // A relative name is under the node's namespace, as on DDS
                 // (ros2-client `Name::to_dds_name`) and in rcl; the same rule
                 // as the generated C++ `zenoh_full_name` (msg-gen `lib.rs`).
@@ -591,7 +587,9 @@ impl Ros2Node {
                 } else {
                     format!("{}/{}", node.namespace().trim_end_matches('/'), name)
                 };
-                let key = DataKey::new(domain, &name, &identity)?.as_str().to_owned();
+                let key = DataKey::new(node.domain(), &name, &identity)?
+                    .as_str()
+                    .to_owned();
                 TopicBackend::Zenoh {
                     key,
                     token: TopicToken {
@@ -793,11 +791,7 @@ impl Ros2Node {
                     &type_name,
                     &TypeDescriptionResolver::from_ament_prefix_path(),
                 )?;
-                let domain = std::env::var("ROS_DOMAIN_ID")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
-                let key = DataKey::new(domain, service_name, &identity)?;
+                let key = DataKey::new(node.domain(), service_name, &identity)?;
                 let token = TopicToken {
                     name: service_name.into(),
                     type_name: identity.dds_name.clone(),
@@ -917,11 +911,7 @@ impl Ros2Node {
                     &type_name,
                     &TypeDescriptionResolver::from_ament_prefix_path(),
                 )?;
-                let domain = std::env::var("ROS_DOMAIN_ID")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
-                let key = DataKey::new(domain, service_name, &identity)?;
+                let key = DataKey::new(node.domain(), service_name, &identity)?;
                 let token = TopicToken {
                     name: service_name.into(),
                     type_name: identity.dds_name.clone(),
@@ -993,6 +983,7 @@ impl Ros2Node {
                     unreachable!()
                 };
                 let (keys, tokens) = zenoh_action_entities(
+                    node.domain(),
                     compatibility,
                     action_name,
                     &package,
@@ -1097,6 +1088,7 @@ impl Ros2Node {
                         unreachable!()
                     };
                     let (keys, tokens) = zenoh_action_entities(
+                        node.domain(),
                         compatibility,
                         action_name,
                         &package,
@@ -1773,6 +1765,7 @@ fn action_type_infos(
 }
 
 fn zenoh_action_entities(
+    domain: usize,
     compatibility: dora_message::descriptor::RmwZenohCompatibility,
     action_name: &str,
     package: &str,
@@ -1798,10 +1791,6 @@ fn zenoh_action_entities(
         package,
         action_type,
     );
-    let domain = std::env::var("ROS_DOMAIN_ID")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
     let key = |name: &str, identity| -> eyre::Result<String> {
         Ok(DataKey::new(domain, name, identity)?.as_str().into())
     };
@@ -2881,6 +2870,7 @@ mod publish_gil_tests {
             .create_action_server(&name(), "gil_test_msgs/Count".into(), reliable())
             .unwrap();
         let (keys, _) = zenoh_action_entities(
+            82,
             dora_message::descriptor::RmwZenohCompatibility::Humble,
             &name(),
             "gil_test_msgs",
@@ -3067,6 +3057,21 @@ mod publish_gil_tests {
             assert_eq!(relative.1, absolute);
             assert_eq!(relative, key_and_name(node, absolute));
         }
+    }
+
+    #[test]
+    fn zenoh_topic_uses_explicit_domain_id() {
+        let (_context, node) = zenoh_test_node("explicit_domain", 86);
+        let topic = node
+            .create_topic("/chatter", "gil_test_msgs/Count".into(), reliable())
+            .unwrap();
+        let TopicBackend::Zenoh { key, .. } = topic.topic else {
+            panic!("expected a Zenoh topic");
+        };
+        assert!(
+            key.starts_with("86/"),
+            "expected Zenoh topic key to use explicit domain 86, got {key}"
+        );
     }
 }
 
