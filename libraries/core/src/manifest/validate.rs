@@ -197,8 +197,9 @@ impl NodeManifest {
                     message: format!("unknown arrow type `{}`", def.arrow),
                 });
             }
+            let pkg = crate::types::package_prefix_of(urn);
             for field in &def.fields {
-                if !local_registry.field_type_resolves(&field.r#type) {
+                if !local_registry.field_type_resolves_in_package(&field.r#type, pkg) {
                     issues.push(ManifestIssue {
                         field: format!("types.{urn}.fields.{}", field.name),
                         message: format!("unknown field type `{}`", field.r#type),
