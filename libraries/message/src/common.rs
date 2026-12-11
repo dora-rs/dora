@@ -202,6 +202,38 @@ impl LogLevelOrStdout {
     }
 }
 
+impl std::str::FromStr for LogLevelOrStdout {
+    type Err = String;
+
+    /// Parses `error`, `warn`, `info`, `debug`, `trace` or `stdout`, ignoring
+    /// ASCII case. This is the one grammar for a log level the user writes: the
+    /// descriptor's `min_log_level`, the CLI's `--log-level` / `--level` flags
+    /// and the `logs/<level>` subscription filter all go through it.
+    ///
+    /// ```
+    /// use dora_message::common::{LogLevel, LogLevelOrStdout};
+    ///
+    /// assert_eq!("INFO".parse(), Ok(LogLevelOrStdout::LogLevel(LogLevel::Info)));
+    /// assert_eq!("stdout".parse(), Ok(LogLevelOrStdout::Stdout));
+    ///
+    /// let err = "verbose".parse::<LogLevelOrStdout>().unwrap_err();
+    /// assert!(err.contains("'verbose'") && err.contains("stdout"));
+    /// // `off` is a filter, not a level a message can have.
+    /// assert!("off".parse::<LogLevelOrStdout>().is_err());
+    /// ```
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.eq_ignore_ascii_case("stdout") {
+            return Ok(Self::Stdout);
+        }
+        // `log::Level`'s own parser: the five severities, ASCII case-insensitive.
+        s.parse().map(Self::LogLevel).map_err(|_| {
+            format!(
+                "invalid log level '{s}', expected one of: error, warn, info, debug, trace, stdout"
+            )
+        })
+    }
+}
+
 impl From<LogLevel> for LogLevelOrStdout {
     fn from(level: LogLevel) -> Self {
         Self::LogLevel(level)

@@ -610,27 +610,7 @@ fn parse_byte_size(s: &str) -> eyre::Result<u64> {
 }
 
 fn parse_log_level(s: &str) -> eyre::Result<dora_message::common::LogLevelOrStdout> {
-    match s.to_lowercase().as_str() {
-        "error" => Ok(dora_message::common::LogLevelOrStdout::LogLevel(
-            log::Level::Error,
-        )),
-        "warn" => Ok(dora_message::common::LogLevelOrStdout::LogLevel(
-            log::Level::Warn,
-        )),
-        "info" => Ok(dora_message::common::LogLevelOrStdout::LogLevel(
-            log::Level::Info,
-        )),
-        "debug" => Ok(dora_message::common::LogLevelOrStdout::LogLevel(
-            log::Level::Debug,
-        )),
-        "trace" => Ok(dora_message::common::LogLevelOrStdout::LogLevel(
-            log::Level::Trace,
-        )),
-        "stdout" => Ok(dora_message::common::LogLevelOrStdout::Stdout),
-        _ => bail!(
-            "invalid min_log_level: '{s}', expected one of: error, warn, info, debug, trace, stdout"
-        ),
-    }
+    s.parse().map_err(|e| eyre!("min_log_level: {e}"))
 }
 
 fn check_input(
