@@ -674,14 +674,25 @@ fn run_zenoh_action_client(
     let (tx, rx) = flume::bounded::<ActionEvent>(MAX_CONCURRENT_GOALS * 2);
     let feedback_client = client.clone();
     let feedback_tx = tx.clone();
+    let active_goals: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let active_goals_fb = active_goals.clone();
     std::thread::spawn(move || {
         let _guard = TypeInfoGuard::deserialize(feedback_type_info);
         futures::executor::block_on(async move {
             while let Ok((payload, _)) = feedback_client.feedback.recv_async().await {
                 match deserialize_cdr::<FeedbackMessage<BridgeMessage>>(&payload) {
                     Ok(message) => {
+                        let ros_id = message.goal_id.uuid.to_string();
+                        let goal_id = active_goals_fb
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.get(&ros_id).cloned())
+                            .unwrap_or(ros_id);
                         if let Some(data) = message.feedback.0
-                            && feedback_tx.send(ActionEvent::Feedback(data)).is_err()
+                            && feedback_tx
+                                .send(ActionEvent::Feedback { goal_id, data })
+                                .is_err()
                         {
                             break;
                         }
@@ -694,19 +705,30 @@ fn run_zenoh_action_client(
     let merged = dora_events.merge_external(Box::pin(rx.into_stream()));
     for event in futures::executor::block_on_stream(merged) {
         match event {
-            MergedEvent::Dora(Event::Input { data, .. }) => {
+            MergedEvent::Dora(Event::Input { metadata, data, .. }) => {
+                let ros_goal_id = ros2_client::action::GoalId::new_random();
+                let caller_goal_id = resolve_action_goal_id(&metadata.parameters, &ros_goal_id);
                 let permit = match goal_limit.try_acquire() {
                     Ok(permit) => permit,
                     Err(error) => {
                         tracing::warn!("{error}");
+                        emit_aborted_result(
+                            &mut node,
+                            &caller_goal_id,
+                            "Zenoh goal dropped at concurrency limit",
+                        );
                         continue;
                     }
                 };
-                let goal_id = ros2_client::action::GoalId::new_random();
+                // Fix 4: insert mapping BEFORE send_goal.call so that early
+                // feedback arriving before the response carries caller_goal_id.
+                if let Ok(mut g) = active_goals.lock() {
+                    g.insert(ros_goal_id.uuid.to_string(), caller_goal_id.clone());
+                }
                 let request = {
                     let _guard = TypeInfoGuard::serialize(goal_type_info.clone());
                     serialize_cdr(&SendGoalRequest {
-                        goal_id,
+                        goal_id: ros_goal_id,
                         goal: BridgeMessage(Some(data.as_array().to_data())),
                     })
                 };
@@ -714,6 +736,11 @@ fn run_zenoh_action_client(
                     request,
                     "dropping Zenoh action goal that cannot be serialized",
                 ) else {
+                    // Remove early mapping on serialisation failure.
+                    if let Ok(mut g) = active_goals.lock() {
+                        g.remove(&ros_goal_id.uuid.to_string());
+                    }
+                    emit_aborted_result(&mut node, &caller_goal_id, "unserializable Zenoh goal");
                     continue;
                 };
                 let Some(response) = value_or_warn(
@@ -722,27 +749,84 @@ fn run_zenoh_action_client(
                     ),
                     "Zenoh action send-goal failed",
                 ) else {
+                    // Fix 2 & 1: emit directly via node.send_output (avoids deadlock on
+                    // bounded tx) and use GOAL_STATUS_ABORTED (a terminal status that
+                    // recv_action_result recognises).
+                    if let Ok(mut g) = active_goals.lock() {
+                        g.remove(&ros_goal_id.uuid.to_string());
+                    }
+                    // Best-effort cancel: a send-goal timeout does not guarantee the
+                    // server never accepted the goal.
+                    #[derive(serde::Serialize)]
+                    struct CancelGoalRequest {
+                        goal_info: ros2_client::action::GoalInfo,
+                    }
+                    if let Ok(cancel_req) = serialize_cdr(&CancelGoalRequest {
+                        goal_info: ros2_client::action::GoalInfo {
+                            goal_id: ros_goal_id,
+                            stamp: ros2_client::builtin_interfaces::Time::ZERO,
+                        },
+                    }) {
+                        let _ = futures::executor::block_on(
+                            client.cancel_goal.call(cancel_req, Duration::from_secs(5)),
+                        );
+                    }
+                    emit_aborted_result(&mut node, &caller_goal_id, "timed-out Zenoh goal");
                     continue;
                 };
                 let Some(response): Option<SendGoalResponse> = value_or_warn(
                     deserialize_cdr(&response),
                     "invalid Zenoh action send-goal response",
                 ) else {
+                    if let Ok(mut g) = active_goals.lock() {
+                        g.remove(&ros_goal_id.uuid.to_string());
+                    }
+                    emit_aborted_result(&mut node, &caller_goal_id, "undecodable Zenoh response");
                     continue;
                 };
                 if !response.accepted {
                     tracing::warn!("action goal was rejected by server");
+                    if let Ok(mut g) = active_goals.lock() {
+                        g.remove(&ros_goal_id.uuid.to_string());
+                    }
+                    emit_aborted_result(&mut node, &caller_goal_id, "rejected Zenoh goal");
                     continue;
                 }
                 let result_client = client.clone();
                 let result_tx = tx.clone();
                 let result_info = result_type_info.clone();
+                let active_goals_res = active_goals.clone();
+                let res_goal_id = caller_goal_id;
+                let ros_id_str = ros_goal_id.uuid.to_string();
                 std::thread::spawn(move || {
                     let _permit = permit;
-                    let request = match serialize_cdr(&GetResultRequest { goal_id }) {
+                    struct ActiveGoalGuard {
+                        goals: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+                        id: String,
+                    }
+                    impl Drop for ActiveGoalGuard {
+                        fn drop(&mut self) {
+                            if let Ok(mut g) = self.goals.lock() {
+                                g.remove(&self.id);
+                            }
+                        }
+                    }
+                    let _guard_active = ActiveGoalGuard {
+                        goals: active_goals_res,
+                        id: ros_id_str,
+                    };
+
+                    let request = match serialize_cdr(&GetResultRequest {
+                        goal_id: ros_goal_id,
+                    }) {
                         Ok(request) => request,
                         Err(error) => {
                             tracing::warn!("failed to encode get-result request: {error}");
+                            let _ = result_tx.send(ActionEvent::Result {
+                                goal_id: res_goal_id,
+                                status: GOAL_STATUS_ABORTED,
+                                data: None,
+                            });
                             return;
                         }
                     };
@@ -754,30 +838,58 @@ fn run_zenoh_action_client(
                         Ok(response) => response,
                         Err(error) => {
                             tracing::warn!("Zenoh action result error: {error}");
+                            let _ = result_tx.send(ActionEvent::Result {
+                                goal_id: res_goal_id,
+                                status: GOAL_STATUS_ABORTED,
+                                data: None,
+                            });
                             return;
                         }
                     };
                     let _guard = TypeInfoGuard::deserialize(result_info);
                     match deserialize_cdr::<GetResultResponse<BridgeMessage>>(&response) {
                         Ok(response) => {
-                            if let Some(data) = response.result.0 {
-                                let _ = result_tx.send(ActionEvent::Result(data));
-                            }
+                            let status = goal_status_to_str(response.status);
+                            let _ = result_tx.send(ActionEvent::Result {
+                                goal_id: res_goal_id,
+                                status,
+                                data: response.result.0,
+                            });
                         }
-                        Err(error) => tracing::warn!("invalid Zenoh action result: {error}"),
+                        Err(error) => {
+                            tracing::warn!("invalid Zenoh action result: {error}");
+                            let _ = result_tx.send(ActionEvent::Result {
+                                goal_id: res_goal_id,
+                                status: GOAL_STATUS_ABORTED,
+                                data: None,
+                            });
+                        }
                     }
                 });
             }
             MergedEvent::Dora(Event::Stop(_)) => break,
             MergedEvent::Dora(_) => {}
-            MergedEvent::External(ActionEvent::Feedback(data)) => node.send_output(
+            MergedEvent::External(ActionEvent::Feedback { goal_id, data }) => node.send_output(
                 "feedback".into(),
-                Default::default(),
+                goal_parameters(&goal_id),
                 StructArray::from(data),
             )?,
-            MergedEvent::External(ActionEvent::Result(data)) => {
-                node.send_output("result".into(), Default::default(), StructArray::from(data))?
-            }
+            MergedEvent::External(ActionEvent::Result {
+                goal_id,
+                status,
+                data,
+            }) => match data {
+                Some(data) => node.send_output(
+                    "result".into(),
+                    action_result_parameters(&goal_id, status),
+                    StructArray::from(data),
+                )?,
+                None => node.send_output(
+                    "result".into(),
+                    action_result_parameters(&goal_id, status),
+                    arrow::array::NullArray::new(0),
+                )?,
+            },
         }
     }
     Ok(())
@@ -1174,6 +1286,59 @@ fn goal_parameters(goal_id: &str) -> dora_message::metadata::MetadataParameters 
     let mut parameters = dora_message::metadata::MetadataParameters::default();
     parameters.insert(GOAL_ID.to_string(), Parameter::String(goal_id.to_owned()));
     parameters
+}
+
+/// Metadata for an action result output: naming the `goal_id` and the terminal `goal_status`.
+fn action_result_parameters(
+    goal_id: &str,
+    status: &str,
+) -> dora_message::metadata::MetadataParameters {
+    let mut parameters = goal_parameters(goal_id);
+    parameters.insert(
+        GOAL_STATUS.to_string(),
+        Parameter::String(status.to_owned()),
+    );
+    parameters
+}
+
+/// Resolve the goal ID for an action client goal input.
+///
+/// If the caller provided a `goal_id` in `parameters`, preserve it so the caller
+/// can correlate feedback and results to this specific goal. Otherwise, fall back
+/// to the ROS UUID.
+fn resolve_action_goal_id(
+    parameters: &dora_message::metadata::MetadataParameters,
+    ros_goal_id: &ros2_client::action::GoalId,
+) -> String {
+    get_string_param(parameters, GOAL_ID)
+        .map(str::to_owned)
+        .unwrap_or_else(|| ros_goal_id.uuid.to_string())
+}
+
+/// Map a [`GoalStatusEnum`](ros2_client::action::GoalStatusEnum) from a
+/// `GetResult` response to a terminal `goal_status` string (`succeeded`,
+/// `aborted`, or `canceled`) so `recv_action_result` never hangs on
+/// `Unknown` or non-terminal statuses.
+fn goal_status_to_str(status: ros2_client::action::GoalStatusEnum) -> &'static str {
+    use ros2_client::action::GoalStatusEnum as S;
+    match status {
+        S::Succeeded => GOAL_STATUS_SUCCEEDED,
+        S::Canceled => GOAL_STATUS_CANCELED,
+        S::Aborted | S::Accepted | S::Executing | S::Canceling | S::Unknown => GOAL_STATUS_ABORTED,
+    }
+}
+
+/// Emit an empty `result` message with `goal_status: "aborted"` directly from
+/// the main event loop so callers waiting in `recv_action_result` unblock
+/// without risking bounded-channel deadlock.
+fn emit_aborted_result(node: &mut DoraNode, goal_id: &str, context: &str) {
+    if let Err(e) = node.send_output(
+        "result".into(),
+        action_result_parameters(goal_id, GOAL_STATUS_ABORTED),
+        arrow::array::NullArray::new(0),
+    ) {
+        tracing::warn!("failed to emit aborted result for {context}: {e}");
+    }
 }
 
 /// Tell the handler that the goal `goal_id` is being canceled.
@@ -1726,7 +1891,8 @@ const SERVICE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Timeout for action goal sends (30 seconds).
 const ACTION_GOAL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Timeout for action result retrieval (5 minutes, actions can be long-running).
+/// Timeout for action result retrieval (5 minutes; used as an inactivity timeout
+/// on the DDS action client and as a send timeout on the action server).
 const ACTION_RESULT_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn run_service_client(
@@ -1977,11 +2143,65 @@ fn run_action_client(
     let goal_limit = ConcurrentGoalLimit::new(MAX_CONCURRENT_GOALS);
 
     // Channel for feedback and result from background threads.
-    // Bounded at 16 per concurrent goal to provide backpressure — if the main
-    // loop can't keep up, feedback threads will block rather than consume
-    // unbounded memory. `tx` is cloned per-goal; when the loop breaks on Stop,
+    // Bounded at 2 * MAX_CONCURRENT_GOALS to provide backpressure — if the main
+    // loop can't keep up, background threads will block rather than consume
+    // unbounded memory. `tx` is cloned per-task; when the loop breaks on Stop,
     // background threads detect the closed channel and exit.
     let (tx, rx) = flume::bounded::<ActionEvent>(MAX_CONCURRENT_GOALS * 2);
+
+    struct ActiveDdsGoal {
+        caller_goal_id: String,
+        activity: Arc<ActivityTracker>,
+    }
+
+    let active_goals: Arc<
+        std::sync::Mutex<std::collections::BTreeMap<ros2_client::action::GoalId, ActiveDdsGoal>>,
+    > = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+
+    // Single shared feedback reader thread: `feedback_subscription()` is a
+    // shared DDS DataReader, so spawning one reader per goal would cause
+    // earlier threads (which never exit) to steal samples from newer goals.
+    let feedback_tx = tx.clone();
+    let fb_type_info = feedback_type_info;
+    let fb_client = client.clone();
+    let active_goals_fb = active_goals.clone();
+    std::thread::spawn(move || {
+        let _guard = TypeInfoGuard::deserialize(fb_type_info);
+        let stream = fb_client.feedback_subscription().async_stream();
+        futures::pin_mut!(stream);
+        futures::executor::block_on(async {
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok((ros2_client::action::FeedbackMessage { goal_id, feedback }, _)) => {
+                        let target = active_goals_fb.lock().ok().and_then(|g| {
+                            g.get(&goal_id)
+                                .map(|entry| (entry.caller_goal_id.clone(), entry.activity.clone()))
+                        });
+                        let Some((caller_goal_id, activity)) = target else {
+                            continue;
+                        };
+                        activity.touch();
+                        if let Some(data) = feedback.0 {
+                            if feedback_tx
+                                .send(ActionEvent::Feedback {
+                                    goal_id: caller_goal_id,
+                                    data,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        } else {
+                            tracing::warn!("action feedback contained no data");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("action feedback error: {e:?}");
+                    }
+                }
+            }
+        });
+    });
 
     let rx_stream = rx.into_stream();
     let merged = dora_events.merge_external(Box::pin(rx_stream));
@@ -1991,7 +2211,7 @@ fn run_action_client(
         match event {
             MergedEvent::Dora(Event::Input {
                 id: _,
-                metadata: _,
+                metadata,
                 data,
             }) => {
                 // Before the first goal, wait for the server, on both sides of
@@ -2022,112 +2242,189 @@ fn run_action_client(
                         tracing::warn!(
                             "max concurrent goals ({MAX_CONCURRENT_GOALS}) reached, dropping goal"
                         );
+                        let fallback_id = ros2_client::action::GoalId::new_random();
+                        let dropped_goal_id =
+                            resolve_action_goal_id(&metadata.parameters, &fallback_id);
+                        emit_aborted_result(
+                            &mut node,
+                            &dropped_goal_id,
+                            "DDS goal dropped at concurrency limit",
+                        );
                         continue;
                     }
                 };
 
                 let array_data = data.as_array().to_data();
 
+                let goal_id = ros2_client::action::GoalId::new_random();
+                let caller_goal_id = resolve_action_goal_id(&metadata.parameters, &goal_id);
+                let activity = Arc::new(ActivityTracker::new());
+
+                // Register before send_goal so early feedback arriving before the
+                // response still resets the inactivity timer and carries caller_goal_id.
+                if let Ok(mut g) = active_goals.lock() {
+                    g.insert(
+                        goal_id,
+                        ActiveDdsGoal {
+                            caller_goal_id: caller_goal_id.clone(),
+                            activity: activity.clone(),
+                        },
+                    );
+                }
+
                 // Send goal with timeout (guard clears thread-local on drop)
-                let _guard = TypeInfoGuard::serialize(goal_type_info.clone());
+                let serialize_guard = TypeInfoGuard::serialize(goal_type_info.clone());
                 // As for service calls, a goal the server does not answer in
                 // time fails only that goal, not the whole action bridge.
-                let Some((goal_id, send_goal_response)) = dds_call_or_warn(
-                    futures::executor::block_on(async {
-                        let send = client.async_send_goal(BridgeMessage(Some(array_data)));
-                        futures::pin_mut!(send);
-                        let timeout = futures_timer::Delay::new(ACTION_GOAL_TIMEOUT);
-                        match futures::future::select(send, timeout).await {
-                            futures::future::Either::Left((result, _)) => {
-                                result.map_err(DdsCallFailure::from)
-                            }
-                            futures::future::Either::Right(_) => {
-                                Err(DdsCallFailure::TimedOut(ACTION_GOAL_TIMEOUT))
-                            }
+                let send_result = futures::executor::block_on(async {
+                    let send = client.goal_client().async_call_service(
+                        ros2_client::action::SendGoalRequest {
+                            goal_id,
+                            goal: BridgeMessage(Some(array_data)),
+                        },
+                    );
+                    futures::pin_mut!(send);
+                    let timeout = futures_timer::Delay::new(ACTION_GOAL_TIMEOUT);
+                    match futures::future::select(send, timeout).await {
+                        futures::future::Either::Left((result, _)) => {
+                            result.map_err(DdsCallFailure::from)
                         }
-                    }),
-                    "failed to send ROS2 action goal",
-                )?
+                        futures::future::Either::Right(_) => {
+                            Err(DdsCallFailure::TimedOut(ACTION_GOAL_TIMEOUT))
+                        }
+                    }
+                });
+                drop(serialize_guard);
+                let timed_out = matches!(send_result, Err(DdsCallFailure::TimedOut(_)));
+                let Some(send_goal_response) =
+                    dds_call_or_warn(send_result, "failed to send ROS2 action goal")?
                 else {
+                    if let Ok(mut g) = active_goals.lock() {
+                        g.remove(&goal_id);
+                    }
+                    if timed_out {
+                        // Best-effort cancel: a send-goal timeout does not guarantee the
+                        // server never accepted the goal.
+                        futures::executor::block_on(async {
+                            let cancel = client.async_cancel_goal(
+                                goal_id,
+                                ros2_client::builtin_interfaces::Time::ZERO,
+                            );
+                            futures::pin_mut!(cancel);
+                            let cancel_timeout = futures_timer::Delay::new(Duration::from_secs(5));
+                            let _ = futures::future::select(cancel, cancel_timeout).await;
+                        });
+                    }
+                    // Emit directly via node.send_output (avoids deadlock on bounded tx).
+                    emit_aborted_result(&mut node, &caller_goal_id, "DDS send-goal failure");
                     continue;
                 };
 
                 if !send_goal_response.accepted {
+                    if let Ok(mut g) = active_goals.lock() {
+                        g.remove(&goal_id);
+                    }
                     tracing::warn!("action goal was rejected by server");
+                    emit_aborted_result(&mut node, &caller_goal_id, "rejected DDS goal");
                     continue;
                 }
-
-                // Spawn feedback reader thread
-                let feedback_tx = tx.clone();
-                let fb_type_info = feedback_type_info.clone();
-                let client_ref = client.clone();
-                std::thread::spawn(move || {
-                    let _guard = TypeInfoGuard::deserialize(fb_type_info);
-                    let stream = client_ref.feedback_stream(goal_id);
-                    futures::pin_mut!(stream);
-                    futures::executor::block_on(async {
-                        while let Some(item) = stream.next().await {
-                            match item {
-                                Ok(msg) => {
-                                    if let Some(data) = msg.0 {
-                                        if feedback_tx.send(ActionEvent::Feedback(data)).is_err() {
-                                            break;
-                                        }
-                                    } else {
-                                        tracing::warn!("action feedback contained no data");
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("action feedback error: {e:?}");
-                                }
-                            }
-                        }
-                    });
-                });
 
                 // Spawn result reader thread
                 let result_tx = tx.clone();
                 let res_type_info = result_type_info.clone();
                 let client_ref = client.clone();
+                let res_goal_id = caller_goal_id;
+                let active_goals_res = active_goals.clone();
                 std::thread::spawn(move || {
                     let _permit = permit;
-                    let _guard = TypeInfoGuard::deserialize(res_type_info);
-                    let result = futures::executor::block_on(async {
-                        let recv = client_ref.async_request_result(goal_id);
-                        futures::pin_mut!(recv);
-                        let timeout = futures_timer::Delay::new(ACTION_RESULT_TIMEOUT);
-                        match futures::future::select(recv, timeout).await {
-                            futures::future::Either::Left((result, _)) => Some(result),
-                            futures::future::Either::Right(_) => {
-                                tracing::warn!("action result timed out");
-                                None
+                    struct ActiveDdsGoalGuard {
+                        goals: Arc<
+                            std::sync::Mutex<
+                                std::collections::BTreeMap<
+                                    ros2_client::action::GoalId,
+                                    ActiveDdsGoal,
+                                >,
+                            >,
+                        >,
+                        id: ros2_client::action::GoalId,
+                    }
+                    impl Drop for ActiveDdsGoalGuard {
+                        fn drop(&mut self) {
+                            if let Ok(mut g) = self.goals.lock() {
+                                g.remove(&self.id);
                             }
                         }
-                    });
-                    if let Some(Ok((_status, msg))) = result {
-                        if let Some(data) = msg.0 {
-                            let _ = result_tx.send(ActionEvent::Result(data));
-                        } else {
-                            tracing::warn!("action result contained no data");
+                    }
+                    let _active_guard = ActiveDdsGoalGuard {
+                        goals: active_goals_res,
+                        id: goal_id,
+                    };
+                    let _guard = TypeInfoGuard::deserialize(res_type_info);
+                    match futures::executor::block_on(wait_with_inactivity_timeout(
+                        client_ref.async_request_result(goal_id),
+                        &activity,
+                        ACTION_RESULT_TIMEOUT,
+                    )) {
+                        Some(Ok((status, msg))) => {
+                            let status = goal_status_to_str(status);
+                            let _ = result_tx.send(ActionEvent::Result {
+                                goal_id: res_goal_id,
+                                status,
+                                data: msg.0,
+                            });
                         }
-                    } else if let Some(Err(e)) = result {
-                        tracing::warn!("action result error: {e:?}");
+                        Some(Err(e)) => {
+                            tracing::warn!("action result error: {e:?}");
+                            let _ = result_tx.send(ActionEvent::Result {
+                                goal_id: res_goal_id,
+                                status: GOAL_STATUS_ABORTED,
+                                data: None,
+                            });
+                        }
+                        None => {
+                            tracing::warn!(
+                                "action result timed out after {:?} of inactivity",
+                                ACTION_RESULT_TIMEOUT
+                            );
+                            let _ = result_tx.send(ActionEvent::Result {
+                                goal_id: res_goal_id,
+                                status: GOAL_STATUS_ABORTED,
+                                data: None,
+                            });
+                        }
                     }
                 });
             }
             MergedEvent::Dora(Event::Stop(_)) => break,
             MergedEvent::Dora(_) => {}
             MergedEvent::External(action_event) => match action_event {
-                ActionEvent::Feedback(data) => {
+                ActionEvent::Feedback { goal_id, data } => {
                     node.send_output(
                         "feedback".into(),
-                        Default::default(),
+                        goal_parameters(&goal_id),
                         StructArray::from(data),
                     )?;
                 }
-                ActionEvent::Result(data) => {
-                    node.send_output("result".into(), Default::default(), StructArray::from(data))?;
-                }
+                ActionEvent::Result {
+                    goal_id,
+                    status,
+                    data,
+                } => match data {
+                    Some(data) => {
+                        node.send_output(
+                            "result".into(),
+                            action_result_parameters(&goal_id, status),
+                            StructArray::from(data),
+                        )?;
+                    }
+                    None => {
+                        node.send_output(
+                            "result".into(),
+                            action_result_parameters(&goal_id, status),
+                            arrow::array::NullArray::new(0),
+                        )?;
+                    }
+                },
             },
         }
     }
@@ -2136,8 +2433,15 @@ fn run_action_client(
 }
 
 enum ActionEvent {
-    Feedback(ArrayData),
-    Result(ArrayData),
+    Feedback {
+        goal_id: String,
+        data: ArrayData,
+    },
+    Result {
+        goal_id: String,
+        status: &'static str,
+        data: Option<ArrayData>,
+    },
 }
 
 enum ServerEvent {
@@ -2609,6 +2913,59 @@ fn block_on_result_timeout<F: std::future::Future>(send: F) -> Option<F::Output>
             futures::future::Either::Right(_) => None,
         }
     })
+}
+
+/// Tracks the last-activity timestamp for an in-flight action goal so that
+/// [`wait_with_inactivity_timeout`] only times out after `timeout` elapses
+/// with no recorded activity (e.g. feedback messages).
+struct ActivityTracker {
+    origin: std::time::Instant,
+    last_activity_ms: std::sync::atomic::AtomicU64,
+}
+
+impl ActivityTracker {
+    fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let elapsed_ms = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_activity_ms
+            .store(elapsed_ms, std::sync::atomic::Ordering::Release);
+    }
+
+    fn idle_duration(&self) -> Duration {
+        let last_ms = self
+            .last_activity_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        let now_ms = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
+}
+
+/// Awaits `future` until it resolves or `timeout` elapses without any
+/// [`ActivityTracker::touch`] calls. Returns `None` on inactivity timeout.
+async fn wait_with_inactivity_timeout<F: std::future::Future>(
+    future: F,
+    activity: &ActivityTracker,
+    timeout: Duration,
+) -> Option<F::Output> {
+    futures::pin_mut!(future);
+    loop {
+        let remaining = timeout.checked_sub(activity.idle_duration())?;
+        let delay = futures_timer::Delay::new(remaining);
+        match futures::future::select(future.as_mut(), delay).await {
+            futures::future::Either::Left((output, _)) => return Some(output),
+            futures::future::Either::Right(_) => {
+                if activity.idle_duration() >= timeout {
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 /// The Zenoh `GetResult` reply for a goal the server doesn't know:
@@ -3689,6 +4046,171 @@ mod zenoh_goal_status_tests {
             zenoh_result_goal_status(Some("")),
             GoalStatusEnum::Aborted
         ));
+    }
+}
+
+#[cfg(test)]
+mod action_client_metadata_tests {
+    use super::ros2_client::action::{GoalId, GoalStatusEnum};
+    use super::{
+        GOAL_ID, GOAL_STATUS, GOAL_STATUS_ABORTED, GOAL_STATUS_CANCELED, GOAL_STATUS_SUCCEEDED,
+        action_result_parameters, goal_parameters, goal_status_to_str, resolve_action_goal_id,
+    };
+    use dora_message::metadata::{MetadataParameters, Parameter, get_string_param};
+
+    #[test]
+    fn goal_status_mapping() {
+        assert_eq!(
+            goal_status_to_str(GoalStatusEnum::Succeeded),
+            GOAL_STATUS_SUCCEEDED
+        );
+        assert_eq!(
+            goal_status_to_str(GoalStatusEnum::Aborted),
+            GOAL_STATUS_ABORTED
+        );
+        assert_eq!(
+            goal_status_to_str(GoalStatusEnum::Canceled),
+            GOAL_STATUS_CANCELED
+        );
+        assert_eq!(
+            goal_status_to_str(GoalStatusEnum::Accepted),
+            GOAL_STATUS_ABORTED
+        );
+        assert_eq!(
+            goal_status_to_str(GoalStatusEnum::Executing),
+            GOAL_STATUS_ABORTED
+        );
+        assert_eq!(
+            goal_status_to_str(GoalStatusEnum::Canceling),
+            GOAL_STATUS_ABORTED
+        );
+        assert_eq!(
+            goal_status_to_str(GoalStatusEnum::Unknown),
+            GOAL_STATUS_ABORTED
+        );
+    }
+
+    #[test]
+    fn goal_parameters_contain_goal_id() {
+        let params = goal_parameters("test-goal-uuid");
+        assert_eq!(get_string_param(&params, GOAL_ID), Some("test-goal-uuid"));
+        assert_eq!(get_string_param(&params, GOAL_STATUS), None);
+    }
+
+    #[test]
+    fn action_result_parameters_contain_goal_id_and_status() {
+        let params = action_result_parameters("test-goal-uuid", GOAL_STATUS_SUCCEEDED);
+        assert_eq!(get_string_param(&params, GOAL_ID), Some("test-goal-uuid"));
+        assert_eq!(
+            get_string_param(&params, GOAL_STATUS),
+            Some(GOAL_STATUS_SUCCEEDED)
+        );
+
+        // The bridge emits GOAL_STATUS_ABORTED for all client-side failure cases
+        // (rejected goal, send-goal timeout, undecodable response) so that
+        // recv_action_result — which only treats succeeded/aborted/canceled as
+        // terminal — unblocks immediately.
+        let aborted_params = action_result_parameters("test-goal-uuid", GOAL_STATUS_ABORTED);
+        assert_eq!(
+            get_string_param(&aborted_params, GOAL_STATUS),
+            Some(GOAL_STATUS_ABORTED)
+        );
+
+        let canceled_params = action_result_parameters("test-goal-uuid", GOAL_STATUS_CANCELED);
+        assert_eq!(
+            get_string_param(&canceled_params, GOAL_STATUS),
+            Some(GOAL_STATUS_CANCELED)
+        );
+    }
+
+    #[test]
+    fn resolve_action_goal_id_uses_caller_id_when_present() {
+        let mut params = MetadataParameters::default();
+        params.insert(
+            GOAL_ID.to_string(),
+            Parameter::String("custom-handler-goal-123".to_string()),
+        );
+        let ros_goal_id = GoalId::new_random();
+
+        let resolved = resolve_action_goal_id(&params, &ros_goal_id);
+        assert_eq!(resolved, "custom-handler-goal-123");
+
+        // Verify output parameters carry caller's goal_id
+        let feedback_params = goal_parameters(&resolved);
+        assert_eq!(
+            get_string_param(&feedback_params, GOAL_ID),
+            Some("custom-handler-goal-123")
+        );
+
+        let result_params = action_result_parameters(&resolved, GOAL_STATUS_SUCCEEDED);
+        assert_eq!(
+            get_string_param(&result_params, GOAL_ID),
+            Some("custom-handler-goal-123")
+        );
+        assert_eq!(
+            get_string_param(&result_params, GOAL_STATUS),
+            Some(GOAL_STATUS_SUCCEEDED)
+        );
+    }
+
+    #[test]
+    fn resolve_action_goal_id_falls_back_to_ros_uuid() {
+        let params = MetadataParameters::default();
+        let ros_goal_id = GoalId::new_random();
+        let expected_uuid = ros_goal_id.uuid.to_string();
+
+        let resolved = resolve_action_goal_id(&params, &ros_goal_id);
+        assert_eq!(resolved, expected_uuid);
+
+        let feedback_params = goal_parameters(&resolved);
+        assert_eq!(
+            get_string_param(&feedback_params, GOAL_ID),
+            Some(expected_uuid.as_str())
+        );
+    }
+
+    #[test]
+    fn inactivity_timeout_returns_immediately_when_future_is_ready() {
+        let activity = super::ActivityTracker::new();
+        let result = futures::executor::block_on(super::wait_with_inactivity_timeout(
+            futures::future::ready(7),
+            &activity,
+            std::time::Duration::from_millis(50),
+        ));
+        assert_eq!(result, Some(7));
+    }
+
+    #[test]
+    fn inactivity_timeout_returns_none_when_idle() {
+        let activity = super::ActivityTracker::new();
+        let result = futures::executor::block_on(super::wait_with_inactivity_timeout(
+            futures::future::pending::<()>(),
+            &activity,
+            std::time::Duration::from_millis(30),
+        ));
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn inactivity_timeout_resets_on_activity() {
+        let activity = std::sync::Arc::new(super::ActivityTracker::new());
+        let activity_bg = activity.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                activity_bg.touch();
+            }
+        });
+        let result = futures::executor::block_on(super::wait_with_inactivity_timeout(
+            async {
+                futures_timer::Delay::new(std::time::Duration::from_millis(90)).await;
+                42
+            },
+            &activity,
+            std::time::Duration::from_millis(55),
+        ));
+        handle.join().expect("touch thread panicked");
+        assert_eq!(result, Some(42));
     }
 }
 
