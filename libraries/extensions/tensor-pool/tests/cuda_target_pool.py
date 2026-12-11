@@ -55,7 +55,9 @@ if role == 'sender':
                     f'pool allocated on GPU {attributes.device}, expected {target}')
                 print(f'Pool allocation verified on cuda:{target}', flush=True)
             else:
-                node.write_tensor_pool(pool, info)
+                # Writes pass the tensor itself (DLPack); registration above
+                # keeps covering the legacy get_tensor_info dict.
+                node.write_tensor_pool(pool, tensor)
             assert torch.cuda.current_device() == ambient, 'ambient device changed'
             node.send_output('data', pool if sequence == 0 else pa.array([]),
                              {'sequence': sequence, 'sha256': expected})
