@@ -10,8 +10,16 @@
 //! With a `goal_response` output (wired to the bridge's `goal_response`
 //! input), the handler decides each goal: it rejects an order outside `0..=MAX_ORDER`, whose last
 //! value would overflow `i32`, and accepts the rest.
+//!
+//! `goal` and `cancel` are separate inputs, and a node's event stream does not
+//! keep separate inputs in order, so a cancel sent right after its goal can be
+//! delivered first. The handler remembers such early cancels and cancels the
+//! goal as soon as it arrives (dora-rs/dora#4440).
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
 use arrow::array::{Array, BooleanArray, Int32Array, Int32Builder, ListBuilder, StructArray};
 use arrow::datatypes::Field;
@@ -22,6 +30,11 @@ use dora_node_api::{
 
 /// The largest order whose Fibonacci sequence fits in `i32`.
 const MAX_ORDER: i32 = 46;
+
+/// How many cancels for not-yet-seen goals to remember. A cancel for a goal
+/// that already finished lands here too and is never claimed, so the set is
+/// bounded and evicts its oldest entry.
+const MAX_EARLY_CANCELS: usize = 64;
 
 /// A goal being computed: its metadata (with `goal_id`), its order, and the
 /// sequence so far.
@@ -42,6 +55,8 @@ fn main() -> eyre::Result<()> {
         .outputs
         .contains(goal_response_output.as_str());
     let mut goals: BTreeMap<String, Goal> = BTreeMap::new();
+    // Cancels that arrived before their goal; see the module docs.
+    let mut early_cancels: VecDeque<String> = VecDeque::new();
 
     while let Some(event) = events.recv() {
         match event {
@@ -74,14 +89,17 @@ fn main() -> eyre::Result<()> {
                             continue;
                         }
                     }
-                    goals.insert(
-                        goal_id,
-                        Goal {
-                            params,
-                            order,
-                            sequence: Vec::new(),
-                        },
-                    );
+                    let goal = Goal {
+                        params,
+                        order,
+                        sequence: Vec::new(),
+                    };
+                    if let Some(pos) = early_cancels.iter().position(|id| *id == goal_id) {
+                        early_cancels.remove(pos);
+                        cancel(&mut node, &result_output, &goal_id, goal)?;
+                        continue;
+                    }
+                    goals.insert(goal_id, goal);
                 }
                 "tick" => {
                     // One step of every goal; finished goals send their result.
@@ -118,17 +136,17 @@ fn main() -> eyre::Result<()> {
                     let Some(goal_id) = get_string_param(&metadata.parameters, GOAL_ID) else {
                         continue;
                     };
-                    // A goal that already finished has nothing left to cancel.
-                    let Some(mut goal) = goals.remove(goal_id) else {
-                        continue;
-                    };
-                    goal.params.insert(
-                        GOAL_STATUS.to_string(),
-                        Parameter::String(GOAL_STATUS_CANCELED.to_string()),
-                    );
-                    let result = make_list_struct("sequence", &goal.sequence)?;
-                    node.send_output(result_output.clone(), goal.params, result)?;
-                    println!("Canceled {goal_id} at sequence={:?}", goal.sequence);
+                    match goals.remove(goal_id) {
+                        Some(goal) => cancel(&mut node, &result_output, goal_id, goal)?,
+                        // Either the goal already finished, or it has not
+                        // been delivered yet: remember it for the latter.
+                        None => {
+                            if early_cancels.len() == MAX_EARLY_CANCELS {
+                                early_cancels.pop_front();
+                            }
+                            early_cancels.push_back(goal_id.to_owned());
+                        }
+                    }
                 }
                 other => eprintln!("Ignoring unexpected input `{other}`"),
             },
@@ -140,6 +158,23 @@ fn main() -> eyre::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// End `goal` as canceled, with the steps computed so far.
+fn cancel(
+    node: &mut DoraNode,
+    result_output: &DataId,
+    goal_id: &str,
+    mut goal: Goal,
+) -> eyre::Result<()> {
+    goal.params.insert(
+        GOAL_STATUS.to_string(),
+        Parameter::String(GOAL_STATUS_CANCELED.to_string()),
+    );
+    let result = make_list_struct("sequence", &goal.sequence)?;
+    node.send_output(result_output.clone(), goal.params, result)?;
+    println!("Canceled {goal_id} at sequence={:?}", goal.sequence);
     Ok(())
 }
 
