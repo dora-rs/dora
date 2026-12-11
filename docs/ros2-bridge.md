@@ -19,6 +19,7 @@ There are **two ways** to use the bridge, covered in this guide:
 | Action client | `action` + `role: client` | Send goals, receive feedback + result |
 | Action server | `action` + `role: server` | Receive goals, send feedback + result |
 | QoS policies | `qos` | Reliability, durability, history, liveliness |
+| DDS Security | `security` | Authenticate and encrypt DDS traffic with an SROS2 enclave (DDS only) |
 | Auto-spawn | Automatic | Bridge binary spawned by daemon as a Custom node |
 
 ---
@@ -701,6 +702,46 @@ servers always publish the status reliable, `transient_local`, keep-last `1`
 client's status subscription keeps the given QoS: a volatile subscription
 matches any server's status writer.
 
+### DDS Security (DDS only)
+
+Optional OMG DDS Security (authentication, access control, and encryption via an
+SROS2 enclave) is available on the **DDS transport only**:
+
+- **Build with the `security` feature.** Neither `dora-ros2-bridge-node` nor the
+  `dora-rs` Python wheel enables DDS Security by default. Build with
+  `--features security` (otherwise startup fails with
+  `compiled without the 'security' feature`):
+
+  ```bash
+  cargo install --git https://github.com/dora-rs/dora dora-ros2-bridge-node --features security
+  maturin build -m apis/python/node/Cargo.toml --features security
+  ```
+
+- **Provide an SROS2 enclave directory.** Set `ros2.security` in YAML (or pass
+  `Ros2Transport.dds_secure(path)` in Python) to a directory containing all six
+  required SROS2 files:
+  - `identity_ca.cert.pem`
+  - `cert.pem`
+  - `key.pem`
+  - `permissions_ca.cert.pem`
+  - `governance.p7s`
+  - `permissions.p7s`
+
+- **DDS transport only.** Combining `security:` with `transport.kind: zenoh` is
+  rejected by dataflow validation and at bridge startup.
+
+```yaml
+nodes:
+  - id: secure_bridge
+    ros2:
+      topic: /chatter
+      message_type: std_msgs/String
+      direction: subscribe
+      security: /etc/ros/security/enclaves/my_node
+    outputs:
+      - chatter
+```
+
 ---
 
 ## Data Format: Arrow Structs
@@ -849,6 +890,7 @@ nodes:
       # --- Optional ROS2 node config ---
       namespace: /                     # ROS2 namespace (default: "/")
       node_name: my_ros_node           # ROS2 node name (default: dora node id)
+      security: /path/to/enclave       # SROS2 credential directory (DDS only, needs `security` feature)
 
     # --- Standard Dora node fields ---
     inputs:
@@ -1128,6 +1170,16 @@ ctx = Ros2Context()
 node = ctx.new_node("my_node", "/", Ros2NodeOptions(rosout=True))
 
 qos = Ros2QosPolicies(reliable=True, keep_last=1)
+```
+
+To enable DDS Security in Python, pass `Ros2Transport.dds_secure(...)` (requires
+a wheel built with `--features security` and an SROS2 enclave containing the six
+credential files listed in [DDS Security](#dds-security-dds-only)):
+
+```python
+from dora import Ros2Context, Ros2Transport
+
+ctx = Ros2Context(transport=Ros2Transport.dds_secure("/etc/ros/security/enclaves/my_node"))
 ```
 
 | Method | Purpose |
