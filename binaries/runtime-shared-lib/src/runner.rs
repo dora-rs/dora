@@ -7,7 +7,11 @@ use dora_download::download_file;
 use dora_node_api::{Event, Parameter};
 use dora_operator_api_types::{
     DoraDropOperator, DoraInitOperator, DoraInitResult, DoraOnEvent, DoraResult, DoraStatus,
-    Metadata, OnEventResult, Output, SendOutput, safer_ffi::closure::ArcDynFn1,
+    Metadata, OnEventResult, Output, SendOutput,
+    safer_ffi::{
+        closure::ArcDynFn1,
+        layout::{self, CLayoutOf},
+    },
 };
 use dora_runtime_api::{OperatorEvent, StopReason};
 use eyre::{Context, Result, bail, eyre};
@@ -176,6 +180,11 @@ impl SharedLibraryOperator<'_> {
             send_output: ArcDynFn1::new(send_output_closure),
         };
 
+        let on_event = self
+            .bindings
+            .on_event
+            .on_event
+            .ok_or_else(|| eyre!("`dora_on_event` holds a null function pointer"))?;
         let reason = loop {
             #[allow(unused_mut)]
             let Ok(mut event) = self.incoming_events.recv() else {
@@ -270,27 +279,68 @@ impl SharedLibraryOperator<'_> {
                 }
             };
 
-            let OnEventResult {
-                result: DoraResult { error },
-                status,
-            } = unsafe {
-                (self.bindings.on_event.on_event)(
-                    &mut operator_event,
-                    &send_output,
-                    operator_context.raw,
+            // SAFETY: assumed, not checked: `dora_on_event` has exactly the
+            // `DoraOnEvent` C signature (the operator ABI contract). The three
+            // arguments are valid for the whole call: `operator_event` and
+            // `send_output` are live locals borrowed for it, and
+            // `operator_context.raw` is the context `dora_init_operator`
+            // returned, dropped only after this loop.
+            let raw_result = unsafe {
+                on_event(
+                    layout::into_raw(&mut operator_event),
+                    layout::into_raw(&send_output),
+                    layout::into_raw(operator_context.raw),
                 )
             };
-            match error {
-                Some(error) => bail!("on_event failed: {}", *error),
-                None => match status {
-                    DoraStatus::Continue => {}
-                    DoraStatus::Stop => break StopReason::ExplicitStop,
-                    DoraStatus::StopAll => break StopReason::ExplicitStopAll,
-                },
+            // SAFETY: `raw_result` comes straight from the `on_event` call above
+            // and is decoded exactly once.
+            match unsafe { decode_on_event_result(raw_result) }? {
+                DoraStatus::Continue => {}
+                DoraStatus::Stop => break StopReason::ExplicitStop,
+                DoraStatus::StopAll => break StopReason::ExplicitStopAll,
             }
         };
         Ok(reason)
     }
+}
+
+/// Decode what an operator's `on_event` returned, as its raw C layout.
+///
+/// The two fields are decoded separately, error first, so an operator error
+/// is reported (and its string freed) even when `status` is also invalid —
+/// the usual shape of a C operator that sets `result` and leaves `status`
+/// uninitialized.
+///
+/// Checked here: the error pointer is null or aligned, and the status is one
+/// of `DoraStatus`'s discriminants (a C operator can return any byte, since
+/// the header declares `typedef uint8_t DoraStatus_t`, and reading another
+/// one as the enum would be undefined behaviour).
+///
+/// # Safety
+///
+/// `raw` must come straight from an `on_event` call that follows the operator
+/// ABI, so that a non-null `raw.result.error` is a live, Rust-allocated
+/// `safer_ffi::String` whose ownership is handed to this function. It must
+/// not be decoded again: `CLayoutOf<OnEventResult>` is `Copy`, and decoding a
+/// copy would free that string twice.
+unsafe fn decode_on_event_result(raw: CLayoutOf<OnEventResult>) -> Result<DoraStatus> {
+    // SAFETY: `from_raw` runs `DoraResult`'s `is_valid` check before it
+    // transmutes; that a non-null error is live and owned by us is the
+    // caller's precondition (see `# Safety`).
+    let DoraResult { error } = unsafe { layout::from_raw::<DoraResult>(raw.result) }
+        .ok_or_else(|| eyre!("on_event returned a malformed (misaligned) error pointer"))?;
+    if let Some(error) = error {
+        bail!("on_event failed: {}", *error);
+    }
+    let raw_status = raw.status.discriminant;
+    // SAFETY: `from_raw` rejects any byte that is not a `DoraStatus`
+    // discriminant before it transmutes.
+    unsafe { layout::from_raw::<DoraStatus>(raw.status) }.ok_or_else(|| {
+        eyre!(
+            "on_event returned invalid status {raw_status} (expected 0 = Continue, 1 = Stop, \
+             or 2 = StopAll)"
+        )
+    })
 }
 
 struct OperatorContext<'lib> {
@@ -313,7 +363,9 @@ impl Drop for OperatorContext<'_> {
 struct Bindings<'lib> {
     init_operator: Symbol<'lib, DoraInitOperator>,
     drop_operator: Symbol<'lib, DoraDropOperator>,
-    on_event: Symbol<'lib, DoraOnEvent>,
+    /// Loaded as its C layout so the result can be validated before it is
+    /// read as Rust types (see the call site).
+    on_event: Symbol<'lib, CLayoutOf<DoraOnEvent>>,
 }
 
 impl<'lib> Bindings<'lib> {
@@ -354,6 +406,46 @@ fn output_parameters(open_telemetry_context: &str) -> BTreeMap<String, Parameter
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw_result(result: DoraResult, status: u8) -> CLayoutOf<OnEventResult> {
+        let mut raw = unsafe {
+            layout::into_raw(OnEventResult {
+                result,
+                status: DoraStatus::Continue,
+            })
+        };
+        raw.status.discriminant = status;
+        raw
+    }
+
+    #[test]
+    fn decode_accepts_only_the_declared_status_codes() {
+        // SAFETY: built from a valid `OnEventResult` with no error, decoded once.
+        let decode =
+            |status| unsafe { decode_on_event_result(raw_result(DoraResult::SUCCESS, status)) };
+        assert!(matches!(decode(0), Ok(DoraStatus::Continue)));
+        assert!(matches!(decode(1), Ok(DoraStatus::Stop)));
+        assert!(matches!(decode(2), Ok(DoraStatus::StopAll)));
+        for invalid in [3, 7, u8::MAX] {
+            let err = decode(invalid).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("invalid status {invalid}")),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    /// The usual C mistake: `result` set, `status` left uninitialized. The
+    /// operator's error must win over the bad status (and be freed).
+    #[test]
+    fn decode_reports_the_operator_error_before_an_invalid_status() {
+        let raw = raw_result(DoraResult::from_error("boom".into()), 0xCC);
+        // SAFETY: `raw` owns a freshly allocated error and is decoded once.
+        let err = unsafe { decode_on_event_result(raw) }
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "on_event failed: boom");
+    }
 
     #[test]
     fn output_parameters_omit_an_empty_open_telemetry_context() {
