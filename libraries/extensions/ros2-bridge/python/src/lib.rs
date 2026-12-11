@@ -3070,13 +3070,36 @@ mod publish_gil_tests {
     }
 }
 
+/// Upper bound on Python-supplied timeouts (100 years). Fits in
+/// `Instant::now() + d` on every platform (Linux, macOS, Windows), so callers
+/// of [`timeout_or`] never overflow the monotonic clock.
+const MAX_TIMEOUT: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
 /// Convert an optional `timeout_s` (seconds) from Python into a `Duration`,
 /// falling back to `default_s` for `None` and for any non-finite, negative, or
-/// overflowing value. Guards against `Duration::from_secs_f64` panicking on a
-/// NaN/inf/negative argument (a process crash from public API input).
+/// overflowing value, and clamping to [`MAX_TIMEOUT`]. Guards against
+/// `Duration::from_secs_f64` panicking on a NaN/inf/negative argument and
+/// `Instant::now() + timeout` overflowing on huge finite floats.
 fn timeout_or(timeout_s: Option<f64>, default_s: f64) -> Duration {
     let secs = timeout_s.unwrap_or(default_s);
-    Duration::try_from_secs_f64(secs).unwrap_or_else(|_| Duration::from_secs_f64(default_s))
+    Duration::try_from_secs_f64(secs)
+        .unwrap_or_else(|_| Duration::from_secs_f64(default_s))
+        .min(MAX_TIMEOUT)
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn timeout_or_clamps_huge_finite_timeouts_without_instant_overflow() {
+        let now = Instant::now();
+        for huge in [1e18, 1e19] {
+            let timeout = timeout_or(Some(huge), ACTION_RESULT_TIMEOUT_S);
+            assert_eq!(timeout, MAX_TIMEOUT);
+            assert!(now + timeout >= now);
+        }
+    }
 }
 
 fn status_enum_to_str(status: ros2_client::action::GoalStatusEnum) -> String {
