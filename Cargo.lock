@@ -2442,6 +2442,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dora-node-rtos"
+version = "1.2.0"
+
+[[package]]
 name = "dora-operator-api"
 version = "1.2.0"
 dependencies = [
@@ -2661,6 +2665,34 @@ dependencies = [
  "tracing",
  "uuid",
  "widestring",
+]
+
+[[package]]
+name = "dora-rtos-bridge"
+version = "1.2.0"
+dependencies = [
+ "arrow 59.3.3",
+ "dora-node-rtos",
+ "libc",
+ "serde",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "dora-rtos-bridge-node"
+version = "1.2.0"
+dependencies = [
+ "dora-node-api",
+ "dora-node-rtos",
+ "dora-rtos-bridge",
+ "eyre",
+ "flume 0.12.0",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -6670,6 +6702,15 @@ dependencies = [
  "serde_derive",
  "typeid",
  "unicode-ident",
+]
+
+[[package]]
+name = "rtos-bridge-loopback-tester"
+version = "1.2.0"
+dependencies = [
+ "arrow 59.3.3",
+ "dora-node-api",
+ "eyre",
 ]
 
 [[package]]

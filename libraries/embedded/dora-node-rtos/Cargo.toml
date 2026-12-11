@@ -1,0 +1,25 @@
+[package]
+name = "dora-node-rtos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+documentation.workspace = true
+readme.workspace = true
+repository.workspace = true
+publish = false # Temporary while RFC #4496 is open
+description = "Zero-allocation no_std RTOS wire protocol, lock-free SPSC rings, and shared-memory layout SDK for dora-rs"
+
+[features]
+default = []
+std = []
+
+[dependencies]
+
+# Outside the 1.x guarantee (docs/api-rust.md, "Stability scope at 1.0"):
+# the Rust Semantic Review page shows its breaking changes as allowed.
+[package.metadata.rust-semantic-review]
+allow-breaking-changes = true
+
+[lints]
+workspace = true

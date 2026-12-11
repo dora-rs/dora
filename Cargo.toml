@@ -19,6 +19,7 @@ members = [
     "binaries/runtime-python",
     "binaries/mavlink2-bridge-node",
     "binaries/ros2-bridge-node",
+    "binaries/rtos-bridge-node",
     "examples/rust-dataflow/node",
     "examples/rust-dataflow/status-node",
     "examples/rust-dataflow/sink",
@@ -55,6 +56,7 @@ members = [
     "examples/mavlink2-bridge/heartbeat-emitter",
     "examples/mavlink2-bridge/mavlink-sim",
     "examples/mavlink2-bridge/telemetry-printer-rust",
+    "examples/rtos-bridge/loopback-tester",
     "libraries/arrow-convert",
     "libraries/log-utils",
     "libraries/coordinator-store",
@@ -64,9 +66,11 @@ members = [
     "libraries/recording",
     "binaries/replay-node",
     "binaries/record-node",
+    "libraries/embedded/dora-node-rtos",
     "libraries/extensions/download",
     "libraries/extensions/telemetry/*",
     "libraries/extensions/mavlink2-bridge",
+    "libraries/extensions/rtos-bridge",
     # Opt-in tensor-pool transport. Outside the 1.0 compatibility
     # guarantees — see libraries/extensions/tensor-pool/README.md.
     "libraries/extensions/tensor-pool",
@@ -140,6 +144,8 @@ dora-ros2-bridge = { version = "=1.2.0", path = "libraries/extensions/ros2-bridg
 dora-ros2-bridge-msg-gen = { version = "=1.2.0", path = "libraries/extensions/ros2-bridge/msg-gen" }
 dora-ros2-bridge-python = { path = "libraries/extensions/ros2-bridge/python" }
 dora-mavlink2-bridge = { version = "=1.2.0", path = "libraries/extensions/mavlink2-bridge" }
+dora-node-rtos = { version = "=1.2.0", path = "libraries/embedded/dora-node-rtos" }
+dora-rtos-bridge = { version = "=1.2.0", path = "libraries/extensions/rtos-bridge" }
 dora-tensor-pool = { version = "=1.2.0", path = "libraries/extensions/tensor-pool" }
 dora-tensor-pool-python = { version = "=1.2.0", path = "libraries/extensions/tensor-pool/python" }
 dora-message = { version = "=1.2.0", path = "libraries/message" }
