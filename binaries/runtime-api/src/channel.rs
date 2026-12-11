@@ -171,13 +171,17 @@ impl InputBuffer {
         // away, so a flush applied only there finds nothing to clear: the
         // stale chunks wait here instead. Service/action correlations are
         // kept, since their callers are waiting for them.
-        if is_flush(&event) {
+        if state.queued > 0 && is_flush(&event) {
             let before = self.queue.len();
             self.queue.retain(|queued| {
                 !matches!(queued, Event::Input { id: other, .. } if other == id)
                     || is_correlated(queued)
             });
-            state.queued -= before - self.queue.len();
+            let drained = before - self.queue.len();
+            state.queued -= drained;
+            if drained > 0 {
+                tracing::debug!("flushed {drained} queued event(s) for operator input `{id}`");
+            }
         }
 
         // A counter rather than a scan of the queue: once the operator lags,
@@ -368,15 +372,16 @@ mod tests {
         assert_eq!(queued(&buffer, &b), Some(0));
     }
 
-    fn correlated_input_event(id: &str, request_id: &str) -> Event {
+    fn input_with(id: &str, key: &str, value: Parameter) -> Event {
         let mut event = input_event(id);
         if let Event::Input { metadata, .. } = &mut event {
-            metadata.parameters.insert(
-                REQUEST_ID.to_string(),
-                Parameter::String(request_id.to_string()),
-            );
+            metadata.parameters.insert(key.to_string(), value);
         }
         event
+    }
+
+    fn correlated_input_event(id: &str, request_id: &str) -> Event {
+        input_with(id, REQUEST_ID, Parameter::String(request_id.to_string()))
     }
 
     fn request_ids(buffer: &InputBuffer) -> Vec<Option<String>> {
@@ -433,16 +438,6 @@ mod tests {
         assert_eq!(queued(&buffer, &DataId::from("x".to_string())), Some(1));
     }
 
-    fn flush_input_event(id: &str) -> Event {
-        let mut event = input_event(id);
-        if let Event::Input { metadata, .. } = &mut event {
-            metadata
-                .parameters
-                .insert(FLUSH.to_string(), Parameter::Bool(true));
-        }
-        event
-    }
-
     // `flush: true` discards the older queued events of its own input, keeps
     // other inputs and service/action correlations, and is itself queued.
     #[test]
@@ -456,7 +451,7 @@ mod tests {
         buffer.add_event(input_event("a"));
         buffer.add_event(closed_event("c"));
 
-        buffer.add_event(flush_input_event("a"));
+        buffer.add_event(input_with("a", FLUSH, Parameter::Bool(true)));
 
         assert_eq!(queued_ids(&buffer), ["a", "b", "c", "a"]);
         assert_eq!(request_ids(&buffer), [Some("A".into()), None, None, None]);
@@ -469,13 +464,7 @@ mod tests {
     fn flush_false_keeps_queued_events() {
         let mut buffer = InputBuffer::new(BTreeMap::new());
         buffer.add_event(input_event("a"));
-        let mut event = input_event("a");
-        if let Event::Input { metadata, .. } = &mut event {
-            metadata
-                .parameters
-                .insert(FLUSH.to_string(), Parameter::Bool(false));
-        }
-        buffer.add_event(event);
+        buffer.add_event(input_with("a", FLUSH, Parameter::Bool(false)));
         assert_eq!(queued_ids(&buffer), ["a", "a"]);
     }
 
