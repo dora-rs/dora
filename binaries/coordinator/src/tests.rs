@@ -4537,6 +4537,59 @@ async fn close_topic_subscribers_on_finish_drains_all_subscribers() {
     assert!(got2.is_none(), "subscriber 2 must see EOF");
 }
 
+/// In a real CLI connection all subscriptions share one frame channel, and the
+/// connection keeps its own sender for later subscriptions, so closing a
+/// subscriber never ends that channel: the CLI saw no end, and `dora topic
+/// echo` waited forever after the dataflow had finished. Finishing must
+/// signal each subscription's end on the connection, and leave its queued
+/// frames in the channel so the connection sends them first.
+#[tokio::test]
+async fn close_topic_subscribers_on_finish_signals_end_on_a_shared_connection() {
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let daemon_id = DaemonId::new(Some("m1".to_string()));
+    let node_id: dora_core::config::NodeId = "sender".to_string().into();
+    let mut dataflow = test_running_dataflow(dataflow_id, daemon_id, node_id);
+
+    let (connection, mut frames, mut ended) = crate::topic_subscriber::topic_frame_channel(4);
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    for id in [first, second] {
+        dataflow.topic_subscribers.insert(
+            id,
+            crate::topic_subscriber::TopicSubscriber::new(BTreeMap::new(), connection.clone()),
+        );
+    }
+    let queued = dataflow
+        .topic_subscribers
+        .get_mut(&first)
+        .unwrap()
+        .send_frame(
+            crate::topic_subscriber::TopicFrame {
+                subscription_id: first,
+                payload: std::sync::Arc::new(b"last".to_vec()),
+            },
+            tokio::time::Instant::now(),
+        )
+        .unwrap();
+    assert_eq!(queued, crate::topic_subscriber::FrameSent::Queued);
+
+    super::close_topic_subscribers_on_finish(&mut dataflow);
+
+    let mut ended_ids = vec![ended.try_recv().unwrap(), ended.try_recv().unwrap()];
+    ended_ids.sort();
+    let mut expected = vec![first, second];
+    expected.sort();
+    assert_eq!(ended_ids, expected, "each subscription's end is signalled");
+    assert!(ended.try_recv().is_err(), "each end is signalled once");
+    assert!(
+        dataflow.topic_subscribers.values().all(|s| s.is_closed()),
+        "the subscribers are closed"
+    );
+    let frame = frames
+        .try_recv()
+        .expect("the queued frame is still there to flush");
+    assert_eq!(frame.payload.as_slice(), b"last");
+}
+
 /// Source-level guard that the DataflowFinishedOnDaemon dispatch still
 /// calls the cleanup helper. A refactor that moves the branch but forgets
 /// to keep the call wired up would leave the helper unreferenced from
