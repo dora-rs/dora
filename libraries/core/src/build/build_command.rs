@@ -27,6 +27,34 @@ const LOCAL_DORA_WHEEL_CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 6
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x00000100000001b3;
 
+/// Environment variables that must never reach build commands or managed
+/// Python tooling: daemon/coordinator secrets and loader-hijack vectors.
+const BUILD_ENV_DENYLIST: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DORA_AUTH_TOKEN",
+    "DORA_MEMORY_POOL_AUTH_TOKEN",
+    "DORA_ALLOW_SHELL_NODES",
+];
+
+fn scrub_sensitive_build_env(cmd: &mut Command) {
+    for key in BUILD_ENV_DENYLIST {
+        cmd.env_remove(key);
+    }
+}
+
+/// Apply descriptor `envs` while stripping sensitive daemon/loader variables
+/// so neither inheritance nor a node `env:` block can pass them to build tools.
+fn configure_build_env(cmd: &mut Command, envs: &Option<BTreeMap<String, EnvValue>>) {
+    if let Some(envs) = envs {
+        for (key, value) in envs {
+            cmd.env(key, value.to_string());
+        }
+    }
+    scrub_sensitive_build_env(cmd);
+}
+
 #[derive(Debug)]
 struct LocalDoraPythonSource {
     package_dir: PathBuf,
@@ -71,12 +99,7 @@ pub async fn run_build_command(
         cmd.args(split);
 
         // Inject Environment Variables
-        if let Some(envs) = envs {
-            for (key, value) in envs {
-                let value = value.to_string();
-                cmd.env(key, value);
-            }
-        }
+        configure_build_env(&mut cmd, envs);
         if uv && let Some(python_env_dir) = &python_env_dir {
             apply_managed_python_env(&mut cmd, python_env_dir, envs)
                 .context("failed to apply managed Python env")?;
@@ -184,11 +207,7 @@ pub async fn prepare_managed_python_env(
         cmd.arg("--clear");
         cmd.arg(python_env_dir);
 
-        if let Some(envs) = envs {
-            for (key, value) in envs {
-                cmd.env(key, value.to_string());
-            }
-        }
+        configure_build_env(&mut cmd, envs);
 
         cmd.current_dir(dunce::simplified(working_dir));
         cmd.stdin(Stdio::null());
@@ -257,11 +276,7 @@ async fn ensure_managed_python_runtime(
         dora_runtime_install_args(local_source.as_ref(), envs, stdout_tx.clone()).await?;
     cmd.args(install_args);
 
-    if let Some(envs) = envs {
-        for (key, value) in envs {
-            cmd.env(key, value.to_string());
-        }
-    }
+    configure_build_env(&mut cmd, envs);
     apply_managed_python_env(&mut cmd, python_env_dir, envs)
         .context("failed to target managed env for Dora runtime install")?;
     cmd.current_dir(dunce::simplified(working_dir));
@@ -331,6 +346,7 @@ async fn managed_python_can_import_dora(
 ) -> eyre::Result<bool> {
     let interpreter = managed_python_interpreter(python_env_dir);
     let mut cmd = Command::new(&interpreter);
+    scrub_sensitive_build_env(&mut cmd);
     apply_managed_python_env(&mut cmd, python_env_dir, envs)
         .context("failed to target managed env for Dora runtime probe")?;
     cmd.arg("-c");
@@ -459,11 +475,7 @@ async fn ensure_local_dora_python_wheel(
     cmd.arg(&wheel_dir);
     cmd.arg(&source.package_dir);
 
-    if let Some(envs) = envs {
-        for (key, value) in envs {
-            cmd.env(key, value.to_string());
-        }
-    }
+    configure_build_env(&mut cmd, envs);
     cmd.current_dir(dunce::simplified(&source.package_dir));
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
@@ -857,13 +869,14 @@ async fn forward_build_output<R1, R2>(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_command_lines, cleanup_stale_local_dora_python_wheel_dirs, dora_runtime_install_args,
-        find_local_dora_python_wheel, forward_build_output, local_dora_python_package_dir,
-        local_dora_python_shared_wheel_dir, local_dora_python_source_fingerprint,
-        local_dora_python_wheel_root, local_runtime_marker_matches,
-        promote_local_dora_python_wheel, write_local_runtime_marker,
+        BUILD_ENV_DENYLIST, build_command_lines, cleanup_stale_local_dora_python_wheel_dirs,
+        configure_build_env, dora_runtime_install_args, find_local_dora_python_wheel,
+        forward_build_output, local_dora_python_package_dir, local_dora_python_shared_wheel_dir,
+        local_dora_python_source_fingerprint, local_dora_python_wheel_root,
+        local_runtime_marker_matches, promote_local_dora_python_wheel, write_local_runtime_marker,
     };
-    use std::{ffi::OsString, fs, time::Duration};
+    use dora_message::descriptor::EnvValue;
+    use std::{collections::BTreeMap, ffi::OsString, fs, time::Duration};
     use tokio::io::{AsyncWriteExt, BufReader};
 
     #[test]
@@ -1372,5 +1385,40 @@ mod tests {
         )
         .unwrap();
         package_dir
+    }
+
+    #[test]
+    fn configure_build_env_scrubs_secrets_and_loader_hijacks() {
+        let mut cmd = tokio::process::Command::new("true");
+        let envs = Some(BTreeMap::from([
+            (
+                "DORA_AUTH_TOKEN".to_string(),
+                EnvValue::String("secret".to_string()),
+            ),
+            (
+                "DORA_MEMORY_POOL_AUTH_TOKEN".to_string(),
+                EnvValue::String("pool-secret".to_string()),
+            ),
+            ("FOO".to_string(), EnvValue::String("bar".to_string())),
+        ]));
+
+        configure_build_env(&mut cmd, &envs);
+
+        let entries: BTreeMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(ToOwned::to_owned)))
+            .collect();
+        for key in BUILD_ENV_DENYLIST {
+            assert_eq!(
+                entries.get(std::ffi::OsStr::new(key)),
+                Some(&None),
+                "`{key}` must be explicitly removed from build child env"
+            );
+        }
+        assert_eq!(
+            entries.get(std::ffi::OsStr::new("FOO")),
+            Some(&Some(OsString::from("bar")))
+        );
     }
 }
