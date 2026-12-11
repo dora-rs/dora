@@ -56,23 +56,25 @@ enum DoraEventType
     DoraEventType_Unknown,
 };
 /* Thread-safe: yes (read-only). The returned enum value is by-value; no
- * state is mutated on the event. */
+ * state is mutated on the event. A NULL event, which dora_next_event
+ * returns once all event streams are closed, reads as DoraEventType_Stop. */
 enum DoraEventType read_dora_event_type(void *dora_event);
 
 /* Thread-safe: yes (read-only on `dora_event`). The caller is responsible
  * for ensuring the `out_ptr` / `out_len` destinations are not aliased by
- * other concurrent calls. */
+ * other concurrent calls. A NULL event writes NULL and 0. */
 void read_dora_input_id(void *dora_event, char **out_ptr, size_t *out_len);
 
 /* Thread-safe: yes (read-only on `dora_event`). Same caveat as
- * read_dora_input_id about caller-owned out destinations. */
+ * read_dora_input_id about caller-owned out destinations. A NULL event
+ * writes NULL and 0. */
 void read_dora_input_data(void *dora_event, char **out_ptr, size_t *out_len);
 
 /* Thread-safe: yes (read-only). Returns by value. The timestamp is NTP64,
  * not nanoseconds: the upper 32 bits are seconds since the UNIX epoch, the
  * lower 32 bits the fraction of a second in units of 2^-32 s. In nanoseconds:
  * (ts >> 32) * 1000000000ull + (((ts & 0xFFFFFFFFull) * 1000000000ull) >> 32)
- * Returns 0 if the event is not an input event. */
+ * Returns 0 if the event is NULL or not an input event. */
 unsigned long long read_dora_input_timestamp(void *dora_event);
 
 /* Thread-safe: NO. Mutates the context's internal sender state. Concurrent
