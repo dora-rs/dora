@@ -825,6 +825,13 @@ pub(crate) async fn send_cross_data_frame(
             last_used.elapsed() < CROSS_DATA_IDLE_TIMEOUT / 2 && pooled_conn_is_open(stream)
         })
         .map(|(stream, _)| stream);
+    let token = cross_data_auth_token();
+    if let Some(token) = &token {
+        // Before connecting: an unusable token would only open a connection
+        // to drop it unused, which the mirror can report as nothing but an
+        // early EOF (#4336).
+        check_auth_token_len(token)?;
+    }
     let past_deadline = || format!("direct write to {endpoint} did not finish within its deadline");
     let mut stream = match pooled {
         Some(stream) => stream,
@@ -839,8 +846,8 @@ pub(crate) async fn send_cross_data_frame(
             // Auth handshake on fresh connections only. A rejected
             // handshake is an error on this side too — the caller
             // degrades to the zenoh relay.
-            if let Some(token) = cross_data_auth_token() {
-                auth_handshake_send(&mut stream, &token)
+            if let Some(token) = &token {
+                auth_handshake_send(&mut stream, token)
                     .await
                     .map_err(|e| format!("auth handshake to {endpoint} failed: {e}"))?;
             }

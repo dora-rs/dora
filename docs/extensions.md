@@ -156,3 +156,15 @@ holding is mechanical — a default `cargo tree -p dora-daemon` contains no
 extension crate, and `dora-daemon` contains no `unsafe` beyond the seven
 platform sites in `shutdown.rs`, `running_dataflow.rs` and
 `spawn/prepared.rs`.
+
+### Authenticating the direct-TCP data plane
+
+The tensor pool's direct-TCP data plane authenticates connections when
+`DORA_MEMORY_POOL_AUTH_TOKEN` is set to the same value on every participating
+daemon (unset means no handshake). The token is at most 4096 bytes. A daemon
+with a longer one reports it as a configuration error on both sides: it opens
+no direct-TCP connection of its own, and it rejects every incoming one before
+reading the peer's handshake, so writes from it and to it fall back to the
+zenoh relay. The
+token covers the direct-TCP plane only, not the zenoh control plane, which
+must be secured separately over an untrusted link.
