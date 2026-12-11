@@ -262,6 +262,51 @@ pub struct BuildInfo {
     pub confined_nodes: std::collections::BTreeSet<NodeId>,
 }
 
+/// Reconstruct [`BuildInfo`] for already-built nodes (such as after a
+/// coordinator-routed `dora build`) without running git operations or `build:`
+/// commands.
+pub fn build_info_from_existing_clones(
+    nodes: &BTreeMap<NodeId, ResolvedNode>,
+    git_sources: &BTreeMap<NodeId, GitSource>,
+    base_working_dir: &Path,
+) -> eyre::Result<BuildInfo> {
+    let mut info = BuildInfo {
+        node_working_dirs: BTreeMap::new(),
+        python_env_dirs: BTreeMap::new(),
+        confined_nodes: git_sources
+            .iter()
+            .filter(|(_, source)| source.hub.is_some())
+            .map(|(node_id, _)| node_id.clone())
+            .collect(),
+    };
+    let git_base_dir = base_working_dir.join("git");
+    for (node_id, node) in nodes {
+        let node_working_dir = if let Some(source) = git_sources.get(node_id) {
+            let repo_url =
+                url::Url::parse(&source.repo).context("failed to parse git repository URL")?;
+            let clone_dir =
+                GitManager::clone_dir_path(&git_base_dir, &repo_url, &source.commit_hash)?;
+            match &source.subdir {
+                Some(subdir) => {
+                    validate_subdir(subdir)?;
+                    confine_subdir(&clone_dir, subdir)?
+                }
+                None => clone_dir,
+            }
+        } else {
+            base_working_dir.to_path_buf()
+        };
+        if let Some(env_dir) = managed_python_env_dir(node, &node_working_dir)
+            && env_dir.is_dir()
+        {
+            info.python_env_dirs.insert(node_id.clone(), env_dir);
+        }
+        info.node_working_dirs
+            .insert(node_id.clone(), node_working_dir);
+    }
+    Ok(info)
+}
+
 /// Validate a git source `subdir`: a relative path confined to the clone
 /// (no absolute, no `..`, no leading `-`, printable characters only). The
 /// value can come from an untrusted hub index entry.
@@ -584,5 +629,91 @@ mod tests {
         assert!(validate_subdir("escape").is_ok());
         let err = super::confine_subdir(clone.path(), "escape").unwrap_err();
         assert!(err.to_string().contains("escapes the repository"), "{err}");
+    }
+
+    #[test]
+    fn build_info_from_existing_clones_resolves_git_subdir_and_hub_confinement() {
+        use std::collections::BTreeMap;
+
+        use super::GitManager;
+        use crate::descriptor::{Descriptor, DescriptorExt};
+        use dora_message::{
+            common::{GitSource, HubProvenance},
+            id::NodeId,
+        };
+
+        let base = tempfile::tempdir().unwrap();
+        let descriptor = Descriptor::parse(
+            b"nodes:\n  - id: hub-node\n    path: run.py\n    build: pip install -e .\n  - id: git-node\n    path: ./git_bin\n  - id: plain-node\n    path: ./plain\n"
+                .to_vec(),
+        )
+        .unwrap();
+        let resolved_nodes = descriptor.resolve_aliases_and_set_defaults().unwrap();
+
+        let hub_node_id: NodeId = "hub-node".parse().unwrap();
+        let git_node_id: NodeId = "git-node".parse().unwrap();
+        let plain_node_id: NodeId = "plain-node".parse().unwrap();
+
+        let repo_url = "https://github.com/example/repo.git";
+        let commit_hash = "deadbeef";
+        let git_base_dir = base.path().join("git");
+        let clone_dir = GitManager::clone_dir_path(
+            &git_base_dir,
+            &url::Url::parse(repo_url).unwrap(),
+            &commit_hash.to_string(),
+        )
+        .unwrap();
+        let subdir_path = clone_dir.join("nodes/hub");
+        std::fs::create_dir_all(&subdir_path).unwrap();
+        let expected_subdir = super::confine_subdir(&clone_dir, "nodes/hub").unwrap();
+        let expected_env_dir =
+            managed_python_env_dir(&resolved_nodes[&hub_node_id], &expected_subdir).unwrap();
+        std::fs::create_dir_all(&expected_env_dir).unwrap();
+
+        let git_sources = BTreeMap::from([
+            (
+                hub_node_id.clone(),
+                GitSource {
+                    repo: repo_url.to_string(),
+                    commit_hash: commit_hash.to_string(),
+                    subdir: Some("nodes/hub".to_string()),
+                    hub: Some(HubProvenance {
+                        name: "example/hub-node".to_string(),
+                        version: "0.1.0".to_string(),
+                        manifest_digest: None,
+                    }),
+                },
+            ),
+            (
+                git_node_id.clone(),
+                GitSource {
+                    repo: repo_url.to_string(),
+                    commit_hash: commit_hash.to_string(),
+                    subdir: None,
+                    hub: None,
+                },
+            ),
+        ]);
+
+        let info =
+            super::build_info_from_existing_clones(&resolved_nodes, &git_sources, base.path())
+                .unwrap();
+
+        assert_eq!(
+            info.node_working_dirs.get(&hub_node_id),
+            Some(&expected_subdir)
+        );
+        assert_eq!(info.node_working_dirs.get(&git_node_id), Some(&clone_dir));
+        assert_eq!(
+            info.node_working_dirs.get(&plain_node_id),
+            Some(&base.path().to_path_buf())
+        );
+        assert_eq!(
+            info.python_env_dirs.get(&hub_node_id),
+            Some(&expected_env_dir)
+        );
+        assert!(info.confined_nodes.contains(&hub_node_id));
+        assert!(!info.confined_nodes.contains(&git_node_id));
+        assert!(!info.confined_nodes.contains(&plain_node_id));
     }
 }
