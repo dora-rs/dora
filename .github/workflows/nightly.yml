@@ -2156,7 +2156,20 @@ jobs:
           save-if: false
       - name: Install cross-compilation toolchain
         if: matrix.gcc
-        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.gcc }}
+        # Retry `apt-get update`: the runner image lists third-party
+        # repositories (packages.microsoft.com) whose mirror sometimes
+        # answers 403 for a few minutes, and apt then fails the whole
+        # update although the Ubuntu archive this step needs was fine
+        # (nightly 2026-12-12, #4519). A lasting failure still fails
+        # the job after the third attempt.
+        run: |
+          for attempt in 1 2 3; do
+            sudo apt-get update && break
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            echo "::warning::apt-get update failed (attempt $attempt), retrying in $((attempt * 30)) s"
+            sleep $((attempt * 30))
+          done
+          sudo apt-get install -y ${{ matrix.gcc }}
       - name: Install cross
         if: matrix.cross
         uses: taiki-e/install-action@v2
