@@ -977,9 +977,15 @@ impl Daemon {
         // recoverable, so the node is not done and must keep its restart
         // policy — `disable_restart` is one-way, with no re-enable on
         // recovery. This matches `signal_all_inputs_closed_if_drained`.
+        //
+        // An `on-failure` source is exempt: it has nothing open from the
+        // start, and a clean exit is not restarted by its policy anyway, so
+        // the #2920 hang cannot happen (dora-rs/dora#4514).
+        let is_source = !dataflow.has_data_input(&node_id);
         if (dataflow.open_inputs(&node_id).is_empty() || dataflow.is_drained(&node_id))
             && !dataflow.has_broken_input(&node_id)
             && let Some(node) = dataflow.running_nodes.get_mut(&node_id)
+            && !(is_source && matches!(node.restart_policy, RestartPolicy::OnFailure))
         {
             node.disable_restart();
         }

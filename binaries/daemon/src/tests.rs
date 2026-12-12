@@ -2495,6 +2495,43 @@ fn opt_in_still_disables_restart_for_source_nodes() {
     );
 }
 
+/// Subscribe a lone node and report whether that disabled its restart.
+async fn subscribe_disables_restart(policy: RestartPolicy, had_data_input: bool) -> bool {
+    let mut df = test_dataflow();
+    let clock = test_clock();
+    let node_id: NodeId = "node_a".to_string().into();
+    if had_data_input {
+        // Registered but no longer open: the input closed before subscribe.
+        register_data_input(&mut df, &node_id);
+    }
+    let mut running = test_running_node();
+    running.restart_policy = policy;
+    let disable_restart = running.disable_restart.clone();
+    df.running_nodes.insert(node_id.clone(), running);
+    let (tx, _rx) = mpsc::channel(NODE_EVENT_CHANNEL_CAPACITY);
+
+    Daemon::subscribe(&mut df, node_id, tx, &clock).await;
+
+    disable_restart.load(atomic::Ordering::Acquire)
+}
+
+/// A source has no open inputs from the start, which must not switch off
+/// `on-failure` before the node has had a chance to fail (dora-rs/dora#4514).
+#[tokio::test]
+async fn subscribe_keeps_on_failure_restart_for_source_nodes() {
+    assert!(!subscribe_disables_restart(RestartPolicy::OnFailure, false).await);
+}
+
+/// An `always` source must still be stopped from respawning, or its outputs
+/// never close (dora-rs/dora#2920). A node whose data inputs all closed is
+/// done under either policy.
+#[tokio::test]
+async fn subscribe_still_disables_restart_otherwise() {
+    assert!(subscribe_disables_restart(RestartPolicy::Always, false).await);
+    assert!(subscribe_disables_restart(RestartPolicy::Never, false).await);
+    assert!(subscribe_disables_restart(RestartPolicy::OnFailure, true).await);
+}
+
 #[test]
 fn forget_node_bookkeeping_purges_only_that_node() {
     // Regression: RemoveNode must drop the removed node's per-node

@@ -573,7 +573,7 @@ impl Daemon {
                         // `grace_duration_kill` is the right
                         // discriminant — not `restarts_disabled` —
                         // because `disable_restart()` fires at subscribe
-                        // time for source nodes (see lib.rs:3203 where
+                        // time for most source nodes (see lib.rs:3203 where
                         // `open_inputs().is_empty()` triggers it).
                         // Using `restarts_disabled` would silently
                         // swallow externally-sent SIGTERMs on source

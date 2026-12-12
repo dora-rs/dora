@@ -292,6 +292,48 @@ async fn restart_policy_always_restarts_on_clean_exit() {
     );
 }
 
+/// A source has nothing open from the start, which must not disable
+/// `on-failure` (dora-rs/dora#4514). It crashes twice, then exits cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_policy_on_failure_restarts_source_node() {
+    let status = std::process::Command::new("cargo")
+        .args(["build", "-p", "delayed-crash-node"])
+        .status()
+        .expect("failed to build delayed-crash-node");
+    assert!(status.success(), "delayed-crash-node build failed");
+
+    let marker = Path::new("/tmp/dora-on-failure-source.log");
+    let _ = std::fs::remove_file(marker);
+
+    let dataflow_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dataflows/on-failure-source-restart.yml");
+
+    Daemon::run_dataflow(
+        &dataflow_path,
+        None,
+        None,
+        SessionId::generate(),
+        false,
+        LogDestination::Tracing,
+        None,
+        Some(Duration::from_secs(10)),
+        false,
+        None,
+        None,
+    )
+    .await
+    .expect("dataflow should complete");
+
+    let contents = std::fs::read_to_string(marker)
+        .expect("marker file should exist — the node writes it on every spawn");
+    let _ = std::fs::remove_file(marker);
+    assert_eq!(
+        contents.lines().count(),
+        3,
+        "expected two crashes and one clean exit. marker contents:\n{contents}"
+    );
+}
+
 /// `restart_window` resets the restart counter after the window
 /// elapses (#1631).
 ///
