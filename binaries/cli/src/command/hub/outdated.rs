@@ -136,24 +136,31 @@ impl Executable for Outdated {
 /// `major.minor.patch` (`1.0.0-rc.1` -> `1.0.0-rc.2`) as well as every later
 /// stable release, and does not fail for a package that has only
 /// pre-releases. This is cargo's pre-release convention, which
-/// `IndexCatalog::resolve` follows.
+/// `IndexCatalog::resolve` follows. If `>=pinned` matches nothing that is not
+/// yanked, the lookup falls back to `*`, as for a stable pin.
 fn newer_version(
     catalog: &IndexCatalog,
     namespace: &str,
     name: &str,
     pinned: &Version,
 ) -> eyre::Result<Option<Version>> {
-    let requirement = if pinned.pre.is_empty() {
-        VersionReq::STAR
+    let resolve = |requirement| {
+        let reference = PackageRef {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+            requirement,
+        };
+        catalog.resolve(&reference).map(|resolved| resolved.version)
+    };
+    let latest = if pinned.pre.is_empty() {
+        resolve(VersionReq::STAR)?
     } else {
-        VersionReq::parse(&format!(">={pinned}"))?
+        // Nothing non-yanked at or above the pin (e.g. the pinned rc was
+        // yanked and nothing newer exists) is not a failure: fall back to
+        // `*`, which a yanked stable pin also gets.
+        resolve(VersionReq::parse(&format!(">={pinned}"))?)
+            .or_else(|_| resolve(VersionReq::STAR))?
     };
-    let reference = PackageRef {
-        namespace: namespace.to_string(),
-        name: name.to_string(),
-        requirement,
-    };
-    let latest = catalog.resolve(&reference)?.version;
     Ok((latest > *pinned).then_some(latest))
 }
 
@@ -219,5 +226,13 @@ mod tests {
 
         let (_tmp, c) = catalog(&[("1.0.0-rc.1", false), ("1.0.0", false), ("1.1.0", false)]);
         assert_eq!(newer(&c, "1.0.0-rc.1").as_deref(), Some("1.1.0"));
+    }
+
+    // A yanked pre-release pin with nothing newer must read as up to date,
+    // as a yanked stable pin does, not as "could not be checked".
+    #[test]
+    fn yanked_prerelease_pin_with_nothing_newer_is_up_to_date() {
+        let (_tmp, c) = catalog(&[("0.9.0", false), ("1.0.0-rc.1", true)]);
+        assert_eq!(newer(&c, "1.0.0-rc.1"), None);
     }
 }
