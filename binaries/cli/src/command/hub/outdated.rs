@@ -3,7 +3,11 @@
 
 use std::path::PathBuf;
 
-use dora_hub_client::{reference::PackageRef, semver::VersionReq};
+use dora_hub_client::{
+    index::IndexCatalog,
+    reference::PackageRef,
+    semver::{Version, VersionReq},
+};
 
 use super::common::{HubContext, sanitize};
 use crate::command::{Executable, build::lockfile::BuildLockfile};
@@ -80,24 +84,16 @@ impl Executable for Outdated {
                     continue;
                 }
             };
-            // the highest *non-yanked* version (ignoring the dataflow's range,
-            // so a major bump still shows as available to upgrade to).
-            let reference = PackageRef {
-                namespace: namespace.to_string(),
-                name: name.to_string(),
-                requirement: VersionReq::STAR,
-            };
-            match catalog.resolve(&reference) {
-                Ok(latest) if latest.version > pinned => {
+            match newer_version(&catalog, namespace, name, &pinned) {
+                Ok(Some(latest)) => {
                     outdated += 1;
                     println!(
-                        "{node}: {}/{} {pinned} -> {} (newer available)",
+                        "{node}: {}/{} {pinned} -> {latest} (newer available)",
                         sanitize(namespace),
                         sanitize(name),
-                        latest.version
                     );
                 }
-                Ok(_) => {} // up to date
+                Ok(None) => {} // up to date
                 Err(err) => {
                     println!(
                         "{node}: {}/{} {pinned} — {}",
@@ -127,5 +123,101 @@ impl Executable for Outdated {
             eyre::bail!("{errored} of {checked} hub package(s) could not be checked (see above)");
         }
         Ok(())
+    }
+}
+
+/// The highest non-yanked version of `namespace/name` that is newer than
+/// `pinned`, or `None` when the pin is already the latest.
+///
+/// The dataflow's own range is ignored, so a major bump still shows as an
+/// upgrade. For a stable pin the candidates are every stable version (`*`).
+/// `*` never matches a pre-release, though, so a pre-release pin uses
+/// `>=pinned` instead: that admits later pre-releases of the same
+/// `major.minor.patch` (`1.0.0-rc.1` -> `1.0.0-rc.2`) as well as every later
+/// stable release, and does not fail for a package that has only
+/// pre-releases. This is cargo's pre-release convention, which
+/// `IndexCatalog::resolve` follows.
+fn newer_version(
+    catalog: &IndexCatalog,
+    namespace: &str,
+    name: &str,
+    pinned: &Version,
+) -> eyre::Result<Option<Version>> {
+    let requirement = if pinned.pre.is_empty() {
+        VersionReq::STAR
+    } else {
+        VersionReq::parse(&format!(">={pinned}"))?
+    };
+    let reference = PackageRef {
+        namespace: namespace.to_string(),
+        name: name.to_string(),
+        requirement,
+    };
+    let latest = catalog.resolve(&reference)?.version;
+    Ok((latest > *pinned).then_some(latest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A catalog holding `acme/foo` at the given `(version, yanked)` pairs.
+    fn catalog(versions: &[(&str, bool)]) -> (tempfile::TempDir, IndexCatalog) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("acme/foo");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (version, yanked) in versions {
+            let yaml = format!(
+                "manifest:\n  apiVersion: 1\n  name: foo\n  namespace: acme\n  \
+                 runtime: python\n  entrypoint: foo\nsource:\n  \
+                 git: https://github.com/acme/foo\n  \
+                 rev: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nyanked: {yanked}\n"
+            );
+            std::fs::write(dir.join(format!("{version}.yml")), yaml).unwrap();
+        }
+        let catalog = IndexCatalog::open(tmp.path()).unwrap();
+        (tmp, catalog)
+    }
+
+    fn newer(catalog: &IndexCatalog, pinned: &str) -> Option<String> {
+        newer_version(catalog, "acme", "foo", &pinned.parse().unwrap())
+            .unwrap()
+            .map(|v| v.to_string())
+    }
+
+    #[test]
+    fn stable_pin_sees_newer_stable_and_ignores_prereleases_and_yanked() {
+        let (_tmp, c) = catalog(&[
+            ("0.5.1", false),
+            ("0.5.2", false),
+            ("0.6.0", true),
+            ("0.7.0-beta.1", false),
+        ]);
+        assert_eq!(newer(&c, "0.5.1").as_deref(), Some("0.5.2"));
+        assert_eq!(newer(&c, "0.5.2"), None);
+    }
+
+    // Before the fix, `*` matched no version at all here, so the check failed
+    // with "no version satisfies `*`" and the command exited non-zero.
+    #[test]
+    fn prerelease_only_package_reports_newer_prerelease() {
+        let (_tmp, c) = catalog(&[("0.2.0-beta.1", false), ("0.2.0-beta.2", false)]);
+        assert_eq!(newer(&c, "0.2.0-beta.1").as_deref(), Some("0.2.0-beta.2"));
+        assert_eq!(newer(&c, "0.2.0-beta.2"), None);
+    }
+
+    // Before the fix, `*` resolved to the older stable 0.9.0, which is below
+    // the pin, so the pin read as up to date and rc.2 was missed.
+    #[test]
+    fn prerelease_pin_sees_later_prerelease_and_later_stable() {
+        let (_tmp, c) = catalog(&[
+            ("0.9.0", false),
+            ("1.0.0-rc.1", false),
+            ("1.0.0-rc.2", false),
+        ]);
+        assert_eq!(newer(&c, "1.0.0-rc.1").as_deref(), Some("1.0.0-rc.2"));
+
+        let (_tmp, c) = catalog(&[("1.0.0-rc.1", false), ("1.0.0", false), ("1.1.0", false)]);
+        assert_eq!(newer(&c, "1.0.0-rc.1").as_deref(), Some("1.1.0"));
     }
 }
