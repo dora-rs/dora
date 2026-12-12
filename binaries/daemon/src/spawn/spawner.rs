@@ -175,18 +175,21 @@ fn apply_descriptor_env(
 /// Python's stdio encoding.
 const PYTHON_STDIO_ENCODING_ENV: &[&str] = &["PYTHONIOENCODING", "PYTHONUTF8"];
 
-/// Ask Python nodes and operators for UTF-8 stdio, unless the descriptor env
-/// or the daemon's own environment (`inherited`) already sets the encoding.
+/// Run Python nodes and operators in UTF-8 mode, unless the descriptor env or
+/// the daemon's own environment (`inherited`) already chooses the encoding.
 ///
 /// A node's stdout and stderr are pipes, and Python encodes piped stdio with
 /// the locale's code page: cp1252 on most Windows installs. The first `print`
 /// of a character outside it then raises `UnicodeEncodeError` and kills the
 /// node, and the characters it can encode reach the log mangled, because the
 /// daemon decodes node output as UTF-8 (dora-rs/dora#4523).
-/// `PYTHONIOENCODING` changes only stdio, unlike `PYTHONUTF8`, which would
-/// also change what `open()` defaults to in user code. Like
-/// `PYTHONUNBUFFERED`, it is ignored by anything but Python.
-fn default_python_stdio_encoding(
+///
+/// UTF-8 mode rather than `PYTHONIOENCODING`, because Python subprocesses the
+/// node starts inherit it: it switches both ends of their pipes, where
+/// `PYTHONIOENCODING` would leave the node decoding a UTF-8 child with the
+/// locale code page. Like `PYTHONUNBUFFERED`, it is ignored by anything but
+/// Python.
+fn default_python_utf8_mode(
     command: Command,
     descriptor_envs: &[Option<&BTreeMap<String, EnvValue>>],
     inherited: impl Fn(&str) -> bool,
@@ -202,7 +205,7 @@ fn default_python_stdio_encoding(
     if chosen_by_descriptor || chosen_by_daemon_env {
         command
     } else {
-        command.env("PYTHONIOENCODING", "utf-8")
+        command.env("PYTHONUTF8", "1")
     }
 }
 
@@ -975,7 +978,7 @@ impl Spawner {
                     }
 
                     command = command.env("PYTHONUNBUFFERED", "1");
-                    command = default_python_stdio_encoding(
+                    command = default_python_utf8_mode(
                         command,
                         &[node.env.as_ref(), n.envs.as_ref()],
                         daemon_env_sets,
@@ -1030,8 +1033,7 @@ impl Spawner {
                 }
 
                 // Python operators run in this process and print to its pipes.
-                command =
-                    default_python_stdio_encoding(command, &[node.env.as_ref()], daemon_env_sets);
+                command = default_python_utf8_mode(command, &[node.env.as_ref()], daemon_env_sets);
                 command = command
                     .stdin(Stdio::Null)
                     .stdout(Stdio::Piped)
@@ -1425,20 +1427,20 @@ mod tests {
     /// dora-rs/dora#4523: piped Python stdio defaults to the locale code page
     /// (cp1252 on Windows), so a node's first non-ASCII `print` crashed it.
     #[test]
-    fn python_nodes_get_utf8_stdio_by_default() {
-        let command = default_python_stdio_encoding(Command::new("true"), &[None, None], |_| false);
+    fn python_nodes_get_utf8_mode_by_default() {
+        let command = default_python_utf8_mode(Command::new("true"), &[None, None], |_| false);
         assert_eq!(
-            env_of(&command, "PYTHONIOENCODING").flatten(),
-            Some(OsString::from("utf-8"))
+            env_of(&command, "PYTHONUTF8").flatten(),
+            Some(OsString::from("1"))
         );
     }
 
-    /// An encoding the node chose in its descriptor env is kept, end to end
-    /// through `compose_node_env`.
+    /// A node that opted out of UTF-8 mode in its descriptor env keeps its
+    /// choice, end to end through `compose_node_env`.
     #[test]
-    fn descriptor_python_stdio_encoding_is_kept() {
+    fn descriptor_pythonutf8_is_kept() {
         let spawner = spawner_for(None, false);
-        let chosen = string_env("PYTHONIOENCODING", "latin-1");
+        let chosen = string_env("PYTHONUTF8", "0");
         let command = spawner.compose_node_env(
             Command::new("true"),
             &node("sink"),
@@ -1446,34 +1448,34 @@ mod tests {
             "DORA_NODE_CONFIG",
             "real-config".into(),
         );
-        let command = default_python_stdio_encoding(command, &[Some(&chosen)], |_| false);
+        let command = default_python_utf8_mode(command, &[Some(&chosen)], |_| false);
         assert_eq!(
-            env_of(&command, "PYTHONIOENCODING").flatten(),
-            Some(OsString::from("latin-1"))
+            env_of(&command, "PYTHONUTF8").flatten(),
+            Some(OsString::from("0"))
         );
     }
 
-    /// A node that opted into (or out of) UTF-8 mode with `PYTHONUTF8`, in
-    /// either descriptor env, gets no `PYTHONIOENCODING` on top of it.
+    /// A node that chose its stdio encoding with `PYTHONIOENCODING`, in either
+    /// descriptor env, is not switched into UTF-8 mode on top of it.
     #[test]
-    fn descriptor_pythonutf8_suppresses_the_default() {
-        let utf8_mode = string_env("PYTHONUTF8", "0");
-        for envs in [[Some(&utf8_mode), None], [None, Some(&utf8_mode)]] {
-            let command = default_python_stdio_encoding(Command::new("true"), &envs, |_| false);
-            assert_eq!(env_of(&command, "PYTHONIOENCODING"), None);
+    fn descriptor_pythonioencoding_suppresses_the_default() {
+        let chosen = string_env("PYTHONIOENCODING", "latin-1");
+        for envs in [[Some(&chosen), None], [None, Some(&chosen)]] {
+            let command = default_python_utf8_mode(Command::new("true"), &envs, |_| false);
+            assert_eq!(env_of(&command, "PYTHONUTF8"), None);
         }
     }
 
     /// An encoding set in the daemon's own environment reaches nodes by
     /// inheritance, so the default must not override it.
     #[test]
-    fn inherited_python_stdio_encoding_is_not_overridden() {
+    fn inherited_encoding_choice_is_not_overridden() {
         for inherited_key in PYTHON_STDIO_ENCODING_ENV {
-            let command = default_python_stdio_encoding(Command::new("true"), &[None], |key| {
+            let command = default_python_utf8_mode(Command::new("true"), &[None], |key| {
                 key == *inherited_key
             });
             assert_eq!(
-                env_of(&command, "PYTHONIOENCODING"),
+                env_of(&command, "PYTHONUTF8"),
                 None,
                 "an inherited `{inherited_key}` must win over the default"
             );
