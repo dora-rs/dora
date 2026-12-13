@@ -7,7 +7,7 @@ use crate::ws_client::WsSession;
 use dora_core::descriptor::Descriptor;
 use dora_core::descriptor::DescriptorExt;
 use dora_message::{cli_to_coordinator::ControlRequest, coordinator_to_cli::DataflowStatus};
-use eyre::{Context, bail};
+use eyre::bail;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::{
@@ -242,12 +242,7 @@ impl Executable for Status {
 
         let addr = self.coordinator.socket_addr();
         if let Some(dataflow) = self.dataflow {
-            let working_dir = dataflow
-                .canonicalize()
-                .context("failed to canonicalize dataflow path")?
-                .parent()
-                .ok_or_else(|| eyre::eyre!("dataflow path has no parent dir"))?
-                .to_owned();
+            let working_dir = crate::common::canonicalize_working_dir(None, &dataflow)?;
             Descriptor::blocking_read(&dataflow)?.check(&working_dir)?;
         }
 
