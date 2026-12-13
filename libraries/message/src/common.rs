@@ -349,9 +349,27 @@ impl From<Result<std::process::ExitStatus, std::io::Error>> for NodeExitStatus {
     }
 }
 
+/// A message paired with the hybrid-logical-clock time it was created at.
+///
+/// This is the envelope for the messages dora components
+/// exchange (node ↔ daemon, daemon ↔ daemon, coordinator ↔ daemon), so a
+/// receiver can order events causally across machines.
+///
+/// ```
+/// use dora_message::common::Timestamped;
+///
+/// let clock = dora_message::uhlc::HLC::default();
+/// let sent = Timestamped { inner: 7u32, timestamp: clock.new_timestamp() };
+/// let bytes = dora_message::encode(&sent).unwrap();
+/// let received: Timestamped<u32> = dora_message::decode(&bytes).unwrap();
+/// assert_eq!(received.inner, 7);
+/// assert_eq!(received.timestamp, sent.timestamp);
+/// ```
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Timestamped<T> {
+    /// The wrapped message.
     pub inner: T,
+    /// When the sender created the message, on its hybrid logical clock.
     pub timestamp: uhlc::Timestamp,
 }
 
@@ -369,8 +387,29 @@ impl Timestamped<InterDaemonEvent> {
 
 pub type SharedMemoryId = String;
 
+/// The payload bytes of an output sent over the daemon's TCP path.
+///
+/// The buffer is 128-byte aligned, and stays so after a round-trip through
+/// [`encode`](crate::encode) / [`decode`](crate::decode), so a receiver can
+/// read Arrow data out of it in place. `Debug` prints only the length,
+/// never the bytes.
+///
+/// ```
+/// use dora_message::aligned_vec::{AVec, ConstAlign};
+/// use dora_message::common::DataMessage;
+///
+/// let msg = DataMessage::Vec(AVec::<u8, ConstAlign<128>>::from_slice(128, &[1, 2, 3]));
+/// assert_eq!(msg.len(), 3);
+///
+/// let back: DataMessage = dora_message::decode(&dora_message::encode(&msg).unwrap()).unwrap();
+/// let DataMessage::Vec(bytes) = &back;
+/// assert_eq!(bytes.as_slice(), &[1, 2, 3]);
+/// assert_eq!(bytes.as_ptr() as usize % 128, 0);
+/// assert_eq!(format!("{back:?}"), "Vec { len: 3, .. }");
+/// ```
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub enum DataMessage {
+    /// A heap buffer holding the payload bytes, 128-byte aligned.
     Vec(#[serde(with = "crate::bulk_bytes")] AVec<u8, ConstAlign<128>>),
 }
 
