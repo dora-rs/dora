@@ -272,7 +272,7 @@ mod ros2 {
                 root.join("target")
             });
         let out_dir_str = std::env::var("OUT_DIR").unwrap();
-        let relative_dir = PathBuf::from(out_dir_str.strip_prefix("/").unwrap());
+        let relative_dir = PathBuf::from(out_dir_str.strip_prefix('/').unwrap_or(&out_dir_str));
         let header_path = default_target
             .join("cxxbridge")
             .join("dora-node-api-cxx")
