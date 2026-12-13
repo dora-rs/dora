@@ -137,7 +137,7 @@ impl Executable for Outdated {
 /// stable release, and does not fail for a package that has only
 /// pre-releases. This is cargo's pre-release convention, which
 /// `IndexCatalog::resolve` follows. If `>=pinned` matches nothing that is not
-/// yanked, the lookup falls back to `*`, as for a stable pin.
+/// yanked but the pinned entry exists (it was yanked), the pin is up to date.
 fn newer_version(
     catalog: &IndexCatalog,
     namespace: &str,
@@ -155,11 +155,15 @@ fn newer_version(
     let latest = if pinned.pre.is_empty() {
         resolve(VersionReq::STAR)?
     } else {
-        // Nothing non-yanked at or above the pin (e.g. the pinned rc was
-        // yanked and nothing newer exists) is not a failure: fall back to
-        // `*`, which a yanked stable pin also gets.
-        resolve(VersionReq::parse(&format!(">={pinned}"))?)
-            .or_else(|_| resolve(VersionReq::STAR))?
+        match resolve(VersionReq::parse(&format!(">={pinned}"))?) {
+            Ok(latest) => latest,
+            // Nothing non-yanked at or above the pin means the pin was yanked
+            // and nothing newer exists: that is up to date, not a failure, as
+            // long as the pinned entry itself is in the index. A missing
+            // package or pin still reports the resolve error.
+            Err(_) if catalog.entry(namespace, name, pinned).is_ok() => return Ok(None),
+            Err(err) => return Err(err),
+        }
     };
     Ok((latest > *pinned).then_some(latest))
 }
@@ -234,5 +238,20 @@ mod tests {
     fn yanked_prerelease_pin_with_nothing_newer_is_up_to_date() {
         let (_tmp, c) = catalog(&[("0.9.0", false), ("1.0.0-rc.1", true)]);
         assert_eq!(newer(&c, "1.0.0-rc.1"), None);
+    }
+
+    // The same for a package that has only pre-releases, where `*` matches
+    // nothing at all.
+    #[test]
+    fn yanked_pin_of_prerelease_only_package_is_up_to_date() {
+        let (_tmp, c) = catalog(&[("0.2.0-beta.0", false), ("0.2.0-beta.1", true)]);
+        assert_eq!(newer(&c, "0.2.0-beta.1"), None);
+    }
+
+    // A pin the index does not hold at all is still reported as an error.
+    #[test]
+    fn missing_prerelease_pin_is_an_error() {
+        let (_tmp, c) = catalog(&[("0.2.0-beta.0", false)]);
+        assert!(newer_version(&c, "acme", "foo", &"0.2.0-beta.1".parse().unwrap()).is_err());
     }
 }
