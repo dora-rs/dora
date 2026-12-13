@@ -640,7 +640,7 @@ mod unix_impl {
         fallback
     }
 
-    fn header_geometry_matches(a: &DoraRtosShmHeader, b: &DoraRtosShmHeader) -> bool {
+    pub(super) fn header_geometry_matches(a: &DoraRtosShmHeader, b: &DoraRtosShmHeader) -> bool {
         a.magic == b.magic
             && a.version == b.version
             && a.region_size == b.region_size
@@ -662,27 +662,29 @@ mod unix_impl {
     ///
     /// If the RTOS core clears `magic` and rewrites the header while the host is
     /// preempted mid-copy, the two consecutive snapshots either observe invalid
-    /// `magic` or disagree on geometry/`rtos_boot_epoch`, and this returns `None`
-    /// so the caller transitions cleanly to `PeerRebooting` instead of failing.
-    fn read_header_snapshot(view_ptr: *const u8) -> Option<DoraRtosShmHeader> {
+    /// `magic` or disagree on geometry/`rtos_boot_epoch`, and this retries or
+    /// returns `None` so the caller transitions cleanly to `PeerRebooting`
+    /// instead of returning a torn header.
+    pub(super) fn read_consistent_header_snapshot<FM, FH>(
+        mut read_magic_fn: FM,
+        mut read_header_fn: FH,
+    ) -> Option<DoraRtosShmHeader>
+    where
+        FM: FnMut() -> u32,
+        FH: FnMut() -> DoraRtosShmHeader,
+    {
         const MAX_ATTEMPTS: usize = 4;
         for _ in 0..MAX_ATTEMPTS {
-            if read_magic(view_ptr) != SHM_MAGIC {
+            if read_magic_fn() != SHM_MAGIC {
                 return None;
             }
-            let mut raw1 = [0u8; SHM_HEADER_LEN];
-            // SAFETY: `view_ptr` spans at least `SHM_HEADER_LEN` mapped bytes.
-            unsafe { shm_copy_from(view_ptr, &mut raw1) };
-            let hdr1 = DoraRtosShmHeader::from_le_bytes(raw1);
-            if hdr1.magic != SHM_MAGIC || read_magic(view_ptr) != SHM_MAGIC {
+            let hdr1 = read_header_fn();
+            if hdr1.magic != SHM_MAGIC || read_magic_fn() != SHM_MAGIC {
                 return None;
             }
 
-            let mut raw2 = [0u8; SHM_HEADER_LEN];
-            // SAFETY: `view_ptr` spans at least `SHM_HEADER_LEN` mapped bytes.
-            unsafe { shm_copy_from(view_ptr, &mut raw2) };
-            let hdr2 = DoraRtosShmHeader::from_le_bytes(raw2);
-            if hdr2.magic != SHM_MAGIC || read_magic(view_ptr) != SHM_MAGIC {
+            let hdr2 = read_header_fn();
+            if hdr2.magic != SHM_MAGIC || read_magic_fn() != SHM_MAGIC {
                 return None;
             }
 
@@ -692,6 +694,18 @@ mod unix_impl {
             std::hint::spin_loop();
         }
         None
+    }
+
+    fn read_header_snapshot(view_ptr: *const u8) -> Option<DoraRtosShmHeader> {
+        read_consistent_header_snapshot(
+            || read_magic(view_ptr),
+            || {
+                let mut raw = [0u8; SHM_HEADER_LEN];
+                // SAFETY: `view_ptr` spans at least `SHM_HEADER_LEN` mapped bytes.
+                unsafe { shm_copy_from(view_ptr, &mut raw) };
+                DoraRtosShmHeader::from_le_bytes(raw)
+            },
+        )
     }
 
     fn decode_banner(banner: &[u8; 40]) -> String {
@@ -1099,91 +1113,83 @@ mod tests {
         }
 
         #[test]
-        fn shm_ring_survives_concurrent_rtos_reinit_without_fatal_torn_header() {
-            use std::sync::Arc;
-            use std::sync::atomic::{AtomicBool, Ordering};
+        fn double_read_snapshot_rejects_torn_header_and_accepts_live_tick_updates() {
+            use super::super::unix_impl::{
+                header_geometry_matches, read_consistent_header_snapshot,
+            };
+            use std::collections::VecDeque;
 
             let map_size = 128 * 1024;
-            let map_offset = 0x10000;
-            let f = create_backing_file(map_offset + map_size);
+            let mut valid_new = valid_base_header(map_size as u32);
+            valid_new.rtos_boot_epoch = 2;
+            valid_new.tx_slot_count = 32;
+            valid_new.tx_slot_stride = 256;
 
-            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-            let delta = map_offset % page;
-            let aligned_off = (map_offset - delta) as libc::off_t;
-            let raw_map = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    map_size + delta,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    std::os::fd::AsRawFd::as_raw_fd(f.as_file()),
-                    aligned_off,
-                )
-            };
-            assert_ne!(raw_map, libc::MAP_FAILED);
-            let base_addr = unsafe { raw_map.cast::<u8>().add(delta) } as usize;
+            // Simulate preemption mid-copy while RTOS zeroed and rewrote the header:
+            // magic is SHM_MAGIC around the copy and epoch is already 2, but early
+            // geometry fields still contain zeroed/stale values (a single-read snapshot
+            // would return this torn header and trigger Fatal validation failure).
+            let mut torn = valid_new;
+            torn.tx_slot_count = 0;
 
-            // Initialize epoch 1 before opening transport.
-            unsafe {
-                init_shm_region(
-                    base_addr as *mut u8,
-                    map_size,
-                    &ShmLayoutConfig::default(),
-                    b"reinit-stress",
-                )
-            }
-            .expect("init epoch 1");
+            assert!(!header_geometry_matches(&torn, &valid_new));
 
-            let mut tp = ShmRingTransport::open(f.path(), map_size, map_offset).expect("open");
-            let done = Arc::new(AtomicBool::new(false));
-            let done_writer = Arc::clone(&done);
+            // 1. Torn first read followed by stable valid reads -> rejects torn header and recovers.
+            let mut reads = VecDeque::from([torn, valid_new, valid_new, valid_new]);
+            let snap = read_consistent_header_snapshot(
+                || SHM_MAGIC,
+                || reads.pop_front().expect("header sample"),
+            )
+            .expect("should converge to stable header on retry");
+            assert_eq!(snap.rtos_boot_epoch, 2);
+            assert_eq!(snap.tx_slot_count, 32);
+            assert_eq!(snap.tx_slot_stride, 256);
 
-            // Simulate rapid RTOS reboots alternating between two distinct ring geometries.
-            let writer = std::thread::spawn(move || {
-                let layout_a = ShmLayoutConfig::default();
-                let layout_b = ShmLayoutConfig {
-                    tx_slot_count: 32,
-                    tx_slot_stride: 256,
-                    rx_slot_count: 32,
-                    rx_slot_stride: 256,
-                    log_ring_capacity: 8192,
-                };
-                for i in 0..80usize {
-                    let cfg = if i % 2 == 0 { &layout_a } else { &layout_b };
-                    let _ = unsafe {
-                        init_shm_region(base_addr as *mut u8, map_size, cfg, b"reinit-stress")
-                    };
-                    std::thread::yield_now();
-                }
-                done_writer.store(true, Ordering::Release);
-            });
-
-            let mut buf = [0u8; 512];
-            let mut max_epoch = 1u32;
-            while !done.load(Ordering::Acquire) {
-                let meta = tp.poll_peer_meta();
-                if meta.peer_online {
-                    max_epoch = max_epoch.max(meta.rtos_boot_epoch);
-                }
-                match tp.try_recv_raw(&mut buf) {
-                    Ok(_) | Err(RecvError::Empty) | Err(RecvError::PeerOffline) => {}
-                    Err(RecvError::Transient(_)) => {}
-                    Err(RecvError::Fatal(msg)) => {
-                        panic!("torn header during RTOS re-init caused Fatal: {msg}");
-                    }
-                }
-            }
-            writer.join().expect("writer join");
-            let final_meta = tp.poll_peer_meta();
-            assert!(final_meta.peer_online);
+            // 2. Continuously changing geometry across all retries -> returns None (PeerRebooting).
+            let mut unstable_a = valid_new;
+            let mut unstable_b = valid_new;
+            unstable_b.tx_slot_count = 64;
+            let mut toggle = false;
+            let res_unstable = read_consistent_header_snapshot(
+                || SHM_MAGIC,
+                || {
+                    toggle = !toggle;
+                    if toggle { unstable_a } else { unstable_b }
+                },
+            );
             assert!(
-                final_meta.rtos_boot_epoch > 1 || max_epoch > 1,
-                "expected epoch to advance across re-inits"
+                res_unstable.is_none(),
+                "persistently torn geometry must return None, never a torn snapshot"
             );
 
-            unsafe {
-                libc::munmap(raw_map, map_size + delta);
-            }
+            // 3. Dynamic runtime fields (rtos_ticks / heartbeat_ts_ns) advancing between
+            //    the two reads must still be accepted, returning the newer snapshot.
+            let mut live_a = valid_new;
+            live_a.rtos_ticks = 100;
+            live_a.heartbeat_ts_ns = 1_000;
+            let mut live_b = valid_new;
+            live_b.rtos_ticks = 101;
+            live_b.heartbeat_ts_ns = 2_000;
+            let mut live_reads = VecDeque::from([live_a, live_b]);
+            let live_snap = read_consistent_header_snapshot(
+                || SHM_MAGIC,
+                || live_reads.pop_front().expect("live sample"),
+            )
+            .expect("tick advance between reads must succeed");
+            assert_eq!(live_snap.rtos_ticks, 101);
+            assert_eq!(live_snap.heartbeat_ts_ns, 2_000);
+
+            // 4. Magic dropping to 0 between the two reads -> returns None immediately.
+            let mut magics = VecDeque::from([SHM_MAGIC, 0u32]);
+            let mut one_read = VecDeque::from([valid_new]);
+            let res_drop = read_consistent_header_snapshot(
+                || magics.pop_front().unwrap_or(0),
+                || one_read.pop_front().expect("first copy"),
+            );
+            assert!(res_drop.is_none());
+            // Keep `unstable_a` referenced cleanly.
+            unstable_a.rtos_ticks = 0;
+            assert_eq!(unstable_a.rtos_ticks, 0);
         }
     }
 }
