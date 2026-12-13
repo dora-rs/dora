@@ -189,6 +189,11 @@ const PYTHON_STDIO_ENCODING_ENV: &[&str] = &["PYTHONIOENCODING", "PYTHONUTF8"];
 /// `PYTHONIOENCODING` would leave the node decoding a UTF-8 child with the
 /// locale code page. Like `PYTHONUNBUFFERED`, it is ignored by anything but
 /// Python.
+///
+/// Applied on Windows only (see [`Spawner::compose_node_env`]): UTF-8 mode
+/// also changes the `open()` default, and elsewhere the locale is UTF-8
+/// already, or Python coerces the C/POSIX locale to it, so there is no crash
+/// to trade that for.
 fn default_python_utf8_mode(
     command: Command,
     descriptor_envs: &[Option<&BTreeMap<String, EnvValue>>],
@@ -811,6 +816,9 @@ impl Spawner {
         for envs in descriptor_envs {
             command = apply_descriptor_env(command, *envs);
         }
+        if cfg!(windows) {
+            command = default_python_utf8_mode(command, descriptor_envs, daemon_env_sets);
+        }
         command = command.env(config_key, config_yaml);
         if self.bind_nodes_to_parent {
             command = command.env(DORA_RUN_PARENT_PID_ENV, std::process::id().to_string());
@@ -978,11 +986,6 @@ impl Spawner {
                     }
 
                     command = command.env("PYTHONUNBUFFERED", "1");
-                    command = default_python_utf8_mode(
-                        command,
-                        &[node.env.as_ref(), n.envs.as_ref()],
-                        daemon_env_sets,
-                    );
                     command = command
                         .stdin(Stdio::Null)
                         .stdout(Stdio::Piped)
@@ -1031,9 +1034,6 @@ impl Spawner {
                     command =
                         apply_managed_python_runtime_env(command, env_dir, node.env.as_ref())?;
                 }
-
-                // Python operators run in this process and print to its pipes.
-                command = default_python_utf8_mode(command, &[node.env.as_ref()], daemon_env_sets);
                 command = command
                     .stdin(Stdio::Null)
                     .stdout(Stdio::Piped)
@@ -1435,6 +1435,30 @@ mod tests {
         );
     }
 
+    /// Both spawn paths compose through `compose_node_env`, so the default is
+    /// applied there: on Windows only, where the crash is.
+    #[test]
+    fn composed_node_env_gets_utf8_mode_on_windows_only() {
+        if PYTHON_STDIO_ENCODING_ENV
+            .iter()
+            .copied()
+            .any(daemon_env_sets)
+        {
+            // The test process's own choice wins by design; nothing to check.
+            return;
+        }
+        let spawner = spawner_for(None, false);
+        let command = spawner.compose_node_env(
+            Command::new("true"),
+            &node("sink"),
+            &[None, None],
+            "DORA_NODE_CONFIG",
+            "real-config".into(),
+        );
+        let expected = cfg!(windows).then(|| OsString::from("1"));
+        assert_eq!(env_of(&command, "PYTHONUTF8").flatten(), expected);
+    }
+
     /// A node that opted out of UTF-8 mode in its descriptor env keeps its
     /// choice, end to end through `compose_node_env`.
     #[test]
@@ -1448,7 +1472,6 @@ mod tests {
             "DORA_NODE_CONFIG",
             "real-config".into(),
         );
-        let command = default_python_utf8_mode(command, &[Some(&chosen)], |_| false);
         assert_eq!(
             env_of(&command, "PYTHONUTF8").flatten(),
             Some(OsString::from("0"))
