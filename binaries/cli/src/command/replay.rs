@@ -334,46 +334,52 @@ fn replace_recorded_nodes_with_replay(
         }
 
         let outputs = replay_node_outputs(node);
-        node["path"] = serde_yaml::Value::String(replay_node_bin.to_string_lossy().to_string());
-
-        if let serde_yaml::Value::Mapping(map) = node {
-            for key in [
-                "build",
-                "git",
-                "branch",
-                "tag",
-                "rev",
-                "operator",
-                "operators",
-                "custom",
-                "args",
-                "hub",
-                "ros2",
-                "path_sha256",
-                "path_fallback",
-                "inputs",
-                "input_types",
-                // The daemon turns every line the process prints into an
-                // output under these names. The process is now
-                // `dora-replay-node`, which re-sends the recorded messages of
-                // those outputs itself, so its own stderr status lines would
-                // otherwise reach downstream nodes as extra, never-recorded
-                // messages.
-                "send_stdout_as",
-                "send_logs_as",
-            ] {
-                map.remove(serde_yaml::Value::String(key.to_string()));
-            }
-            map.insert(serde_yaml::Value::String("outputs".to_string()), outputs);
-        }
-
-        let env = node.get_mut("env").and_then(|v| v.as_mapping_mut());
-        let env = if let Some(env) = env {
-            env
-        } else {
-            node["env"] = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
-            node.get_mut("env").unwrap().as_mapping_mut().unwrap()
+        let Some(map) = node.as_mapping_mut() else {
+            continue;
         };
+        map.insert(
+            serde_yaml::Value::String("path".to_string()),
+            serde_yaml::Value::String(replay_node_bin.to_string_lossy().to_string()),
+        );
+
+        for key in [
+            "build",
+            "git",
+            "branch",
+            "tag",
+            "rev",
+            "operator",
+            "operators",
+            "custom",
+            "args",
+            "hub",
+            "ros2",
+            "path_sha256",
+            "path_fallback",
+            "inputs",
+            "input_types",
+            // The daemon turns every line the process prints into an
+            // output under these names. The process is now
+            // `dora-replay-node`, which re-sends the recorded messages of
+            // those outputs itself, so its own stderr status lines would
+            // otherwise reach downstream nodes as extra, never-recorded
+            // messages.
+            "send_stdout_as",
+            "send_logs_as",
+        ] {
+            map.remove(serde_yaml::Value::String(key.to_string()));
+        }
+        map.insert(serde_yaml::Value::String("outputs".to_string()), outputs);
+
+        let env_entry = map
+            .entry(serde_yaml::Value::String("env".to_string()))
+            .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+        if !env_entry.is_mapping() {
+            *env_entry = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+        }
+        let env = env_entry
+            .as_mapping_mut()
+            .expect("env entry was just initialized as a mapping");
 
         env.insert(
             serde_yaml::Value::String("DORA_REPLAY_FILE".to_string()),
