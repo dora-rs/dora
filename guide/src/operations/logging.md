@@ -255,8 +255,9 @@ dora logs --local --node <node_name> --follow
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
 | `--local` | | false | Read from local `out/` directory instead of coordinator |
+| `--node NAME` | `-n` | none | Show logs for a single node |
 | `--all-nodes` | | false | Merge logs from all nodes, sorted by timestamp |
-| `--tail N` | `-n` | all | Show only the last N lines |
+| `--tail N` | | all | Show only the last N lines |
 | `--follow` | `-f` | false | Stream new log entries as they arrive |
 | `--since DURATION` | | none | Only show logs newer than this duration ago |
 | `--until DURATION` | | none | Only show logs older than this duration ago |
