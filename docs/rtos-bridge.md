@@ -66,8 +66,8 @@ Dora's RTOS bridge enables mixed-mode deployments where Linux runs high-level pe
    - **Serialize `dora_rtos_node_t` access**: `dora_rtos_node_t` is **not** internally synchronized. All RTOS-side calls on a single `dora_rtos_node_t` (`dora_rtos_poll_input()`, `dora_rtos_send_output()`, `dora_rtos_tick()`, `dora_rtos_get_snapshot()`) must be serialized by the firmware (e.g., called from a single task or wrapped in `taskENTER_CRITICAL()`/`taskEXIT_CRITICAL()` or a mutex).
    - See [examples/rtos-bridge/ok3588-freertos/rtos_app.c](../examples/rtos-bridge/ok3588-freertos/rtos_app.c) for a complete reference.
 4. **Write your bridge YAML configuration**:
-   - Configure `transport`, `safety`, `status_output: rtos_status`, and `inputs`/`outputs` (`port_id >= 16`, `encoding: bytes` or `encoding: pod` with `packed: true|false` and field list).
-   - See [examples/rtos-bridge/ok3588-freertos/dataflow.yml](../examples/rtos-bridge/ok3588-freertos/dataflow.yml) for a reference configuration.
+   - Configure `transport`, `safety` (note: with the default `safe_stop_on_exit: true`, set `clear_latch_on_start: true` or wire a runtime `clear_latch_input` if you want controlled dataflow restarts to resume without rebooting the RTOS core), `status_output: rtos_status`, and `inputs`/`outputs` (`port_id >= 16`, `encoding: bytes` or `encoding: pod` with `packed: true|false` and field list).
+   - See [examples/rtos-bridge/ok3588-freertos/dataflow.yml](../examples/rtos-bridge/ok3588-freertos/dataflow.yml) for a complete reference configuration with a bring-up `cmd_vel` producer wired in.
 5. **Verify on hardware**:
    - Build release binary: `cargo build --release -p dora-rtos-bridge-node`.
    - Confirm `rtos_status` reports `peer_online: true`, `link_state: 1` (`ONLINE`), and advancing `rtos_ticks`.

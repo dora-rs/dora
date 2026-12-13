@@ -62,7 +62,7 @@ amp_cli start
 cargo build --release -p dora-rtos-bridge-node
 ```
 
-3. Run the dataflow (requires `/dev/rk3588_amp_shm` permissions on the board):
+3. Run the dataflow (requires `/dev/rk3588_amp_shm` permissions on the board). The reference `dataflow.yml` wires `cmd-tester` (`rtos-bridge-loopback-tester`) as a bring-up `cmd_vel` producer and enables `safety.clear_latch_on_start: true` so repeated `dora run` restarts clear the previous `safe_stop_on_exit` latch cleanly without rebooting CPU3 (for manual runtime unlatching instead, set `clear_latch_on_start: false` and configure `clear_latch_input`):
 
 ```bash
 dora build examples/rtos-bridge/ok3588-freertos/dataflow.yml
@@ -70,6 +70,7 @@ dora run examples/rtos-bridge/ok3588-freertos/dataflow.yml
 ```
 
 4. Verify end-to-end behavior:
-   - `rtos_status` emits at 10 Hz with `peer_online: true`, `link_state: 1` (`ONLINE`) once `cmd_vel` traffic starts, and non-zero `rtos_ticks`.
-   - Stopping `cmd_vel` for >100 ms trips `WATCHDOG_SAFE_STOP` (`link_state: 2`), invoking `ok3588_on_safe_stop` to zero actuators; resuming `cmd_vel` recovers to `ONLINE`.
+   - `cmd-tester` streams `cmd_vel` frames and verifies echoed `odom_state` (`vx`/`wz`) plus `rtos_status` reporting `peer_online: true`, `link_state: 1` (`ONLINE`), and advancing `rtos_ticks`.
+   - Replace `cmd-tester` with your own controller node to test watchdog timeout behavior: stopping `cmd_vel` for >100 ms trips `WATCHDOG_SAFE_STOP` (`link_state: 2`), invoking `ok3588_on_safe_stop` to zero actuators; resuming `cmd_vel` recovers to `ONLINE`.
+   - Restarting the dataflow with `dora run` clears the exit safe-stop latch automatically when `clear_latch_on_start: true` is set (or via `clear_latch_input` if configured).
    - Cold-restarting CPU3 (`amp_cli stop && amp_cli start`) increments `rtos_boot_epoch` and triggers automatic host resynchronization without restarting `dora-rtos-bridge-node`.
