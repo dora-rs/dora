@@ -505,7 +505,7 @@ fn run_record(args: Record) -> eyre::Result<()> {
     let mut env_mapping = serde_yaml::Mapping::new();
     env_mapping.insert(
         serde_yaml::Value::String("DORA_RECORD_FILE".to_string()),
-        serde_yaml::Value::String(output_path.to_string_lossy().to_string()),
+        serde_yaml::Value::String(output_path.to_string_lossy().replace('$', "$$")),
     );
     env_mapping.insert(
         serde_yaml::Value::String("DORA_RECORD_TOPICS".to_string()),

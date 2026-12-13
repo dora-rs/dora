@@ -377,7 +377,7 @@ fn replace_recorded_nodes_with_replay(
 
         env.insert(
             serde_yaml::Value::String("DORA_REPLAY_FILE".to_string()),
-            serde_yaml::Value::String(recording_path.to_string_lossy().to_string()),
+            serde_yaml::Value::String(recording_path.to_string_lossy().replace('$', "$$")),
         );
         env.insert(
             serde_yaml::Value::String("DORA_REPLAY_NODE".to_string()),
