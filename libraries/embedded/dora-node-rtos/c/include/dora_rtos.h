@@ -182,7 +182,8 @@ typedef struct {
  * While the underlying SHM SPSC rings support lock-free cross-core host <-> RTOS
  * access, ALL RTOS-side calls on a single `dora_rtos_node_t` instance
  * (`dora_rtos_poll_input`, `dora_rtos_send_output`, `dora_rtos_tick`,
- * `dora_rtos_get_snapshot`, `dora_rtos_node_set_require_crc`) MUST be serialized
+ * `dora_rtos_get_snapshot`, `dora_rtos_node_set_require_crc`,
+ * `dora_rtos_node_set_allow_heartbeat_refresh`) MUST be serialized
  * by the firmware (e.g., executed from a single task, or wrapped in
  * `taskENTER_CRITICAL()` / `taskEXIT_CRITICAL()` or a mutex).
  * `dora_rtos_log()` likewise assumes a single concurrent RTOS producer on `log_ctrl`. */
@@ -193,8 +194,11 @@ typedef struct {
     uint32_t watchdog_timeout_ms;
     uint32_t max_timeout_ms;
     uint32_t stale_cmd_ms;
+    uint32_t max_stale_cmd_ms;
     uint32_t recovery_frames;
+    uint32_t min_recovery_frames;
     bool heartbeat_refreshes_watchdog;
+    bool allow_heartbeat_refresh;
     bool use_crc;
     bool require_crc;
     uint32_t state;
@@ -274,7 +278,9 @@ int dora_rtos_shm_init(
 
 /* Initializes an RTOS node bound to an initialized SHM context.
  * Enables strict CRC checking on receive (`require_crc = true`) by default and
- * locks `max_timeout_ms = watchdog_timeout_ms` when `watchdog_timeout_ms > 0`.
+ * records firmware safety bounds (`max_timeout_ms`, `max_stale_cmd_ms`,
+ * `min_recovery_frames`, `allow_heartbeat_refresh = false`) that host
+ * `PORT_WATCHDOG_CFG` messages may tighten but never loosen.
  * Returns DORA_RTOS_OK (0) on success or negative error code on failure. */
 int dora_rtos_node_init(
     dora_rtos_node_t *node,
@@ -289,6 +295,11 @@ int dora_rtos_node_init(
 /* Configures whether incoming frames on `node` must carry `DORA_RTOS_FLAG_HAS_CRC`
  * (default: true). Must be serialized with other calls on `node`. */
 void dora_rtos_node_set_require_crc(dora_rtos_node_t *node, bool require_crc);
+
+/* Configures whether the host is permitted to enable `heartbeat_refreshes_watchdog`
+ * via `PORT_WATCHDOG_CFG` (default: false). Setting `allow` to false also disables
+ * active heartbeat refresh immediately. Must be serialized with other calls on `node`. */
+void dora_rtos_node_set_allow_heartbeat_refresh(dora_rtos_node_t *node, bool allow);
 
 /* NOTE: All operations below on the same `dora_rtos_node_t *node`
  * (`dora_rtos_poll_input`, `dora_rtos_send_output`, `dora_rtos_tick`,

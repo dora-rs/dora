@@ -1310,26 +1310,59 @@ int main(void) {
     dora_rtos_get_snapshot(&node, &snap);
     assert(snap.tx_drops == 1U);
 
-    /* Host cannot disable (timeout=0) or loosen (> max_timeout_ms=100) firmware watchdog */
+    /* Host cannot disable (timeout=0) or loosen (> max_timeout_ms=100) firmware watchdog,
+     * nor disable/loosen stale_cmd_ms (max=20) or enable heartbeat refresh without opt-in. */
+    assert(!node.heartbeat_refreshes_watchdog);
     write_le32(cfg + 0, 50U); /* tighten 100 -> 50 allowed */
-    write_le32(cfg + 4, 0U);
-    write_le32(cfg + 8, 0U);
+    write_le32(cfg + 4, 0U);  /* attempt disable stale_cmd_ms -> ignored, stays 20 */
+    write_le32(cfg + 8, DORA_RTOS_WDG_CFG_HEARTBEAT_REFRESHES); /* ignored without firmware opt-in */
     write_le32(cfg + 12, 1U);
     push_frame(&shm, DORA_RTOS_PORT_WATCHDOG_CFG, 107U, 0U, 0ULL, cfg, 16U);
     assert(dora_rtos_poll_input(&node, MS_NS(1070), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
     assert(node.watchdog_timeout_ms == 50U);
+    assert(node.stale_cmd_ms == 20U);
+    assert(!node.heartbeat_refreshes_watchdog);
 
-    write_le32(cfg + 0, 0U); /* attempt disable -> ignored, remains 50 */
+    write_le32(cfg + 0, 0U);  /* attempt disable -> ignored, remains 50 */
+    write_le32(cfg + 4, 99U); /* attempt loosen stale_cmd_ms > 20 -> clamped to 20 */
+    write_le32(cfg + 8, 0U);
     push_frame(&shm, DORA_RTOS_PORT_WATCHDOG_CFG, 108U, 0U, 0ULL, cfg, 16U);
     assert(dora_rtos_poll_input(&node, MS_NS(1071), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
     assert(node.watchdog_timeout_ms == 50U);
+    assert(node.stale_cmd_ms == 20U);
 
+    /* Explicit firmware opt-in permits host to enable heartbeat refresh, and tightening stale_cmd_ms works */
+    dora_rtos_node_set_allow_heartbeat_refresh(&node, true);
     write_le32(cfg + 0, 9999U); /* attempt loosen > 100 -> clamped to 100 */
+    write_le32(cfg + 4, 10U);   /* tighten stale_cmd_ms 20 -> 10 allowed */
+    write_le32(cfg + 8, DORA_RTOS_WDG_CFG_HEARTBEAT_REFRESHES);
     push_frame(&shm, DORA_RTOS_PORT_WATCHDOG_CFG, 109U, 0U, 0ULL, cfg, 16U);
     assert(dora_rtos_poll_input(&node, MS_NS(1072), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
     assert(node.watchdog_timeout_ms == 100U);
+    assert(node.stale_cmd_ms == 10U);
+    assert(node.heartbeat_refreshes_watchdog);
     /* Still trips autonomously after 100ms */
     assert(dora_rtos_tick(&node, MS_NS(1200), 999ULL, 500U));
+
+    /* Firmware min_recovery_frames cannot be lowered by host */
+    {
+        dora_rtos_node_t strict_rec;
+        assert(dora_rtos_shm_init(&shm, shm_mem, sizeof(shm_mem), 4U, 64U, 32U, "strict-rec") == 0);
+        assert(dora_rtos_node_init(&strict_rec, &shm, 100U, 50U, 5U, NULL, NULL) == 0);
+        write_le32(cfg + 0, 100U);
+        write_le32(cfg + 4, 0U);
+        write_le32(cfg + 8, 0U);
+        write_le32(cfg + 12, 1U); /* attempt lower 5 -> 1: clamped to 5 */
+        push_frame(&shm, DORA_RTOS_PORT_WATCHDOG_CFG, 1U, 0U, 0ULL, cfg, 16U);
+        assert(dora_rtos_poll_input(&strict_rec, MS_NS(10), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
+        assert(strict_rec.recovery_frames == 5U);
+        assert(strict_rec.stale_cmd_ms == 50U);
+
+        write_le32(cfg + 12, 8U); /* raise 5 -> 8 allowed */
+        push_frame(&shm, DORA_RTOS_PORT_WATCHDOG_CFG, 2U, 0U, 0ULL, cfg, 16U);
+        assert(dora_rtos_poll_input(&strict_rec, MS_NS(20), &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
+        assert(strict_rec.recovery_frames == 8U);
+    }
 
     /* set_require_crc(false) allows unsigned frames when explicitly configured */
     dora_rtos_node_set_require_crc(&node, false);

@@ -93,6 +93,15 @@ impl<L: RtosLink, const MAX_FRAME: usize> DoraRtosNode<L, MAX_FRAME> {
         self.require_crc = require_crc;
     }
 
+    pub fn with_allow_heartbeat_refresh(mut self, allow: bool) -> Self {
+        self.watchdog.set_allow_heartbeat_refresh(allow);
+        self
+    }
+
+    pub fn set_allow_heartbeat_refresh(&mut self, allow: bool) {
+        self.watchdog.set_allow_heartbeat_refresh(allow);
+    }
+
     /// Returns `true` if a safe-stop event (explicit `PORT_SAFE_STOP` or watchdog
     /// timeout trip) occurred since the last check, clearing the pending latch.
     pub fn take_safe_stop_triggered(&mut self) -> bool {

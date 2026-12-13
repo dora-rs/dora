@@ -137,6 +137,9 @@ pub enum FrameAction {
 pub struct WatchdogFsm {
     cfg: WatchdogConfig,
     max_timeout_ms: u32,
+    max_stale_cmd_ms: u32,
+    min_recovery_frames: u32,
+    allow_heartbeat_refresh: bool,
     state: LinkState,
     safe_stop_latched: bool,
     last_refresh_ns: Option<u64>,
@@ -160,9 +163,15 @@ impl WatchdogFsm {
     pub fn new(mut cfg: WatchdogConfig) -> Self {
         cfg.recovery_frames = cfg.recovery_frames.max(1);
         let max_timeout_ms = cfg.timeout_ms;
+        let max_stale_cmd_ms = cfg.stale_cmd_ms;
+        let min_recovery_frames = cfg.recovery_frames;
+        let allow_heartbeat_refresh = cfg.heartbeat_refreshes_watchdog;
         Self {
             cfg,
             max_timeout_ms,
+            max_stale_cmd_ms,
+            min_recovery_frames,
+            allow_heartbeat_refresh,
             state: LinkState::Init,
             safe_stop_latched: false,
             last_refresh_ns: None,
@@ -245,11 +254,24 @@ impl WatchdogFsm {
         } else {
             self.cfg.timeout_ms = cfg.watchdog_timeout_ms;
         }
-        self.cfg.stale_cmd_ms = cfg.stale_cmd_ms;
-        if cfg.recovery_frames > 0 {
-            self.cfg.recovery_frames = cfg.recovery_frames;
+        if self.max_stale_cmd_ms > 0 {
+            // Host may tighten stale-command rejection, but never disable (0) or loosen
+            // past the firmware's configured bound (`max_stale_cmd_ms`).
+            if cfg.stale_cmd_ms > 0 {
+                self.cfg.stale_cmd_ms = cfg.stale_cmd_ms.min(self.max_stale_cmd_ms);
+            }
+        } else {
+            self.cfg.stale_cmd_ms = cfg.stale_cmd_ms;
         }
-        self.cfg.heartbeat_refreshes_watchdog = (cfg.flags & WDG_CFG_HEARTBEAT_REFRESHES) != 0;
+        if cfg.recovery_frames > 0 {
+            // Host may require more consecutive recovery frames, but never fewer than
+            // the firmware's configured `min_recovery_frames`.
+            self.cfg.recovery_frames = cfg.recovery_frames.max(self.min_recovery_frames);
+        }
+        // Enabling `heartbeat_refreshes_watchdog` requires explicit firmware opt-in.
+        let requested_hb_refresh = (cfg.flags & WDG_CFG_HEARTBEAT_REFRESHES) != 0;
+        self.cfg.heartbeat_refreshes_watchdog =
+            self.allow_heartbeat_refresh && requested_hb_refresh;
 
         if (cfg.flags & WDG_CFG_CLEAR_SAFE_STOP_LATCH) != 0 {
             self.safe_stop_latched = false;
@@ -348,6 +370,28 @@ impl WatchdogFsm {
 
     pub fn max_timeout_ms(&self) -> u32 {
         self.max_timeout_ms
+    }
+
+    pub fn max_stale_cmd_ms(&self) -> u32 {
+        self.max_stale_cmd_ms
+    }
+
+    pub fn min_recovery_frames(&self) -> u32 {
+        self.min_recovery_frames
+    }
+
+    pub fn allow_heartbeat_refresh(&self) -> bool {
+        self.allow_heartbeat_refresh
+    }
+
+    /// Controls whether the host is permitted to enable `heartbeat_refreshes_watchdog`
+    /// via `PORT_WATCHDOG_CFG`. Setting this to `false` also immediately disables
+    /// active heartbeat refresh.
+    pub fn set_allow_heartbeat_refresh(&mut self, allow: bool) {
+        self.allow_heartbeat_refresh = allow;
+        if !allow {
+            self.cfg.heartbeat_refreshes_watchdog = false;
+        }
     }
 
     pub fn config(&self) -> &WatchdogConfig {
@@ -893,5 +937,62 @@ mod tests {
         hb_fsm.on_heartbeat(260 * MS, 170 * MS);
         assert_eq!(hb_fsm.state(), LinkState::WatchdogSafeStop);
         assert!(hb_fsm.is_latched());
+    }
+
+    #[test]
+    fn host_cannot_loosen_firmware_stale_recovery_or_heartbeat_bounds() {
+        let mut fsm = WatchdogFsm::new(WatchdogConfig {
+            timeout_ms: 100,
+            stale_cmd_ms: 50,
+            recovery_frames: 5,
+            heartbeat_refreshes_watchdog: false,
+        });
+        assert_eq!(fsm.max_stale_cmd_ms(), 50);
+        assert_eq!(fsm.min_recovery_frames(), 5);
+        assert!(!fsm.allow_heartbeat_refresh());
+
+        // Host sends default bridge SafetyConfig (stale_cmd_ms=0, recovery_frames=1, hb_refresh=true):
+        // firmware bounds must not be loosened.
+        fsm.apply_watchdog_cfg(&WatchdogCfgPayload {
+            watchdog_timeout_ms: 100,
+            stale_cmd_ms: 0,
+            flags: WDG_CFG_HEARTBEAT_REFRESHES,
+            recovery_frames: 1,
+        });
+        assert_eq!(fsm.config().stale_cmd_ms, 50);
+        assert_eq!(fsm.config().recovery_frames, 5);
+        assert!(!fsm.config().heartbeat_refreshes_watchdog);
+
+        // Host tries to loosen stale_cmd_ms above 50 -> clamped to 50.
+        fsm.apply_watchdog_cfg(&WatchdogCfgPayload {
+            watchdog_timeout_ms: 100,
+            stale_cmd_ms: 200,
+            flags: WDG_CFG_HEARTBEAT_REFRESHES,
+            recovery_frames: 3,
+        });
+        assert_eq!(fsm.config().stale_cmd_ms, 50);
+        assert_eq!(fsm.config().recovery_frames, 5);
+        assert!(!fsm.config().heartbeat_refreshes_watchdog);
+
+        // Host tightens stale_cmd_ms (50 -> 20) and recovery_frames (5 -> 8) -> allowed.
+        fsm.apply_watchdog_cfg(&WatchdogCfgPayload {
+            watchdog_timeout_ms: 80,
+            stale_cmd_ms: 20,
+            flags: 0,
+            recovery_frames: 8,
+        });
+        assert_eq!(fsm.config().timeout_ms, 80);
+        assert_eq!(fsm.config().stale_cmd_ms, 20);
+        assert_eq!(fsm.config().recovery_frames, 8);
+
+        // Firmware explicitly opts in to allow host-configured heartbeat refresh.
+        fsm.set_allow_heartbeat_refresh(true);
+        fsm.apply_watchdog_cfg(&WatchdogCfgPayload {
+            watchdog_timeout_ms: 80,
+            stale_cmd_ms: 20,
+            flags: WDG_CFG_HEARTBEAT_REFRESHES,
+            recovery_frames: 8,
+        });
+        assert!(fsm.config().heartbeat_refreshes_watchdog);
     }
 }

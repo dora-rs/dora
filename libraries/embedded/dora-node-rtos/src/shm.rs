@@ -345,6 +345,10 @@ pub fn validate_shm_header(hdr: &DoraRtosShmHeader, mapped_len: usize) -> Result
 ///   while `init_shm_region` clears `magic` and zeroes the control blocks with non-atomic volatile
 ///   writes. In cross-core AMP deployments, only the owning RTOS core calls `init_shm_region` at
 ///   boot/reboot while the peer obeys the `magic == 0` quiesce protocol.
+/// - Any [`SpscSlotRing`](crate::ring::SpscSlotRing) or [`ByteLogRing`](crate::ring::ByteLogRing)
+///   handle obtained from an earlier `from_raw` call must be discarded and re-attached from the
+///   newly written header after a re-init, because ring offsets, slot counts, strides, and log
+///   capacity may have changed.
 pub unsafe fn init_shm_region(
     base: *mut u8,
     region_len: usize,

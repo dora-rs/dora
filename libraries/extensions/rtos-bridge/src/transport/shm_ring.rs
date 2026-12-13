@@ -10,42 +10,66 @@ mod unix_impl {
     use dora_node_rtos::ring::{ByteLogRing, SpscControlBlock, SpscSlotRing, shm_copy_from};
     use dora_node_rtos::shm::{DoraRtosShmHeader, SHM_HEADER_LEN, SHM_MAGIC, validate_shm_header};
     use dora_node_rtos::wire::{CRC_LEN, FRAME_HEADER_LEN};
-    use std::collections::HashSet;
     use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{LazyLock, Mutex};
 
-    static OPEN_SHM_INODES: LazyLock<Mutex<HashSet<(u64, u64)>>> =
-        LazyLock::new(|| Mutex::new(HashSet::new()));
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct ShmRangeKey {
+        dev: u64,
+        ino: u64,
+        start: u64,
+        end: u64,
+    }
 
-    struct InodeGuard(Option<(u64, u64)>);
+    impl ShmRangeKey {
+        fn overlaps(&self, other: &Self) -> bool {
+            self.dev == other.dev
+                && self.ino == other.ino
+                && self.start < other.end
+                && other.start < self.end
+        }
+    }
 
-    impl InodeGuard {
-        fn acquire(dev_ino: (u64, u64)) -> Result<Self, BridgeError> {
-            let mut open = OPEN_SHM_INODES
+    static OPEN_SHM_RANGES: LazyLock<Mutex<Vec<ShmRangeKey>>> =
+        LazyLock::new(|| Mutex::new(Vec::new()));
+
+    struct RangeGuard(Option<ShmRangeKey>);
+
+    impl RangeGuard {
+        fn acquire(key: ShmRangeKey) -> Result<Self, BridgeError> {
+            let mut open = OPEN_SHM_RANGES
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !open.insert(dev_ino) {
+            if open.iter().any(|existing| existing.overlaps(&key)) {
                 return Err(BridgeError::Transport(RecvError::Fatal(
                     "SHM region is already locked by another transport".to_string(),
                 )));
             }
-            Ok(Self(Some(dev_ino)))
+            open.push(key);
+            Ok(Self(Some(key)))
         }
 
-        fn disarm(&mut self) -> (u64, u64) {
-            self.0.take().unwrap_or((0, 0))
+        fn disarm(&mut self) -> ShmRangeKey {
+            self.0.take().unwrap_or(ShmRangeKey {
+                dev: 0,
+                ino: 0,
+                start: 0,
+                end: 0,
+            })
         }
     }
 
-    impl Drop for InodeGuard {
+    impl Drop for RangeGuard {
         fn drop(&mut self) {
-            if let Some(dev_ino) = self.0.take() {
-                let mut open = OPEN_SHM_INODES
+            if let Some(key) = self.0.take() {
+                let mut open = OPEN_SHM_RANGES
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                open.remove(&dev_ino);
+                if let Some(pos) = open.iter().position(|k| *k == key) {
+                    open.swap_remove(pos);
+                }
             }
         }
     }
@@ -62,39 +86,106 @@ mod unix_impl {
         Ok((stat.st_dev as u64, stat.st_ino as u64))
     }
 
-    fn acquire_exclusive_flock(file: &File) -> Result<(), BridgeError> {
-        loop {
-            // SAFETY: `file.as_raw_fd()` is an open descriptor and `LOCK_EX | LOCK_NB` is valid.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                return Ok(());
+    /// Acquires a cross-process exclusive advisory lock on `[map_offset, map_offset + map_size)`.
+    ///
+    /// On Linux this uses an OFD byte-range lock (`F_OFD_SETLK`) so multiple bridges
+    /// mapping disjoint slices of one shared device (e.g. `/dev/mem` or a multi-core
+    /// carveout) can coexist safely. On non-Linux Unix targets where `F_OFD_SETLK` is
+    /// unavailable, it falls back to whole-file `flock(LOCK_EX | LOCK_NB)`.
+    fn acquire_exclusive_range_lock(
+        file: &File,
+        map_offset: usize,
+        map_size: usize,
+    ) -> Result<(), BridgeError> {
+        #[cfg(target_os = "linux")]
+        {
+            let start = libc::off_t::try_from(map_offset).map_err(|_| {
+                BridgeError::Config("shm_ring map_offset overflows off_t for lock".to_string())
+            })?;
+            let len = libc::off_t::try_from(map_size).map_err(|_| {
+                BridgeError::Config("shm_ring map_size overflows off_t for lock".to_string())
+            })?;
+            let fl = libc::flock {
+                l_type: libc::F_WRLCK as libc::c_short,
+                l_whence: libc::SEEK_SET as libc::c_short,
+                l_start: start,
+                l_len: len,
+                l_pid: 0,
+            };
+            loop {
+                // SAFETY: `file.as_raw_fd()` is open and `fl` is a valid `libc::flock` with `l_pid == 0`.
+                let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &fl) };
+                if rc == 0 {
+                    return Ok(());
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if matches!(
+                    err.raw_os_error(),
+                    Some(code)
+                        if code == libc::EWOULDBLOCK
+                            || code == libc::EAGAIN
+                            || code == libc::EACCES
+                ) {
+                    return Err(BridgeError::Transport(RecvError::Fatal(
+                        "SHM region is already locked by another transport".to_string(),
+                    )));
+                }
+                if matches!(
+                    err.raw_os_error(),
+                    Some(code)
+                        if code == libc::EOPNOTSUPP
+                            || code == libc::ENOTSUP
+                            || code == libc::ENOTTY
+                            || code == libc::EINVAL
+                ) {
+                    tracing::debug!(
+                        "fcntl(F_OFD_SETLK) unsupported on SHM device ({err}); relying on process-local range guard"
+                    );
+                    return Ok(());
+                }
+                return Err(BridgeError::Io(err));
             }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (map_offset, map_size);
+            loop {
+                // SAFETY: `file.as_raw_fd()` is an open descriptor and `LOCK_EX | LOCK_NB` is valid.
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    return Ok(());
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if matches!(
+                    err.raw_os_error(),
+                    Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
+                ) {
+                    return Err(BridgeError::Transport(RecvError::Fatal(
+                        "SHM region is already locked by another transport".to_string(),
+                    )));
+                }
+                if matches!(
+                    err.raw_os_error(),
+                    Some(code)
+                        if code == libc::EOPNOTSUPP
+                            || code == libc::ENOTSUP
+                            || code == libc::ENOTTY
+                            || code == libc::EINVAL
+                ) {
+                    tracing::debug!(
+                        "flock(LOCK_EX | LOCK_NB) unsupported on SHM device ({err}); relying on process-local range guard"
+                    );
+                    return Ok(());
+                }
+                return Err(BridgeError::Io(err));
             }
-            if matches!(
-                err.raw_os_error(),
-                Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
-            ) {
-                return Err(BridgeError::Transport(RecvError::Fatal(
-                    "SHM region is already locked by another transport".to_string(),
-                )));
-            }
-            if matches!(
-                err.raw_os_error(),
-                Some(code)
-                    if code == libc::EOPNOTSUPP
-                        || code == libc::ENOTSUP
-                        || code == libc::ENOTTY
-                        || code == libc::EINVAL
-            ) {
-                tracing::debug!(
-                    "flock(LOCK_EX | LOCK_NB) unsupported on SHM device ({err}); relying on process-local inode guard"
-                );
-                return Ok(());
-            }
-            return Err(BridgeError::Io(err));
         }
     }
 
@@ -103,9 +194,9 @@ mod unix_impl {
         map_len: usize,
         view_offset: usize,
         view_len: usize,
-        dev_ino: (u64, u64),
+        range_key: ShmRangeKey,
         // Kept open for the entire lifetime of the mapping; dropped in `Drop::drop`
-        // right after `munmap` and before releasing `OPEN_SHM_INODES`.
+        // right after `munmap` and before releasing `OPEN_SHM_RANGES`.
         file: Option<File>,
     }
 
@@ -130,9 +221,15 @@ mod unix_impl {
             })?;
 
             let file = OpenOptions::new().read(true).write(true).open(path)?;
-            let raw_dev_ino = fstat_dev_ino(&file)?;
-            let mut inode_guard = InodeGuard::acquire(raw_dev_ino)?;
-            acquire_exclusive_flock(&file)?;
+            let (dev, ino) = fstat_dev_ino(&file)?;
+            let raw_key = ShmRangeKey {
+                dev,
+                ino,
+                start: map_offset as u64,
+                end: end_offset as u64,
+            };
+            let mut range_guard = RangeGuard::acquire(raw_key)?;
+            acquire_exclusive_range_lock(&file, map_offset, map_size)?;
 
             let meta = file.metadata()?;
             if meta.file_type().is_file() && meta.len() < end_offset as u64 {
@@ -178,13 +275,13 @@ mod unix_impl {
                 return Err(BridgeError::Io(std::io::Error::last_os_error()));
             }
 
-            let dev_ino = inode_guard.disarm();
+            let range_key = range_guard.disarm();
             Ok(Self {
                 map_ptr: raw_ptr.cast::<u8>(),
                 map_len,
                 view_offset,
                 view_len: map_size,
-                dev_ino,
+                range_key,
                 file: Some(file),
             })
         }
@@ -205,13 +302,15 @@ mod unix_impl {
             unsafe {
                 libc::munmap(self.map_ptr.cast::<libc::c_void>(), self.map_len);
             }
-            // Drop `File` after `munmap` (releasing the OS advisory `flock`) and before
-            // releasing the process-local inode guard so a concurrent `open` cannot race.
+            // Drop `File` after `munmap` (releasing the OS range lock) and before
+            // releasing the process-local range guard so a concurrent `open` cannot race.
             drop(self.file.take());
-            let mut open = OPEN_SHM_INODES
+            let mut open = OPEN_SHM_RANGES
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            open.remove(&self.dev_ino);
+            if let Some(pos) = open.iter().position(|k| *k == self.range_key) {
+                open.swap_remove(pos);
+            }
         }
     }
 
@@ -284,6 +383,34 @@ mod unix_impl {
             }
 
             if let Err(err) = validate_shm_header(&hdr, self.mmap.view_len()) {
+                // Re-check once in case the RTOS just started re-initializing SHM.
+                match read_header_snapshot(view_ptr) {
+                    None => {
+                        self.phase = match &self.phase {
+                            LinkPhase::WaitingForPeer => LinkPhase::WaitingForPeer,
+                            LinkPhase::Attached(rings) => LinkPhase::PeerRebooting {
+                                last_epoch: rings.epoch,
+                            },
+                            LinkPhase::PeerRebooting { last_epoch } => LinkPhase::PeerRebooting {
+                                last_epoch: *last_epoch,
+                            },
+                        };
+                        return Ok(());
+                    }
+                    Some(retry_hdr) if !header_geometry_matches(&hdr, &retry_hdr) => {
+                        self.phase = match &self.phase {
+                            LinkPhase::WaitingForPeer => LinkPhase::WaitingForPeer,
+                            LinkPhase::Attached(rings) => LinkPhase::PeerRebooting {
+                                last_epoch: rings.epoch,
+                            },
+                            LinkPhase::PeerRebooting { last_epoch } => LinkPhase::PeerRebooting {
+                                last_epoch: *last_epoch,
+                            },
+                        };
+                        return Ok(());
+                    }
+                    Some(_) => {}
+                }
                 self.phase = match &self.phase {
                     LinkPhase::WaitingForPeer => LinkPhase::WaitingForPeer,
                     LinkPhase::Attached(rings) => LinkPhase::PeerRebooting {
@@ -399,7 +526,8 @@ mod unix_impl {
         }
 
         fn drain_logs(&mut self, out: &mut [u8]) -> usize {
-            if self.refresh_state().is_err() {
+            if let Err(err) = self.refresh_state() {
+                tracing::warn!("SHM refresh_state failed during drain_logs: {err}");
                 return 0;
             }
             match &mut self.phase {
@@ -409,7 +537,8 @@ mod unix_impl {
         }
 
         fn poll_peer_meta(&mut self) -> PeerMeta {
-            if self.refresh_state().is_err() {
+            if let Err(err) = self.refresh_state() {
+                tracing::warn!("SHM refresh_state failed during poll_peer_meta: {err}");
                 return PeerMeta::default();
             }
             match &self.phase {
@@ -511,24 +640,58 @@ mod unix_impl {
         fallback
     }
 
+    fn header_geometry_matches(a: &DoraRtosShmHeader, b: &DoraRtosShmHeader) -> bool {
+        a.magic == b.magic
+            && a.version == b.version
+            && a.region_size == b.region_size
+            && a.flags == b.flags
+            && a.tx_ring_offset == b.tx_ring_offset
+            && a.tx_slot_count == b.tx_slot_count
+            && a.tx_slot_stride == b.tx_slot_stride
+            && a.rx_ring_offset == b.rx_ring_offset
+            && a.rx_slot_count == b.rx_slot_count
+            && a.rx_slot_stride == b.rx_slot_stride
+            && a.log_ring_offset == b.log_ring_offset
+            && a.log_ring_capacity == b.log_ring_capacity
+            && a.rtos_boot_epoch == b.rtos_boot_epoch
+            && a.banner == b.banner
+    }
+
+    /// Takes a torn-free snapshot of `DoraRtosShmHeader` using a double-read
+    /// consistency check around `SHM_MAGIC`.
+    ///
+    /// If the RTOS core clears `magic` and rewrites the header while the host is
+    /// preempted mid-copy, the two consecutive snapshots either observe invalid
+    /// `magic` or disagree on geometry/`rtos_boot_epoch`, and this returns `None`
+    /// so the caller transitions cleanly to `PeerRebooting` instead of failing.
     fn read_header_snapshot(view_ptr: *const u8) -> Option<DoraRtosShmHeader> {
-        if read_magic(view_ptr) != SHM_MAGIC {
-            return None;
+        const MAX_ATTEMPTS: usize = 4;
+        for _ in 0..MAX_ATTEMPTS {
+            if read_magic(view_ptr) != SHM_MAGIC {
+                return None;
+            }
+            let mut raw1 = [0u8; SHM_HEADER_LEN];
+            // SAFETY: `view_ptr` spans at least `SHM_HEADER_LEN` mapped bytes.
+            unsafe { shm_copy_from(view_ptr, &mut raw1) };
+            let hdr1 = DoraRtosShmHeader::from_le_bytes(raw1);
+            if hdr1.magic != SHM_MAGIC || read_magic(view_ptr) != SHM_MAGIC {
+                return None;
+            }
+
+            let mut raw2 = [0u8; SHM_HEADER_LEN];
+            // SAFETY: `view_ptr` spans at least `SHM_HEADER_LEN` mapped bytes.
+            unsafe { shm_copy_from(view_ptr, &mut raw2) };
+            let hdr2 = DoraRtosShmHeader::from_le_bytes(raw2);
+            if hdr2.magic != SHM_MAGIC || read_magic(view_ptr) != SHM_MAGIC {
+                return None;
+            }
+
+            if header_geometry_matches(&hdr1, &hdr2) {
+                return Some(hdr2);
+            }
+            std::hint::spin_loop();
         }
-        let mut raw = [0u8; SHM_HEADER_LEN];
-        // SAFETY: `view_ptr` spans at least `SHM_HEADER_LEN` mapped bytes.
-        unsafe { shm_copy_from(view_ptr, &mut raw) };
-        let hdr = DoraRtosShmHeader::from_le_bytes(raw);
-        if hdr.magic != SHM_MAGIC || read_magic(view_ptr) != SHM_MAGIC {
-            return None;
-        }
-        let mut epoch_buf = [0u8; 4];
-        // SAFETY: Offset `0x34` lies within the 128-byte header.
-        unsafe { shm_copy_from(view_ptr.add(0x34), &mut epoch_buf) };
-        if u32::from_le_bytes(epoch_buf) != hdr.rtos_boot_epoch {
-            return None;
-        }
-        Some(hdr)
+        None
     }
 
     fn decode_banner(banner: &[u8; 40]) -> String {
@@ -837,7 +1000,8 @@ mod tests {
         fn shm_ring_enforces_exclusive_ownership_and_offset_alignment() {
             let map_size = 128 * 1024;
             let map_offset = 0x10000;
-            let f = create_backing_file(map_offset + map_size);
+            let disjoint_offset = map_offset + map_size;
+            let f = create_backing_file(disjoint_offset + map_size);
 
             // Unaligned map_offset must be rejected immediately.
             let unaligned_err = ShmRingTransport::open(f.path(), map_size, 4)
@@ -849,55 +1013,177 @@ mod tests {
             let tp1 = ShmRingTransport::open(f.path(), map_size, map_offset)
                 .expect("first ShmRingTransport::open succeeds");
 
-            // Second open on same file while first is alive -> deterministically rejected.
-            let dup_err = ShmRingTransport::open(f.path(), map_size, map_offset)
-                .err()
-                .expect("second open while first is alive must fail");
-            assert!(
-                matches!(dup_err, BridgeError::Transport(RecvError::Fatal(_))),
-                "unexpected error variant: {dup_err:?}"
-            );
-            assert!(
-                dup_err
-                    .to_string()
-                    .contains("SHM region is already locked by another transport"),
-                "unexpected error message: {dup_err}"
-            );
+            // Disjoint slice on the same backing file -> succeeds concurrently!
+            #[cfg(target_os = "linux")]
+            let tp_disjoint = ShmRingTransport::open(f.path(), map_size, disjoint_offset)
+                .expect("disjoint range on same SHM device must succeed");
 
-            // Drop first transport -> subsequent open on the same file succeeds.
+            // Overlapping slice (same range or partial overlap) while first is alive -> rejected.
+            for overlap_off in [map_offset, map_offset + 0x1000] {
+                let dup_err = ShmRingTransport::open(f.path(), map_size, overlap_off)
+                    .err()
+                    .expect("overlapping range while first is alive must fail");
+                assert!(
+                    matches!(dup_err, BridgeError::Transport(RecvError::Fatal(_))),
+                    "unexpected error variant: {dup_err:?}"
+                );
+                assert!(
+                    dup_err
+                        .to_string()
+                        .contains("SHM region is already locked by another transport"),
+                    "unexpected error message: {dup_err}"
+                );
+            }
+
+            // Drop first transport -> subsequent open on the same range succeeds.
             drop(tp1);
             let tp2 = ShmRingTransport::open(f.path(), map_size, map_offset)
                 .expect("open after drop must succeed");
             drop(tp2);
+            #[cfg(target_os = "linux")]
+            drop(tp_disjoint);
 
-            // Also verify external OS flock contention (cross-process simulation) is rejected
-            // and released cleanly once the external lock fd drops.
+            // Also verify external OS byte-range lock contention (cross-process simulation)
+            // blocks the locked range while allowing disjoint ranges on Linux.
             let ext_file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(f.path())
                 .expect("open ext file");
-            let rc = unsafe {
-                libc::flock(
-                    std::os::fd::AsRawFd::as_raw_fd(&ext_file),
-                    libc::LOCK_EX | libc::LOCK_NB,
-                )
-            };
-            assert_eq!(rc, 0, "external flock should succeed");
+            #[cfg(target_os = "linux")]
+            {
+                let fl = libc::flock {
+                    l_type: libc::F_WRLCK as libc::c_short,
+                    l_whence: libc::SEEK_SET as libc::c_short,
+                    l_start: map_offset as libc::off_t,
+                    l_len: map_size as libc::off_t,
+                    l_pid: 0,
+                };
+                let rc = unsafe {
+                    libc::fcntl(
+                        std::os::fd::AsRawFd::as_raw_fd(&ext_file),
+                        libc::F_OFD_SETLK,
+                        &fl,
+                    )
+                };
+                assert_eq!(rc, 0, "external F_OFD_SETLK should succeed");
 
-            let flock_err = ShmRingTransport::open(f.path(), map_size, map_offset)
+                // Disjoint slice still opens cleanly while external lock holds [map_offset, +map_size).
+                let _tp_other = ShmRingTransport::open(f.path(), map_size, disjoint_offset)
+                    .expect("disjoint range must succeed under external OFD lock");
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let rc = unsafe {
+                    libc::flock(
+                        std::os::fd::AsRawFd::as_raw_fd(&ext_file),
+                        libc::LOCK_EX | libc::LOCK_NB,
+                    )
+                };
+                assert_eq!(rc, 0, "external flock should succeed");
+            }
+
+            let lock_err = ShmRingTransport::open(f.path(), map_size, map_offset)
                 .err()
-                .expect("open under external flock must fail");
+                .expect("open under external lock must fail");
             assert!(
-                flock_err
+                lock_err
                     .to_string()
                     .contains("SHM region is already locked by another transport"),
-                "unexpected flock error: {flock_err}"
+                "unexpected lock error: {lock_err}"
             );
 
             drop(ext_file);
             let _tp3 = ShmRingTransport::open(f.path(), map_size, map_offset)
-                .expect("open after external flock released must succeed");
+                .expect("open after external lock released must succeed");
+        }
+
+        #[test]
+        fn shm_ring_survives_concurrent_rtos_reinit_without_fatal_torn_header() {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let map_size = 128 * 1024;
+            let map_offset = 0x10000;
+            let f = create_backing_file(map_offset + map_size);
+
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let delta = map_offset % page;
+            let aligned_off = (map_offset - delta) as libc::off_t;
+            let raw_map = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    map_size + delta,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    std::os::fd::AsRawFd::as_raw_fd(f.as_file()),
+                    aligned_off,
+                )
+            };
+            assert_ne!(raw_map, libc::MAP_FAILED);
+            let base_addr = unsafe { raw_map.cast::<u8>().add(delta) } as usize;
+
+            // Initialize epoch 1 before opening transport.
+            unsafe {
+                init_shm_region(
+                    base_addr as *mut u8,
+                    map_size,
+                    &ShmLayoutConfig::default(),
+                    b"reinit-stress",
+                )
+            }
+            .expect("init epoch 1");
+
+            let mut tp = ShmRingTransport::open(f.path(), map_size, map_offset).expect("open");
+            let done = Arc::new(AtomicBool::new(false));
+            let done_writer = Arc::clone(&done);
+
+            // Simulate rapid RTOS reboots alternating between two distinct ring geometries.
+            let writer = std::thread::spawn(move || {
+                let layout_a = ShmLayoutConfig::default();
+                let layout_b = ShmLayoutConfig {
+                    tx_slot_count: 32,
+                    tx_slot_stride: 256,
+                    rx_slot_count: 32,
+                    rx_slot_stride: 256,
+                    log_ring_capacity: 8192,
+                };
+                for i in 0..80usize {
+                    let cfg = if i % 2 == 0 { &layout_a } else { &layout_b };
+                    let _ = unsafe {
+                        init_shm_region(base_addr as *mut u8, map_size, cfg, b"reinit-stress")
+                    };
+                    std::thread::yield_now();
+                }
+                done_writer.store(true, Ordering::Release);
+            });
+
+            let mut buf = [0u8; 512];
+            let mut max_epoch = 1u32;
+            while !done.load(Ordering::Acquire) {
+                let meta = tp.poll_peer_meta();
+                if meta.peer_online {
+                    max_epoch = max_epoch.max(meta.rtos_boot_epoch);
+                }
+                match tp.try_recv_raw(&mut buf) {
+                    Ok(_) | Err(RecvError::Empty) | Err(RecvError::PeerOffline) => {}
+                    Err(RecvError::Transient(_)) => {}
+                    Err(RecvError::Fatal(msg)) => {
+                        panic!("torn header during RTOS re-init caused Fatal: {msg}");
+                    }
+                }
+            }
+            writer.join().expect("writer join");
+            let final_meta = tp.poll_peer_meta();
+            assert!(final_meta.peer_online);
+            assert!(
+                final_meta.rtos_boot_epoch > 1 || max_epoch > 1,
+                "expected epoch to advance across re-inits"
+            );
+
+            unsafe {
+                libc::munmap(raw_map, map_size + delta);
+            }
         }
     }
 }

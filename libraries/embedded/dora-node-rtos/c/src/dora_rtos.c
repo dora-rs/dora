@@ -421,11 +421,26 @@ static void fsm_apply_watchdog_cfg(dora_rtos_node_t *node, const dora_rtos_watch
     } else {
         node->watchdog_timeout_ms = cfg->watchdog_timeout_ms;
     }
-    node->stale_cmd_ms = cfg->stale_cmd_ms;
-    if (cfg->recovery_frames > 0U) {
-        node->recovery_frames = cfg->recovery_frames;
+    if (node->max_stale_cmd_ms > 0U) {
+        /* Host may tighten stale-command rejection, never disable (0) or exceed max_stale_cmd_ms. */
+        if (cfg->stale_cmd_ms > 0U) {
+            node->stale_cmd_ms = (cfg->stale_cmd_ms < node->max_stale_cmd_ms)
+                                     ? cfg->stale_cmd_ms
+                                     : node->max_stale_cmd_ms;
+        }
+    } else {
+        node->stale_cmd_ms = cfg->stale_cmd_ms;
     }
-    node->heartbeat_refreshes_watchdog = (cfg->flags & DORA_RTOS_WDG_CFG_HEARTBEAT_REFRESHES) != 0U;
+    if (cfg->recovery_frames > 0U) {
+        /* Host may increase recovery_frames, never drop below firmware min_recovery_frames. */
+        node->recovery_frames = (cfg->recovery_frames > node->min_recovery_frames)
+                                    ? cfg->recovery_frames
+                                    : node->min_recovery_frames;
+    }
+    /* Enabling heartbeat_refreshes_watchdog requires explicit firmware opt-in. */
+    node->heartbeat_refreshes_watchdog =
+        node->allow_heartbeat_refresh &&
+        ((cfg->flags & DORA_RTOS_WDG_CFG_HEARTBEAT_REFRESHES) != 0U);
 
     if ((cfg->flags & DORA_RTOS_WDG_CFG_CLEAR_SAFE_STOP_LATCH) != 0U) {
         node->safe_stop_latched = false;
@@ -757,8 +772,11 @@ int dora_rtos_node_init(
     node->watchdog_timeout_ms = watchdog_timeout_ms;
     node->max_timeout_ms = watchdog_timeout_ms;
     node->stale_cmd_ms = stale_cmd_ms;
+    node->max_stale_cmd_ms = stale_cmd_ms;
     node->recovery_frames = (recovery_frames == 0U) ? 1U : recovery_frames;
+    node->min_recovery_frames = node->recovery_frames;
     node->heartbeat_refreshes_watchdog = false;
+    node->allow_heartbeat_refresh = false;
     node->use_crc = true;
     node->require_crc = true;
     node->clock_synced = false;
@@ -772,6 +790,15 @@ int dora_rtos_node_init(
 void dora_rtos_node_set_require_crc(dora_rtos_node_t *node, bool require_crc) {
     if (node != NULL) {
         node->require_crc = require_crc;
+    }
+}
+
+void dora_rtos_node_set_allow_heartbeat_refresh(dora_rtos_node_t *node, bool allow) {
+    if (node != NULL) {
+        node->allow_heartbeat_refresh = allow;
+        if (!allow) {
+            node->heartbeat_refreshes_watchdog = false;
+        }
     }
 }
 

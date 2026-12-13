@@ -71,6 +71,7 @@ pub struct RtosBridge<T: RtosTransport> {
     start: Instant,
     tx_seq: u32,
     next_reset_seq: bool,
+    clear_latch_on_first_attach: bool,
     peer_online: bool,
     known_epoch: Option<u32>,
     last_live_at: Instant,
@@ -113,6 +114,7 @@ impl<T: RtosTransport> RtosBridge<T> {
         let init_tx_cap = transport.max_tx_frame_bytes().max(256);
         let init_rx_cap = transport.max_rx_frame_bytes().max(256);
 
+        let clear_latch_on_first_attach = config.safety.clear_latch_on_start;
         let mut bridge = Self {
             config,
             transport,
@@ -123,6 +125,7 @@ impl<T: RtosTransport> RtosBridge<T> {
             start: Instant::now(),
             tx_seq: 1,
             next_reset_seq: true,
+            clear_latch_on_first_attach,
             peer_online: false,
             known_epoch: None,
             last_live_at: Instant::now(),
@@ -321,6 +324,11 @@ impl<T: RtosTransport> RtosBridge<T> {
         &mut self.transport
     }
 
+    /// Consumes the bridge and returns the underlying transport.
+    pub fn into_transport(self) -> T {
+        self.transport
+    }
+
     /// Returns the most recently observed peer metadata.
     pub fn peer_meta(&self) -> &PeerMeta {
         &self.last_meta
@@ -396,8 +404,10 @@ impl<T: RtosTransport> RtosBridge<T> {
 
         self.tx_seq = 1;
         self.next_reset_seq = true;
-        match self.send_watchdog_cfg_internal(false, false, true) {
+        let clear_latch = self.clear_latch_on_first_attach;
+        match self.send_watchdog_cfg_internal(clear_latch, false, true) {
             Ok(()) => {
+                self.clear_latch_on_first_attach = false;
                 self.known_epoch = Some(meta.rtos_boot_epoch);
                 Ok(Some(meta.rtos_boot_epoch))
             }
@@ -632,15 +642,22 @@ fn emit_log_line(bytes: &[u8], events: &mut Vec<BridgeEvent>) {
 mod tests {
     use super::*;
     use crate::config::{BridgeConfig, SafetyConfig, TransportConfig, parse_config_yaml};
-    use crate::transport::{LoopbackTransport, ShmRingTransport};
+    use crate::transport::LoopbackTransport;
+    #[cfg(unix)]
+    use crate::transport::ShmRingTransport;
     use arrow::array::{BooleanArray, Float32Array, StructArray, UInt32Array, UInt64Array};
     use arrow::datatypes::{DataType, Field, Fields};
+    #[cfg(unix)]
     use dora_node_rtos::ring::{SpscControlBlock, SpscSlotRing};
+    #[cfg(unix)]
     use dora_node_rtos::shm::{ShmLayoutConfig, init_shm_region};
+    #[cfg(unix)]
     use dora_node_rtos::wire::{PORT_WATCHDOG_CFG, WatchdogCfgPayload, decode_frame};
+    #[cfg(unix)]
     use std::io::{Seek, SeekFrom, Write};
     use std::sync::Arc;
     use std::time::Duration;
+    #[cfg(unix)]
     use tempfile::NamedTempFile;
 
     fn make_cmd_vel_arrow(vx: f32, wz: f32) -> ArrayRef {
@@ -799,6 +816,7 @@ outputs:
         assert!(status_u32(status, "recoveries") >= 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn shm_ring_handles_boot_and_midrun_reboot_epoch() {
         let map_size = 128 * 1024;
@@ -817,6 +835,7 @@ outputs:
             },
             safety: SafetyConfig::default(),
             status_output: Some("rtos_status".to_string()),
+            clear_latch_input: None,
             inputs: vec![],
             outputs: vec![],
         };
@@ -949,6 +968,7 @@ outputs:
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn shm_ring_rejects_oversized_pod_wire_size_on_attach() {
         let map_size = 128 * 1024;
@@ -1014,6 +1034,7 @@ inputs:
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn shm_ring_rejects_oversized_output_pod_on_late_attach() {
         let map_size = 128 * 1024;
@@ -1169,6 +1190,7 @@ outputs:
         assert_eq!(status_u32(st2, "link_state"), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn control_sends_sync_epoch_before_frame_after_reboot() {
         use dora_node_rtos::watchdog::{FrameAction, LinkState, WatchdogConfig, WatchdogFsm};
@@ -1445,6 +1467,7 @@ inputs:
             transport: TransportConfig::Loopback { max_payload: 256 },
             safety: SafetyConfig::default(),
             status_output: Some("rtos_status".to_string()),
+            clear_latch_input: None,
             inputs: vec![],
             outputs: vec![],
         };
@@ -1634,6 +1657,7 @@ outputs:
         assert_eq!(status_u64(st_rel, "host_rx_frames"), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn shm_ring_detects_hung_rtos_core_when_ticks_freeze_and_recovers_on_tick_advance() {
         let map_size = 128 * 1024;

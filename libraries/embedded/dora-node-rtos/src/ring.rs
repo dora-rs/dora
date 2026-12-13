@@ -35,7 +35,10 @@ impl core::error::Error for RingPopError {}
 /// with byte-wise prefix/tail handling for odd lengths and unaligned offsets.
 ///
 /// # Safety
-/// `dst` must be valid for writes of `src.len()` bytes within the shared-memory region.
+/// - `dst` must be valid for writes of `src.len()` bytes within the shared-memory region.
+/// - No other handle or reference in the same address space may concurrently read or write
+///   any byte in `dst..dst.add(src.len())` while this call runs. Cross-core / cross-process
+///   accesses by the remote peer are coordinated by the SPSC/header protocol.
 pub unsafe fn shm_copy_to(dst: *mut u8, src: &[u8]) {
     let len = src.len();
     let mut i = 0usize;
@@ -61,7 +64,10 @@ pub unsafe fn shm_copy_to(dst: *mut u8, src: &[u8]) {
 /// aligned volatile reads with byte-wise prefix/tail handling.
 ///
 /// # Safety
-/// `src` must be valid for reads of `dst.len()` bytes within the shared-memory region.
+/// - `src` must be valid for reads of `dst.len()` bytes within the shared-memory region.
+/// - No other handle or reference in the same address space may concurrently write to any
+///   byte in `src..src.add(dst.len())` while this call runs. Cross-core / cross-process
+///   accesses by the remote peer are coordinated by the SPSC/header protocol.
 pub unsafe fn shm_copy_from(src: *const u8, dst: &mut [u8]) {
     let len = dst.len();
     let mut i = 0usize;

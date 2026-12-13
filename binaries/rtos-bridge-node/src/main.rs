@@ -151,6 +151,11 @@ impl<T: RtosTransport> SharedBridge<T> {
         if guard.tx_paused || self.shutdown.load(Ordering::Acquire) {
             return Ok(SendOutcome::Halted);
         }
+        if guard.bridge.config().clear_latch_input.as_deref() == Some(dora_id) {
+            guard.bridge.send_watchdog_cfg(true, false)?;
+            tracing::info!("sent PORT_WATCHDOG_CFG(clear_latch=true) via input '{dora_id}'");
+            return Ok(SendOutcome::Sent);
+        }
         if !guard
             .bridge
             .config()
@@ -975,6 +980,7 @@ outputs:
                 ..Default::default()
             },
             status_output: Some("rtos_status".to_string()),
+            clear_latch_input: None,
             inputs: vec![],
             outputs: vec![],
         };
@@ -1053,6 +1059,7 @@ outputs:
         assert!(limiter.should_warn_at(t0 + Duration::from_secs(5)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn connect_timeout_ms_fires_when_shm_peer_stays_offline() {
         let map_size = 128 * 1024;
@@ -1074,6 +1081,7 @@ outputs:
                 ..Default::default()
             },
             status_output: Some("rtos_status".to_string()),
+            clear_latch_input: None,
             inputs: vec![],
             outputs: vec![],
         };
@@ -1167,5 +1175,136 @@ outputs:
             wait_for_event_or_frame(std::future::pending(), &rx),
             Wake::ReaderGone
         ));
+    }
+
+    #[test]
+    fn clear_latch_input_and_clear_latch_on_start_unlatch_safe_stop() {
+        // 1. Runtime `clear_latch_input` unlatches a peer after explicit PORT_SAFE_STOP.
+        let yaml = r#"
+transport:
+  kind: loopback
+  max_payload: 512
+safety:
+  watchdog_timeout_ms: 500
+  safe_stop_on_exit: true
+status_output: rtos_status
+clear_latch_input: clear_safe_stop
+inputs:
+  - dora_id: cmd_vel
+    port_id: 16
+    encoding: pod
+    packed: true
+    fields:
+      - { name: vx, type: f32 }
+      - { name: wz, type: f32 }
+outputs:
+  - dora_id: odom_echo
+    port_id: 17
+    encoding: pod
+    packed: true
+    fields:
+      - { name: vx, type: f32 }
+      - { name: wz, type: f32 }
+"#;
+        let cfg = parse_config_yaml(yaml).expect("parse cfg");
+        let tp = LoopbackTransport::new(512, &cfg.safety, [(16, 17)]);
+        let bridge = RtosBridge::new(cfg, tp).expect("bridge new");
+        let shared = Arc::new(SharedBridge::new(bridge));
+
+        // Latch safe-stop on the RTOS peer.
+        {
+            let mut guard = shared.inner.lock().unwrap();
+            guard.bridge.send_safe_stop().expect("send safe stop");
+            let _ = guard.bridge.poll_once().expect("poll safe stop");
+        }
+
+        // User command is suppressed while latched.
+        assert_eq!(
+            shared
+                .try_send_user_arrow("cmd_vel", make_cmd_vel(1.0, 0.0).as_ref())
+                .expect("send while latched"),
+            SendOutcome::Sent
+        );
+        {
+            let mut guard = shared.inner.lock().unwrap();
+            let evs = guard.bridge.poll_once().expect("poll latched");
+            assert!(
+                !evs.iter()
+                    .any(|e| matches!(e, BridgeEvent::UserOutput { .. })),
+                "user output must stay suppressed while safe-stop is latched"
+            );
+        }
+
+        // Trigger `clear_latch_input` -> sends PORT_WATCHDOG_CFG(clear_latch=true).
+        let trigger = Arc::new(dora_node_api::arrow_v59::array::UInt8Array::from(vec![1u8]));
+        assert_eq!(
+            shared
+                .try_send_user_arrow("clear_safe_stop", trigger.as_ref())
+                .expect("send clear_latch_input"),
+            SendOutcome::Sent
+        );
+
+        // Next user command is delivered and echoed cleanly.
+        assert_eq!(
+            shared
+                .try_send_user_arrow("cmd_vel", make_cmd_vel(2.0, -0.5).as_ref())
+                .expect("send after clear_latch_input"),
+            SendOutcome::Sent
+        );
+        {
+            let mut guard = shared.inner.lock().unwrap();
+            let evs = guard.bridge.poll_once().expect("poll after unlatch");
+            assert!(
+                evs.iter()
+                    .any(|e| matches!(e, BridgeEvent::UserOutput { dora_id, .. } if dora_id == "odom_echo")),
+                "expected odom_echo once clear_latch_input unlatched safe-stop"
+            );
+        }
+
+        // 2. `safety.clear_latch_on_start: true` sends WDG_CFG_CLEAR_SAFE_STOP_LATCH on first attach.
+        let yaml_start = r#"
+transport:
+  kind: loopback
+  max_payload: 512
+safety:
+  watchdog_timeout_ms: 500
+  clear_latch_on_start: true
+inputs:
+  - dora_id: cmd_vel
+    port_id: 16
+    encoding: pod
+    packed: true
+    fields:
+      - { name: vx, type: f32 }
+      - { name: wz, type: f32 }
+outputs:
+  - dora_id: odom_echo
+    port_id: 17
+    encoding: pod
+    packed: true
+    fields:
+      - { name: vx, type: f32 }
+      - { name: wz, type: f32 }
+"#;
+        let cfg_start = parse_config_yaml(yaml_start).expect("parse start cfg");
+        let tp_start = LoopbackTransport::new(512, &cfg_start.safety, [(16, 17)]);
+        // Simulate a peer left latched by a prior dataflow's safe_stop_on_exit before restarting bridge.
+        let mut bridge1 = RtosBridge::new(cfg_start.clone(), tp_start).expect("bridge1");
+        bridge1.send_safe_stop().expect("safe stop before restart");
+        let _ = bridge1.poll_once().expect("poll safe stop");
+        let persisted_tp = bridge1.into_transport();
+
+        // Restart bridge with `clear_latch_on_start: true` on the same latched peer -> recovers immediately!
+        let mut bridge2 = RtosBridge::new(cfg_start, persisted_tp).expect("bridge2");
+        bridge2
+            .send_user_arrow("cmd_vel", make_cmd_vel(1.25, 0.25).as_ref())
+            .expect("send after restart");
+        let evs2 = bridge2.poll_once().expect("poll after restart");
+        assert!(
+            evs2.iter().any(
+                |e| matches!(e, BridgeEvent::UserOutput { dora_id, .. } if dora_id == "odom_echo")
+            ),
+            "clear_latch_on_start=true must unlatch peer on dataflow restart"
+        );
     }
 }

@@ -21,6 +21,10 @@ pub struct BridgeConfig {
     pub safety: SafetyConfig,
     #[serde(default)]
     pub status_output: Option<String>,
+    /// Optional Dora input ID that triggers `PORT_WATCHDOG_CFG` with
+    /// `WDG_CFG_CLEAR_SAFE_STOP_LATCH` whenever a message arrives on that port.
+    #[serde(default)]
+    pub clear_latch_input: Option<String>,
     #[serde(default)]
     pub inputs: Vec<PortConfig>,
     #[serde(default)]
@@ -61,6 +65,10 @@ pub struct SafetyConfig {
     pub recovery_frames: u32,
     pub stale_cmd_ms: u32,
     pub safe_stop_on_exit: bool,
+    /// When `true`, the bridge sets `WDG_CFG_CLEAR_SAFE_STOP_LATCH` on its initial
+    /// `PORT_WATCHDOG_CFG` handshake so a controlled dataflow restart can resume
+    /// an RTOS core previously latched by `safe_stop_on_exit` without rebooting it.
+    pub clear_latch_on_start: bool,
     pub poll_interval_us: u64,
     pub status_hz: u32,
     pub log_poll_ms: u64,
@@ -76,6 +84,7 @@ impl Default for SafetyConfig {
             recovery_frames: 1,
             stale_cmd_ms: 0,
             safe_stop_on_exit: true,
+            clear_latch_on_start: false,
             poll_interval_us: 100,
             status_hz: 10,
             log_poll_ms: 50,
@@ -141,7 +150,7 @@ impl BridgeConfig {
     /// Validates transport parameters, port uniqueness, reserved port IDs, and POD schemas.
     pub fn validate(&self) -> Result<(), BridgeError> {
         validate_transport(&self.transport)?;
-        validate_safety(&self.safety)?;
+        validate_safety(&self.safety, &self.transport)?;
         if let Some(status_out) = &self.status_output
             && status_out.trim().is_empty()
         {
@@ -149,9 +158,21 @@ impl BridgeConfig {
                 "status_output must not be empty when set".to_string(),
             ));
         }
+        if let Some(clear_in) = &self.clear_latch_input
+            && clear_in.trim().is_empty()
+        {
+            return Err(BridgeError::Config(
+                "clear_latch_input must not be empty when set".to_string(),
+            ));
+        }
 
         let max_payload = self.transport.max_payload();
-        validate_ports(&self.inputs, "inputs", max_payload, None)?;
+        validate_ports(
+            &self.inputs,
+            "inputs",
+            max_payload,
+            self.clear_latch_input.as_deref(),
+        )?;
         validate_ports(
             &self.outputs,
             "outputs",
@@ -207,7 +228,17 @@ fn validate_transport(transport: &TransportConfig) -> Result<(), BridgeError> {
     }
 }
 
-fn validate_safety(safety: &SafetyConfig) -> Result<(), BridgeError> {
+fn validate_safety(safety: &SafetyConfig, transport: &TransportConfig) -> Result<(), BridgeError> {
+    if !safety.crc
+        && matches!(
+            transport,
+            TransportConfig::ShmRing { .. } | TransportConfig::Rpmsg { .. }
+        )
+    {
+        return Err(BridgeError::Config(
+            "safety.crc=false is rejected for shm_ring and rpmsg transports because default C/Rust RTOS peers enforce require_crc=true and would silently drop every host frame as bad_crc; keep safety.crc=true".to_string(),
+        ));
+    }
     if safety.watchdog_timeout_ms == 0 {
         return Err(BridgeError::Config(
             "safety.watchdog_timeout_ms must be > 0".to_string(),
@@ -302,12 +333,14 @@ transport:
                 recovery_frames: 1,
                 stale_cmd_ms: 0,
                 safe_stop_on_exit: true,
+                clear_latch_on_start: false,
                 poll_interval_us: 100,
                 status_hz: 10,
                 log_poll_ms: 50,
             }
         );
         assert_eq!(cfg.status_output, None);
+        assert_eq!(cfg.clear_latch_input, None);
         assert!(cfg.inputs.is_empty());
         assert!(cfg.outputs.is_empty());
     }
@@ -654,5 +687,67 @@ safety:
             parse_config_yaml(stale_without_hb),
             Err(BridgeError::Config(_))
         ));
+
+        let shm_no_crc = r#"
+transport:
+  kind: shm_ring
+  device: /dev/shm0
+  map_size: 131072
+safety:
+  crc: false
+"#;
+        assert!(matches!(
+            parse_config_yaml(shm_no_crc),
+            Err(BridgeError::Config(_))
+        ));
+
+        let rpmsg_no_crc = r#"
+transport:
+  kind: rpmsg
+  device: /dev/rpmsg0
+safety:
+  crc: false
+"#;
+        assert!(matches!(
+            parse_config_yaml(rpmsg_no_crc),
+            Err(BridgeError::Config(_))
+        ));
+
+        let empty_clear_latch = r#"
+transport:
+  kind: loopback
+clear_latch_input: "  "
+"#;
+        assert!(matches!(
+            parse_config_yaml(empty_clear_latch),
+            Err(BridgeError::Config(_))
+        ));
+
+        let clear_latch_collision = r#"
+transport:
+  kind: loopback
+clear_latch_input: clear_latch
+inputs:
+  - dora_id: clear_latch
+    port_id: 16
+"#;
+        assert!(matches!(
+            parse_config_yaml(clear_latch_collision),
+            Err(BridgeError::Config(_))
+        ));
+
+        let valid_clear_latch = r#"
+transport:
+  kind: loopback
+safety:
+  clear_latch_on_start: true
+clear_latch_input: clear_safe_stop
+inputs:
+  - dora_id: cmd_vel
+    port_id: 16
+"#;
+        let parsed = parse_config_yaml(valid_clear_latch).expect("valid clear_latch config");
+        assert!(parsed.safety.clear_latch_on_start);
+        assert_eq!(parsed.clear_latch_input.as_deref(), Some("clear_safe_stop"));
     }
 }
