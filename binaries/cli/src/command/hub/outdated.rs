@@ -3,11 +3,7 @@
 
 use std::path::PathBuf;
 
-use dora_hub_client::{
-    index::IndexCatalog,
-    reference::PackageRef,
-    semver::{Version, VersionReq},
-};
+use dora_hub_client::{index::IndexCatalog, semver::Version};
 
 use super::common::{HubContext, sanitize};
 use crate::command::{Executable, build::lockfile::BuildLockfile};
@@ -130,41 +126,40 @@ impl Executable for Outdated {
 /// `pinned`, or `None` when the pin is already the latest.
 ///
 /// The dataflow's own range is ignored, so a major bump still shows as an
-/// upgrade. For a stable pin the candidates are every stable version (`*`).
-/// `*` never matches a pre-release, though, so a pre-release pin uses
-/// `>=pinned` instead: that admits later pre-releases of the same
-/// `major.minor.patch` (`1.0.0-rc.1` -> `1.0.0-rc.2`) as well as every later
-/// stable release, and does not fail for a package that has only
-/// pre-releases. This is cargo's pre-release convention, which
-/// `IndexCatalog::resolve` follows. If the requirement matches nothing that is
-/// not yanked but the pinned entry exists (it was yanked), the pin is up to
-/// date.
+/// upgrade. A stable pin is only offered stable versions, as `*` would. A
+/// pre-release pin is offered any newer version, pre-releases of a later
+/// `major.minor.patch` included (`0.2.0-beta.1` -> `0.3.0-beta.1`), which no
+/// semver requirement can express, so the versions are walked directly
+/// rather than through `IndexCatalog::resolve`. As there, an unreadable
+/// entry is skipped with a warning. A yanked pin with nothing newer is up to
+/// date; a package the index does not hold is an error.
 fn newer_version(
     catalog: &IndexCatalog,
     namespace: &str,
     name: &str,
     pinned: &Version,
 ) -> eyre::Result<Option<Version>> {
-    let requirement = if pinned.pre.is_empty() {
-        VersionReq::STAR
-    } else {
-        VersionReq::parse(&format!(">={pinned}"))?
-    };
-    let reference = PackageRef {
-        namespace: namespace.to_string(),
-        name: name.to_string(),
-        requirement,
-    };
-    let latest = match catalog.resolve(&reference) {
-        Ok(resolved) => resolved.version,
-        // Nothing non-yanked matches: the pin was yanked and nothing newer
-        // exists. That is up to date, not a failure, as long as the pinned
-        // entry itself is in the index; a missing package or pin still
-        // reports the resolve error.
-        Err(_) if catalog.entry(namespace, name, pinned).is_ok() => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    Ok((latest > *pinned).then_some(latest))
+    let versions = catalog.versions(namespace, name)?;
+    if versions.is_empty() {
+        eyre::bail!("package `{namespace}/{name}` not found in the index");
+    }
+    // `versions()` is ascending, so walk highest-first.
+    for version in versions.into_iter().rev() {
+        if version <= *pinned {
+            break;
+        }
+        if !version.pre.is_empty() && pinned.pre.is_empty() {
+            continue;
+        }
+        match catalog.entry(namespace, name, &version) {
+            Ok(entry) if !entry.yanked => return Ok(Some(version)),
+            Ok(_) => {}
+            Err(err) => tracing::warn!(
+                "skipping unreadable index entry for `{namespace}/{name}` {version}: {err:#}"
+            ),
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -254,10 +249,25 @@ mod tests {
         assert_eq!(newer(&c, "0.1.0"), None);
     }
 
-    // A pin the index does not hold at all is still reported as an error.
+    // A pre-release-only package usually moves on by bumping the version
+    // core; `>=0.2.0-beta.1` would only see pre-releases of 0.2.0.
     #[test]
-    fn missing_prerelease_pin_is_an_error() {
+    fn prerelease_pin_sees_prerelease_of_a_later_core() {
+        let (_tmp, c) = catalog(&[("0.2.0-beta.1", false), ("0.3.0-beta.1", false)]);
+        assert_eq!(newer(&c, "0.2.0-beta.1").as_deref(), Some("0.3.0-beta.1"));
+    }
+
+    #[test]
+    fn unreadable_newer_entry_is_skipped() {
+        let (tmp, c) = catalog(&[("0.5.1", false), ("0.5.2", false)]);
+        std::fs::write(tmp.path().join("acme/foo/0.6.0.yml"), "not: [valid").unwrap();
+        assert_eq!(newer(&c, "0.5.1").as_deref(), Some("0.5.2"));
+    }
+
+    // A package the index does not hold at all is reported as an error.
+    #[test]
+    fn missing_package_is_an_error() {
         let (_tmp, c) = catalog(&[("0.2.0-beta.0", false)]);
-        assert!(newer_version(&c, "acme", "foo", &"0.2.0-beta.1".parse().unwrap()).is_err());
+        assert!(newer_version(&c, "acme", "bar", &"0.2.0-beta.1".parse().unwrap()).is_err());
     }
 }
