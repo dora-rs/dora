@@ -136,34 +136,33 @@ impl Executable for Outdated {
 /// `major.minor.patch` (`1.0.0-rc.1` -> `1.0.0-rc.2`) as well as every later
 /// stable release, and does not fail for a package that has only
 /// pre-releases. This is cargo's pre-release convention, which
-/// `IndexCatalog::resolve` follows. If `>=pinned` matches nothing that is not
-/// yanked but the pinned entry exists (it was yanked), the pin is up to date.
+/// `IndexCatalog::resolve` follows. If the requirement matches nothing that is
+/// not yanked but the pinned entry exists (it was yanked), the pin is up to
+/// date.
 fn newer_version(
     catalog: &IndexCatalog,
     namespace: &str,
     name: &str,
     pinned: &Version,
 ) -> eyre::Result<Option<Version>> {
-    let resolve = |requirement| {
-        let reference = PackageRef {
-            namespace: namespace.to_string(),
-            name: name.to_string(),
-            requirement,
-        };
-        catalog.resolve(&reference).map(|resolved| resolved.version)
-    };
-    let latest = if pinned.pre.is_empty() {
-        resolve(VersionReq::STAR)?
+    let requirement = if pinned.pre.is_empty() {
+        VersionReq::STAR
     } else {
-        match resolve(VersionReq::parse(&format!(">={pinned}"))?) {
-            Ok(latest) => latest,
-            // Nothing non-yanked at or above the pin means the pin was yanked
-            // and nothing newer exists: that is up to date, not a failure, as
-            // long as the pinned entry itself is in the index. A missing
-            // package or pin still reports the resolve error.
-            Err(_) if catalog.entry(namespace, name, pinned).is_ok() => return Ok(None),
-            Err(err) => return Err(err),
-        }
+        VersionReq::parse(&format!(">={pinned}"))?
+    };
+    let reference = PackageRef {
+        namespace: namespace.to_string(),
+        name: name.to_string(),
+        requirement,
+    };
+    let latest = match catalog.resolve(&reference) {
+        Ok(resolved) => resolved.version,
+        // Nothing non-yanked matches: the pin was yanked and nothing newer
+        // exists. That is up to date, not a failure, as long as the pinned
+        // entry itself is in the index; a missing package or pin still
+        // reports the resolve error.
+        Err(_) if catalog.entry(namespace, name, pinned).is_ok() => return Ok(None),
+        Err(err) => return Err(err),
     };
     Ok((latest > *pinned).then_some(latest))
 }
@@ -232,8 +231,8 @@ mod tests {
         assert_eq!(newer(&c, "1.0.0-rc.1").as_deref(), Some("1.1.0"));
     }
 
-    // A yanked pre-release pin with nothing newer must read as up to date,
-    // as a yanked stable pin does, not as "could not be checked".
+    // A yanked pin with nothing newer must read as up to date, not as
+    // "could not be checked".
     #[test]
     fn yanked_prerelease_pin_with_nothing_newer_is_up_to_date() {
         let (_tmp, c) = catalog(&[("0.9.0", false), ("1.0.0-rc.1", true)]);
@@ -246,6 +245,13 @@ mod tests {
     fn yanked_pin_of_prerelease_only_package_is_up_to_date() {
         let (_tmp, c) = catalog(&[("0.2.0-beta.0", false), ("0.2.0-beta.1", true)]);
         assert_eq!(newer(&c, "0.2.0-beta.1"), None);
+    }
+
+    // Same for a stable pin with no other live stable version.
+    #[test]
+    fn lone_yanked_stable_pin_is_up_to_date() {
+        let (_tmp, c) = catalog(&[("0.1.0", true), ("0.2.0-beta.1", false)]);
+        assert_eq!(newer(&c, "0.1.0"), None);
     }
 
     // A pin the index does not hold at all is still reported as an error.
