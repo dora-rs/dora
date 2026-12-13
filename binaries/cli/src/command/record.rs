@@ -502,15 +502,7 @@ fn run_record(args: Record) -> eyre::Result<()> {
     let record_node_bin = find_record_node_binary()?;
 
     // Build env vars
-    let mut env_mapping = serde_yaml::Mapping::new();
-    env_mapping.insert(
-        serde_yaml::Value::String("DORA_RECORD_FILE".to_string()),
-        serde_yaml::Value::String(output_path.to_string_lossy().replace('$', "$$")),
-    );
-    env_mapping.insert(
-        serde_yaml::Value::String("DORA_RECORD_TOPICS".to_string()),
-        serde_yaml::Value::String(topics_json),
-    );
+    let env_mapping = record_node_env(&output_path, topics_json);
 
     // Build the record node YAML entry
     let mut record_node = serde_yaml::Mapping::new();
@@ -977,6 +969,19 @@ fn prepare_proxy_event(
     }
 }
 
+fn record_node_env(output_path: &Path, topics_json: String) -> serde_yaml::Mapping {
+    let mut env_mapping = serde_yaml::Mapping::new();
+    env_mapping.insert(
+        serde_yaml::Value::String("DORA_RECORD_FILE".to_string()),
+        serde_yaml::Value::String(output_path.to_string_lossy().replace('$', "$$")),
+    );
+    env_mapping.insert(
+        serde_yaml::Value::String("DORA_RECORD_TOPICS".to_string()),
+        serde_yaml::Value::String(topics_json),
+    );
+    env_mapping
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1132,11 +1137,12 @@ mod tests {
 
     #[test]
     fn record_file_env_escapes_dollar_for_env_expansion() {
-        let path = std::path::Path::new("rec$HOME.drec");
-        let escaped = path.to_string_lossy().replace('$', "$$");
+        let env = record_node_env(std::path::Path::new("rec$HOME.drec"), "{}".to_string());
+        let raw = env
+            .get(serde_yaml::Value::String("DORA_RECORD_FILE".to_string()))
+            .expect("DORA_RECORD_FILE must be set");
         let parsed: dora_message::descriptor::EnvValue =
-            serde_yaml::from_value(serde_yaml::Value::String(escaped))
-                .expect("escaped path must parse as EnvValue");
+            serde_yaml::from_value(raw.clone()).expect("escaped path must parse as EnvValue");
         assert_eq!(parsed.to_string(), "rec$HOME.drec");
     }
 
