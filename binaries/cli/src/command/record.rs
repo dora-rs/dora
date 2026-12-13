@@ -1130,6 +1130,16 @@ mod tests {
         assert_eq!(decoded_descriptor(&env), yaml);
     }
 
+    #[test]
+    fn record_file_env_escapes_dollar_for_env_expansion() {
+        let path = std::path::Path::new("rec$HOME.drec");
+        let escaped = path.to_string_lossy().replace('$', "$$");
+        let parsed: dora_message::descriptor::EnvValue =
+            serde_yaml::from_value(serde_yaml::Value::String(escaped))
+                .expect("escaped path must parse as EnvValue");
+        assert_eq!(parsed.to_string(), "rec$HOME.drec");
+    }
+
     /// What the record node gets out of [`dora_recording::DESCRIPTOR_ENV`].
     fn decoded_descriptor(env: &BTreeMap<String, String>) -> Vec<u8> {
         use std::io::Read;
