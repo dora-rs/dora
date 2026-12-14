@@ -11,7 +11,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc as std_mpsc,
     },
 };
@@ -355,6 +355,8 @@ struct TopicBacklog {
     bytes: AtomicUsize,
     /// Frames dropped because the backlog was full.
     dropped: AtomicU64,
+    /// The coordinator told us the dataflow finished.
+    ended_cleanly: AtomicBool,
 }
 
 /// The session's end of a topic subscription.
@@ -408,6 +410,12 @@ impl TopicReceiver {
         self.rx.recv_timeout(timeout).map(|frame| self.taken(frame))
     }
 
+    /// After disconnection, whether the coordinator signalled that the
+    /// dataflow finished.
+    pub fn ended_cleanly(&self) -> bool {
+        self.backlog.ended_cleanly.load(Ordering::Acquire)
+    }
+
     /// How many frames were dropped so far because this receiver fell behind.
     pub fn dropped(&self) -> u64 {
         self.dropped_frames().get()
@@ -439,16 +447,6 @@ pub(crate) fn topic_channel(limits: TopicBufferLimits) -> (TopicSubscriber, Topi
     (subscriber, TopicReceiver { rx, backlog })
 }
 
-/// Hand one binary WS frame (`subscription id ++ payload`) to its
-/// subscriber, without waiting.
-///
-/// The session loop also reads request replies, so it must never block on a
-/// slow consumer — and it must not buffer for one without limit either: it
-/// keeps the socket drained, so the coordinator's own drop-when-full policy
-/// never sees the slow consumer, and an unbounded backlog here grows until
-/// the CLI runs out of memory (e.g. `dora topic echo` on a large camera
-/// topic). A frame that would overfill the backlog — by count or by bytes —
-/// is dropped instead, before its payload is copied.
 /// The coordinator's `topic_end` event: the subscription's dataflow has
 /// finished, and every frame for it has already been sent. Dropping the
 /// subscriber's sender lets its receiver drain the queued frames and then see
@@ -460,12 +458,27 @@ fn end_topic_subscription(topic_subscribers: &mut TopicSubscribers, payload: &st
     }
     match serde_json::from_str::<TopicEnd>(payload) {
         Ok(end) => {
-            topic_subscribers.remove(&end.subscription_id);
+            if let Some(subscriber) = topic_subscribers.remove(&end.subscription_id) {
+                subscriber
+                    .backlog
+                    .ended_cleanly
+                    .store(true, Ordering::Release);
+            }
         }
         Err(e) => tracing::warn!("failed to parse topic_end event: {e}"),
     }
 }
 
+/// Hand one binary WS frame (`subscription id ++ payload`) to its
+/// subscriber, without waiting.
+///
+/// The session loop also reads request replies, so it must never block on a
+/// slow consumer — and it must not buffer for one without limit either: it
+/// keeps the socket drained, so the coordinator's own drop-when-full policy
+/// never sees the slow consumer, and an unbounded backlog here grows until
+/// the CLI runs out of memory (e.g. `dora topic echo` on a large camera
+/// topic). A frame that would overfill the backlog — by count or by bytes —
+/// is dropped instead, before its payload is copied.
 fn dispatch_topic_frame(topic_subscribers: &mut TopicSubscribers, data: &[u8]) {
     let Some((sub_id_bytes, payload)) = data.split_first_chunk::<16>() else {
         tracing::warn!("binary WS frame too short ({} bytes)", data.len());

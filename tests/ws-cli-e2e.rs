@@ -563,6 +563,11 @@ fn cli_topic_subscription_receives_binary_frames_immediately_after_subscribe_ack
         .expect("receive topic payload")
         .expect("topic payload should be ok");
     assert_eq!(payload, expected_payload);
+    assert!(matches!(
+        data_rx.recv_timeout(std::time::Duration::from_secs(2)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert!(!data_rx.ended_cleanly());
 }
 
 /// When the dataflow finishes, the coordinator sends `topic_end` after the
@@ -594,6 +599,7 @@ fn cli_topic_subscription_ends_on_topic_end_event() {
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
         other => panic!("the subscription must end after topic_end, got {other:?}"),
     }
+    assert!(data_rx.ended_cleanly());
 }
 
 // -- Phase 2: Node control error paths via WsSession --
