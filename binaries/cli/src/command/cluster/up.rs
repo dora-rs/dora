@@ -1,5 +1,5 @@
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -12,7 +12,7 @@ use crate::{
     common::{connect_to_coordinator, coordinator_rejected},
 };
 
-use super::config::ClusterConfig;
+use super::config::{ClusterConfig, CoordinatorConfig};
 use super::{
     format_daemon_port_arg, format_labels_arg, format_zenoh_peer_arg, query_connected_daemons,
     resolve_zenoh_mesh_args, run_ssh, ssh_target,
@@ -52,12 +52,8 @@ impl Executable for Up {
                 // Shared with `dora up` so the two cannot drift apart again;
                 // the wildcard bind is what makes the coordinator reachable
                 // from the machines we are about to ssh into.
-                let startup = up::spawn_coordinator(up::CoordinatorSpawn {
-                    interface: Some(std::net::Ipv4Addr::UNSPECIFIED.into()),
-                    port: Some(config.coordinator.port),
-                    auth: false,
-                })
-                .wrap_err("failed to start dora coordinator")?;
+                let startup = up::spawn_coordinator(coordinator_spawn_for(&config.coordinator))
+                    .wrap_err("failed to start dora coordinator")?;
                 up::wait_for_coordinator_start(coordinator_addr, config.coordinator.port, startup)?
             }
         };
@@ -203,6 +199,126 @@ fn report_missing_daemon_logs(config: &ClusterConfig, missing: &[String]) {
         eprintln!("  --- last log lines from `{machine_id}` ---");
         if run_ssh(&ssh_target(machine), machine.port, &cmd).is_err() {
             eprintln!("  (could not read the log — ssh to `{machine_id}` failed)");
+        }
+    }
+}
+
+/// The coordinator binds the wildcard interface matching `coordinator.addr`'s
+/// IP family (`0.0.0.0` for IPv4, `::` for IPv6) so remote daemons can reach
+/// it even when `coordinator.addr` is a VIP or NAT address not directly
+/// assigned to a local interface.
+fn coordinator_spawn_for(coordinator: &CoordinatorConfig) -> up::CoordinatorSpawn {
+    let interface = match coordinator.addr {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    up::CoordinatorSpawn {
+        interface: Some(interface),
+        port: Some(coordinator.port),
+        auth: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+    use std::net::{TcpListener, TcpStream};
+
+    fn is_ipv6_unavailable(err: &std::io::Error) -> bool {
+        if matches!(
+            err.kind(),
+            ErrorKind::AddrNotAvailable | ErrorKind::NetworkUnreachable | ErrorKind::Unsupported
+        ) {
+            return true;
+        }
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::EAFNOSUPPORT) {
+            return true;
+        }
+        // WSAEAFNOSUPPORT on Windows when IPv6 is disabled.
+        #[cfg(windows)]
+        if err.raw_os_error() == Some(10047) {
+            return true;
+        }
+        false
+    }
+
+    /// `cluster.yml` accepts both IPv4 and IPv6 `coordinator.addr`, so the
+    /// `CoordinatorSpawn` built for `dora cluster up` must carry the matching
+    /// wildcard family (`0.0.0.0` for IPv4, `::` for IPv6) along with the
+    /// configured port. Hardcoding `0.0.0.0` leaves an IPv6 coordinator
+    /// unreachable from both `wait_for_coordinator_start` and remote daemons.
+    #[test]
+    fn coordinator_spawn_matches_address_family() {
+        for (addr, expected_iface, port) in [
+            ("10.0.0.1", IpAddr::V4(Ipv4Addr::UNSPECIFIED), 53290),
+            ("127.0.0.1", IpAddr::V4(Ipv4Addr::UNSPECIFIED), 6000),
+            ("::1", IpAddr::V6(Ipv6Addr::UNSPECIFIED), 53290),
+            ("2001:db8::1", IpAddr::V6(Ipv6Addr::UNSPECIFIED), 6001),
+        ] {
+            let coordinator = CoordinatorConfig {
+                addr: addr.parse().unwrap(),
+                port,
+            };
+            let spawn = coordinator_spawn_for(&coordinator);
+            assert_eq!(spawn.interface, Some(expected_iface));
+            assert_eq!(spawn.port, Some(port));
+            assert!(!spawn.auth);
+        }
+    }
+
+    /// Socket-level check through `coordinator_spawn_for`: binding the
+    /// interface returned for an IPv6 `coordinator.addr` (`::1`) on an
+    /// ephemeral port (`0`) must accept a TCP dial to `[::1]` on the assigned
+    /// port, matching what `wait_for_coordinator_start` does after spawning.
+    #[test]
+    fn ipv6_coordinator_bind_accepts_ipv6_loopback_dial() {
+        match TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            Ok(probe) => drop(probe),
+            Err(err) if is_ipv6_unavailable(&err) => {
+                eprintln!(
+                    "skipping ipv6_coordinator_bind_accepts_ipv6_loopback_dial: \
+                     IPv6 loopback unavailable ({err})"
+                );
+                return;
+            }
+            Err(err) => panic!("unexpected error probing IPv6 loopback: {err}"),
+        }
+
+        let coordinator = CoordinatorConfig {
+            addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            port: 53290,
+        };
+        let bind_ip = coordinator_spawn_for(&coordinator)
+            .interface
+            .expect("cluster up must pass an explicit bind interface");
+        let listener = match TcpListener::bind((bind_ip, 0)) {
+            Ok(listener) => listener,
+            Err(err) if is_ipv6_unavailable(&err) => {
+                eprintln!(
+                    "skipping ipv6_coordinator_bind_accepts_ipv6_loopback_dial: \
+                     IPv6 wildcard bind unavailable ({err})"
+                );
+                return;
+            }
+            Err(err) => panic!("unexpected error binding {bind_ip}:0: {err}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+
+        match TcpStream::connect((coordinator.addr, port)) {
+            Ok(_) => {}
+            Err(err) if is_ipv6_unavailable(&err) => {
+                eprintln!(
+                    "skipping ipv6_coordinator_bind_accepts_ipv6_loopback_dial: \
+                     IPv6 loopback connect unavailable ({err})"
+                );
+            }
+            Err(err) => {
+                panic!(
+                    "coordinator bound to chosen wildcard interface must accept IPv6 dials: {err}"
+                );
+            }
         }
     }
 }
