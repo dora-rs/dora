@@ -61,7 +61,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: phil-opp/rust-semantic-review@50d52e2d8ffc01ad16229c1b938f980712b8d999 # main, 2026-12-14
+      - uses: phil-opp/rust-semantic-review@5e0102dd7a6d77e7f538e9f032596e897001e780 # main, 2026-12-14
         with:
           # Measured on this workspace: about 1% more resolved calls for a
           # 1.8 GB target-directory cache, or ~3 extra minutes without it.
