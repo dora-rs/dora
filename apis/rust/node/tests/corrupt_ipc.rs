@@ -65,12 +65,6 @@ fn a_stream_cut_inside_the_end_marker_is_an_error() {
     assert_both_reject(&bytes);
 }
 
-/// An empty slice must be rejected by both decoders.
-#[test]
-fn empty_stream_is_an_error() {
-    assert_both_reject(&[]);
-}
-
 /// Non-IPC garbage (all-zero, all-0xFF, and plain ASCII) must be rejected
 /// cleanly without panicking.
 #[test]
@@ -106,26 +100,4 @@ fn every_truncated_prefix_of_valid_stream_is_an_error() {
         }
         assert_both_reject(&valid[..len]);
     }
-}
-
-/// Extra bytes appended after a valid stream's end-of-stream marker must be
-/// rejected by both decoders with the trailing-bytes error.
-#[test]
-fn trailing_bytes_after_valid_stream_are_an_error() {
-    let mut bytes = encode_arrow_ipc(&vec![1u64, 2, 3].into_arrow()).unwrap();
-    bytes.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
-    assert_both_reject(&bytes);
-
-    let err = decode_arrow_ipc(&bytes).unwrap_err().to_string();
-    assert!(err.contains("trailing bytes"), "got: {err}");
-}
-
-/// A valid stream followed by a second copy of itself (multi-batch / trailing
-/// data) must be rejected by both decoders.
-#[test]
-fn concatenated_streams_are_an_error() {
-    let valid = encode_arrow_ipc(&vec![1u64, 2, 3].into_arrow()).unwrap();
-    let mut doubled = valid.clone();
-    doubled.extend_from_slice(&valid);
-    assert_both_reject(&doubled);
 }

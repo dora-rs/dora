@@ -145,9 +145,14 @@ fn validate_rejects_missing_node_manifest() {
         .args(["validate", "--node-manifest", "missing-manifest.yml"])
         .output()
         .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !output.status.success(),
         "expected failure for missing node manifest"
+    );
+    assert!(
+        stderr.contains("failed to read node manifest"),
+        "stderr: {stderr}"
     );
 }
 
