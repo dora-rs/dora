@@ -109,7 +109,7 @@ async fn send_log_line(
 /// Flush the frames already queued. The ended subscriber cannot enqueue more
 /// frames, and other subscriptions can keep publishing on the same connection.
 async fn send_topic_end(
-    ws_tx: &mut futures::stream::SplitSink<WebSocket, Message>,
+    ws_tx: &mut (impl futures::Sink<Message> + Unpin),
     binary_rx: &mut mpsc::Receiver<crate::topic_subscriber::TopicFrame>,
     subscription_id: Uuid,
 ) -> Result<(), ()> {
@@ -129,7 +129,7 @@ async fn send_topic_end(
 
 /// Push one topic data frame to the CLI as `subscription_id ++ payload`.
 async fn send_topic_frame(
-    ws_tx: &mut futures::stream::SplitSink<WebSocket, Message>,
+    ws_tx: &mut (impl futures::Sink<Message> + Unpin),
     frame: crate::topic_subscriber::TopicFrame,
 ) -> Result<(), ()> {
     let mut data = Vec::with_capacity(16 + frame.payload.len());
@@ -793,6 +793,44 @@ mod tests {
     #[test]
     fn no_default_daemon_is_never_the_same_machine() {
         assert!(!same_machine("127.0.0.1:50000", None));
+    }
+
+    #[tokio::test]
+    async fn topic_end_flush_only_sends_frames_queued_at_the_start() {
+        use crate::topic_subscriber::TopicFrame;
+
+        let (tx, mut rx) = mpsc::channel(2);
+        let ended_id = Uuid::new_v4();
+        let live_id = Uuid::new_v4();
+        tx.try_send(TopicFrame {
+            subscription_id: ended_id,
+            payload: Arc::new(vec![1]),
+        })
+        .unwrap();
+
+        let mut messages = Vec::new();
+        {
+            let sink = futures::sink::unfold(&mut messages, |messages, message| {
+                if messages.is_empty() {
+                    // Another subscription publishes while the initial frame is sent.
+                    tx.try_send(TopicFrame {
+                        subscription_id: live_id,
+                        payload: Arc::new(vec![2]),
+                    })
+                    .unwrap();
+                }
+                messages.push(message);
+                std::future::ready(Ok::<_, ()>(messages))
+            });
+            futures::pin_mut!(sink);
+            send_topic_end(&mut sink, &mut rx, ended_id).await.unwrap();
+        }
+
+        assert!(matches!(
+            &messages[..],
+            [Message::Binary(_), Message::Text(_)]
+        ));
+        assert_eq!(rx.try_recv().unwrap().subscription_id, live_id);
     }
 
     async fn start_control_ws(event_tx: mpsc::Sender<Event>) -> SocketAddr {
