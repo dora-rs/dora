@@ -164,13 +164,13 @@ pub enum ControlRequest {
         /// Ask where to read the topics from zenoh directly, instead of a
         /// stream relayed by the coordinator.
         ///
-        /// The coordinator then starts no daemon stream and answers with
-        /// [`TopicSubscribed::zenoh_sources`] set, unless a daemon serving
-        /// one of the topics has no endpoint this client can dial: then it
-        /// relays as for `false`. A coordinator that predates the field
-        /// ignores it and relays, so its reply has no sources either.
+        /// The coordinator answers with `zenoh_sources` set on
+        /// [`TopicSubscribeReply::TopicSubscribed`]. It relays as for `false`
+        /// if a daemon serving a requested topic lacks a dialable endpoint.
+        /// A coordinator that predates this field also relays and omits
+        /// `zenoh_sources`.
         ///
-        /// [`TopicSubscribed::zenoh_sources`]: crate::coordinator_to_cli::ControlRequestReply::TopicSubscribed
+        /// [`TopicSubscribeReply::TopicSubscribed`]: crate::coordinator_to_cli::TopicSubscribeReply::TopicSubscribed
         #[serde(default)]
         direct: bool,
     },

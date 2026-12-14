@@ -3,7 +3,7 @@
 //! Replaces `TcpRequestReplyConnection` with a single WS connection that handles
 //! both request-reply and log streaming.
 
-use dora_message::coordinator_to_cli::ZenohTopicSource;
+use dora_message::coordinator_to_cli::{TopicSubscribeReply, ZenohTopicSource};
 use dora_message::ws_protocol::WsRequest;
 use eyre::{Context, eyre};
 use futures::{SinkExt, StreamExt};
@@ -801,11 +801,8 @@ fn handle_response(
         if let Some(error) = error {
             let _ = ack_tx.send(Err(eyre!("{error}")));
         } else if let Some(raw) = &result {
-            // Parse TopicSubscribed { subscription_id } from the result
-            let reply: Result<dora_message::coordinator_to_cli::ControlRequestReply, _> =
-                serde_json::from_str(raw.get());
-            match reply {
-                Ok(dora_message::coordinator_to_cli::ControlRequestReply::TopicSubscribed {
+            match serde_json::from_str::<TopicSubscribeReply>(raw.get()) {
+                Ok(TopicSubscribeReply::TopicSubscribed {
                     subscription_id,
                     protocol_version,
                     zenoh_sources,
@@ -833,7 +830,7 @@ fn handle_response(
                         let _ = ack_tx.send(Ok(TopicAck::Relayed(subscription_id)));
                     }
                 }
-                Ok(dora_message::coordinator_to_cli::ControlRequestReply::Error(e)) => {
+                Ok(TopicSubscribeReply::Error(e)) => {
                     let _ = ack_tx.send(Err(eyre!("{e}")));
                 }
                 _ => {
@@ -1053,11 +1050,9 @@ mod tests {
 
         handle_response(
             id,
-            Some(raw(serde_json::to_value(
-                dora_message::coordinator_to_cli::ControlRequestReply::topic_subscribed_direct(
-                    sources.clone(),
-                ),
-            )
+            Some(raw(serde_json::to_value(TopicSubscribeReply::direct(
+                sources.clone(),
+            ))
             .unwrap())),
             None,
             &mut HashMap::new(),

@@ -15,7 +15,7 @@ use dora_coordinator::{CoordinatorStore, InMemoryStore};
 use dora_message::{
     cli_to_coordinator::ControlRequest,
     common::DaemonId,
-    coordinator_to_cli::{ControlRequestReply, ZenohTopicSource},
+    coordinator_to_cli::{ControlRequestReply, TopicSubscribeReply, ZenohTopicSource},
     current_crate_version,
     id::NodeId,
     ws_protocol::WsRequest,
@@ -273,7 +273,7 @@ fn start_mock_topic_server_with(
                 ControlRequest::TopicSubscribe { direct: true, .. } if direct_sources.is_some() => {
                     let (sources, count) = direct_sources.as_ref().unwrap();
                     count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let reply = ControlRequestReply::topic_subscribed_direct(sources.clone());
+                    let reply = TopicSubscribeReply::direct(sources.clone());
                     let response = serde_json::json!({
                         "id": request.id,
                         "result": reply,
@@ -286,7 +286,10 @@ fn start_mock_topic_server_with(
                 ControlRequest::TopicSubscribe { .. } => {
                     // Must advertise the current binary-frame encoding, or the
                     // real client refuses the subscription (dora-rs/dora#3153).
-                    let reply = ControlRequestReply::topic_subscribed(subscription_id);
+                    let reply = ControlRequestReply::TopicSubscribed {
+                        subscription_id,
+                        protocol_version: Some(dora_message::TOPIC_DATA_PROTOCOL_VERSION),
+                    };
                     let response = serde_json::json!({
                         "id": request.id,
                         "result": reply,

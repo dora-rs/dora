@@ -7,7 +7,7 @@ use dora_message::{
     TOPIC_DATA_PROTOCOL_VERSION,
     cli_to_coordinator::{ControlRequest, check_cli_version},
     common::Timestamped,
-    coordinator_to_cli::ControlRequestReply,
+    coordinator_to_cli::{ControlRequestReply, TopicSubscribeReply},
     current_crate_version,
     daemon_to_daemon::InterDaemonEvent,
     metadata::{FRAMING, FRAMING_ARROW_IPC, Metadata, MetadataParameters, Parameter},
@@ -383,10 +383,10 @@ pub(crate) async fn handle_control_ws(
                         let reply = match done_rx.await {
                             Ok(Ok(TopicSubscription::Relayed(subscription_id))) => {
                                 topic_subscriptions.push(subscription_id);
-                                ControlRequestReply::topic_subscribed(subscription_id)
+                                TopicSubscribeReply::relayed(subscription_id)
                             }
                             Ok(Ok(TopicSubscription::Direct(sources))) => {
-                                ControlRequestReply::topic_subscribed_direct(sources)
+                                TopicSubscribeReply::direct(sources)
                             }
                             Ok(Err(err)) => {
                                 let resp = WsResponse::err(req.id, err);
