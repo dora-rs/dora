@@ -1655,6 +1655,59 @@ impl EventStream {
     /// `request_id`. Intermediate feedback events (matching `goal_id`
     /// without a terminal `goal_status`) are stashed for the caller's
     /// main loop — use `recv()` separately if you need to observe them.
+    ///
+    /// There is no `send_goal` helper: the client puts a fresh
+    /// [`GOAL_ID`](crate::GOAL_ID) into the goal's metadata itself (from
+    /// [`DoraNode::new_goal_id`](crate::DoraNode::new_goal_id)) and sends it
+    /// with [`send_output`](crate::DoraNode::send_output). The server echoes
+    /// that `goal_id` on every feedback and result output, and tags the result
+    /// with a terminal [`GOAL_STATUS`](crate::GOAL_STATUS). A goal sent with
+    /// `request_id` instead of `goal_id` never matches and ends in
+    /// [`PatternError::Timeout`].
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # async fn run() -> eyre::Result<()> {
+    /// use dora_node_api::{
+    ///     DoraNode, Event, GOAL_ID, GOAL_STATUS, GOAL_STATUS_ABORTED, GOAL_STATUS_CANCELED,
+    ///     GOAL_STATUS_SUCCEEDED, MetadataParameters, Parameter, PatternError,
+    /// };
+    /// use dora_core::config::{DataId, NodeId};
+    /// use std::time::Duration;
+    ///
+    /// let (mut node, mut events) = DoraNode::init_from_env()?;
+    /// let server = NodeId::from("action_server".to_owned());
+    ///
+    /// // Tag the goal with a fresh `goal_id`; the result is matched against it.
+    /// let goal_id = DoraNode::new_goal_id();
+    /// let mut params = MetadataParameters::default();
+    /// params.insert(GOAL_ID.to_string(), Parameter::String(goal_id.clone()));
+    /// node.send_output(DataId::from("goal".to_owned()), params, vec![10u32])?;
+    ///
+    /// match events
+    ///     .recv_action_result(&goal_id, &server, Duration::from_secs(30))
+    ///     .await
+    /// {
+    ///     Ok(Event::Input { metadata, .. }) => {
+    ///         match dora_node_api::get_string_param(&metadata.parameters, GOAL_STATUS) {
+    ///             Some(GOAL_STATUS_SUCCEEDED) => { /* use the result data */ }
+    ///             Some(GOAL_STATUS_ABORTED) => { /* the server gave up on the goal */ }
+    ///             Some(GOAL_STATUS_CANCELED) => { /* the goal was canceled */ }
+    ///             _ => unreachable!("only a terminal status ends the wait"),
+    ///         }
+    ///     }
+    ///     Err(PatternError::Timeout) => { /* no result in time */ }
+    ///     Err(PatternError::ServerRestarted(_)) => { /* resend the goal to the new instance */ }
+    ///     Err(e) => return Err(e.into()),
+    ///     _ => {}
+    /// }
+    ///
+    /// // Feedback for this goal that arrived during the wait was kept for the
+    /// // main loop: it comes back from the next `recv()`.
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn recv_action_result(
         &mut self,
         goal_id: &str,
