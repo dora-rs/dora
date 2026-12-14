@@ -2669,7 +2669,7 @@ impl DoraNode {
         data_len: usize,
     ) -> NodeResult<DataSample> {
         self.sample_allocator
-            .allocate_for_path(data_len, self.output_direct_ready(output_id))
+            .allocate_for_output(output_id, data_len)
     }
 
     /// A handle for building output samples off this node's thread.
@@ -3113,6 +3113,18 @@ impl SampleAllocator {
         Ok(self
             .try_allocate_shm(data_len, direct)
             .unwrap_or_else(|| AVec::__from_elem(128, 0, data_len).into()))
+    }
+
+    /// [`allocate`](Self::allocate) for a sample sent under `output_id`, on
+    /// that output's delivery path (see [`output_is_direct`](Self::output_is_direct)
+    /// and [`allocate_for_path`](Self::allocate_for_path)). Backs
+    /// [`DoraNode::allocate_data_sample_for_output`].
+    pub(crate) fn allocate_for_output(
+        &self,
+        output_id: &DataId,
+        data_len: usize,
+    ) -> NodeResult<DataSample> {
+        self.allocate_for_path(data_len, self.output_is_direct(output_id))
     }
 
     /// The shared-memory half of [`allocate_for_path`](Self::allocate_for_path):
@@ -5172,9 +5184,8 @@ mod operator_boundary_tests {
         // Raw per-output allocation (Python's `send_output_raw`, #4542)
         // follows the same path choice: only a ready direct output gets SHM.
         let alloc = |id: &str| {
-            let id = DataId::from(id.to_owned());
             node_allocator
-                .allocate_for_path(len, node_allocator.output_is_direct(&id))
+                .allocate_for_output(&DataId::from(id.to_owned()), len)
                 .unwrap()
         };
         assert!(is_shm(&alloc("op/direct")));
