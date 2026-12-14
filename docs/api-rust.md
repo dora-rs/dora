@@ -177,6 +177,10 @@ See [patterns.md](patterns.md) for the full guide and [examples/service-example]
 // Allocate a DataSample of the given size.
 // Uses shared memory for data >= ZERO_COPY_THRESHOLD (4096 bytes).
 pub fn allocate_data_sample(&mut self, data_len: usize) -> NodeResult<DataSample>
+
+// Same, for a send on `output_id`: an output pinned to the daemon path
+// (backpressure or cross-machine consumer) gets a heap buffer instead.
+pub fn allocate_data_sample_for_output(&mut self, output_id: &DataId, data_len: usize) -> NodeResult<DataSample>
 ```
 
 #### Node Information
