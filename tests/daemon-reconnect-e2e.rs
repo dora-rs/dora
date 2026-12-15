@@ -44,6 +44,13 @@ fn ensure_built() {
                 "late-dynamic-sender",
                 "-p",
                 "emit-then-exit-source-node",
+                // Cross-daemon coordinator-restart regression (#4515): the
+                // producer feeds the observer across two daemons, and the
+                // observer records every event it is delivered.
+                "-p",
+                "multiple-daemons-example-node",
+                "-p",
+                "event-log-observer-node",
             ])
             .status()
             .expect("failed to run cargo build");
@@ -120,6 +127,33 @@ fn log_contains(path: &Path, needle: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Number of lines in `path` that start with `prefix`. Missing file counts
+/// as zero, so this can poll a marker file before the observer created it.
+fn count_lines(path: &Path, prefix: &str) -> usize {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with(prefix))
+        .count()
+}
+
+/// Machine ids of the daemons currently registered with the coordinator.
+/// `Err` while the coordinator is not answering yet.
+fn connected_machines(coordinator_port: u16) -> eyre::Result<Vec<String>> {
+    let addr: SocketAddr = format!("127.0.0.1:{coordinator_port}").parse().unwrap();
+    let session = WsSession::connect(addr)?;
+    let data = serde_json::to_vec(&ControlRequest::ConnectedMachines)?;
+    let reply_bytes = session.request(&data)?;
+    let reply: ControlRequestReply = serde_json::from_slice(&reply_bytes)?;
+    match reply {
+        ControlRequestReply::ConnectedDaemons(daemons) => Ok(daemons
+            .into_iter()
+            .filter_map(|d| d.daemon_id.machine_id().map(ToOwned::to_owned))
+            .collect()),
+        other => eyre::bail!("unexpected reply to ConnectedMachines: {other:?}"),
+    }
+}
+
 /// Poll `f` until it holds, reporting whether it did within `timeout`. For
 /// call sites that need their own cleanup and diagnostics on a miss; the rest
 /// want [`wait_until`], which panics instead.
@@ -189,6 +223,8 @@ fn dump_logs(coord_log: &Path, daemon_log: &Path) {
 struct Cleanup {
     coordinator: Option<Child>,
     daemon: Option<Child>,
+    /// A second daemon for the two-daemon coordinator-restart test.
+    daemon_b: Option<Child>,
     /// Any node this test drives itself rather than letting the daemon
     /// spawn it — a dynamic node outlives its dataflow by design, so
     /// nothing else will reap it.
@@ -199,6 +235,7 @@ impl Drop for Cleanup {
     fn drop(&mut self) {
         for child in [
             self.node.as_mut(),
+            self.daemon_b.as_mut(),
             self.daemon.as_mut(),
             self.coordinator.as_mut(),
         ]
@@ -840,4 +877,256 @@ fn daemon_refuses_dynamic_nodes_when_its_listen_port_is_taken() {
         panic!("expected the dynamic-node refusal after the reconnect, got:\n{text}");
     }
     drop(holder);
+}
+
+/// A cross-daemon dataflow keeps working across a coordinator crash and
+/// restart: inputs keep flowing and the downstream node learns `InputClosed`
+/// when the upstream exits. Regression test for dora-rs/dora#4515.
+///
+/// The daemon used to create its inter-daemon event channel inside the
+/// coordinator-reconnect loop. The zenoh subscribers that
+/// `dataflow_lifecycle.rs` declares for each remote output capture the
+/// channel sender that is current when the dataflow starts. When the
+/// coordinator died, `run_inner` exited, the channel's receiver went away
+/// with it, and the first failed `send_async` made every such subscriber
+/// drop itself for good (nothing resubscribes on a later reconnect). From
+/// then on no event crossed between the daemons again: cross-daemon inputs
+/// stopped, the `InputClosed` for an upstream's exit never arrived, and the
+/// dataflow stayed `Running` in `dora list` forever, with nothing logged.
+///
+/// The coordinator-restart tests above run a single daemon, so the
+/// inter-daemon channel is never involved, and `multi-daemon-e2e.rs` never
+/// restarts the coordinator. This test runs both daemons on one host, kills
+/// the coordinator with SIGKILL, restarts it on the same redb store, and
+/// asserts three things afterwards: new inputs still reach the downstream
+/// node, the `InputClosed` for the upstream's exit is delivered, and the
+/// dataflow leaves `dora list` as finished.
+#[test]
+fn cross_daemon_events_survive_coordinator_restart() {
+    ensure_built();
+
+    let dora = bin("dora");
+    let producer = bin("multiple-daemons-example-node");
+    let observer = bin("event-log-observer-node");
+
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let marker = tmp.path().join("observer.marker");
+    let redb = tmp.path().join("coordinator.redb");
+    let coord_log = tmp.path().join("coordinator.log");
+    let dataflow_yml = tmp.path().join("dataflow.yml");
+
+    // The producer emits 100 `random` values on a 200 ms timer (about 20 s
+    // of sending), so it is still mid-run when the coordinator is killed and
+    // restarted, and its later exit is what triggers the `InputClosed`
+    // assertion. The observer records one line per event it is delivered,
+    // which is the only side that can see the loss: the producer's sends
+    // keep succeeding and `dora list` keeps saying `Running` either way.
+    std::fs::write(
+        &dataflow_yml,
+        format!(
+            "nodes:\n  \
+             - id: producer\n    \
+             deploy:\n      \
+             machine: A\n    \
+             path: {producer}\n    \
+             inputs:\n      \
+             tick: dora/timer/millis/200\n    \
+             outputs:\n      \
+             - random\n  \
+             - id: observer\n    \
+             deploy:\n      \
+             machine: B\n    \
+             path: {observer}\n    \
+             inputs:\n      \
+             random: producer/random\n    \
+             env:\n      \
+             DORA_TEST_MARKER_FILE: {marker}\n",
+            producer = producer.display(),
+            observer = observer.display(),
+            marker = marker.display(),
+        ),
+    )
+    .expect("write dataflow yml");
+
+    let port = free_port();
+    // Two daemons on one host cannot share the default dynamic-node port.
+    let listen_a = free_port();
+    let listen_b = free_port();
+
+    let mut cleanup = Cleanup::default();
+
+    // 1. Start coordinator + daemons A and B. Multicast is off, so the
+    //    daemons find each other through the coordinator's endpoint
+    //    registry, which also works on CI runners without multicast.
+    cleanup.coordinator = Some(spawn_coordinator(&dora, port, &redb, &coord_log));
+    wait_until(
+        || port_open(port),
+        Duration::from_secs(20),
+        "coordinator to accept connections",
+    );
+
+    let daemon_log = |machine: &str| tmp.path().join(format!("daemon-{machine}.log"));
+    for (machine, listen_port) in [("A", listen_a), ("B", listen_b)] {
+        let log = daemon_log(machine);
+        let out = std::fs::File::create(&log).expect("create daemon log");
+        let err = out.try_clone().expect("clone daemon log");
+        let child = Command::new(&dora)
+            .arg("daemon")
+            .arg("--machine-id")
+            .arg(machine)
+            .arg("--coordinator-addr")
+            .arg("127.0.0.1")
+            .arg("--coordinator-port")
+            .arg(port.to_string())
+            .arg("--local-listen-port")
+            .arg(listen_port.to_string())
+            .arg("--zenoh-no-multicast")
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .expect("failed to spawn daemon");
+        if machine == "A" {
+            cleanup.daemon = Some(child);
+        } else {
+            cleanup.daemon_b = Some(child);
+        }
+    }
+
+    wait_until(
+        || {
+            connected_machines(port)
+                .map(|m| m.iter().any(|id| id == "A") && m.iter().any(|id| id == "B"))
+                .unwrap_or(false)
+        },
+        Duration::from_secs(30),
+        "daemons A and B to register",
+    );
+
+    // 2. Start the dataflow and wait for cross-daemon delivery to the
+    //    observer before touching the coordinator.
+    let start = Command::new(&dora)
+        .arg("start")
+        .arg(&dataflow_yml)
+        .arg("--detach")
+        .arg("--coordinator-port")
+        .arg(port.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("failed to run dora start");
+    if !start.success() {
+        dump_logs(&coord_log, &daemon_log("A"));
+        panic!("dora start failed");
+    }
+
+    wait_until(
+        || count_lines(&marker, "Input:") >= 5,
+        Duration::from_secs(60),
+        "cross-daemon inputs to reach the observer",
+    );
+
+    wait_until(
+        || list_active(port).map(|v| v.len() == 1).unwrap_or(false),
+        Duration::from_secs(30),
+        "dataflow to register as Running before the reconnect",
+    );
+    let dataflow_id = list_active(port).expect("list active")[0];
+
+    // 3. Kill the coordinator with SIGKILL and leave it down long enough
+    //    for both daemons to notice and enter their reconnect loops. The
+    //    bug strikes here: the inter-daemon channel dies with `run_inner`
+    //    and every zenoh subscriber on it drops itself.
+    {
+        let coord = cleanup.coordinator.as_mut().unwrap();
+        coord.kill().expect("failed to kill coordinator");
+        coord.wait().expect("failed to reap coordinator");
+    }
+    cleanup.coordinator = None;
+    wait_until(
+        || !port_open(port),
+        Duration::from_secs(10),
+        "coordinator port to close",
+    );
+    std::thread::sleep(Duration::from_secs(12));
+
+    // Everything delivered up to this point is legitimate pre-restart
+    // delivery; the bug loses only what comes after the reconnect.
+    let before_restart = count_lines(&marker, "Input:");
+
+    // 4. Restart the coordinator on the same store. The daemons reconnect
+    //    and the coordinator re-adopts the running dataflow.
+    cleanup.coordinator = Some(spawn_coordinator(&dora, port, &redb, &coord_log));
+    wait_until(
+        || port_open(port),
+        Duration::from_secs(20),
+        "coordinator to restart",
+    );
+    if !wait_for(
+        || {
+            list_active(port)
+                .map(|v| v.contains(&dataflow_id))
+                .unwrap_or(false)
+        },
+        Duration::from_secs(60),
+    ) {
+        dump_logs(&coord_log, &daemon_log("A"));
+        panic!(
+            "coordinator did not re-adopt dataflow {dataflow_id} into `dora list` after reconnect"
+        );
+    }
+
+    // 5. Core assertion: inputs keep flowing. The producer is still mid-run,
+    //    so its daemon forwards new events that must cross to the
+    //    observer's daemon over the (recreated) connection.
+    if !wait_for(
+        || count_lines(&marker, "Input:") > before_restart,
+        Duration::from_secs(90),
+    ) {
+        dump_logs(&coord_log, &daemon_log("A"));
+        dump_logs(&coord_log, &daemon_log("B"));
+        panic!(
+            "no cross-daemon input reached the observer after the coordinator restart \
+             ({before_restart} inputs before, none after; dora-rs/dora#4515)"
+        );
+    }
+
+    // 6. Core assertion: when the producer later exits, the observer must
+    //    learn about it. `InputClosed` travels the inter-daemon channel
+    //    whose per-reconnect recreation is the bug under test, so this is
+    //    the assertion that catches the bug even on hosts where the two
+    //    nodes would have a direct zenoh data route.
+    if !wait_for(
+        || log_contains(&marker, "InputClosed:random"),
+        Duration::from_secs(120),
+    ) {
+        dump_logs(&coord_log, &daemon_log("A"));
+        dump_logs(&coord_log, &daemon_log("B"));
+        panic!(
+            "the producer exited but the observer never saw `InputClosed` after the \
+             coordinator restart (dora-rs/dora#4515)"
+        );
+    }
+
+    // 7. The dataflow must finish: with the bug it stayed `Running` forever
+    //    because the finished upstream was never reported across.
+    if !wait_for(
+        || {
+            list_active(port)
+                .map(|v| !v.contains(&dataflow_id))
+                .unwrap_or(false)
+        },
+        Duration::from_secs(60),
+    ) {
+        dump_logs(&coord_log, &daemon_log("A"));
+        panic!("the dataflow stayed Running after the producer exited (dora-rs/dora#4515)");
+    }
+
+    let _ = Command::new(&dora)
+        .arg("stop")
+        .arg("--all")
+        .arg("--coordinator-port")
+        .arg(port.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
