@@ -4497,6 +4497,72 @@ async fn restore_topic_debug_streams_skips_unreported_dataflows() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn heartbeat_flushes_topic_drops_after_a_quiet_period() {
+    use crate::topic_subscriber::{FrameSent, TopicFrame, TopicSubscriber, topic_frame_channel};
+
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let subscription_id = Uuid::new_v4();
+    let daemon_id = DaemonId::new(Some("m1".to_string()));
+    let mut dataflow = test_running_dataflow(dataflow_id, daemon_id, "sender".to_string().into());
+
+    let (sender, _receiver) = topic_frame_channel(1);
+    let mut subscriber = TopicSubscriber::new(BTreeMap::new(), sender);
+    let now = tokio::time::Instant::now();
+    let frame = || TopicFrame {
+        subscription_id,
+        payload: Arc::default(),
+    };
+    assert_eq!(
+        subscriber.send_frame(frame(), now).unwrap(),
+        FrameSent::Queued
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            subscriber.send_frame(frame(), now).unwrap(),
+            FrameSent::Dropped
+        );
+    }
+    dataflow
+        .topic_subscribers
+        .insert(subscription_id, subscriber);
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, dataflow)]),
+        DaemonConnections::default(),
+        Arc::new(InMemoryStore::new()),
+    );
+    let buffered = |coordinator: &Coordinator| {
+        coordinator.running_dataflows[&dataflow_id].topic_subscribers[&subscription_id]
+            .pending_drop_count()
+    };
+    assert_eq!(buffered(&coordinator), 1);
+
+    tokio::time::advance(TokioDuration::from_secs(3)).await;
+    coordinator.handle_heartbeat_interval().await.unwrap();
+    assert_eq!(buffered(&coordinator), 1);
+
+    tokio::time::advance(TokioDuration::from_secs(3)).await;
+    coordinator.handle_heartbeat_interval().await.unwrap();
+    assert_eq!(buffered(&coordinator), 0);
+}
+
+#[test]
+fn coordinator_schedules_topic_warning_flushes_on_heartbeat() {
+    // The paused-clock test exercises the handler. Keep its source of ticks
+    // and dispatch wired up in start_inner too.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+    let source: String = std::fs::read_to_string(path)
+        .expect("coordinator source should be readable")
+        .split_whitespace()
+        .collect();
+    assert!(source.contains(
+        "IntervalStream::new(tokio::time::interval(Duration::from_secs(3))).map(|_|Event::DaemonHeartbeatInterval)"
+    ));
+    assert!(source.contains(
+        "Event::DaemonHeartbeatInterval=>coordinator.handle_heartbeat_interval().await?"
+    ));
+}
+
 #[tokio::test]
 async fn close_topic_subscribers_on_finish_drains_all_subscribers() {
     // Regression test for the CRITICAL dataflow-finish leak (#242 root cause).
