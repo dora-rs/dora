@@ -937,6 +937,41 @@ impl Daemon {
                     self.reclaim_extensions(dataflow_id, &node_id);
                 }
 
+                // The closure closed the removed node's local consumers; close
+                // its consumers on other daemons too. Its own `OutputsDone`
+                // would do that, but only if it sends one before the grace
+                // period ends — and its exit cannot, because that event is
+                // dropped as stale like the reclaim above explains. Without
+                // this, a removed producer that is killed or crashes leaves a
+                // remote consumer's input open for good. A later
+                // `OutputsDone` repeats the event, which the receiving daemon
+                // ignores for an input that is already closed.
+                if result.is_ok() {
+                    let remote_outputs: Vec<DataId> = self
+                        .running
+                        .get(&dataflow_id)
+                        .map(|dataflow| {
+                            dataflow
+                                .open_external_mappings
+                                .iter()
+                                .filter(|output| output.0 == node_id)
+                                .map(|output| output.1.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !remote_outputs.is_empty()
+                        && let Err(err) = self
+                            .send_output_closed_events(dataflow_id, node_id.clone(), remote_outputs)
+                            .await
+                    {
+                        tracing::warn!(
+                            %dataflow_id,
+                            %node_id,
+                            "failed to close the removed node's remote outputs: {err:?}"
+                        );
+                    }
+                }
+
                 // Outside the closure because it is async. Why removal
                 // has to drive the barrier at all: see
                 // `PendingNodes::handle_node_removal`.
