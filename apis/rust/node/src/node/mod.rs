@@ -1073,7 +1073,7 @@ impl DoraNode {
     /// Starting node in interactive mode as DORA_NODE_CONFIG env variable is not set
     /// Node asks for next input
     /// ? Input ID
-    /// [empty input ID to stop]
+    /// [empty input ID, Esc or Ctrl-C to stop]
     /// ```
     ///
     /// The `rust-dataflow-example-node` expects a `tick` input, so let's set the input ID to
@@ -1090,7 +1090,7 @@ impl DoraNode {
     /// ]
     /// Node asks for next input
     /// ? Input ID
-    /// [empty input ID to stop]
+    /// [empty input ID, Esc or Ctrl-C to stop]
     /// ```
     ///
     /// We see that both the `stdout` output of the node and also the output messages that it sends
@@ -1102,11 +1102,12 @@ impl DoraNode {
     /// - `FILE:<path.arrow>` to send the single column of the first batch of an Arrow IPC file;
     /// - `HEX:<hexbytes>` to send raw bytes as a `UInt8` array (e.g. `HEX:deadbeef`).
     ///
-    /// Empty input IDs are interpreted as stop instructions:
+    /// An empty input ID stops the node, and so do Esc and Ctrl-C at the `Input ID` prompt
+    /// (at the `Data` prompt, Esc means "no data" and Ctrl-C stops):
     ///
     /// ```bash
     /// > Input ID
-    /// given input ID is empty -> stopping
+    /// no input ID given -> stopping
     /// Received stop
     /// Node asks for next input
     /// event channel was stopped -> returning empty event list
