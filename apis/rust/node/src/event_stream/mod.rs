@@ -2240,9 +2240,25 @@ struct ZBytesAllocation(zenoh::bytes::ZBytes);
 impl std::panic::RefUnwindSafe for ZBytesAllocation {}
 
 /// Wrap a zenoh payload as an Arrow `Buffer` — aliasing the zenoh SHM mapping
-/// for borrowed payloads (zero-copy), owning the materialized `Vec` otherwise.
+/// (zero-copy), owning the materialized `Vec` for a multi-slice payload, and
+/// copying any other borrowed payload.
+///
+/// A borrowed payload that is not SHM is a heap `put` (below the producer's
+/// zero-copy threshold) and points into one of zenoh's transport receive
+/// batch buffers. Aliasing it would keep that whole buffer (up to the batch
+/// size, ~64 KiB) out of zenoh's pool for as long as the decoded array lives
+/// — in the node's input queue, an `InputTracker`, or user code — for a
+/// payload of a few hundred bytes. Such a payload fits in one batch, so the
+/// copy is bounded by the batch size; `Buffer::from` also aligns it, so
+/// `align_for_decode` does not copy again.
 fn zenoh_payload_to_buffer(payload: zenoh::bytes::ZBytes) -> arrow::buffer::Buffer {
     use std::ptr::NonNull;
+    if payload.as_shm().is_none() {
+        return match payload.to_bytes() {
+            std::borrow::Cow::Borrowed(slice) => arrow::buffer::Buffer::from(slice),
+            std::borrow::Cow::Owned(vec) => arrow::buffer::Buffer::from_vec(vec),
+        };
+    }
     match payload.to_bytes() {
         std::borrow::Cow::Borrowed(slice) => {
             let ptr =
@@ -2804,9 +2820,6 @@ mod tests {
 
         let payload = zenoh::bytes::ZBytes::from(schema.to_vec());
         let backing = payload.to_bytes().as_ptr();
-        // The data path's conversion borrows; that is what makes the copy
-        // necessary here.
-        assert_eq!(zenoh_payload_to_buffer(payload.clone()).as_ptr(), backing);
 
         let mut decoder = InputDecoder::new();
         prime_from_schema_sample(&mut decoder, &payload).unwrap();
@@ -2818,6 +2831,30 @@ mod tests {
             retained.as_ptr(),
             backing,
             "the decoder must not retain a view of the zenoh payload"
+        );
+    }
+
+    /// A heap (non-SHM) zenoh payload points into one of zenoh's receive
+    /// batch buffers; the data path must copy it rather than alias it, or a
+    /// retained input keeps the whole batch buffer out of zenoh's pool.
+    #[test]
+    fn a_heap_zenoh_payload_is_copied_not_aliased() {
+        let payload = zenoh::bytes::ZBytes::from(vec![7u8; 200]);
+        let backing = match payload.to_bytes() {
+            std::borrow::Cow::Borrowed(slice) => slice.as_ptr(),
+            std::borrow::Cow::Owned(_) => panic!("a single-slice payload must borrow"),
+        };
+        let buffer = zenoh_payload_to_buffer(payload.clone());
+        assert_eq!(buffer.as_slice(), &[7u8; 200][..]);
+        assert_ne!(
+            buffer.as_ptr(),
+            backing,
+            "a heap zenoh payload must not be aliased by the decoded buffer"
+        );
+        assert_eq!(
+            buffer.as_ptr().align_offset(8),
+            0,
+            "the copy must already satisfy align_for_decode"
         );
     }
 
