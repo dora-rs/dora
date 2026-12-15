@@ -881,7 +881,9 @@ class Ros2ActionClient:
         """Cancel a goal, or all goals when `goal_id` is `None`.
 
         Returns the CancelGoalResponse return_code (0=accepted, 1=rejected,
-        2=unknown goal, 3=already terminated). Default timeout 10s."""
+        2=unknown goal, 3=already terminated). Default timeout 10s.
+        Accepted cancellations free their slots. `take_result` can still use
+        the eight most recent uncollected canceled goal IDs."""
 
     def __repr__(self) -> str:
         """Return repr(self)."""

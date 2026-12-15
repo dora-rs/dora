@@ -1042,6 +1042,7 @@ impl Ros2Node {
             result_type_info,
             feedback_type_info,
             goals: GoalSlots::new(MAX_CONCURRENT_GOALS),
+            canceling: VecDeque::new(),
         })
     }
 
@@ -1846,6 +1847,8 @@ pub struct Ros2ActionClient {
     result_type_info: TypeInfo<'static>,
     feedback_type_info: TypeInfo<'static>,
     goals: GoalSlots<String, ros2_client::action::GoalId>,
+    // Accepted cancellations free active slots before the server produces a result.
+    canceling: VecDeque<(String, ros2_client::action::GoalId)>,
 }
 
 enum ActionClientBackend {
@@ -2072,6 +2075,11 @@ impl Ros2ActionClient {
         let gid = *self
             .goals
             .get(goal_id)
+            .or_else(|| {
+                self.canceling
+                    .iter()
+                    .find_map(|(key, id)| (key == goal_id).then_some(id))
+            })
             .with_context(|| format!("unknown goal_id {goal_id:?}"))?;
         let timeout = timeout_or(timeout_s, ACTION_RESULT_TIMEOUT_S);
         let result_type_info = self.result_type_info.clone();
@@ -2110,7 +2118,8 @@ impl Ros2ActionClient {
         })?;
         match out {
             Some((status, msg)) => {
-                self.goals.remove(&goal_id.to_owned());
+                self.goals.remove(goal_id);
+                self.canceling.retain(|(_, id)| *id != gid);
                 let status_str = status_enum_to_str(status);
                 let data = msg.0.context("action result contained no data")?;
                 Ok(Some((status_str, data.to_pyarrow(py)?.unbind())))
@@ -2120,7 +2129,9 @@ impl Ros2ActionClient {
     }
 
     /// Cancel a goal (`goal_id`) or all goals (`None`). Returns the
-    /// CancelGoalResponse return_code as an int. Frees the in-flight slot(s).
+    /// CancelGoalResponse return_code as an int. Accepted cancellations free
+    /// their slots. `take_result` can still use the eight most recent
+    /// uncollected canceled goal IDs.
     #[pyo3(signature = (goal_id=None, timeout_s=None))]
     pub fn cancel(
         &mut self,
@@ -2137,15 +2148,15 @@ impl Ros2ActionClient {
             None => ros2_client::action::GoalId::ZERO,
         };
         let stamp = ros2_client::builtin_interfaces::Time::ZERO;
-        let code = py.detach(|| match &self.client {
+        let response = py.detach(|| match &self.client {
             ActionClientBackend::Dds(client) => futures::executor::block_on(async {
                 let fut = client.async_cancel_goal(gid, stamp);
                 futures::pin_mut!(fut);
                 let delay = futures_timer::Delay::new(timeout);
                 match futures::future::select(fut, delay).await {
-                    futures::future::Either::Left((r, _)) => r
-                        .map(|resp| resp.return_code as i8)
-                        .map_err(|e| eyre!("cancel error: {e:?}")),
+                    futures::future::Either::Left((r, _)) => {
+                        r.map_err(|e| eyre!("cancel error: {e:?}"))
+                    }
                     futures::future::Either::Right(_) => eyre::bail!("cancel timed out"),
                 }
             }),
@@ -2162,19 +2173,19 @@ impl Ros2ActionClient {
                 })?;
                 let response =
                     futures::executor::block_on(client.cancel_goal.call(request, timeout))?;
-                let response: ros2_client::action::CancelGoalResponse = deserialize_cdr(&response)?;
-                Ok(response.return_code as i8)
+                deserialize_cdr(&response)
             }
         })?;
-        match goal_id {
-            Some(s) => {
-                self.goals.remove(&s.to_owned());
-            }
-            None => {
-                self.goals.clear();
+        for info in response.goals_canceling {
+            let key = info.goal_id.uuid.to_string();
+            if let Some(id) = self.goals.remove(&key) {
+                if self.canceling.len() == MAX_CONCURRENT_GOALS {
+                    self.canceling.pop_front();
+                }
+                self.canceling.push_back((key, id));
             }
         }
-        Ok(code)
+        Ok(response.return_code as i8)
     }
 }
 
