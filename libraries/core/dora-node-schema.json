@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "apiVersion": {
-      "description": "Manifest schema version. Currently always `1`.",
+      "description": "Manifest schema version (`1` for base manifests, `2` when using `config_schema`).",
       "type": "integer",
       "format": "uint64",
       "minimum": 0
@@ -23,6 +23,9 @@
       "items": {
         "$ref": "#/$defs/Category"
       }
+    },
+    "config_schema": {
+      "description": "Optional JSON Schema validating the node's `config:` block in dataflow\nYAML during `dora validate` / `dora build`. Requires `apiVersion: 2`."
     },
     "description": {
       "description": "One-line description, shown by `dora hub search`/`info`.",

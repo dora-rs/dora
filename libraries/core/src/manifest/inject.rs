@@ -36,9 +36,13 @@ use crate::{descriptor::source_is_url, types::TypeRegistry};
 pub struct InjectionResult {
     /// Human-readable notes about applied injections.
     pub notes: Vec<String>,
-    /// Problems found; callers treat these like type warnings
-    /// (printed, and fatal under `strict_types`).
+    /// Contract warnings (port wiring / manifest issues); callers print these
+    /// and fail on them under `--strict-types` (or always for `hub:` packages).
     pub warnings: Vec<String>,
+    /// Hard validation errors (e.g. `config:` violating a manifest's
+    /// `config_schema`, or an invalid `config_schema` definition). Callers
+    /// treat these as errors everywhere, regardless of `--strict-types`.
+    pub errors: Vec<String>,
 }
 
 /// Scan a dataflow for `path:` nodes with an adjacent `dora-node.yml` and
@@ -257,15 +261,27 @@ pub fn apply_manifest_contracts(
     result: &mut InjectionResult,
 ) {
     let issues = manifest.validate(registry);
-    if !issues.is_empty() {
+    let (schema_issues, other_issues): (Vec<_>, Vec<_>) = issues
+        .into_iter()
+        .partition(|issue| issue.field == "config_schema");
+    if !other_issues.is_empty() {
         result.warnings.push(sanitize(&format!(
             "node \"{}\": {} has {} problem(s) — contracts not injected (first: {})",
             node.id,
             source_label,
-            issues.len(),
-            issues[0]
+            other_issues.len(),
+            other_issues[0]
         )));
         return;
+    }
+
+    // If `config_schema` itself failed to compile/validate, report it as an
+    // error but DO NOT short-circuit port wiring and type-contract injection.
+    for schema_issue in &schema_issues {
+        result.errors.push(sanitize(&format!(
+            "node \"{}\": invalid `config_schema` in {}: {}",
+            node.id, source_label, schema_issue.message
+        )));
     }
 
     // the dataflow's wiring must stay within the declared ports (spec §10.1).
@@ -297,6 +313,17 @@ pub fn apply_manifest_contracts(
             result.warnings.push(sanitize(&format!(
                 "node \"{}\": required input `{name}` is not wired",
                 node.id
+            )));
+        }
+    }
+
+    if schema_issues.is_empty()
+        && let Some(schema) = &manifest.config_schema
+    {
+        for err in super::config_schema::validate_user_config(schema, node.config.as_ref()) {
+            result.errors.push(sanitize(&format!(
+                "node \"{}\": config violates schema from {}: {err}",
+                node.id, source_label
             )));
         }
     }
@@ -348,6 +375,69 @@ fn inject_port_types(
         }
     }
     injected
+}
+
+/// Validate a `git:` node's `config:` block against a `dora-node.yml` found in
+/// its freshly cloned `node_working_dir` (called by `dora build` after cloning).
+///
+/// Looks for `dora-node.yml` using the same containment walk as adjacent local
+/// manifests, falling back to `<node_working_dir>/dora-node.yml` when the
+/// node's `path:` is a bare command name (such as a Python console script).
+/// Returns `Ok(())` when no manifest or no `config_schema` is present, and an
+/// error listing all schema or config violations otherwise.
+pub fn validate_cloned_git_node_config(
+    node: &dora_message::descriptor::ResolvedNode,
+    node_working_dir: &Path,
+) -> eyre::Result<()> {
+    let dora_message::descriptor::CoreNodeKind::Custom(custom) = &node.kind else {
+        return Ok(());
+    };
+    let mut scratch = InjectionResult::default();
+    let found =
+        find_manifest_for(&custom.path, node_working_dir, &node.id, &mut scratch).or_else(|| {
+            let root_manifest = node_working_dir.join(MANIFEST_FILENAME);
+            if root_manifest.is_file() {
+                NodeManifest::read(&root_manifest)
+                    .ok()
+                    .map(|manifest| (root_manifest, manifest))
+            } else {
+                None
+            }
+        });
+    let Some((manifest_path, manifest)) = found else {
+        return Ok(());
+    };
+    let Some(schema) = &manifest.config_schema else {
+        return Ok(());
+    };
+    let source_label = manifest_path.display().to_string();
+    let schema_errors = super::config_schema::validate_schema_definition(schema);
+    if !schema_errors.is_empty() {
+        eyre::bail!(
+            "node \"{}\": invalid `config_schema` in {}:\n  - {}",
+            node.id,
+            sanitize(&source_label),
+            schema_errors
+                .into_iter()
+                .map(|e| sanitize(&e))
+                .collect::<Vec<_>>()
+                .join("\n  - ")
+        );
+    }
+    let config_errors = super::config_schema::validate_user_config(schema, node.config.as_ref());
+    if !config_errors.is_empty() {
+        eyre::bail!(
+            "node \"{}\": config violates schema from {}:\n  - {}",
+            node.id,
+            sanitize(&source_label),
+            config_errors
+                .into_iter()
+                .map(|e| sanitize(&e))
+                .collect::<Vec<_>>()
+                .join("\n  - ")
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1102,5 +1192,264 @@ nodes:
         let mut registry = TypeRegistry::new();
         let result = inject_adjacent_manifests(&mut df, tmp.path(), &mut registry);
         assert_eq!(result.notes.len(), 1, "{result:?}");
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn apply_manifest_contracts_validates_config_as_error_without_leaking_values() {
+        let manifest: NodeManifest = serde_yaml::from_str(
+            r#"
+apiVersion: 2
+name: dora-bridge
+namespace: dora-rs
+runtime: rust
+entrypoint: target/release/dora-bridge
+outputs:
+  status:
+    type: std/core/v1/String
+config_schema:
+  type: object
+  required: [device, token]
+  additionalProperties: false
+  properties:
+    device:
+      type: string
+      pattern: "^/dev/"
+    token:
+      type: string
+      minLength: 16
+"#,
+        )
+        .unwrap();
+
+        let mut df = dataflow(
+            r#"
+nodes:
+  - id: bridge
+    path: ./target/release/dora-bridge
+    outputs: [status]
+    config:
+      device: /dev/ttyUSB0
+      token: super-secret-valid-token
+"#,
+        );
+        let registry = TypeRegistry::new();
+        let mut ok_res = InjectionResult::default();
+        apply_manifest_contracts(
+            &mut df.nodes[0],
+            &manifest,
+            "dora-node.yml",
+            &registry,
+            &mut ok_res,
+        );
+        assert!(ok_res.errors.is_empty(), "{ok_res:?}");
+        assert!(ok_res.warnings.is_empty(), "{ok_res:?}");
+        assert_eq!(
+            df.nodes[0].output_types.get("status").map(String::as_str),
+            Some("std/core/v1/String")
+        );
+
+        let mut bad_df = dataflow(
+            r#"
+nodes:
+  - id: bridge
+    path: ./target/release/dora-bridge
+    outputs: [status]
+    config:
+      device: bad-secret-hunter2
+      token: hunter2
+      typo: hunter2
+"#,
+        );
+        let mut bad_res = InjectionResult::default();
+        apply_manifest_contracts(
+            &mut bad_df.nodes[0],
+            &manifest,
+            "dora-node.yml",
+            &registry,
+            &mut bad_res,
+        );
+        assert!(bad_res.warnings.is_empty(), "{bad_res:?}");
+        assert!(
+            bad_res.errors.len() >= 3,
+            "violations must be errors, not warnings: {bad_res:?}"
+        );
+        for err in &bad_res.errors {
+            assert!(
+                !err.contains("hunter2"),
+                "error message must never leak config value: {err}"
+            );
+        }
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn apply_manifest_contracts_validates_omitted_config_as_empty_object() {
+        let optional_manifest: NodeManifest = serde_yaml::from_str(
+            r#"
+apiVersion: 2
+name: dora-bridge
+namespace: dora-rs
+runtime: rust
+entrypoint: dora-bridge
+config_schema:
+  type: object
+  properties:
+    rate_hz:
+      type: integer
+"#,
+        )
+        .unwrap();
+        let mut df = dataflow("nodes:\n  - id: bridge\n    path: dora-bridge\n");
+        let registry = TypeRegistry::new();
+        let mut res = InjectionResult::default();
+        apply_manifest_contracts(
+            &mut df.nodes[0],
+            &optional_manifest,
+            "dora-node.yml",
+            &registry,
+            &mut res,
+        );
+        assert!(res.errors.is_empty(), "{res:?}");
+
+        let required_manifest: NodeManifest = serde_yaml::from_str(
+            r#"
+apiVersion: 2
+name: dora-bridge
+namespace: dora-rs
+runtime: rust
+entrypoint: dora-bridge
+config_schema:
+  type: object
+  required: [device]
+  properties:
+    device:
+      type: string
+"#,
+        )
+        .unwrap();
+        let mut req_res = InjectionResult::default();
+        apply_manifest_contracts(
+            &mut df.nodes[0],
+            &required_manifest,
+            "dora-node.yml",
+            &registry,
+            &mut req_res,
+        );
+        assert_eq!(req_res.errors.len(), 1, "{req_res:?}");
+        assert!(req_res.errors[0].contains("device"), "{req_res:?}");
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn apply_manifest_contracts_invalid_config_schema_keeps_port_and_type_contracts() {
+        let manifest: NodeManifest = serde_yaml::from_str(
+            r##"
+apiVersion: 2
+name: dora-bridge
+namespace: dora-rs
+runtime: rust
+entrypoint: dora-bridge
+outputs:
+  status:
+    type: std/core/v1/String
+config_schema:
+  $ref: "#"
+"##,
+        )
+        .unwrap();
+        let mut df = dataflow(
+            r#"
+nodes:
+  - id: bridge
+    path: dora-bridge
+    outputs: [status, undeclared_out]
+"#,
+        );
+        let registry = TypeRegistry::new();
+        let mut res = InjectionResult::default();
+        apply_manifest_contracts(
+            &mut df.nodes[0],
+            &manifest,
+            "dora-node.yml",
+            &registry,
+            &mut res,
+        );
+        assert!(
+            res.errors
+                .iter()
+                .any(|e| e.contains("invalid `config_schema`")),
+            "schema compile/validation failure must be reported as error: {res:?}"
+        );
+        assert!(
+            res.warnings.iter().any(|w| w.contains("undeclared_out")),
+            "port wiring checks must still run despite broken config_schema: {res:?}"
+        );
+        assert_eq!(
+            df.nodes[0].output_types.get("status").map(String::as_str),
+            Some("std/core/v1/String"),
+            "port type contracts must still be injected despite broken config_schema"
+        );
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn validate_cloned_git_node_config_checks_manifest_after_clone() {
+        use crate::descriptor::DescriptorExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_manifest(
+            tmp.path(),
+            r#"
+apiVersion: 2
+name: dora-git-node
+namespace: dora-rs
+runtime: rust
+entrypoint: target/release/dora-git-node
+config_schema:
+  type: object
+  required: [rate_hz]
+  properties:
+    rate_hz:
+      type: integer
+      minimum: 1
+"#,
+        );
+        let ok_df = dataflow(
+            r#"
+nodes:
+  - id: worker
+    git: https://example.com/repo.git
+    path: target/release/dora-git-node
+    config:
+      rate_hz: 50
+"#,
+        );
+        let ok_node = ok_df
+            .resolve_aliases_and_set_defaults()
+            .unwrap()
+            .remove(&"worker".parse().unwrap())
+            .unwrap();
+        validate_cloned_git_node_config(&ok_node, tmp.path()).unwrap();
+
+        let bad_df = dataflow(
+            r#"
+nodes:
+  - id: worker
+    git: https://example.com/repo.git
+    path: target/release/dora-git-node
+    config:
+      rate_hz: 0
+"#,
+        );
+        let bad_node = bad_df
+            .resolve_aliases_and_set_defaults()
+            .unwrap()
+            .remove(&"worker".parse().unwrap())
+            .unwrap();
+        let err = validate_cloned_git_node_config(&bad_node, tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("worker") && err.contains("/rate_hz"), "{err}");
     }
 }
