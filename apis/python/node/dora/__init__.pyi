@@ -882,8 +882,9 @@ class Ros2ActionClient:
 
         Returns the CancelGoalResponse return_code (0=accepted, 1=rejected,
         2=unknown goal, 3=already terminated). Default timeout 10s.
-        Accepted cancellations free their slots. `take_result` can still use
-        the eight most recent uncollected canceled goal IDs."""
+        Accepted cancellations and by-ID replies for terminated or unknown
+        goals free their slots. `take_result` keeps access to the last eight
+        uncollected canceled or terminated goals. Unknown goals are discarded."""
 
     def __repr__(self) -> str:
         """Return repr(self)."""
