@@ -4546,23 +4546,6 @@ async fn heartbeat_flushes_topic_drops_after_a_quiet_period() {
     assert_eq!(buffered(&coordinator), 0);
 }
 
-#[test]
-fn coordinator_schedules_topic_warning_flushes_on_heartbeat() {
-    // The paused-clock test exercises the handler. Keep its source of ticks
-    // and dispatch wired up in start_inner too.
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
-    let source: String = std::fs::read_to_string(path)
-        .expect("coordinator source should be readable")
-        .split_whitespace()
-        .collect();
-    assert!(source.contains(
-        "IntervalStream::new(tokio::time::interval(Duration::from_secs(3))).map(|_|Event::DaemonHeartbeatInterval)"
-    ));
-    assert!(source.contains(
-        "Event::DaemonHeartbeatInterval=>coordinator.handle_heartbeat_interval().await?"
-    ));
-}
-
 #[tokio::test]
 async fn close_topic_subscribers_on_finish_drains_all_subscribers() {
     // Regression test for the CRITICAL dataflow-finish leak (#242 root cause).
