@@ -395,14 +395,21 @@ pub fn build(cfg: BuildConfig) -> eyre::Result<()> {
         for w in &type_result.warnings {
             eprintln!("  warning: {w}");
         }
-        if strict {
-            eyre::bail!("{warning_count} type error(s) found (strict mode)");
-        } else {
+        if !strict {
             eprintln!(
                 "{warning_count} type warning(s) found.\n  \
                  hint: use --strict-types to fail on type warnings"
             );
         }
+    }
+    if !injection.errors.is_empty() {
+        for err in &injection.errors {
+            eprintln!("  error: {err}");
+        }
+        eyre::bail!("{} config schema error(s) found", injection.errors.len());
+    }
+    if warning_count > 0 && strict {
+        eyre::bail!("{warning_count} type error(s) found (strict mode)");
     }
 
     let mut git_sources = BTreeMap::new();

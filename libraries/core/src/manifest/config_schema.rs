@@ -1,0 +1,603 @@
+//! JSON Schema validation for a node's `config:` block declared in
+//! `dora-node.yml`'s `config_schema` field.
+//!
+//! Backed by the [`jsonschema`] crate with `default-features = false` (no HTTP
+//! or filesystem `$ref` resolution) behind the optional `config-schema` feature
+//! enabled only by `dora-cli` (kept out of node builds).
+//!
+//! Security properties:
+//! - External `$ref` targets (anything other than local `#/...` fragments) are
+//!   rejected and no network or filesystem retriever is compiled in.
+//! - Schema node count, nesting depth, regex backtracking, and unguarded
+//!   self-referencing `$ref` cycles are bounded before compilation so a
+//!   hostile third-party manifest cannot hang `dora validate` or `dora build`.
+//! - Validation error messages are built strictly from the error kind and the
+//!   JSON Pointer path — never from `ValidationError::to_string()` or the
+//!   config instance value — so secrets in `config:` never leak into logs.
+
+use std::collections::HashSet;
+
+use dora_message::descriptor::NodeUserConfig;
+use serde_json::Value;
+
+use super::validate::sanitize;
+
+/// Maximum JSON values allowed in a single `config_schema` document.
+const MAX_SCHEMA_NODES: usize = 4096;
+/// Maximum nesting depth allowed in a `config_schema` document.
+const MAX_SCHEMA_DEPTH: usize = 64;
+/// Maximum number of validation errors reported for a single node config.
+#[cfg(feature = "config-schema")]
+const MAX_VALIDATION_ERRORS: usize = 32;
+/// Backtrack budget for `fancy_regex` patterns in third-party schemas.
+#[cfg(feature = "config-schema")]
+const REGEX_BACKTRACK_LIMIT: usize = 10_000;
+/// Compiled regex size budget (1 MiB).
+#[cfg(feature = "config-schema")]
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+/// Validate that `schema` is a well-formed, bounded, self-contained JSON Schema
+/// (object or boolean, local `#/...` refs only, no unguarded `$ref` cycles).
+///
+/// Returns a list of human-readable problem descriptions; empty means valid.
+pub fn validate_schema_definition(schema: &Value) -> Vec<String> {
+    #[allow(unused_mut)]
+    let mut errors = precheck_schema(schema);
+    if !errors.is_empty() {
+        return errors;
+    }
+
+    #[cfg(feature = "config-schema")]
+    {
+        if let Err(meta_err) = jsonschema::meta::validate(schema) {
+            errors.push(format_meta_error(&meta_err));
+            return errors;
+        }
+        if let Err(build_err) = build_validator(schema) {
+            errors.push(format_compile_error(&build_err));
+        }
+    }
+
+    errors
+}
+
+/// Validate an optional [`NodeUserConfig`] against a manifest's `config_schema`.
+///
+/// - An omitted `config:` block (`None`) is validated as `{}` (not `null`), so
+///   schemas with `required` keys catch missing config while schemas with only
+///   optional properties pass.
+/// - A `config:` block containing YAML constructs that JSON cannot represent
+///   (`.inf`, `.nan`, custom tags, non-string map keys) is reported as an error
+///   rather than skipped.
+pub fn validate_user_config(schema: &Value, config: Option<&NodeUserConfig>) -> Vec<String> {
+    let instance = match config {
+        Some(cfg) => match cfg.to_json() {
+            Ok(json) => json,
+            Err(err) => return vec![sanitize(&err.to_string())],
+        },
+        None => Value::Object(serde_json::Map::new()),
+    };
+    validate_value(schema, &instance)
+}
+
+/// Validate a JSON `instance` against `schema`.
+///
+/// Error messages are constructed purely from the JSON Pointer path and error
+/// kind — never including the config value itself.
+pub fn validate_value(schema: &Value, instance: &Value) -> Vec<String> {
+    let precheck = precheck_schema(schema);
+    if !precheck.is_empty() {
+        return precheck;
+    }
+
+    #[cfg(feature = "config-schema")]
+    {
+        let validator = match build_validator(schema) {
+            Ok(v) => v,
+            Err(err) => return vec![format_compile_error(&err)],
+        };
+        let mut out = Vec::new();
+        for error in validator.iter_errors(instance) {
+            if out.len() >= MAX_VALIDATION_ERRORS {
+                out.push(format!(
+                    "... truncated after {MAX_VALIDATION_ERRORS} config schema errors"
+                ));
+                break;
+            }
+            out.push(format_validation_error(&error));
+        }
+        out
+    }
+
+    #[cfg(not(feature = "config-schema"))]
+    {
+        let _ = instance;
+        Vec::new()
+    }
+}
+
+#[cfg(feature = "config-schema")]
+fn build_validator(
+    schema: &Value,
+) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
+    jsonschema::options()
+        .with_pattern_options(
+            jsonschema::PatternOptions::fancy_regex()
+                .backtrack_limit(REGEX_BACKTRACK_LIMIT)
+                .size_limit(REGEX_SIZE_LIMIT),
+        )
+        .build(schema)
+}
+
+/// Fast O(N) structural guards run before compiling with `jsonschema`:
+/// - root must be an object or boolean;
+/// - bounded node count and nesting depth;
+/// - only local `#/...` `$ref` pointers allowed (no external URIs);
+/// - no unguarded `$ref` cycles (such as `{"$ref": "#"}` or a self-referencing
+///   `oneOf`/`anyOf`/`allOf` that never descends into an object property or
+///   array item).
+fn precheck_schema(schema: &Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    if !schema.is_object() && !schema.is_boolean() {
+        errors.push("config_schema must be a JSON object or boolean".into());
+        return errors;
+    }
+
+    let mut nodes = 0usize;
+    let mut all_subschemas = Vec::new();
+    walk_schema_limits(schema, 0, &mut nodes, &mut all_subschemas, &mut errors);
+    if !errors.is_empty() {
+        return errors;
+    }
+
+    // Reject unguarded `$ref` cycles in linear O(V + E) time.
+    let mut safe: HashSet<*const Value> = HashSet::new();
+    let mut visiting: HashSet<*const Value> = HashSet::new();
+    for node in all_subschemas {
+        if has_unguarded_cycle(schema, node, &mut visiting, &mut safe) {
+            errors.push(
+                "config_schema contains an unguarded recursive `$ref` cycle \
+                 (a `$ref` cycle must pass through a property or array item)"
+                    .into(),
+            );
+            break;
+        }
+    }
+
+    errors
+}
+
+fn walk_schema_limits<'a>(
+    value: &'a Value,
+    depth: usize,
+    nodes: &mut usize,
+    subschemas: &mut Vec<&'a Value>,
+    errors: &mut Vec<String>,
+) {
+    if !errors.is_empty() {
+        return;
+    }
+    if depth > MAX_SCHEMA_DEPTH {
+        errors.push(format!(
+            "config_schema exceeds maximum nesting depth ({MAX_SCHEMA_DEPTH})"
+        ));
+        return;
+    }
+    *nodes += 1;
+    if *nodes > MAX_SCHEMA_NODES {
+        errors.push(format!(
+            "config_schema exceeds maximum size ({MAX_SCHEMA_NODES} JSON values)"
+        ));
+        return;
+    }
+
+    match value {
+        Value::Object(map) => {
+            subschemas.push(value);
+            if let Some(ref_val) = map.get("$ref") {
+                match ref_val.as_str() {
+                    Some(target) if target == "#" || target.starts_with("#/") => {}
+                    Some(_) => {
+                        errors.push(
+                            "config_schema `$ref` must be a local JSON Pointer (`#` or `#/...`); \
+                             external references are not allowed"
+                                .into(),
+                        );
+                        return;
+                    }
+                    None => {
+                        errors.push("config_schema `$ref` must be a string".into());
+                        return;
+                    }
+                }
+            }
+            if map.contains_key("$dynamicRef") || map.contains_key("$recursiveRef") {
+                errors.push(
+                    "config_schema `$dynamicRef`/`$recursiveRef` are not allowed; use local `$ref`"
+                        .into(),
+                );
+                return;
+            }
+            for child in map.values() {
+                walk_schema_limits(child, depth + 1, nodes, subschemas, errors);
+                if !errors.is_empty() {
+                    return;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                walk_schema_limits(item, depth + 1, nodes, subschemas, errors);
+                if !errors.is_empty() {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns `true` if `node` can reach itself via `$ref` and same-instance
+/// combinators (`allOf`, `anyOf`, `oneOf`, `not`, `if`, `then`, `else`,
+/// `dependentSchemas`) without ever descending into a child property or array
+/// element.
+fn has_unguarded_cycle(
+    root: &Value,
+    node: &Value,
+    visiting: &mut HashSet<*const Value>,
+    safe: &mut HashSet<*const Value>,
+) -> bool {
+    let ptr = std::ptr::from_ref(node);
+    if safe.contains(&ptr) {
+        return false;
+    }
+    if !visiting.insert(ptr) {
+        return true;
+    }
+
+    let mut cyclic = false;
+    if let Some(map) = node.as_object() {
+        if let Some(target_str) = map.get("$ref").and_then(Value::as_str)
+            && let Some(target) = resolve_local_pointer(root, target_str)
+            && has_unguarded_cycle(root, target, visiting, safe)
+        {
+            cyclic = true;
+        }
+
+        if !cyclic {
+            for kw in ["allOf", "anyOf", "oneOf"] {
+                if let Some(branches) = map.get(kw).and_then(Value::as_array) {
+                    for branch in branches {
+                        if has_unguarded_cycle(root, branch, visiting, safe) {
+                            cyclic = true;
+                            break;
+                        }
+                    }
+                }
+                if cyclic {
+                    break;
+                }
+            }
+        }
+
+        if !cyclic {
+            for kw in ["not", "if", "then", "else"] {
+                if let Some(sub) = map.get(kw)
+                    && has_unguarded_cycle(root, sub, visiting, safe)
+                {
+                    cyclic = true;
+                    break;
+                }
+            }
+        }
+
+        if !cyclic && let Some(dep_schemas) = map.get("dependentSchemas").and_then(Value::as_object)
+        {
+            for sub in dep_schemas.values() {
+                if has_unguarded_cycle(root, sub, visiting, safe) {
+                    cyclic = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    visiting.remove(&ptr);
+    if !cyclic {
+        safe.insert(ptr);
+    }
+    cyclic
+}
+
+fn resolve_local_pointer<'a>(root: &'a Value, ref_str: &str) -> Option<&'a Value> {
+    if ref_str == "#" {
+        return Some(root);
+    }
+    let pointer = ref_str.strip_prefix('#')?;
+    root.pointer(pointer)
+}
+
+#[cfg(feature = "config-schema")]
+fn format_pointer(loc: &jsonschema::paths::Location) -> String {
+    let s = loc.as_str();
+    if s.is_empty() {
+        "/".to_string()
+    } else {
+        sanitize(s)
+    }
+}
+
+#[cfg(feature = "config-schema")]
+fn format_meta_error(error: &jsonschema::ValidationError<'_>) -> String {
+    let path = format_pointer(error.instance_path());
+    format!(
+        "invalid JSON Schema at `{path}`: {}",
+        describe_kind(error.kind())
+    )
+}
+
+#[cfg(feature = "config-schema")]
+fn format_compile_error(error: &jsonschema::ValidationError<'_>) -> String {
+    let path = format_pointer(error.schema_path());
+    format!(
+        "failed to compile JSON Schema at `{path}`: {}",
+        describe_kind(error.kind())
+    )
+}
+
+/// Format a validation error using ONLY the instance JSON Pointer and the
+/// error kind (schema constraint), never the config value itself.
+#[cfg(feature = "config-schema")]
+fn format_validation_error(error: &jsonschema::ValidationError<'_>) -> String {
+    let path = format_pointer(error.instance_path());
+    format!("{path}: {}", describe_kind(error.kind()))
+}
+
+#[cfg(feature = "config-schema")]
+fn describe_kind(kind: &jsonschema::error::ValidationErrorKind) -> String {
+    use jsonschema::error::{TypeKind, ValidationErrorKind as K};
+    match kind {
+        K::AdditionalItems { limit } => {
+            format!("array has more items than allowed (max {limit})")
+        }
+        K::AdditionalProperties { unexpected } => {
+            let names: Vec<String> = unexpected.iter().take(8).map(|k| sanitize(k)).collect();
+            let suffix = if unexpected.len() > 8 { ", ..." } else { "" };
+            format!(
+                "unexpected additional property(ies): {}{suffix}",
+                names.join(", ")
+            )
+        }
+        K::UnevaluatedProperties { unexpected } => {
+            let names: Vec<String> = unexpected.iter().take(8).map(|k| sanitize(k)).collect();
+            let suffix = if unexpected.len() > 8 { ", ..." } else { "" };
+            format!(
+                "unexpected unevaluated property(ies): {}{suffix}",
+                names.join(", ")
+            )
+        }
+        K::UnevaluatedItems { .. } => "array contains unevaluated item(s)".into(),
+        K::AnyOf { .. } => "value does not match any schema in `anyOf`".into(),
+        K::OneOfNotValid { .. } => "value does not match any schema in `oneOf`".into(),
+        K::OneOfMultipleValid { .. } => "value matches more than one schema in `oneOf`".into(),
+        K::BacktrackLimitExceeded { .. } => {
+            "string pattern matching exceeded backtrack limit".into()
+        }
+        K::Constant { .. } => "value does not match expected `const`".into(),
+        K::Contains => "array does not contain a matching item for `contains`".into(),
+        K::ContentEncoding { content_encoding } => {
+            format!(
+                "value does not match contentEncoding `{}`",
+                sanitize(content_encoding)
+            )
+        }
+        K::ContentMediaType { content_media_type } => {
+            format!(
+                "value does not match contentMediaType `{}`",
+                sanitize(content_media_type)
+            )
+        }
+        K::Custom { keyword, .. } => format!("value failed `{}` constraint", sanitize(keyword)),
+        K::Enum { .. } => "value is not one of the allowed `enum` values".into(),
+        K::ExclusiveMaximum { limit } => format!("value must be < {limit}"),
+        K::ExclusiveMinimum { limit } => format!("value must be > {limit}"),
+        K::FalseSchema => "value is disallowed by schema".into(),
+        K::Format { format } => format!("value does not match format `{}`", sanitize(format)),
+        K::FromUtf8 { .. } => "decoded content is not valid UTF-8".into(),
+        K::MaxContains { limit } => {
+            format!("array has more matching items than `maxContains` ({limit})")
+        }
+        K::MaxItems { limit } => format!("array must have at most {limit} item(s)"),
+        K::Maximum { limit } => format!("value must be <= {limit}"),
+        K::MaxLength { limit } => format!("string length must be at most {limit}"),
+        K::MaxProperties { limit } => format!("object must have at most {limit} property(ies)"),
+        K::MinContains { limit } => {
+            format!("array must have at least {limit} matching item(s) for `minContains`")
+        }
+        K::MinItems { limit } => format!("array must have at least {limit} item(s)"),
+        K::Minimum { limit } => format!("value must be >= {limit}"),
+        K::MinLength { limit } => format!("string length must be at least {limit}"),
+        K::MinProperties { limit } => format!("object must have at least {limit} property(ies)"),
+        K::MultipleOf { multiple_of } => format!("value must be a multiple of {multiple_of}"),
+        K::Not { .. } => "value must not match the disallowed `not` subschema".into(),
+        K::Pattern { pattern } => {
+            let pat = sanitize(pattern);
+            format!("string does not match pattern `{pat}`")
+        }
+        K::PropertyNames { .. } => "object contains a property name failing `propertyNames`".into(),
+        K::Required { property } => match property.as_str() {
+            Some(name) => format!("missing required property `{}`", sanitize(name)),
+            None => "missing required property".into(),
+        },
+        K::Type { kind } => match kind {
+            TypeKind::Single(ty) => format!("invalid type (expected `{ty}`)"),
+            TypeKind::Multiple(types) => {
+                let list: Vec<String> = types.into_iter().map(|t| format!("`{t}`")).collect();
+                format!("invalid type (expected one of {})", list.join(", "))
+            }
+        },
+        K::UniqueItems => "array items must be unique".into(),
+        K::Referencing(_) => "failed to resolve local `$ref` in schema".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_external_ref_and_unguarded_cycles() {
+        let external = json!({"$ref": "https://example.com/schema.json"});
+        let errs = validate_schema_definition(&external);
+        assert!(!errs.is_empty(), "external $ref must be rejected");
+        assert!(errs[0].contains("local JSON Pointer"), "{errs:?}");
+
+        let self_ref = json!({"$ref": "#"});
+        let errs = validate_schema_definition(&self_ref);
+        assert!(!errs.is_empty(), "direct self $ref must be rejected");
+        assert!(errs[0].contains("cycle"), "{errs:?}");
+
+        // Exact adversarial schema from PR #4557 review #1: 4-way branching
+        // self-referencing oneOf that would blow up exponentially without
+        // cycle rejection.
+        let one_of_bomb = json!({
+            "$defs": {
+                "a": {
+                    "oneOf": [
+                        {"$ref": "#/$defs/a"},
+                        {"$ref": "#/$defs/a"},
+                        {"$ref": "#/$defs/a"},
+                        {"$ref": "#/$defs/a"}
+                    ]
+                }
+            },
+            "$ref": "#/$defs/a"
+        });
+        let start = std::time::Instant::now();
+        let errs = validate_schema_definition(&one_of_bomb);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "cycle rejection must be instantaneous"
+        );
+        assert!(!errs.is_empty(), "self-referencing oneOf must be rejected");
+        assert!(errs[0].contains("cycle"), "{errs:?}");
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn valid_recursive_tree_schema_is_allowed() {
+        let tree = json!({
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "children": {
+                            "type": "array",
+                            "items": {"$ref": "#/$defs/node"}
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            "$ref": "#/$defs/node"
+        });
+        assert!(validate_schema_definition(&tree).is_empty());
+        assert!(
+            validate_value(
+                &tree,
+                &json!({"name": "root", "children": [{"name": "leaf"}]})
+            )
+            .is_empty()
+        );
+        let errs = validate_value(&tree, &json!({"name": "root", "children": [{}]}));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("/children/0"), "{errs:?}");
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn validates_full_json_schema_keywords_and_never_leaks_config_values() {
+        let schema = json!({
+            "type": "object",
+            "required": ["device", "token", "mode", "rate_hz"],
+            "additionalProperties": false,
+            "properties": {
+                "device": { "type": "string", "pattern": "^/dev/" },
+                "token": { "type": "string", "minLength": 20, "const": "expected-secret-shape" },
+                "mode": { "type": "string", "enum": ["shm", "rpmsg"] },
+                "rate_hz": { "type": "integer", "minimum": 1, "multipleOf": 10 },
+                "tags": { "type": "array", "uniqueItems": true, "items": { "type": "string" } }
+            }
+        });
+        assert!(validate_schema_definition(&schema).is_empty());
+
+        let secret = "hunter2-super-secret";
+        let bad = json!({
+            "device": format!("bad-{secret}"),
+            "token": secret,
+            "mode": secret,
+            "rate_hz": 5,
+            "tags": [secret, secret],
+            "extra": secret
+        });
+        let errs = validate_value(&schema, &bad);
+        assert!(
+            errs.len() >= 5,
+            "expected multiple violations, got: {errs:?}"
+        );
+        for err in &errs {
+            assert!(
+                !err.contains(secret),
+                "error message must never leak config value: {err}"
+            );
+        }
+        assert!(errs.iter().any(|e| e.starts_with("/device:")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.starts_with("/mode:")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.starts_with("/rate_hz:")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.starts_with("/tags:")), "{errs:?}");
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn omitted_config_validates_as_empty_object_and_non_json_yaml_is_rejected() {
+        let optional_schema = json!({
+            "type": "object",
+            "properties": { "rate_hz": { "type": "integer" } }
+        });
+        assert!(validate_user_config(&optional_schema, None).is_empty());
+
+        let required_schema = json!({
+            "type": "object",
+            "required": ["device"],
+            "properties": { "device": { "type": "string" } }
+        });
+        let errs = validate_user_config(&required_schema, None);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("device"), "{errs:?}");
+
+        let non_json = NodeUserConfig::from_yaml_text("{ rate_hz: .inf, secret: !tag hunter2 }")
+            .expect("valid YAML");
+        let errs = validate_user_config(&optional_schema, Some(&non_json));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(!errs[0].contains("hunter2"), "{errs:?}");
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn rejects_invalid_schema_meta_keywords() {
+        let bad_schema = json!({
+            "type": "object",
+            "properties": {
+                "rate_hz": { "type": "integer", "minimum": "not-a-number" }
+            }
+        });
+        let errs = validate_schema_definition(&bad_schema);
+        assert!(
+            !errs.is_empty(),
+            "malformed minimum keyword must be rejected"
+        );
+    }
+}

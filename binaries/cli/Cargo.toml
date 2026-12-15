@@ -39,7 +39,7 @@ clap = { version = "4.6.1", features = ["derive", "string", "env"] }
 clap_complete = "4.6.7"
 eyre = { workspace = true }
 fs2 = { workspace = true, optional = true }
-dora-core = { workspace = true, features = ["zenoh"] }
+dora-core = { workspace = true, features = ["zenoh", "config-schema"] }
 dora-hub-client = { workspace = true }
 dora-message = { workspace = true }
 dora-node-api-c = { workspace = true }
