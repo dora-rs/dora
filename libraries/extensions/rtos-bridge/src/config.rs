@@ -750,4 +750,21 @@ inputs:
         assert!(parsed.safety.clear_latch_on_start);
         assert_eq!(parsed.clear_latch_input.as_deref(), Some("clear_safe_stop"));
     }
+
+    #[test]
+    fn rejects_clear_latch_input_nested_under_safety() {
+        // `clear_latch_input` is a top-level key; nesting it under `safety:` must
+        // fail loudly (and name the field) rather than being silently ignored.
+        let misplaced_clear_latch = r#"
+transport:
+  kind: loopback
+safety:
+  clear_latch_input: clear_safe_stop
+"#;
+        let result = parse_config_yaml(misplaced_clear_latch);
+        assert!(
+            matches!(&result, Err(BridgeError::Config(msg)) if msg.contains("clear_latch_input")),
+            "expected a config error naming clear_latch_input, got {result:?}"
+        );
+    }
 }

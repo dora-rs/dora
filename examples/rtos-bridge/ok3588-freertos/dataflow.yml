@@ -23,14 +23,16 @@ nodes:
           stale_cmd_ms: 0
           safe_stop_on_exit: true
           # Clear the safe-stop latch set by a prior `safe_stop_on_exit` so controlled
-          # `dora run` restarts resume without cold-restarting CPU3. Alternatively, set
-          # `clear_latch_input: clear_safe_stop` to unlatch explicitly at runtime.
+          # `dora run` restarts resume without cold-restarting CPU3.
           clear_latch_on_start: true
           poll_interval_us: 100
           status_hz: 10
           log_poll_ms: 50
 
         status_output: rtos_status
+        # To unlatch at runtime instead, uncomment this top-level key (not under
+        # `safety:`) and the matching `clear_safe_stop` input below.
+        # clear_latch_input: clear_safe_stop
 
         inputs:
           - dora_id: cmd_vel
@@ -53,6 +55,8 @@ nodes:
     inputs:
       # Replace `cmd-tester/cmd_vel` with your controller/planner node in production.
       cmd_vel: cmd-tester/cmd_vel
+      # Required when `clear_latch_input` is uncommented above:
+      # clear_safe_stop: <operator-node>/<output>
     outputs:
       - odom_state
       - rtos_status

@@ -62,7 +62,7 @@ amp_cli start
 cargo build --release -p dora-rtos-bridge-node
 ```
 
-3. Run the dataflow (requires `/dev/rk3588_amp_shm` permissions on the board). The reference `dataflow.yml` wires `cmd-tester` (`rtos-bridge-loopback-tester`) as a bring-up `cmd_vel` producer and enables `safety.clear_latch_on_start: true` so repeated `dora run` restarts clear the previous `safe_stop_on_exit` latch cleanly without rebooting CPU3 (for manual runtime unlatching instead, set `clear_latch_on_start: false` and configure `clear_latch_input`):
+3. Run the dataflow (requires `/dev/rk3588_amp_shm` permissions on the board). The reference `dataflow.yml` wires `cmd-tester` (`rtos-bridge-loopback-tester`) as a bring-up `cmd_vel` producer and enables `safety.clear_latch_on_start: true` so repeated `dora run` restarts clear the previous `safe_stop_on_exit` latch cleanly without rebooting CPU3 (to unlatch manually at runtime instead, set `clear_latch_on_start: false` and follow the `clear_latch_input` comment in `dataflow.yml`):
 
 ```bash
 dora build examples/rtos-bridge/ok3588-freertos/dataflow.yml
