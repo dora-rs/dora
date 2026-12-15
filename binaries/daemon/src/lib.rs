@@ -1020,7 +1020,6 @@ impl Daemon {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Runs a single dataflow to completion with the default options.
     ///
     /// Signature deliberately unchanged: `dora-daemon` is published, so
