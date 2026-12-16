@@ -318,21 +318,20 @@ impl Daemon {
                                 &mut dataflow.cascading_error_causes,
                             )
                             .await?;
-                        let ready = matches!(status, crate::pending::DataflowStatus::AllNodesReady);
-                        // Not gated on `dataflow_started` — `start()` is
-                        // idempotent — but it must not resurrect a dataflow that
-                        // is already tearing down (dora-rs/dora#3053). The
-                        // release can legitimately arrive after a local stop: the
-                        // daemon can stop on its own (`trigger_manual_stop`), and
-                        // the coordinator replays `AllNodesReady` to a daemon
-                        // that reconnects.
-                        if ready && !dataflow.stop_sent {
-                            logger.log(LogLevel::Info, None,
-                                Some("daemon".into()),
+                        // Must not resurrect a dataflow that is already tearing
+                        // down (dora-rs/dora#3053): the release can arrive after
+                        // a local stop — the daemon can stop on its own
+                        // (`trigger_manual_stop`), and the coordinator replays
+                        // `AllNodesReady` to a daemon that reconnects.
+                        dataflow
+                            .on_barrier_completion(
+                                status,
+                                &self.events_tx,
+                                &self.clock,
+                                &mut logger,
                                 "coordinator reported that all nodes are ready, starting dataflow",
-                            ).await;
-                            dataflow.start(&self.events_tx, &self.clock).await?;
-                        }
+                            )
+                            .await?;
                     }
                     None => {
                         tracing::warn!(
@@ -961,27 +960,24 @@ impl Daemon {
                                         &mut logger,
                                     )
                                     .await;
+                                // Removing the last pending cohort member
+                                // completes the barrier, and a `RemoveNode`
+                                // can land mid-teardown, so this shares the
+                                // `!stop_sent` gate with the subscribe and
+                                // node-death triggers (dora-rs/dora#3053).
                                 match status {
-                                    // Removing the last pending cohort member
-                                    // completes the barrier, and a `RemoveNode`
-                                    // can land mid-teardown, so this shares the
-                                    // `!stop_sent` gate with the subscribe and
-                                    // node-death triggers (dora-rs/dora#3053).
-                                    Ok(status)
-                                        if dataflow.should_start_on_barrier_completion(&status) =>
-                                    {
-                                        logger
-                                            .log(
-                                                LogLevel::Info,
-                                                None,
-                                                Some("daemon".into()),
+                                    Ok(status) => {
+                                        dataflow
+                                            .on_barrier_completion(
+                                                status,
+                                                &self.events_tx,
+                                                &self.clock,
+                                                &mut logger,
                                                 "all nodes are ready after node removal, \
                                                  starting dataflow",
                                             )
-                                            .await;
-                                        dataflow.start(&self.events_tx, &self.clock).await
+                                            .await
                                     }
-                                    Ok(_) => Ok(()),
                                     Err(err) => Err(err),
                                 }
                             }

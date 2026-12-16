@@ -190,6 +190,57 @@ async fn barrier_completion_does_not_start_a_stopping_dataflow() {
     assert!(!df.should_start_on_barrier_completion(&DataflowStatus::AllNodesReady));
 }
 
+/// dora-rs/dora#4355: a failed startup barrier never starts the dataflow, so
+/// `on_barrier_completion` must stop the non-cohort nodes it spared — or they
+/// sit subscribed on a dataflow that neither starts nor finishes. It must not
+/// touch them once the dataflow is stopping (`stop_all` already did) or has
+/// started (they are running normally).
+#[tokio::test]
+async fn failed_barrier_stops_the_spared_nodes_only_during_startup() {
+    let clock = Arc::new(HLC::default());
+    let mut daemon_logger = test_logger(clock.clone());
+    let mut logger = daemon_logger.for_dataflow(Uuid::nil());
+    let (events_tx, _events_rx) = mpsc::channel(8);
+    let added = NodeId::from("added".to_owned());
+    let failed = || DataflowStatus::StartupFailed {
+        spared: vec![NodeId::from("added".to_owned())],
+    };
+    let with_spared_node = || {
+        let mut df = dataflow_with_node(Uuid::nil(), &added, false);
+        let (tx, rx) = mpsc::channel(NODE_EVENT_CHANNEL_CAPACITY);
+        df.subscribe_channels.insert(added.clone(), tx);
+        (df, rx)
+    };
+
+    let (mut df, mut rx) = with_spared_node();
+    df.on_barrier_completion(failed(), &events_tx, &clock, &mut logger, "unused")
+        .await
+        .unwrap();
+    assert!(
+        !df.dataflow_started,
+        "a failed barrier must not start the dataflow"
+    );
+    let events = drain_events(&mut rx);
+    assert!(
+        matches!(events.as_slice(), [NodeEvent::Stop]),
+        "the spared node must be sent Stop; got {events:?}"
+    );
+    assert!(
+        df.running_nodes[&added].restarts_disabled(),
+        "a spared node stopped on a failed startup must not restart"
+    );
+
+    // Already started: a later cohort death reporting a failed barrier
+    // (the coordinator released ahead of this daemon) leaves it running.
+    let (mut df, mut rx) = with_spared_node();
+    df.dataflow_started = true;
+    df.on_barrier_completion(failed(), &events_tx, &clock, &mut logger, "unused")
+        .await
+        .unwrap();
+    assert!(drain_events(&mut rx).is_empty());
+    assert!(!df.running_nodes[&added].restarts_disabled());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn finish_dataflow_cleans_local_state_when_coordinator_send_fails() {
     let (coordinator_sender, coordinator_rx) = coordinator::CoordinatorSender::for_test();

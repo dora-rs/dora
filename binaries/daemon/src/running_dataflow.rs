@@ -12,6 +12,7 @@ use dora_core::{
     uhlc::HLC,
 };
 use dora_message::{
+    daemon_to_coordinator::LogLevel,
     daemon_to_node::{NodeConfig, NodeEvent},
     descriptor::RestartPolicy,
     metadata::{self},
@@ -711,6 +712,61 @@ impl RunningDataflow {
     /// tasks of its own.
     pub(crate) fn should_start_on_barrier_completion(&self, status: &DataflowStatus) -> bool {
         matches!(status, DataflowStatus::AllNodesReady) && !self.dataflow_started && !self.stop_sent
+    }
+
+    /// Act on a barrier status: start the dataflow on `AllNodesReady` (gated
+    /// by [`Self::should_start_on_barrier_completion`]), or stop the nodes a
+    /// failed barrier spared ([`DataflowStatus::StartupFailed`]). Every
+    /// barrier-completion trigger goes through here, so none can drop either
+    /// half (dora-rs/dora#2967, #4355).
+    ///
+    /// Only the spared nodes are stopped, not the whole dataflow: the cohort
+    /// survivors are already exiting on the startup error, and `stop_all`
+    /// would mark them as cleanly stopped rather than failed. Once `stop_sent`
+    /// is set nothing is left to do — `stop_all` stopped every node, and
+    /// `Daemon::subscribe` answers a later subscriber with `Stop` — and once
+    /// the dataflow has started, the spared nodes are running on it.
+    pub(crate) async fn on_barrier_completion(
+        &mut self,
+        status: DataflowStatus,
+        events_tx: &mpsc::Sender<Timestamped<Event>>,
+        clock: &Arc<HLC>,
+        logger: &mut crate::log::DataflowLogger<'_>,
+        start_message: &str,
+    ) -> eyre::Result<()> {
+        match status {
+            DataflowStatus::AllNodesReady if self.should_start_on_barrier_completion(&status) => {
+                logger
+                    .log(LogLevel::Info, None, Some("daemon".into()), start_message)
+                    .await;
+                self.start(events_tx, clock).await?;
+            }
+            // Startup-only: once the dataflow has started (a coordinator
+            // release can arrive while local cohort members are still
+            // pending, and a later death of one then reports a failed
+            // barrier), the spared nodes are running normally and must be
+            // left alone.
+            DataflowStatus::StartupFailed { spared }
+                if !self.stop_sent && !self.dataflow_started =>
+            {
+                for node_id in spared {
+                    logger
+                        .log(
+                            LogLevel::Warn,
+                            Some(node_id.clone()),
+                            Some("daemon".into()),
+                            "stopping node: the dataflow failed during startup, \
+                             so it will never start",
+                        )
+                        .await;
+                    if let Err(err) = self.stop_single_node(&node_id, clock, None) {
+                        tracing::debug!("could not stop spared node `{node_id}`: {err}");
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(crate) async fn start(
