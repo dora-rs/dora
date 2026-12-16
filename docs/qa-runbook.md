@@ -346,6 +346,34 @@ verified clean run.
 
 **Do NOT** run miri on `shared-memory-server` — its tests call libc's `shm_open` which miri does not support. Every test aborts with "unsupported operation". See `plan-agentic-qa-strategy.md` Section T2.3 for the explanation and the long-term fix (Zenoh SHM migration).
 
+### Shuttle concurrency tests
+
+```bash
+make qa-shuttle   # = scripts/qa/shuttle.sh
+```
+
+Miri tries few thread interleavings. [Shuttle](https://docs.rs/shuttle) is
+for the other half: it takes over the scheduling of a test's threads and runs
+the test thousands of times, switching threads at random (and with PCT) at
+every lock and atomic operation. A failure prints a schedule that
+`shuttle::replay` reproduces. Stable Rust, nothing to install.
+
+Only the `shuttle_tests` modules use it, and only in a build with
+`--cfg dora_shuttle` (the script builds into `target/shuttle`). That cfg swaps
+the locks and atomics of the crate's `sync` module
+(`apis/rust/node/src/sync.rs`) for Shuttle's, so code can be tested only if it
+takes them from there and does no real I/O (zenoh, sockets) and does not block
+on another primitive (flume). Shuttle runs every atomic as `SeqCst`, so a bug
+that needs a weaker ordering needs loom instead. It also never switches
+threads inside `Arc`/`Weak` operations, which stay `std`. The script sets `RUSTFLAGS`,
+which replaces any `rustflags` from your cargo config for that build.
+
+To cover more code: import its locks and atomics from the crate's `sync`
+module, add a `#[cfg(dora_shuttle)] mod shuttle_tests` next to its unit tests
+and run it through `crate::sync::check` (the script finds the crate by its
+`cfg(dora_shuttle)` code). Check that the new test fails on a deliberately
+broken version of the code before relying on it.
+
 ---
 
 ## 6. Running property tests

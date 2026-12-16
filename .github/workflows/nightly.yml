@@ -1391,6 +1391,21 @@ jobs:
           MIRI_TOOLCHAIN: nightly-2026-12-02
         run: scripts/qa/miri.sh
 
+  shuttle:
+    # Randomized concurrency tests (scripts/qa/shuttle.sh, docs/qa-runbook.md).
+    # They only build with --cfg dora_shuttle, so this job is also what
+    # compile-checks them.
+    name: Shuttle concurrency tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Run the Shuttle tests
+        run: scripts/qa/shuttle.sh
+
   # ===== Moved from ci.yml (#1716) =====
   # Cross-platform Test + Examples + CLI Tests + Bench + Cross-check
   # + ROS2 bridge + MSRV. Run once daily; use qa-test locally for
@@ -2411,6 +2426,7 @@ jobs:
       - repeated-start-stop-routing
       - kani-proofs
       - miri
+      - shuttle
       - test-cross-platform
       - examples
       - cli-tests
@@ -2531,6 +2547,9 @@ jobs:
                 # Needs nightly + miri: make qa-miri-install
                 echo 'make qa-miri'
                 ;;
+              shuttle)
+                echo 'make qa-shuttle'
+                ;;
               test-cross-platform)
                 echo 'scripts/qa/ci-nightly-jobs.sh test-cross-platform'
                 ;;
@@ -2584,6 +2603,7 @@ jobs:
               repeated-start-stop-routing) echo '^repeated start/stop routing end-to-end$' ;;
               kani-proofs) echo '^Kani formal-verification proofs$' ;;
               miri) echo '^Miri UB check$' ;;
+              shuttle) echo '^Shuttle concurrency tests$' ;;
               test-cross-platform) echo '^Test \(.+\) \[nightly\]$' ;;
               examples) echo '^Examples \(.+\)$' ;;
               cli-tests) echo '^CLI Tests \(.+\)$' ;;
@@ -2994,6 +3014,7 @@ jobs:
       - repeated-start-stop-routing
       - kani-proofs
       - miri
+      - shuttle
       - test-cross-platform
       - examples
       - cli-tests

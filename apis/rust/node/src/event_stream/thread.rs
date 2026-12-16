@@ -6,16 +6,13 @@ use dora_message::{
 use eyre::eyre;
 use flume::RecvTimeoutError;
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tokio::sync::mpsc;
 
 use super::arrival_bound::ZenohPayload;
-use crate::daemon_connection::DaemonChannel;
+use crate::{daemon_connection::DaemonChannel, sync::AtomicBool};
 
 pub fn init(
     node_id: NodeId,
@@ -176,17 +173,15 @@ fn event_stream_loop(
                 continue;
             }
 
-            // Before sending, so that zenoh inputs that land behind it
-            // release nothing (see `ArrivalBound`).
-            note_stream_end(&inner, &stop_enqueued);
-
             if let Some(tx) = tx.as_ref() {
                 // `blocking_send` is used because this function runs on a
                 // dedicated `std::thread` (not a tokio worker). Using
                 // `tokio::sync::mpsc` here — instead of `flume` — avoids the
                 // AB-BA deadlock between flume 0.10's spinlock and pyo3's
                 // GIL-acquiring waker (upstream dora-rs/dora#1603).
-                match tx.blocking_send(EventItem::NodeEvent { event: inner }) {
+                match tx.blocking_send(EventItem::NodeEvent {
+                    event: note_stream_end(inner, &stop_enqueued),
+                }) {
                     Ok(()) => {}
                     Err(send_error) => {
                         let event = send_error.0;
@@ -198,6 +193,8 @@ fn event_stream_loop(
                     }
                 }
             } else {
+                // `tx` is only closed after `AllInputsClosed` went out, which
+                // already set `stop_enqueued`.
                 tracing::warn!("dropping event because event `tx` was already closed: `{inner:?}`");
             }
 
@@ -220,8 +217,13 @@ fn event_stream_loop(
 
 /// Sets `stop_enqueued` if `event` ends the stream: `Stop`, or
 /// `AllInputsClosed`, which the node receives as a `Stop` too.
-pub(super) fn note_stream_end(event: &NodeEvent, stop_enqueued: &AtomicBool) {
+///
+/// Returns `event` to send, so that the flag can only be set before the send:
+/// zenoh inputs that land behind it must release nothing (see
+/// `ArrivalBound`).
+pub(super) fn note_stream_end(event: NodeEvent, stop_enqueued: &AtomicBool) -> NodeEvent {
     if matches!(event, NodeEvent::Stop | NodeEvent::AllInputsClosed) {
         stop_enqueued.store(true, Ordering::SeqCst);
     }
+    event
 }
