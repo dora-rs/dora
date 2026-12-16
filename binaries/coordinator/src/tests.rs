@@ -354,6 +354,7 @@ fn test_running_dataflow(
 struct FailingReadStore {
     inner: InMemoryStore,
     fail_param_list: bool,
+    fail_dataflow_list: bool,
 }
 
 impl FailingReadStore {
@@ -361,12 +362,20 @@ impl FailingReadStore {
         Self {
             inner: InMemoryStore::new(),
             fail_param_list: false,
+            fail_dataflow_list: false,
         }
     }
 
     fn with_failing_param_list() -> Self {
         Self {
             fail_param_list: true,
+            ..Self::new()
+        }
+    }
+
+    fn with_failing_dataflow_list() -> Self {
+        Self {
+            fail_dataflow_list: true,
             ..Self::new()
         }
     }
@@ -396,6 +405,9 @@ impl CoordinatorStore for FailingReadStore {
         self.inner.put_dataflow(record)
     }
     fn list_dataflows(&self) -> Result<Vec<dora_coordinator_store::DataflowRecord>> {
+        if self.fail_dataflow_list {
+            return Err(eyre!("simulated transient store read error"));
+        }
         self.inner.list_dataflows()
     }
     fn delete_dataflow(&self, uuid: &Uuid) -> Result<()> {
@@ -10703,4 +10715,257 @@ async fn relinking_to_a_live_single_daemon_entry_does_not_replay() {
         !has_param_during(&events, &node),
         "a relink must not trigger the rebuilt-entry replay; got {events:?}"
     );
+}
+
+// -------------------------------------------------------------------
+// handle_list persisted store visibility (#4235 Part 1)
+// -------------------------------------------------------------------
+
+fn persisted_record_with_status(
+    uuid: Uuid,
+    name: Option<&str>,
+    status: StoreDataflowStatus,
+) -> dora_coordinator_store::DataflowRecord {
+    dora_coordinator_store::DataflowRecord {
+        uuid,
+        name: name.map(str::to_string),
+        descriptor_json: serde_json::json!({
+            "nodes": [{ "id": "sender", "path": "sleep", "outputs": ["message"] }]
+        })
+        .to_string(),
+        status,
+        daemon_ids: Vec::new(),
+        node_to_daemon: BTreeMap::new(),
+        uv: false,
+        ready_barrier_released: true,
+        barrier_exited_before_subscribe: Vec::new(),
+        generation: 1,
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+#[tokio::test]
+async fn list_includes_store_only_succeeded_and_failed_records() {
+    use dora_message::coordinator_to_cli::DataflowStatus as CliDataflowStatus;
+
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let succeeded_id = Uuid::new_v4();
+    let failed_id = Uuid::new_v4();
+    let unnamed_failed_id = Uuid::new_v4();
+
+    store
+        .put_dataflow(&persisted_record_with_status(
+            succeeded_id,
+            Some("zzz-finished"),
+            StoreDataflowStatus::Succeeded,
+        ))
+        .unwrap();
+    store
+        .put_dataflow(&persisted_record_with_status(
+            failed_id,
+            Some("aaa-failed"),
+            StoreDataflowStatus::Failed {
+                error: "node crashed".to_string(),
+                terminal: false,
+            },
+        ))
+        .unwrap();
+    store
+        .put_dataflow(&persisted_record_with_status(
+            unnamed_failed_id,
+            None,
+            StoreDataflowStatus::Failed {
+                error: "recovery timeout".to_string(),
+                terminal: true,
+            },
+        ))
+        .unwrap();
+
+    let mut coordinator = coordinator_with_store(store);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    coordinator.handle_list(tx).await.expect("handle list");
+    let ControlRequestReply::DataflowList(list) = rx.await.unwrap().expect("list ok") else {
+        panic!("expected DataflowList");
+    };
+
+    let got: Vec<_> = list
+        .0
+        .iter()
+        .map(|e| (e.id.uuid, e.id.name.as_deref(), e.status))
+        .collect();
+    // Deterministic sort by (name, uuid): None comes before Some("aaa-failed") before Some("zzz-finished").
+    assert_eq!(
+        got,
+        vec![
+            (unnamed_failed_id, None, CliDataflowStatus::Failed),
+            (failed_id, Some("aaa-failed"), CliDataflowStatus::Failed),
+            (
+                succeeded_id,
+                Some("zzz-finished"),
+                CliDataflowStatus::Finished,
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn list_deduplicates_store_records_against_in_memory_state() {
+    use dora_message::coordinator_to_cli::DataflowStatus as CliDataflowStatus;
+
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let running_id = DataflowId::from(Uuid::new_v4());
+    let finished_id = DataflowId::from(Uuid::new_v4());
+    let daemon_id = DaemonId::new(Some("m1".to_string()));
+    let node_id: NodeId = "sender".to_string().into();
+
+    // Seed conflicting statuses in the store; in-memory state must win and not duplicate.
+    store
+        .put_dataflow(&persisted_record_with_status(
+            running_id,
+            Some("store-running-name"),
+            StoreDataflowStatus::Succeeded,
+        ))
+        .unwrap();
+    store
+        .put_dataflow(&persisted_record_with_status(
+            finished_id,
+            Some("store-stale-name"),
+            StoreDataflowStatus::Failed {
+                error: "stale".to_string(),
+                terminal: false,
+            },
+        ))
+        .unwrap();
+
+    let mut df = test_running_dataflow(running_id, daemon_id.clone(), node_id.clone());
+    df.name = Some("live-name".to_string());
+    let mut coordinator = test_coordinator(
+        HashMap::from([(running_id, df)]),
+        DaemonConnections::default(),
+        store,
+    );
+    let clock = coordinator.clock.clone();
+    coordinator.dataflow_results.insert(
+        finished_id,
+        BTreeMap::from([(
+            daemon_id,
+            finish_result(&clock, BTreeMap::from([(node_id, Ok(()))])),
+        )]),
+    );
+    coordinator.archived_dataflows.insert(
+        finished_id,
+        ArchivedDataflow {
+            name: Some("archived-name".to_string()),
+            nodes: BTreeMap::new(),
+            spawn_error: None,
+            node_to_daemon: BTreeMap::new(),
+        },
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    coordinator.handle_list(tx).await.expect("handle list");
+    let ControlRequestReply::DataflowList(list) = rx.await.unwrap().expect("list ok") else {
+        panic!("expected DataflowList");
+    };
+
+    assert_eq!(
+        list.0.len(),
+        2,
+        "expected deduplicated list, got {:?}",
+        list.0
+    );
+    assert_eq!(list.0[0].id.uuid, running_id);
+    assert_eq!(list.0[0].id.name.as_deref(), Some("live-name"));
+    assert_eq!(list.0[0].status, CliDataflowStatus::Running);
+    assert_eq!(list.0[1].id.uuid, finished_id);
+    assert_eq!(list.0[1].id.name.as_deref(), Some("archived-name"));
+    assert_eq!(list.0[1].status, CliDataflowStatus::Finished);
+}
+
+#[tokio::test]
+async fn list_excludes_non_terminal_store_only_records() {
+    use dora_message::coordinator_to_cli::DataflowStatus as CliDataflowStatus;
+
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let recovering_id = Uuid::new_v4();
+    let pending_id = Uuid::new_v4();
+    let running_id = Uuid::new_v4();
+    let stopping_id = Uuid::new_v4();
+    let succeeded_id = Uuid::new_v4();
+
+    for (uuid, name, status) in [
+        (
+            recovering_id,
+            "recovering-df",
+            StoreDataflowStatus::Recovering,
+        ),
+        (pending_id, "pending-df", StoreDataflowStatus::Pending),
+        (running_id, "running-df", StoreDataflowStatus::Running),
+        (stopping_id, "stopping-df", StoreDataflowStatus::Stopping),
+        (succeeded_id, "succeeded-df", StoreDataflowStatus::Succeeded),
+    ] {
+        store
+            .put_dataflow(&persisted_record_with_status(uuid, Some(name), status))
+            .unwrap();
+    }
+
+    let mut coordinator = coordinator_with_store(store);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    coordinator.handle_list(tx).await.expect("handle list");
+    let ControlRequestReply::DataflowList(list) = rx.await.unwrap().expect("list ok") else {
+        panic!("expected DataflowList");
+    };
+
+    assert_eq!(
+        list.0.len(),
+        1,
+        "only Succeeded must be listed: {:?}",
+        list.0
+    );
+    assert_eq!(list.0[0].id.uuid, succeeded_id);
+    assert_eq!(list.0[0].status, CliDataflowStatus::Finished);
+}
+
+#[tokio::test]
+async fn list_falls_back_to_in_memory_entries_when_store_read_fails() {
+    use dora_message::coordinator_to_cli::DataflowStatus as CliDataflowStatus;
+
+    let store: Arc<dyn CoordinatorStore> = Arc::new(FailingReadStore::with_failing_dataflow_list());
+    let running_id = DataflowId::from(Uuid::new_v4());
+    let finished_id = DataflowId::from(Uuid::new_v4());
+    let daemon_id = DaemonId::new(Some("m1".to_string()));
+    let node_id: NodeId = "sender".to_string().into();
+
+    let mut df = test_running_dataflow(running_id, daemon_id.clone(), node_id.clone());
+    df.name = Some("live".to_string());
+    let mut coordinator = test_coordinator(
+        HashMap::from([(running_id, df)]),
+        DaemonConnections::default(),
+        store,
+    );
+    let clock = coordinator.clock.clone();
+    coordinator.dataflow_results.insert(
+        finished_id,
+        BTreeMap::from([(
+            daemon_id,
+            finish_result(&clock, BTreeMap::from([(node_id, Ok(()))])),
+        )]),
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    coordinator.handle_list(tx).await.expect("handle list");
+    let ControlRequestReply::DataflowList(list) = rx
+        .await
+        .unwrap()
+        .expect("list must fall back to in-memory entries when store read fails")
+    else {
+        panic!("expected DataflowList");
+    };
+
+    assert_eq!(list.0.len(), 2);
+    assert_eq!(list.0[0].id.uuid, running_id);
+    assert_eq!(list.0[0].status, CliDataflowStatus::Running);
+    assert_eq!(list.0[1].id.uuid, finished_id);
+    assert_eq!(list.0[1].status, CliDataflowStatus::Finished);
 }

@@ -862,7 +862,7 @@ impl Coordinator {
         // running, and would otherwise be listed twice (once
         // Running, once Finished/Failed) with contradictory
         // statuses. It is already yielded above as Running.
-        let finished_failed = self
+        let mut finished_failed: Vec<DataflowListEntry> = self
             .dataflow_results
             .iter()
             .filter(|(uuid, _)| !self.running_dataflows.contains_key(uuid))
@@ -878,7 +878,43 @@ impl Coordinator {
                     DataflowStatus::Failed
                 };
                 DataflowListEntry { id, status }
+            })
+            .collect();
+
+        // Include historical Succeeded/Failed rows that only live in the
+        // persisted store (e.g. after a coordinator restart, where startup
+        // recovery intentionally does not reload them into memory). Leave
+        // non-terminal records (`Pending`, `Running`, `Stopping`,
+        // `Recovering`) untouched.
+        let store_records = match self.store.list_dataflows() {
+            Ok(records) => records,
+            Err(e) => {
+                tracing::warn!("failed to list persisted dataflows: {e}");
+                Vec::new()
+            }
+        };
+        for record in store_records {
+            if self.running_dataflows.contains_key(&record.uuid)
+                || self.dataflow_results.contains_key(&record.uuid)
+            {
+                continue;
+            }
+            let status = match record.status {
+                StoreDataflowStatus::Succeeded => DataflowStatus::Finished,
+                StoreDataflowStatus::Failed { .. } => DataflowStatus::Failed,
+                _ => continue,
+            };
+            finished_failed.push(DataflowListEntry {
+                id: DataflowIdAndName {
+                    uuid: record.uuid,
+                    name: record.name,
+                },
+                status,
             });
+        }
+        finished_failed.sort_by(|a, b| {
+            (a.id.name.as_deref(), a.id.uuid).cmp(&(b.id.name.as_deref(), b.id.uuid))
+        });
 
         let reply = Ok(ControlRequestReply::DataflowList(DataflowList(
             running.chain(finished_failed).collect(),
