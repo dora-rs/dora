@@ -2240,37 +2240,28 @@ struct ZBytesAllocation(zenoh::bytes::ZBytes);
 impl std::panic::RefUnwindSafe for ZBytesAllocation {}
 
 /// Wrap a zenoh payload as an Arrow `Buffer` — aliasing the zenoh memory
-/// (zero-copy) for SHM and for large payloads, owning the materialized `Vec`
-/// for a multi-slice payload, and copying a small heap payload.
+/// (zero-copy) for SHM and for payloads larger than one transport batch, and
+/// copying a smaller non-SHM payload.
 ///
-/// A non-SHM payload that fits in one zenoh transport batch (a heap `put`
-/// below the producer's zero-copy threshold, typically) can point into one of
-/// zenoh's receive batch buffers, shared with other messages. Aliasing it
-/// would keep that whole buffer out of zenoh's pool for as long as the decoded
-/// array lives — in the node's input queue, an `InputTracker`, or user code —
-/// for a payload of maybe a few hundred bytes. The copy is bounded by the
-/// batch size; `Buffer::from` also aligns it, so `align_for_decode` does not
-/// copy again. A payload larger than a batch cannot share one, so it stays
-/// aliased.
+/// A non-SHM payload that fits in one batch (a heap `put`, typically) can
+/// point into one of zenoh's receive batch buffers, shared with other
+/// messages; aliasing it would keep that whole buffer out of zenoh's pool for
+/// as long as the decoded input is retained. The copy is bounded by the batch
+/// size, and `Buffer::from` aligns it so `align_for_decode` does not copy again.
 fn zenoh_payload_to_buffer(payload: zenoh::bytes::ZBytes) -> arrow::buffer::Buffer {
     use std::ptr::NonNull;
     /// zenoh's largest transport batch (`zenoh_protocol::transport::BatchSize`
     /// is a `u16`).
     const MAX_BATCH_LEN: usize = u16::MAX as usize;
-    if payload.len() <= MAX_BATCH_LEN && payload.as_shm().is_none() {
-        return match payload.to_bytes() {
-            std::borrow::Cow::Borrowed(slice) => arrow::buffer::Buffer::from(slice),
-            std::borrow::Cow::Owned(vec) => arrow::buffer::Buffer::from_vec(vec),
-        };
-    }
+    let copy = payload.len() <= MAX_BATCH_LEN && payload.as_shm().is_none();
     match payload.to_bytes() {
+        std::borrow::Cow::Borrowed(slice) if copy => arrow::buffer::Buffer::from(slice),
         std::borrow::Cow::Borrowed(slice) => {
-            let ptr =
-                NonNull::new(slice.as_ptr() as *mut u8).expect("zenoh SHM payload ptr is null");
+            let ptr = NonNull::new(slice.as_ptr() as *mut u8).expect("zenoh payload ptr is null");
             let len = slice.len();
-            // SAFETY: `ptr` points into the SHM region owned by `payload`;
-            // moving `payload` into the Arc keeps the region mapped for the
-            // lifetime of the Buffer.
+            // SAFETY: `ptr` points into memory (an SHM region or a receive
+            // buffer) owned by `payload`; moving `payload` into the Arc keeps
+            // it alive for the lifetime of the Buffer.
             unsafe {
                 arrow::buffer::Buffer::from_custom_allocation(
                     ptr,
@@ -2285,12 +2276,11 @@ fn zenoh_payload_to_buffer(payload: zenoh::bytes::ZBytes) -> arrow::buffer::Buff
 
 /// Copy an `@schema` sample's payload into a buffer the decoder can retain.
 ///
-/// Unlike [`zenoh_payload_to_buffer`], this never borrows: the decoder keeps
-/// schemas for as long as the input lives (up to its retained-set size), and
-/// a view of a heap-`put` sample points into one of zenoh's receive batch
-/// buffers. Retaining that view would keep the whole batch buffer (up to the
-/// link MTU) out of zenoh's pool per schema, for a payload of a few hundred
-/// bytes. `prime_in_band` copies for the same reason.
+/// Unlike [`zenoh_payload_to_buffer`], this never borrows, not even an SHM
+/// payload: the decoder keeps schemas for as long as the input lives (up to
+/// its retained-set size), so a view would pin the sample's backing memory
+/// for that long, for a payload of a few hundred bytes. `prime_in_band`
+/// copies for the same reason.
 fn schema_sample_to_buffer(payload: &zenoh::bytes::ZBytes) -> arrow::buffer::Buffer {
     arrow::buffer::Buffer::from_vec(payload.to_bytes().into_owned())
 }
