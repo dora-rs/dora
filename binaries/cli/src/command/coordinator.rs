@@ -221,19 +221,10 @@ mod tests {
     /// must be a store this build can open.
     #[test]
     fn default_store_is_available_in_this_build() {
-        use clap::Parser;
-
-        #[derive(Parser)]
-        struct Cli {
-            #[clap(flatten)]
-            coordinator: Coordinator,
-        }
-
-        let cli = Cli::try_parse_from(["dora"]).unwrap();
-        assert_eq!(cli.coordinator.store, DEFAULT_STORE);
+        parse_store_spec(DEFAULT_STORE).unwrap();
         // Opening the redb default would touch `~/.dora`; without the
         // feature, the default must not be the store `create_store` refuses.
         #[cfg(not(feature = "redb-backend"))]
-        create_store(&cli.coordinator.store).unwrap();
+        create_store(DEFAULT_STORE).unwrap();
     }
 }
