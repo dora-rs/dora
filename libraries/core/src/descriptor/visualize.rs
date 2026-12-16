@@ -298,7 +298,7 @@ fn visualize_user_mapping(
                     } else {
                         format!("{output} as {input_id}{type_label}")
                     };
-                    writeln!(flowchart, "  {source} -- {data} --> {target}").unwrap();
+                    writeln!(flowchart, "  {source} -- \"{data}\" --> {target}").unwrap();
                     source_found = true;
                 }
             }
@@ -318,7 +318,11 @@ fn visualize_user_mapping(
                     } else {
                         format!("{output} as {input_id}{type_label}")
                     };
-                    writeln!(flowchart, "  {source}/{operator_id} -- {data} --> {target}").unwrap();
+                    writeln!(
+                        flowchart,
+                        "  {source}/{operator_id} -- \"{data}\" --> {target}"
+                    )
+                    .unwrap();
                     source_found = true;
                 }
             }
@@ -334,7 +338,9 @@ fn visualize_user_mapping(
 ///
 /// `output_types` values are not restricted to known URNs, so the short name
 /// is escaped like a `description`: `dora graph` embeds the flowchart in an
-/// HTML page, where a raw `<`/`>` would be parsed as markup.
+/// HTML page, where a raw `<`/`>` would be parsed as markup. The callers also
+/// quote the whole edge label, since in an unquoted `-- … -->` label Mermaid
+/// link tokens (`---`) and statement separators (`;`) stay live.
 fn format_type_label(urn: &str) -> String {
     let short = crate::types::urn_short_name(urn);
     format!(" [{}]", escape_mermaid_label(short))
@@ -552,12 +558,42 @@ nodes:
         let flowchart = visualize_nodes_with_boundaries(&resolved, &ModuleBoundaries::default());
 
         assert!(
-            flowchart.contains("cam -- image [#lt;img src=x onerror=alert(1)#gt;#quot;] --> sink"),
+            flowchart
+                .contains(r#"cam -- "image [#lt;img src=x onerror=alert(1)#gt;#quot;]" --> sink"#),
             "type label must be escaped like a description; got:\n{flowchart}"
         );
         assert!(
             !flowchart.contains("<img"),
             "raw markup from output_types reached the flowchart; got:\n{flowchart}"
+        );
+    }
+
+    /// The edge label is quoted: unquoted, a type carrying Mermaid link syntax
+    /// (`---`, `;`) splits the edge into extra statements — here a `click …
+    /// call` handler that runs script under the template's `loose` security
+    /// level.
+    #[test]
+    fn output_type_with_mermaid_syntax_stays_one_quoted_edge() {
+        let yaml = r#"
+nodes:
+  - id: cam
+    path: ./cam
+    outputs: [image]
+    output_types:
+      image: 'x/a --- b; click cam call eval(alert`pwned`); z -- q'
+  - id: sink
+    path: ./sink
+    inputs:
+      image: cam/image
+"#;
+        let desc: Descriptor = serde_yaml::from_str(yaml).expect("parse");
+        let resolved = desc.resolve_aliases_and_set_defaults().expect("resolve");
+        let flowchart = visualize_nodes_with_boundaries(&resolved, &ModuleBoundaries::default());
+
+        assert!(
+            flowchart.lines().any(|line| line
+                == r#"  cam -- "image [a --- b; click cam call eval(alert`pwned`); z -- q]" --> sink"#),
+            "the whole edge label must be one quoted string; got:\n{flowchart}"
         );
     }
 }
