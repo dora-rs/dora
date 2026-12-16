@@ -933,20 +933,16 @@ impl Daemon {
                 // no process handle to wait on). What it does not cover —
                 // stores made during the stop grace window — is picked up by
                 // the second reclaim on the dropped exit event.
+                //
+                // The same dropped exit would close the removed node's
+                // consumers on other daemons (the closure above closed only
+                // the local ones), so publish their `OutputClosed` here too.
+                // Without it, a removed producer that is killed or crashes
+                // before sending `OutputsDone` leaves a remote consumer's
+                // input open for good; a later `OutputsDone` repeats the
+                // event, which the receiving daemon ignores.
                 if result.is_ok() {
                     self.reclaim_extensions(dataflow_id, &node_id);
-                }
-
-                // The closure closed the removed node's local consumers; close
-                // its consumers on other daemons too. Its own `OutputsDone`
-                // would do that, but only if it sends one before the grace
-                // period ends — and its exit cannot, because that event is
-                // dropped as stale like the reclaim above explains. Without
-                // this, a removed producer that is killed or crashes leaves a
-                // remote consumer's input open for good. A later
-                // `OutputsDone` repeats the event, which the receiving daemon
-                // ignores for an input that is already closed.
-                if result.is_ok() {
                     let remote_outputs: Vec<DataId> = self
                         .running
                         .get(&dataflow_id)
@@ -959,24 +955,15 @@ impl Daemon {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    // One output at a time, so a failure on one does not
-                    // leave the others open: nothing retries them.
-                    for output in remote_outputs {
-                        if let Err(err) = self
-                            .send_output_closed_events(
-                                dataflow_id,
-                                node_id.clone(),
-                                vec![output.clone()],
-                            )
-                            .await
-                        {
-                            tracing::warn!(
-                                %dataflow_id,
-                                %node_id,
-                                "failed to close the removed node's remote output \
-                                 `{output}`: {err:?}"
-                            );
-                        }
+                    if let Err(err) = self
+                        .send_output_closed_events(dataflow_id, node_id.clone(), remote_outputs)
+                        .await
+                    {
+                        tracing::warn!(
+                            %dataflow_id,
+                            %node_id,
+                            "failed to close the removed node's remote outputs: {err:?}"
+                        );
                     }
                 }
 

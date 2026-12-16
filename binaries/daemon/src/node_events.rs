@@ -899,6 +899,11 @@ impl Daemon {
             }
         }
 
+        // Try every output even if one fails: nothing re-sends an
+        // `OutputClosed`, so stopping at the first error would leave the
+        // remaining remote consumers' inputs open for good. The first error
+        // is returned once all have been attempted.
+        let mut first_err = None;
         for output_id in closed {
             let serialized_event = Timestamped {
                 inner: InterDaemonEvent::OutputClosed {
@@ -909,17 +914,25 @@ impl Daemon {
                 timestamp: self.clock.new_timestamp(),
             }
             .serialize()
-            .wrap_err("failed to serialize inter-daemon output-closed event")?;
-            self.send_to_remote_receivers(
-                dataflow_id,
-                &output_id,
-                serialized_event,
-                RemoteDelivery::Reliable,
-            )
-            .await?;
+            .wrap_err("failed to serialize inter-daemon output-closed event");
+            let result = match serialized_event {
+                Ok(serialized_event) => {
+                    self.send_to_remote_receivers(
+                        dataflow_id,
+                        &output_id,
+                        serialized_event,
+                        RemoteDelivery::Reliable,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            };
+            if let Err(err) = result {
+                first_err.get_or_insert(err);
+            }
         }
 
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     pub(crate) async fn subscribe(
