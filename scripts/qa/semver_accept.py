@@ -4,7 +4,8 @@
 `cargo-semver-checks` has no per-item exemption: a lint is on or off for a
 whole crate. `semver.sh` therefore pipes the tool's output through this script
 when it fails, and the gate passes only if every reported failure is listed in
-`ACCEPTED_SEMVER` for the baseline it was reported against.
+`ACCEPTED_SEMVER` for the baseline it was reported against and the output
+has no `error` line.
 
 Usage: semver_accept.py <baseline> <repo-root> < cargo-semver-checks-output
 Exit 0 if every failure is accepted, 1 otherwise.
@@ -43,6 +44,9 @@ _FAILURE = re.compile(r"^--- failure (\w+):")
 # CI runs cargo with colour forced on, so the output carries SGR escapes.
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _ITEM = re.compile(r"^\s+(.+?) in (?:file )?(\S+?):\d+(?::\d+)?$")
+# cargo's and rustc's error lines, and cargo-semver-checks' own: a crate whose
+# rustdoc did not build reports one of these and no lint failure at all.
+_ERROR = re.compile(r"^\s*error(?:\[\w+\])?:", re.IGNORECASE)
 
 
 def parse_failures(output: str, root: str) -> list[tuple[str, str, str]]:
@@ -75,6 +79,20 @@ def parse_failures(output: str, root: str) -> list[tuple[str, str, str]]:
     return failures
 
 
+def parse_errors(output: str) -> list[str]:
+    """Every error line in `output`.
+
+    A failing run of only accepted lint failures has none. Any error means
+    some crate was not checked, so it fails the gate however many accepted
+    failures the other crates reported.
+    """
+    return [
+        line.strip()
+        for line in _ANSI.sub("", output).splitlines()
+        if _ERROR.match(line)
+    ]
+
+
 def split_accepted(
     failures: list[tuple[str, str, str]],
     baseline: str,
@@ -96,10 +114,12 @@ def main(argv: list[str]) -> int:
         print(__doc__, file=sys.stderr)
         return 2
     baseline, root = argv[1], argv[2]
-    failures = parse_failures(sys.stdin.read(), root)
-    if not failures:
-        # The tool failed without a failure this parser recognises: a build
-        # error, or an output format change. Neither is a pass.
+    output = sys.stdin.read()
+    errors = parse_errors(output)
+    failures = parse_failures(output, root)
+    if not failures and not errors:
+        # The tool failed without a failure this parser recognises, which is
+        # most likely an output format change. That is not a pass.
         print("no failure could be parsed from the cargo-semver-checks output")
         return 1
     accepted, rejected = split_accepted(failures, baseline)
@@ -107,7 +127,9 @@ def main(argv: list[str]) -> int:
         print(f"  ACCEPTED {lint}: {item} ({path}) -- {reason}")
     for lint, item, path in rejected:
         print(f"  BREAK    {lint}: {item}" + (f" ({path})" if path else ""))
-    return 1 if rejected else 0
+    for error in errors:
+        print(f"  ERROR    {error}")
+    return 1 if rejected or errors else 0
 
 
 if __name__ == "__main__":

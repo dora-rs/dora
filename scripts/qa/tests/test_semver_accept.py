@@ -7,14 +7,19 @@ matter are the ones where it must say no.
 Run: python3 -m unittest discover -s scripts/qa/tests
 """
 
+import contextlib
+import io
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from semver_accept import (  # noqa: E402
     ACCEPTED_SEMVER,
+    main,
+    parse_errors,
     parse_failures,
     split_accepted,
 )
@@ -82,6 +87,59 @@ class ParseFailures(unittest.TestCase):
 
     def test_output_without_a_failure_parses_to_nothing(self):
         self.assertEqual(parse_failures("error: could not compile `x`\n", ROOT), [])
+
+
+class ParseErrors(unittest.TestCase):
+    def test_a_failing_run_without_errors_has_none(self):
+        self.assertEqual(parse_errors(OUTPUT), [])
+
+    def test_error_lines_are_found_with_or_without_colour_or_a_code(self):
+        output = (
+            "warning: unused import\n"
+            "\x1b[1m\x1b[31merror\x1b[0m: running cargo-doc on crate x failed\n"
+            "error[E0432]: unresolved import `y`\n"
+            "Error: failed to build rustdoc\n"
+        )
+        self.assertEqual(
+            parse_errors(output),
+            [
+                "error: running cargo-doc on crate x failed",
+                "error[E0432]: unresolved import `y`",
+                "Error: failed to build rustdoc",
+            ],
+        )
+
+
+class Main(unittest.TestCase):
+    # Only TABLE's first entry, so the output has no rejected failure.
+    ACCEPTED = (
+        "--- failure struct_marked_non_exhaustive: x ---\n\nFailed in:\n"
+        f"  struct Ros2TopicConfig in {ROOT}/{DESCRIPTOR}:1\n\n"
+    )
+
+    def run_main(self, output: str) -> tuple[int, str]:
+        printed = io.StringIO()
+        with (
+            mock.patch.dict(ACCEPTED_SEMVER, TABLE, clear=True),
+            mock.patch.object(sys, "stdin", io.StringIO(output)),
+            contextlib.redirect_stdout(printed),
+        ):
+            code = main(["semver_accept.py", "v1.1.0", ROOT])
+        return code, printed.getvalue()
+
+    def test_only_accepted_failures_pass(self):
+        self.assertEqual(self.run_main(self.ACCEPTED)[0], 0)
+
+    def test_an_error_beside_accepted_failures_fails(self):
+        output = self.ACCEPTED + "error: running cargo-doc on crate x failed\n"
+        code, printed = self.run_main(output)
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR    error: running cargo-doc", printed)
+
+    def test_an_error_alone_is_reported(self):
+        code, printed = self.run_main("error: could not compile `x`\n")
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR    error: could not compile", printed)
 
 
 class SplitAccepted(unittest.TestCase):
