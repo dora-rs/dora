@@ -105,11 +105,15 @@ fn check_shared_library_names(nodes: &BTreeMap<NodeId, ResolvedNode>) -> eyre::R
 /// network.
 ///
 /// [`source_is_url`] only checks the scheme prefix, so malformed values such
-/// as `"http://"`, `"https:// "`, `"http:///node"`, or an out-of-range port
-/// previously skipped local path validation with a TODO log. Running this in
+/// as `"http://"`, `"https:// "`, `"http:///node"`, `"http://\node"`, or an
+/// out-of-range port previously passed `dora validate` and skipped local path
+/// validation in `check_dataflow` with a TODO log. Running this in
 /// [`check_dataflow_static_resolved`] covers both `dora validate` and
-/// [`check_dataflow`]. Error messages intentionally omit the raw URL so
-/// embedded credentials or presigned query tokens are never echoed.
+/// [`check_dataflow`] (`dora run`); `dora start` does not call
+/// `check_dataflow`. Spaces are left to `url::Url::parse` to match
+/// `dora_download::download_file`, while ASCII control characters are rejected.
+/// Error messages intentionally omit the raw URL so embedded credentials or
+/// presigned query tokens are never echoed.
 fn check_source_urls(nodes: &BTreeMap<NodeId, ResolvedNode>) -> eyre::Result<()> {
     for node in nodes.values() {
         match &node.kind {
@@ -142,8 +146,13 @@ fn check_source_urls(nodes: &BTreeMap<NodeId, ResolvedNode>) -> eyre::Result<()>
 }
 
 fn validate_source_url(owner: &str, raw: &str) -> eyre::Result<url::Url> {
-    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        bail!("invalid source URL for {owner}: contains whitespace or control characters");
+    // Reject ASCII control characters (`\n`, `\r`, `\t`, `\0`, ...) that
+    // WHATWG URL parsing would silently strip. Regular spaces are left to
+    // `url::Url::parse` so URLs accepted by `dora_download::download_file`
+    // (which percent-encodes path/query spaces and trims surrounding spaces)
+    // keep working.
+    if raw.chars().any(|c| c.is_ascii_control()) {
+        bail!("invalid source URL for {owner}: contains control characters");
     }
     // WHATWG URL parsing normalizes `http:///node` and `http://\node` to
     // `http://node/`, turning a missing host / extra separator into a bogus
@@ -167,7 +176,9 @@ fn validate_source_url(owner: &str, raw: &str) -> eyre::Result<url::Url> {
 
 /// Format a source URL for logs without userinfo, query values, or fragment
 /// (matching `dora_download::redact_url`). Unparseable strings are never
-/// echoed back.
+/// echoed back. Kept local because `dora-core` intentionally does not depend
+/// on `dora-download` (which pulls in `reqwest`/`rustls`/`sha2`), and
+/// `dora-download` is a leaf crate that does not depend on `dora-core`.
 fn redact_source_url(raw: &str) -> String {
     let Ok(mut url) = url::Url::parse(raw) else {
         return "<invalid URL>".to_owned();
@@ -2316,7 +2327,6 @@ nodes:
             "http://example.com:99999/node",
             "http://example.com:abc/node",
             "http://exa mple.com/node",
-            "https://example.com/node with space",
             "http://[invalid",
             "http://?query=1",
             "http://#fragment",
@@ -2443,6 +2453,12 @@ nodes:
                 "path",
                 "https://user:pass@example.com/node?X-Amz-Signature=abc#v1",
             ),
+            // WHATWG `Url::parse` (used by `dora_download::download_file`)
+            // accepts and percent-encodes spaces in paths/queries and trims
+            // surrounding spaces, so validation must keep accepting them.
+            ("path", "https://example.com/my node.so"),
+            ("shared-library", "https://example.com/a?x=b c"),
+            ("wasm", "https://example.com/op.wasm "),
         ];
         for (field, url) in cases {
             let quoted = serde_json::to_string(url).unwrap();
