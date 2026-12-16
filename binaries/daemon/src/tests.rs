@@ -4968,4 +4968,24 @@ async fn remove_node_closes_remote_consumers() {
         ),
         "unexpected event"
     );
+
+    // The removed node keeps running through its stop grace period. An
+    // output it sends then must not be published after the close, or the
+    // remote consumer would see `Input` events on an input it was told is
+    // closed.
+    daemon
+        .send_out(
+            dataflow_id,
+            node_id.clone(),
+            output_id.1.clone(),
+            metadata::Metadata::new(clock.new_timestamp()),
+            Some(DataMessage::Vec(AVec::from_slice(128, &[1u8, 2, 3, 4]))),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        publish_rx.try_recv().is_err(),
+        "a removed node's late output must not follow its OutputClosed"
+    );
 }

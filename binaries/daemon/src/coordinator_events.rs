@@ -940,7 +940,10 @@ impl Daemon {
                 // Without it, a removed producer that is killed or crashes
                 // before sending `OutputsDone` leaves a remote consumer's
                 // input open for good; a later `OutputsDone` repeats the
-                // event, which the receiving daemon ignores.
+                // event, which the receiving daemon ignores. The node's
+                // remote edges are then dropped, like its local `mappings`
+                // above, so an output it sends during the grace period is
+                // not published after the close.
                 if result.is_ok() {
                     self.reclaim_extensions(dataflow_id, &node_id);
                     let remote_outputs: Vec<DataId> = self
@@ -964,6 +967,11 @@ impl Daemon {
                             %node_id,
                             "failed to close the removed node's remote outputs: {err:?}"
                         );
+                    }
+                    if let Some(dataflow) = self.running.get_mut(&dataflow_id) {
+                        dataflow
+                            .open_external_mappings
+                            .retain(|output| output.0 != node_id);
                     }
                 }
 
