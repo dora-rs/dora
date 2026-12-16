@@ -2239,29 +2239,29 @@ pub enum TryRecvError {
 struct ZBytesAllocation(zenoh::bytes::ZBytes);
 impl std::panic::RefUnwindSafe for ZBytesAllocation {}
 
-/// Wrap a zenoh payload as an Arrow `Buffer` — aliasing the zenoh memory
-/// (zero-copy) for SHM and for payloads larger than one transport batch, and
-/// copying a smaller non-SHM payload.
+/// Wrap a zenoh payload as an Arrow `Buffer` — aliasing a zenoh SHM mapping
+/// (zero-copy), owning the materialized `Vec` for a multi-slice payload, and
+/// copying any other borrowed payload.
 ///
-/// A non-SHM payload that fits in one batch (a heap `put`, typically) can
-/// point into one of zenoh's receive batch buffers, shared with other
-/// messages; aliasing it would keep that whole buffer out of zenoh's pool for
-/// as long as the decoded input is retained. The copy is bounded by the batch
-/// size, and `Buffer::from` aligns it so `align_for_decode` does not copy again.
+/// A borrowed non-SHM payload is a heap `put` decoded from a single receive
+/// batch, so it points into one of zenoh's pooled batch buffers, shared with
+/// other messages; aliasing it would keep that whole buffer out of the pool
+/// for as long as the decoded input is retained. The copy is bounded by the
+/// batch size (a larger payload is fragmented, reassembled from several
+/// slices and so arrives as `Cow::Owned`), and `Buffer::from` aligns it so
+/// `align_for_decode` does not copy again.
 fn zenoh_payload_to_buffer(payload: zenoh::bytes::ZBytes) -> arrow::buffer::Buffer {
     use std::ptr::NonNull;
-    /// zenoh's largest transport batch (`zenoh_protocol::transport::BatchSize`
-    /// is a `u16`).
-    const MAX_BATCH_LEN: usize = u16::MAX as usize;
-    let copy = payload.len() <= MAX_BATCH_LEN && payload.as_shm().is_none();
+    let copy = payload.as_shm().is_none();
     match payload.to_bytes() {
         std::borrow::Cow::Borrowed(slice) if copy => arrow::buffer::Buffer::from(slice),
         std::borrow::Cow::Borrowed(slice) => {
-            let ptr = NonNull::new(slice.as_ptr() as *mut u8).expect("zenoh payload ptr is null");
+            let ptr =
+                NonNull::new(slice.as_ptr() as *mut u8).expect("zenoh SHM payload ptr is null");
             let len = slice.len();
-            // SAFETY: `ptr` points into memory (an SHM region or a receive
-            // buffer) owned by `payload`; moving `payload` into the Arc keeps
-            // it alive for the lifetime of the Buffer.
+            // SAFETY: `ptr` points into the SHM region owned by `payload`;
+            // moving `payload` into the Arc keeps the region mapped for the
+            // lifetime of the Buffer.
             unsafe {
                 arrow::buffer::Buffer::from_custom_allocation(
                     ptr,
@@ -2850,16 +2850,6 @@ mod tests {
             0,
             "the copy must already satisfy align_for_decode"
         );
-    }
-
-    /// A payload larger than one transport batch cannot share a receive batch
-    /// buffer, so it keeps the zero-copy view (copying it would cost a
-    /// multi-megabyte memcpy per frame from a node on another machine).
-    #[test]
-    fn a_payload_larger_than_a_batch_stays_aliased() {
-        let payload = zenoh::bytes::ZBytes::from(vec![3u8; 1 << 20]);
-        let backing = payload.to_bytes().as_ptr();
-        assert_eq!(zenoh_payload_to_buffer(payload.clone()).as_ptr(), backing);
     }
 
     fn input_with_queue_size(queue_size: usize) -> Input {
