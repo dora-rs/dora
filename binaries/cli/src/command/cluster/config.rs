@@ -6,7 +6,8 @@ use std::{
 };
 
 use dora_core::topics::{
-    DORA_COORDINATOR_PORT_WS_DEFAULT, DORA_ZENOH_LISTEN_PORT_DEFAULT, zenoh_endpoint,
+    DORA_COORDINATOR_PORT_WS_DEFAULT, DORA_ZENOH_LISTEN_PORT_DEFAULT, validate_zenoh_listen,
+    zenoh_endpoint,
 };
 
 #[derive(Debug, serde::Deserialize)]
@@ -78,12 +79,14 @@ impl MachineConfig {
     ///
     /// A hostname in `host` yields `None`: `--zenoh-listen` needs an address to
     /// *bind*, which only the remote machine could resolve, and dora will not
-    /// guess on its behalf.
+    /// guess on its behalf. Neither does a wildcard `host` such as `0.0.0.0`:
+    /// the daemon refuses to listen on one, since it has nothing to advertise.
     fn dialable_addr(&self) -> Option<IpAddr> {
-        match &self.zenoh_addr {
-            Some(addr) => addr.parse().ok(),
-            None => self.host.parse().ok(),
-        }
+        let addr: IpAddr = match &self.zenoh_addr {
+            Some(addr) => addr.parse().ok()?,
+            None => self.host.parse().ok()?,
+        };
+        (!addr.is_unspecified()).then_some(addr)
     }
 }
 
@@ -170,7 +173,7 @@ impl ClusterConfig {
                     &format!("machine `{}` zenoh_addr `{addr}`", m.id),
                     addr,
                 )?;
-                if addr.parse::<IpAddr>().is_err() {
+                let Ok(ip) = addr.parse::<IpAddr>() else {
                     bail!(
                         "machine `{}` zenoh_addr `{addr}` is not an IP address. \
                          Peers dial the address the daemon binds, and only an \
@@ -179,6 +182,12 @@ impl ClusterConfig {
                          from here.",
                         m.id
                     );
+                };
+                // The remote `dora daemon` rejects a wildcard `--zenoh-listen`
+                // at argument parsing, where `dora cluster up` only sees the
+                // daemon never register. Reject it here, with the reason.
+                if let Err(err) = validate_zenoh_listen(ip) {
+                    bail!("machine `{}` zenoh_addr: {err}", m.id);
                 }
             }
             // Port 0 would bind an ephemeral port, leaving peers dialing `:0`.
@@ -229,8 +238,8 @@ impl ClusterConfig {
         for machine in &self.machines {
             let Some(addr) = machine.dialable_addr() else {
                 return ZenohMesh::Unavailable(format!(
-                    "machine `{}` has no dialable zenoh address (`host` is not an \
-                     IP address and `zenoh_addr` is unset)",
+                    "machine `{}` has no dialable zenoh address (`host` is not a \
+                     concrete IP address and `zenoh_addr` is unset)",
                     machine.id
                 ));
             };
@@ -859,10 +868,30 @@ mod tests {
         assert!(matches!(config.zenoh_mesh_args(), ZenohMesh::NotNeeded));
     }
 
+    // A wildcard `host` is not dialable either: deriving `--zenoh-listen
+    // 0.0.0.0:5456` from it would make the remote daemon exit at startup.
+    #[test]
+    fn wildcard_host_is_not_a_mesh_address() {
+        let f = write_yaml(
+            "coordinator:\n  addr: 100.64.0.1\nmachines:\n  \
+             - id: a\n    host: 0.0.0.0\n  - id: b\n    host: 100.64.0.3\n",
+        );
+        let config = ClusterConfig::load(f.path()).unwrap();
+        let ZenohMesh::Unavailable(reason) = config.zenoh_mesh_args() else {
+            panic!("a wildcard host must not yield a zenoh mesh");
+        };
+        assert!(
+            reason.contains("machine `a`"),
+            "unexpected reason: {reason}"
+        );
+    }
+
     #[test]
     fn reject_unusable_zenoh_fields() {
         for (yaml, expected) in [
             ("    zenoh_addr: jetson.local\n", "not an IP address"),
+            ("    zenoh_addr: 0.0.0.0\n", "wildcard"),
+            ("    zenoh_addr: \"::\"\n", "wildcard"),
             ("    zenoh_port: 0\n", "must not be 0"),
             (
                 "    zenoh_addr: \"1.2.3.4; rm -rf /\"\n",
