@@ -8,6 +8,7 @@
 //! Depend on it directly at your own risk. See the "Stability scope at 1.0"
 //! section of `docs/api-rust.md`.
 //!
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use dora_core::{
     config::{DataId, OperatorId},
@@ -56,7 +57,8 @@ pub fn main(runner: impl OperatorRunner) -> eyre::Result<()> {
     let node_id = config.node_id.clone();
     #[cfg(feature = "tracing")]
     {
-        dora_tracing::TracingBuilder::new(node_id.as_ref())
+        // No OTLP layer, so there is no guard to keep.
+        let _no_otlp_guard = dora_tracing::TracingBuilder::new(node_id.as_ref())
             .with_stdout("warn", false)
             .build()
             .wrap_err("failed to set up tracing subscriber")?;

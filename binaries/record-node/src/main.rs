@@ -1085,6 +1085,9 @@ mod tests {
             descriptor_yaml: Vec::new(),
         };
         let writer = RecordingWriter::new(sink.clone(), &header).expect("build writer");
+        // `RecordingWriter::new` flushes the header straight away; drop those
+        // bytes so `flushed_len` counts only what the flush policy pushed.
+        sink.0.borrow_mut().clear();
         (sink, writer)
     }
 

@@ -281,11 +281,6 @@ path = "examples/rust-dataflow/run.rs"
 name = "rust-dataflow-git"
 path = "examples/rust-dataflow-git/run.rs"
 
-# TODO: Fix example #192
-[[example]]
-name = "rust-dataflow-url"
-path = "examples/rust-dataflow-url/run.rs"
-
 [[example]]
 name = "cxx-dataflow"
 path = "examples/c++-dataflow/run.rs"

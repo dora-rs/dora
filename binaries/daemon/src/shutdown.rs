@@ -251,9 +251,10 @@ fn kill_process_group(
         // Not a group leader after all (the node called `setsid`), or the
         // group is already gone: fall back to the process itself, but only if
         // it is still known to be our child. On the group-fallback path of
-        // `live_children` the leader has exited, and the recycled-stranger
-        // guard there keeps a pid the OS gave to a non-child that does not
-        // lead group `pid`; signalling that pid would hit the stranger.
+        // `live_children` the leader has exited, and
+        // `pid_recycled_into_stranger` keeps a pid the OS gave to a non-child
+        // that does not lead group `pid`; signalling that pid would hit the
+        // stranger.
         if !leader_alive {
             return false;
         }

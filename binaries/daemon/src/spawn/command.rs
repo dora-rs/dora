@@ -26,18 +26,20 @@ pub(super) async fn path_spawn_command(
     let cmd = match node.path.as_str() {
         DYNAMIC_SOURCE => return Ok(None),
         SHELL_SOURCE => {
-            if !shell_nodes_allowed(allow_shell_nodes) {
+            let Some(enabled_by) = shell_nodes_enabled_by(allow_shell_nodes) else {
                 eyre::bail!(
                     "Shell nodes are disabled by default (security risk). \
-                     Set DORA_ALLOW_SHELL_NODES=true to enable."
+                     Pass --allow-shell-nodes or set DORA_ALLOW_SHELL_NODES=true to enable."
                 );
-            }
+            };
             logger
                 .log(
                     LogLevel::Warn,
                     Some("spawner".into()),
-                    "DORA_ALLOW_SHELL_NODES is set: shell node will execute arbitrary commands"
-                        .to_string(),
+                    format!(
+                        "shell nodes enabled by {enabled_by}: \
+                         shell node will execute arbitrary commands"
+                    ),
                 )
                 .await;
             shell_command(&node.args.clone().unwrap_or_default())
@@ -234,10 +236,17 @@ fn shell_command(script: &str) -> Command {
     }
 }
 
-/// Whether shell nodes may run: enabled through [`crate::EnvOptions`] (the
-/// `--allow-shell-nodes` flag) or by `DORA_ALLOW_SHELL_NODES=true`.
-fn shell_nodes_allowed(allow_shell_nodes: bool) -> bool {
-    allow_shell_nodes || std::env::var("DORA_ALLOW_SHELL_NODES").as_deref() == Ok("true")
+/// What allows shell nodes to run, for the audit warning: the
+/// `--allow-shell-nodes` flag (passed through [`crate::EnvOptions`]) or
+/// `DORA_ALLOW_SHELL_NODES=true`. `None` means shell nodes are disabled.
+fn shell_nodes_enabled_by(allow_shell_nodes: bool) -> Option<&'static str> {
+    if allow_shell_nodes {
+        Some("--allow-shell-nodes")
+    } else if std::env::var("DORA_ALLOW_SHELL_NODES").as_deref() == Ok("true") {
+        Some("DORA_ALLOW_SHELL_NODES=true")
+    } else {
+        None
+    }
 }
 
 /// The script of a Windows shell node, i.e. a `cmd /S /C <script>` command.
@@ -315,7 +324,7 @@ mod tests {
 
         // The env var is still honoured on its own, so only check the
         // default-deny half when the environment running the tests does not enable it.
-        if !shell_nodes_allowed(false) {
+        if shell_nodes_enabled_by(false).is_none() {
             let err = path_spawn_command(
                 &working_dir,
                 false,
@@ -328,8 +337,17 @@ mod tests {
             )
             .await
             .expect_err("denied without flag or env var");
-            assert!(err.to_string().contains("DORA_ALLOW_SHELL_NODES"), "{err}");
+            let err = err.to_string();
+            assert!(err.contains("DORA_ALLOW_SHELL_NODES=true"), "{err}");
+            assert!(err.contains("--allow-shell-nodes"), "{err}");
         }
+    }
+
+    #[test]
+    fn config_flag_is_reported_as_what_enabled_shell_nodes() {
+        // #4433: the audit warning names what enabled shell nodes. The flag
+        // wins even when the env var is also set.
+        assert_eq!(shell_nodes_enabled_by(true), Some("--allow-shell-nodes"));
     }
 
     #[test]

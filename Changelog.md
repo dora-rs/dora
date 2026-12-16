@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade notes
+
+- **ROS 2 `.msg`/`.srv`/`.action` files are read the way rosidl reads them: a `#` always starts a comment** ([#4431](https://github.com/dora-rs/dora/issues/4431), [#4432](https://github.com/dora-rs/dora/issues/4432)). In 1.2.0, a `#` inside a quoted `string`/`wstring` default or constant was kept. rosidl cuts every line at the first `#`, so rclcpp and rclpy got a different default from the same file. A string default or constant is also unquoted the way rosidl does it: outer quotes are removed only when the value both starts and ends with one. A file that relied on a quoted `#` now gets the truncated default rclcpp/rclpy see (`string greeting "a#b"` defaults to `"a`), or a parse error for a string array, the same as with colcon.
+
 ## v1.2.0 (2026-12-03)
 
 ### Upgrade notes

@@ -91,6 +91,25 @@ fn restart_backoff(
     max_delay.map_or(backoff, |max| backoff.min(max))
 }
 
+/// How often a restart backoff re-checks whether the restart was cancelled.
+const RESTART_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Sleep out a restart backoff, returning early once `disable_restart` is set.
+///
+/// A stop sets the flag without waking anyone, and the daemon keeps the node
+/// registered until the restart loop settles, so the flag is re-checked during
+/// the sleep rather than only after it.
+async fn sleep_restart_backoff(backoff: Duration, disable_restart: &AtomicBool) {
+    let cancelled = async {
+        let mut poll = tokio::time::interval(RESTART_CANCEL_POLL_INTERVAL);
+        while !disable_restart.load(atomic::Ordering::Acquire) {
+            poll.tick().await;
+        }
+    };
+    // Elapsing is the normal outcome; either way the caller re-checks the flag.
+    let _ = tokio::time::timeout(backoff, cancelled).await;
+}
+
 /// Truncate a log line to `MAX_LOG_LINE_BYTES`, respecting UTF-8 char boundaries.
 ///
 /// The cut drops the line's `\n`, so the marker ends with one: otherwise the
@@ -573,7 +592,7 @@ impl PreparedNode {
                             ),
                         )
                         .await;
-                    tokio::time::sleep(backoff).await;
+                    sleep_restart_backoff(backoff, &disable_restart).await;
                 }
 
                 // Re-check `disable_restart` before committing to a respawn. It
@@ -1945,6 +1964,27 @@ mod tests {
         disable_restart.store(true, atomic::Ordering::Release);
 
         expect_terminal_settlement(&mut daemon_rx, loop_task, "a cancelled restart").await;
+    }
+
+    /// A stop must not wait out the rest of the backoff: with an unset
+    /// `max_restart_delay` the backoff grows to `restart_delay * 2^16`, and
+    /// the daemon holds the dataflow open until the loop settles.
+    ///
+    /// Runs on real time on purpose: with paused time tokio auto-advances an
+    /// idle runtime past the backoff, so the test would pass without the fix.
+    #[tokio::test]
+    async fn cancelled_restart_does_not_wait_out_the_backoff() {
+        // An hour-long backoff: settling must not depend on it elapsing.
+        let (mut daemon_rx, loop_task, disable_restart) = announce_restart(3600.0).await;
+
+        disable_restart.store(true, atomic::Ordering::Release);
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            expect_terminal_settlement(&mut daemon_rx, loop_task, "a cancelled restart"),
+        )
+        .await
+        .expect("a stop during restart backoff must settle without waiting out the backoff");
     }
 
     /// The third abort-after-announcement path: the respawn returns

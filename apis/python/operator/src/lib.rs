@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
@@ -270,6 +272,9 @@ impl Detached {
     /// The calling thread must hold the GIL, and must not call into Python or
     /// PyO3 until this is dropped.
     unsafe fn new() -> Self {
+        // SAFETY: `PyEval_SaveThread` requires the calling thread to hold the
+        // GIL, which this function's caller guarantees (see `# Safety`). The
+        // returned thread state is restored exactly once, in `Drop`.
         Self(unsafe { pyo3::ffi::PyEval_SaveThread() })
     }
 

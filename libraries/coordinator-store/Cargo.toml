@@ -10,12 +10,11 @@ repository.workspace = true
 
 [features]
 default = []
-redb-backend = ["dep:redb", "dep:libc", "dep:tracing"]
+redb-backend = ["dep:redb", "dep:tracing"]
 
 [dependencies]
 dora-message = { workspace = true }
 eyre = { workspace = true }
-libc = { version = "0.2", optional = true }
 redb = { workspace = true, optional = true }
 serde = { workspace = true }
 tracing = { workspace = true, optional = true }

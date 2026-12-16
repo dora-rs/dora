@@ -176,6 +176,8 @@ fn read_token_from_path(path: &Path) -> std::io::Result<Option<AuthToken>> {
     {
         use std::os::unix::fs::MetadataExt;
         if let Ok(meta) = file.metadata() {
+            // SAFETY: `geteuid` takes no arguments, cannot fail, and has no
+            // preconditions.
             let uid = unsafe { libc::geteuid() };
             if meta.uid() != uid {
                 log::warn!(

@@ -1,0 +1,46 @@
+# Unprivileged relay for the PR label workflows (needs-rebase.yml,
+# waiting-for-review.yml). It does nothing itself: its only job is to finish,
+# so that those workflows start via `workflow_run`, which runs them from the
+# default branch with a token that can write labels, also on PRs from forks.
+#
+# This replaces `pull_request_target`, which GitHub blocks on public
+# repositories by default since 2026-12-02
+# (https://gh.io/securely-using-pull_request_target).
+#
+# Treat everything about this workflow's runs as untrusted. For `pull_request`
+# events GitHub takes this file from the PR's merge commit, so a PR can change
+# it, rename another workflow to match, or trigger it at will. The listeners
+# must therefore use nothing from the run but fields GitHub sets itself
+# (`event`, `head_sha`, `head_repository`, `actor`) and re-read the PR from the
+# API. They also never check out or run PR code.
+#
+# Known limitation: GitHub does not start `pull_request` workflows while a PR
+# has merge conflicts, so pushes to a conflicting PR do not reach the
+# listeners. needs-rebase.yml's push and scheduled sweeps cover that case.
+name: PR activity
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  pull_request_review:
+    types: [submitted]
+  pull_request_review_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    # Saves a runner, nothing more: the listeners re-check everything. Only the
+    # PR author's reviews and review comments matter to the listeners, and they
+    # are a small share of the review traffic.
+    if: >-
+      github.event_name == 'pull_request'
+      || (github.event_name == 'pull_request_review'
+          && github.event.review.user.login == github.event.pull_request.user.login)
+      || (github.event_name == 'pull_request_review_comment'
+          && github.event.comment.user.login == github.event.pull_request.user.login)
+    steps:
+      - run: echo "Relaying ${{ github.event_name }} for the PR label workflows."
