@@ -202,6 +202,25 @@ fn cleanup_stale_pays_the_coordinator_retry_at_most_once() {
     );
 }
 
+/// Read a log file written by a child process from the start, lossily.
+fn read_back(file: &mut std::fs::File) -> String {
+    use std::io::{Read, Seek};
+    let mut bytes = Vec::new();
+    match file.rewind().and_then(|()| file.read_to_end(&mut bytes)) {
+        Ok(_) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => format!("<unreadable: {e}>"),
+    }
+}
+
+/// `~/.dora`, where `dora up` captures the spawned coordinator's stderr.
+/// Mirrors `dora_dir()` in `binaries/cli/src/command/coordinator.rs`.
+fn dora_home_dir() -> std::path::PathBuf {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home).join(".dora")
+}
+
 /// Detect whether a dataflow YAML uses Python nodes (needs --uv).
 fn needs_uv(yaml_path: &Path) -> bool {
     std::fs::read_to_string(yaml_path)
@@ -231,16 +250,44 @@ fn run_smoke_test(name: &str, yaml_path: &str, timeout: Duration) {
     let uv = needs_uv(&full_yaml);
 
     // `dora up` starts coordinator + daemon and returns when both are ready.
-    // Use Stdio::null() for all streams to prevent child processes from
-    // keeping inherited pipe fds open.
+    // Its output goes to an anonymous file rather than a pipe: a pipe would
+    // block reading until every child holding the write end exits, and the
+    // detached coordinator/daemon outlive `dora up`. The file costs nothing
+    // on success and turns a bare "dora up failed" into the actual reason
+    // (the 2026-12-16 nightly failed here with no other trace, #4548).
+    let mut up_log = tempfile::tempfile()
+        .unwrap_or_else(|e| panic!("{name}: failed to create dora up log file: {e}"));
     let up_status = Command::new(&dora)
         .arg("up")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdin(Stdio::null())
+        .stdout(
+            up_log
+                .try_clone()
+                .unwrap_or_else(|e| panic!("{name}: failed to clone dora up log file: {e}")),
+        )
+        .stderr(
+            up_log
+                .try_clone()
+                .unwrap_or_else(|e| panic!("{name}: failed to clone dora up log file: {e}")),
+        )
         .status()
         .unwrap_or_else(|e| panic!("{name}: failed to run dora up: {e}"));
 
-    assert!(up_status.success(), "{name}: dora up failed");
+    if !up_status.success() {
+        let up_output = read_back(&mut up_log);
+        // `dora up` truncates this file on every coordinator spawn and the
+        // detached coordinator keeps writing to it, so it holds whatever the
+        // coordinator said after `dora up` stopped listening.
+        let coordinator_stderr =
+            std::fs::read_to_string(dora_home_dir().join("coordinator-stderr.log"))
+                .unwrap_or_else(|e| format!("<unreadable: {e}>"));
+        cleanup_stale(&dora);
+        panic!(
+            "{name}: dora up failed ({up_status})\n\
+             ---- dora up output ----\n{up_output}\n\
+             ---- ~/.dora/coordinator-stderr.log ----\n{coordinator_stderr}"
+        );
+    }
 
     // Build first so start has resolved artifacts (required for Python/git/etc.)
     let mut build_cmd = Command::new(&dora);
