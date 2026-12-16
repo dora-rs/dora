@@ -217,6 +217,20 @@ dora_free_input_id (
  *  [`dora_free_data`] when it is no longer needed. A `None` result reaches C
  *  as a vector whose `ptr` is `NULL`; passing it to [`dora_free_data`] is a
  *  no-op, so a caller may free every result unconditionally.
+ *
+ *  # Safety
+ *
+ *  `input` must be an `Input` handed to the operator by the dora runtime
+ *  (e.g. the `input` of a `RawEvent`), not one assembled by the caller.
+ *  Its `data_array` and `schema` must form a matching Arrow C Data Interface
+ *  pair: arrow imports them without validating the buffers against the
+ *  schema, so a mismatched pair (e.g. a `BooleanArray` exported with a
+ *  `UInt8` schema) makes this function read out of bounds. `Input`'s fields
+ *  are public, so safe Rust code can build such a pair; this precondition is
+ *  why the function is `unsafe`.
+ *
+ *  C and C++ operators only see `Input` as an opaque pointer obtained from
+ *  the runtime, so they satisfy this automatically.
  */
 Vec_uint8_t
 dora_read_data (

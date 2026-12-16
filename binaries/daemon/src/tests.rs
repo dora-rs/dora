@@ -497,6 +497,7 @@ pub(super) async fn daemon_and_events_rx(
         ZenohBind::Derived(LOCALHOST),
         false,
         false,
+        Default::default(),
     )
     .await
     .expect("daemon should build")

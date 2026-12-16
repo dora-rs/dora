@@ -35,3 +35,6 @@ syn = { version = "2.0", features = ["visit"] }
 # the Rust Semantic Review page shows its breaking changes as allowed.
 [package.metadata.rust-semantic-review]
 allow-breaking-changes = true
+
+[lints]
+workspace = true

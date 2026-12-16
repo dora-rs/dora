@@ -1,5 +1,6 @@
-use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use dora_daemon::bench_support;
+use std::hint::black_box;
 
 fn bench_routing(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_current_thread()

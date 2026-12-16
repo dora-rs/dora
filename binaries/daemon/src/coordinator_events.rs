@@ -670,6 +670,7 @@ impl Daemon {
                         disable_multicast: self.disable_multicast,
                         bind_nodes_to_parent: self.bind_nodes_to_parent,
                         machine_id: self.machine_id.clone(),
+                        env_options: self.env_options.clone(),
                     };
                     let mut logger = self
                         .logger
@@ -1206,6 +1207,7 @@ impl Daemon {
                         disable_multicast: self.disable_multicast,
                         bind_nodes_to_parent: self.bind_nodes_to_parent,
                         machine_id: self.machine_id.clone(),
+                        env_options: self.env_options.clone(),
                     };
                     let mut logger = self
                         .logger

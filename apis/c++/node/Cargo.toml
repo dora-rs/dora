@@ -45,3 +45,6 @@ cxx-build = "1.0.194"
 # (prettyplease + syn 2, verbatim-enabled), so this crate no longer needs its own
 # `rust-format` / `prettyplease` build-dependency. See dora-rs/dora#2452.
 dora-ros2-bridge-msg-gen = { workspace = true, optional = true }
+
+[lints]
+workspace = true

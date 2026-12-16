@@ -1350,6 +1350,13 @@ DDS only the status stream shows `Aborted`.
   must stay assigned while dora runs. The peers have their own settings:
   `<Interfaces>` in `CYCLONEDDS_URI` for CycloneDDS, an interface allowlist
   profile for Fast-DDS.
+- **Type hashes (Iron and later).** dora's DDS endpoints announce the
+  REP-2016 hash of their type (`typehash=RIHS01_…` in the endpoint's USER_DATA),
+  as `rmw` does, so `ros2 topic info -v` and rclpy's `topic_type_hash` show it
+  instead of `INVALID`. The hash comes from the type descriptions that ROS 2
+  installs under `AMENT_PREFIX_PATH` (`share/<package>/msg/<Name>.json`, and
+  `srv`, `action`); a type without one announces no hash. Humble installs none
+  and has no type hashes, so there dora announces none either.
 
 ### DDS diagnostics
 

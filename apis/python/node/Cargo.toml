@@ -65,3 +65,6 @@ pyo3 = { workspace = true, features = ["auto-initialize"] }
 [lib]
 name = "dora"
 crate-type = ["cdylib"]
+
+[lints]
+workspace = true

@@ -158,7 +158,7 @@ Representative coverage includes:
 
 | Category | Examples |
 |----------|----------|
-| Rust/networked | `rust-dataflow`, `rust-dataflow_dynamic`, `rust-dataflow-url`, `benchmark` |
+| Rust/networked | `rust-dataflow`, `rust-dataflow_dynamic`, `benchmark` |
 | Python/networked | `python-dataflow`, `python-async`, `python-echo`, `python-drain`, `python-log`, `python-logging`, `python-multiple-arrays`, `python-concurrent-rw`, `python-recv-async` |
 | Local-mode | Python examples above plus `service-example`, `action-example`, `module-dataflow`, `streaming-example`, `typed-dataflow`, `log-aggregator`, `validated-pipeline`, queue regressions |
 | Cross-language | `cross-language/rust-to-python.yml`, `cross-language/python-to-rust.yml` |

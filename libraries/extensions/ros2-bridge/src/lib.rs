@@ -1,4 +1,4 @@
-#![allow(clippy::missing_safety_doc)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 extern crate self as dora_ros2_bridge;
 

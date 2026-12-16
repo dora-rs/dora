@@ -332,16 +332,17 @@ rustup component add miri --toolchain nightly
 **Run**:
 
 ```bash
-# No miri-runnable target at present. The former one — dora-core's
-# `metadata::tests`, exercising the unsafe pointer arithmetic in
-# `ArrowTypeInfoExt::from_array` — was removed when the `ArrowTypeInfo`
-# sidecar was dropped for Arrow-IPC framing; dora-core now has zero unsafe.
-# The miri-worthy unsafe moved to dora-node-api's IPC encode/decode paths
-# (`arrow_utils/ipc_encode.rs`, `event_stream`), but that crate links zenoh +
-# shared-memory-server (`shm_open`), which miri cannot run wholesale. Add a
-# tightly-scoped, FFI-free filter here once it has been verified to run clean:
-# cargo +nightly miri test -p dora-node-api <ffi-free-ipc-test-filter>
+make qa-miri   # = scripts/qa/miri.sh
 ```
+
+The script runs a curated set of tests that exercise `unsafe` code and are
+known to run clean under Miri: the C node API's unit tests (`dora-node-api-c`,
+with `-Zmiri-disable-isolation` because the testing node reads the clock) and
+`dora-arrow-convert`'s `ffi_bridge` tests (`--features arrow-v58`). `qa-nightly`
+runs it as its miri step, and the nightly CI `miri` job runs it on a pinned
+nightly. Crates that link zenoh or shared-memory-server (e.g. `dora-node-api`)
+can't run under Miri wholesale; add a new target to the script only after a
+verified clean run.
 
 **Do NOT** run miri on `shared-memory-server` — its tests call libc's `shm_open` which miri does not support. Every test aborts with "unsupported operation". See `plan-agentic-qa-strategy.md` Section T2.3 for the explanation and the long-term fix (Zenoh SHM migration).
 

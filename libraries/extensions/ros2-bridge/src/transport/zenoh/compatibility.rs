@@ -20,7 +20,7 @@ impl RosTypeIdentity {
     pub fn key_hash_component(&self) -> String {
         match self.hash {
             TypeHash::HumbleUnsupported => "TypeHashNotSupported".into(),
-            TypeHash::Rep2016(bytes) => format!("RIHS01_{}", encode_hex(&bytes)),
+            TypeHash::Rep2016(bytes) => rihs01(&bytes),
         }
     }
 }
@@ -119,8 +119,10 @@ fn resolve(
     })
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+/// The REP-2016 string form of a type hash: `RIHS01_<hex>`.
+pub(crate) fn rihs01(hash: &[u8; 32]) -> String {
+    let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("RIHS01_{hex}")
 }
 
 #[cfg(test)]

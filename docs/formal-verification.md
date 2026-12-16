@@ -155,10 +155,6 @@ for a workspace MSRV bump landing before the matching Kani release.
 - **Coordinator `pending_replies` correlation map**
   (`binaries/coordinator/src/state.rs`) — request/response correlation and
   drop-safety; also a loom candidate.
-- **ROS2 bridge FFI sequence/string conversions**
-  (`libraries/extensions/ros2-bridge/src/_core/`) — Kani harnesses over the
-  length/capacity invariants of `FFISeq<T>`; needs stub functions for the
-  rcl allocator calls.
 - **`WsMessage` untagged-enum discrimination**
   (`libraries/message/src/ws_protocol.rs`) — already has a strong 2000-case
   proptest suite; a Kani proof would need a symbolic JSON model, low
