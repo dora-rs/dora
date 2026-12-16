@@ -959,16 +959,24 @@ impl Daemon {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    if !remote_outputs.is_empty()
-                        && let Err(err) = self
-                            .send_output_closed_events(dataflow_id, node_id.clone(), remote_outputs)
+                    // One output at a time, so a failure on one does not
+                    // leave the others open: nothing retries them.
+                    for output in remote_outputs {
+                        if let Err(err) = self
+                            .send_output_closed_events(
+                                dataflow_id,
+                                node_id.clone(),
+                                vec![output.clone()],
+                            )
                             .await
-                    {
-                        tracing::warn!(
-                            %dataflow_id,
-                            %node_id,
-                            "failed to close the removed node's remote outputs: {err:?}"
-                        );
+                        {
+                            tracing::warn!(
+                                %dataflow_id,
+                                %node_id,
+                                "failed to close the removed node's remote output \
+                                 `{output}`: {err:?}"
+                            );
+                        }
                     }
                 }
 
