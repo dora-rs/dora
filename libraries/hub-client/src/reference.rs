@@ -12,7 +12,7 @@ pub struct PackageRef {
     /// Index namespace (`dora-rs` when the reference was written bare),
     /// lowercased by [`PackageRef::parse`].
     pub namespace: String,
-    /// Package name within the namespace.
+    /// Package name within the namespace, lowercased by [`PackageRef::parse`].
     pub name: String,
     /// Requested version range.
     pub requirement: VersionReq,
@@ -24,8 +24,9 @@ impl PackageRef {
     /// A bare name (no `namespace/` prefix) is shorthand for the official
     /// [`OFFICIAL_NAMESPACE`](crate::OFFICIAL_NAMESPACE), and an omitted
     /// `@version-req` means "any version" ([`VersionReq::STAR`]). Namespaces
-    /// are lowercase, so the namespace is ASCII-lowercased: `ACME/x` is
-    /// `acme/x`, and resolves against the index `acme` is bound to.
+    /// and package names are lowercase, so both are ASCII-lowercased:
+    /// `ACME/Lidar` is `acme/lidar`, and resolves against the index `acme` is
+    /// bound to.
     ///
     /// # Examples
     ///
@@ -39,10 +40,10 @@ impl PackageRef {
     /// assert_eq!(bare.name, "dora-yolo");
     /// assert_eq!(bare.key(), "dora-rs/dora-yolo");
     ///
-    /// // Explicit namespace is kept, lowercased.
+    /// // Explicit namespace is kept; namespace and name are lowercased.
     /// let namespaced = PackageRef::parse("acme/lidar-fusion@2.1")?;
     /// assert_eq!(namespaced.key(), "acme/lidar-fusion");
-    /// assert_eq!(PackageRef::parse("ACME/lidar-fusion@2.1")?, namespaced);
+    /// assert_eq!(PackageRef::parse("ACME/Lidar-Fusion@2.1")?, namespaced);
     ///
     /// // No `@version-req` means any version.
     /// assert_eq!(PackageRef::parse("dora-yolo")?.requirement, VersionReq::STAR);
@@ -84,7 +85,11 @@ impl PackageRef {
             // where a case-insensitive filesystem (macOS, Windows) opens the
             // public `acme/<name>` entry for the catalog path `ACME/<name>`.
             namespace: namespace.to_ascii_lowercase(),
-            name: name.to_string(),
+            // Package names are lowercase too (enforced at publish). Kept as
+            // written, `Lidar` would resolve on case-insensitive filesystems
+            // but fail on Linux, and `key()` would diverge from the on-disk
+            // entry, breaking provenance, lockfile and `--hub-override` lookups.
+            name: name.to_ascii_lowercase(),
             requirement,
         })
     }
@@ -135,11 +140,14 @@ mod tests {
     }
 
     #[test]
-    fn namespace_is_lowercased() {
+    fn namespace_and_name_are_lowercased() {
         let r = PackageRef::parse("ACME/Lidar@1").unwrap();
         assert_eq!(r.namespace, "acme");
-        assert_eq!(r.name, "Lidar", "only the namespace is normalized");
-        assert_eq!(r.key(), "acme/Lidar");
+        assert_eq!(r.name, "lidar");
+        assert_eq!(r.key(), "acme/lidar");
+        assert_eq!(r, PackageRef::parse("acme/lidar@1").unwrap());
+        assert_eq!(r.to_string(), "acme/lidar@^1");
+        assert_eq!(PackageRef::parse(&r.to_string()).unwrap(), r);
     }
 
     #[test]
