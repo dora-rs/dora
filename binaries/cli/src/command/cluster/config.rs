@@ -79,14 +79,14 @@ impl MachineConfig {
     ///
     /// A hostname in `host` yields `None`: `--zenoh-listen` needs an address to
     /// *bind*, which only the remote machine could resolve, and dora will not
-    /// guess on its behalf. Neither does a wildcard `host` such as `0.0.0.0`:
-    /// the daemon refuses to listen on one, since it has nothing to advertise.
+    /// guess on its behalf. Neither does an address the daemon would refuse to
+    /// listen on (`validate_zenoh_listen`), such as a wildcard `host`.
     fn dialable_addr(&self) -> Option<IpAddr> {
         let addr: IpAddr = match &self.zenoh_addr {
             Some(addr) => addr.parse().ok()?,
             None => self.host.parse().ok()?,
         };
-        (!addr.is_unspecified()).then_some(addr)
+        validate_zenoh_listen(addr).ok().map(|()| addr)
     }
 }
 
