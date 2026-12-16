@@ -26,10 +26,11 @@ pub struct Coordinator {
     /// Suppresses all log output to stdout.
     #[clap(long)]
     quiet: bool,
-    /// State store backend: "redb" (default), "memory", or "redb:/path/to/file.redb".
+    /// State store backend: "redb", "memory", or "redb:/path/to/file.redb".
     /// The "redb" backend persists coordinator state to disk so it survives restarts.
-    /// Use "memory" for ephemeral local development.
-    #[clap(long, default_value = "redb", value_parser = parse_store_spec)]
+    /// Use "memory" for ephemeral local development. Defaults to "redb", or to
+    /// "memory" in a build without the `redb-backend` feature.
+    #[clap(long, default_value = DEFAULT_STORE, value_parser = parse_store_spec)]
     store: String,
     /// Enable token authentication.
     ///
@@ -92,6 +93,15 @@ impl Executable for Coordinator {
         .context("failed to run dora-coordinator")
     }
 }
+
+/// The `--store` default: the persistent redb store when this build has it.
+///
+/// `dora up` spawns `dora coordinator` without `--store`, so a `redb` default in
+/// a build without `redb-backend` would make every `dora up` fail (#4071).
+#[cfg(feature = "redb-backend")]
+const DEFAULT_STORE: &str = "redb";
+#[cfg(not(feature = "redb-backend"))]
+const DEFAULT_STORE: &str = "memory";
 
 fn parse_store_spec(s: &str) -> Result<String, String> {
     match s {
@@ -205,5 +215,25 @@ mod tests {
     #[test]
     fn parse_store_spec_unknown() {
         assert!(parse_store_spec("sqlite").is_err());
+    }
+
+    /// `dora up` spawns the coordinator without `--store`, so the default
+    /// must be a store this build can open.
+    #[test]
+    fn default_store_is_available_in_this_build() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[clap(flatten)]
+            coordinator: Coordinator,
+        }
+
+        let cli = Cli::try_parse_from(["dora"]).unwrap();
+        assert_eq!(cli.coordinator.store, DEFAULT_STORE);
+        // Opening the redb default would touch `~/.dora`; without the
+        // feature, the default must not be the store `create_store` refuses.
+        #[cfg(not(feature = "redb-backend"))]
+        create_store(&cli.coordinator.store).unwrap();
     }
 }
