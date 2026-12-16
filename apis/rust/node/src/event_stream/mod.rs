@@ -2239,21 +2239,25 @@ pub enum TryRecvError {
 struct ZBytesAllocation(zenoh::bytes::ZBytes);
 impl std::panic::RefUnwindSafe for ZBytesAllocation {}
 
-/// Wrap a zenoh payload as an Arrow `Buffer` — aliasing the zenoh SHM mapping
-/// (zero-copy), owning the materialized `Vec` for a multi-slice payload, and
-/// copying any other borrowed payload.
+/// Wrap a zenoh payload as an Arrow `Buffer` — aliasing the zenoh memory
+/// (zero-copy) for SHM and for large payloads, owning the materialized `Vec`
+/// for a multi-slice payload, and copying a small heap payload.
 ///
-/// A borrowed payload that is not SHM is a heap `put` (below the producer's
-/// zero-copy threshold) and points into one of zenoh's transport receive
-/// batch buffers. Aliasing it would keep that whole buffer (up to the batch
-/// size, ~64 KiB) out of zenoh's pool for as long as the decoded array lives
-/// — in the node's input queue, an `InputTracker`, or user code — for a
-/// payload of a few hundred bytes. Such a payload fits in one batch, so the
-/// copy is bounded by the batch size; `Buffer::from` also aligns it, so
-/// `align_for_decode` does not copy again.
+/// A non-SHM payload that fits in one zenoh transport batch (a heap `put`
+/// below the producer's zero-copy threshold, typically) can point into one of
+/// zenoh's receive batch buffers, shared with other messages. Aliasing it
+/// would keep that whole buffer out of zenoh's pool for as long as the decoded
+/// array lives — in the node's input queue, an `InputTracker`, or user code —
+/// for a payload of maybe a few hundred bytes. The copy is bounded by the
+/// batch size; `Buffer::from` also aligns it, so `align_for_decode` does not
+/// copy again. A payload larger than a batch cannot share one, so it stays
+/// aliased.
 fn zenoh_payload_to_buffer(payload: zenoh::bytes::ZBytes) -> arrow::buffer::Buffer {
     use std::ptr::NonNull;
-    if payload.as_shm().is_none() {
+    /// zenoh's largest transport batch (`zenoh_protocol::transport::BatchSize`
+    /// is a `u16`).
+    const MAX_BATCH_LEN: usize = u16::MAX as usize;
+    if payload.len() <= MAX_BATCH_LEN && payload.as_shm().is_none() {
         return match payload.to_bytes() {
             std::borrow::Cow::Borrowed(slice) => arrow::buffer::Buffer::from(slice),
             std::borrow::Cow::Owned(vec) => arrow::buffer::Buffer::from_vec(vec),
@@ -2856,6 +2860,16 @@ mod tests {
             0,
             "the copy must already satisfy align_for_decode"
         );
+    }
+
+    /// A payload larger than one transport batch cannot share a receive batch
+    /// buffer, so it keeps the zero-copy view (copying it would cost a
+    /// multi-megabyte memcpy per frame from a node on another machine).
+    #[test]
+    fn a_payload_larger_than_a_batch_stays_aliased() {
+        let payload = zenoh::bytes::ZBytes::from(vec![3u8; 1 << 20]);
+        let backing = payload.to_bytes().as_ptr();
+        assert_eq!(zenoh_payload_to_buffer(payload.clone()).as_ptr(), backing);
     }
 
     fn input_with_queue_size(queue_size: usize) -> Input {
