@@ -2228,8 +2228,9 @@ impl Daemon {
                         &self.clock,
                         Some(&self.ft_stats),
                         false, // WS topic publish: no Zenoh forwarding
-                        // No producer on this daemon to stall: a full
-                        // backpressure receiver drops (and counts) here.
+                        // The sender (another daemon, or the coordinator for
+                        // `dora topic pub`) can't be held back from here: a
+                        // full backpressure receiver drops (and counts) here.
                         None,
                     )
                     .await?;

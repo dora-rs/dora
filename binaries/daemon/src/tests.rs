@@ -465,9 +465,7 @@ async fn spawn_rejects_invalid_operator_id() {
     assert!(!daemon.running.contains_key(&dataflow_id));
 }
 
-/// A daemon whose coordinator connection is `coordinator_sender`. The one
-/// place these tests call `build_daemon`, so a signature change touches only
-/// this.
+/// A daemon whose coordinator connection is `coordinator_sender`.
 async fn daemon_reporting_to(
     coordinator_sender: coordinator::CoordinatorSender,
     clock: Arc<HLC>,
@@ -481,6 +479,17 @@ pub(super) async fn daemon_and_events_rx(
     coordinator_sender: coordinator::CoordinatorSender,
     clock: Arc<HLC>,
 ) -> (Daemon, mpsc::Receiver<Timestamped<Event>>) {
+    build_test_daemon(coordinator_sender, clock, None, false).await
+}
+
+/// The one place these tests call `build_daemon`, so a signature change
+/// touches only this.
+async fn build_test_daemon(
+    coordinator_sender: coordinator::CoordinatorSender,
+    clock: Arc<HLC>,
+    listen_endpoint: Option<String>,
+    disable_multicast: bool,
+) -> (Daemon, mpsc::Receiver<Timestamped<Event>>) {
     Daemon::build_daemon(
         None,
         Some(coordinator_sender),
@@ -492,15 +501,30 @@ pub(super) async fn daemon_and_events_rx(
         LogDestination::Tracing,
         None,
         Vec::new(),
-        None,
+        listen_endpoint,
         Vec::new(),
         ZenohBind::Derived(LOCALHOST),
-        false,
+        disable_multicast,
         false,
         Default::default(),
     )
     .await
     .expect("daemon should build")
+}
+
+/// A test daemon whose zenoh session listens on a reserved loopback endpoint
+/// (`Daemon::zenoh_listen_endpoint`) with multicast scouting off, so a test's
+/// own second session (see `other_zenoh_session`) links to it, and only to
+/// it, without depending on this machine's network interfaces or on other
+/// zenoh sessions running here.
+async fn loopback_daemon(
+    coordinator_sender: coordinator::CoordinatorSender,
+    clock: Arc<HLC>,
+) -> Daemon {
+    let endpoint = reserve_zenoh_listen_endpoint(ZenohBind::Derived(LOCALHOST)).unwrap();
+    build_test_daemon(coordinator_sender, clock, endpoint, true)
+        .await
+        .0
 }
 
 /// `handle_node_stop` runs on the daemon's main loop, which is the only
@@ -3043,7 +3067,7 @@ async fn data_bytes_returned_with_and_without_local_receivers() {
 async fn debug_dataflow_daemon() -> (Daemon, Uuid, Arc<HLC>) {
     let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
     let clock = Arc::new(HLC::default());
-    let mut daemon = daemon_reporting_to(coordinator_sender, clock.clone()).await;
+    let mut daemon = loopback_daemon(coordinator_sender, clock.clone()).await;
     let dataflow_id = Uuid::new_v4();
     let mut dataflow = test_dataflow();
     dataflow.id = dataflow_id;
@@ -3097,11 +3121,10 @@ async fn debug_inspection_publishes_to_a_zenoh_subscriber() {
         &NodeId::from("sender".to_string()),
         &DataId::from("output".to_string()),
     );
-    let subscriber = daemon
-        .zenoh_session
-        .declare_subscriber(topic)
-        .await
-        .unwrap();
+    // A user's zenoh client is another session; the daemon's control
+    // publishers don't deliver to its own (dora-rs/dora#4553).
+    let user = other_zenoh_session(&daemon).await;
+    let subscriber = user.declare_subscriber(topic).await.unwrap();
 
     // The subscriber's declaration reaches the publisher's matching status
     // asynchronously, so earlier outputs may be skipped.
@@ -3154,6 +3177,591 @@ async fn debug_publisher_failure_does_not_block_local_delivery() {
         "the local receiver must still get the output"
     );
     assert!(matches_event(&events[0], "Input"));
+}
+
+/// Arguments of [`spawn_sender_and_receiver`].
+const DEBUG: bool = true;
+const LOCAL_SENDER: bool = true;
+
+/// Spawns `sender/out -> receiver/in` on `daemon` (`sender` on another
+/// daemon unless `local_sender`) and returns the channel the daemon's control
+/// subscribers feed. The returned spawn future is dropped, so no node process
+/// starts.
+async fn spawn_sender_and_receiver(
+    daemon: &mut Daemon,
+    dataflow_id: Uuid,
+    debug: bool,
+    local_sender: bool,
+) -> flume::Receiver<eyre::Result<Timestamped<InterDaemonEvent>>> {
+    let (events_tx, events_rx) = flume::bounded(100);
+    daemon.remote_daemon_events_tx = Some(events_tx);
+    let descriptor: Descriptor = serde_json::from_value(serde_json::json!({
+        "nodes": [
+            { "id": "sender", "path": "/usr/bin/true", "outputs": ["out"] },
+            { "id": "receiver", "path": "/usr/bin/true", "inputs": { "in": "sender/out" } },
+        ],
+        "debug": { "enable_debug_inspection": debug },
+    }))
+    .unwrap();
+    let nodes = descriptor.resolve_aliases_and_set_defaults().unwrap();
+    let spawn_nodes = nodes
+        .keys()
+        .filter(|id| local_sender || id.as_ref() != "sender")
+        .cloned()
+        .collect();
+    let base = std::env::temp_dir();
+    let _spawn = daemon
+        .spawn_dataflow(
+            None,
+            dataflow_id,
+            base,
+            nodes,
+            descriptor,
+            spawn_nodes,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    events_rx
+}
+
+/// A zenoh session of its own, connected to `daemon`'s (a `loopback_daemon`):
+/// what the coordinator or a user's zenoh client is, as seen from the daemon.
+async fn other_zenoh_session(daemon: &Daemon) -> zenoh::Session {
+    let endpoints = [daemon
+        .zenoh_listen_endpoint
+        .clone()
+        .expect("a `loopback_daemon` listens on a reserved endpoint")];
+    let session =
+        dora_core::topics::open_zenoh_session_with_listen(dora_core::topics::ZenohSessionParams {
+            connect_endpoints: &endpoints,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .0;
+    // Return only once linked, so a test's own retry budget isn't spent on
+    // connecting.
+    let daemon_zid = daemon.zenoh_session.zid();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !session
+        .info()
+        .peers_zid()
+        .await
+        .any(|zid| zid == daemon_zid)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the other session never linked to the test daemon"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    session
+}
+
+/// `dora topic pub` sends its message as the coordinator, on the output's
+/// control topic. A receiver on the producer's own daemon must get it, not
+/// only receivers on other daemons (dora-rs/dora#4553).
+#[tokio::test(flavor = "multi_thread")]
+async fn topic_pub_reaches_a_receiver_on_the_producers_daemon() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let clock = Arc::new(HLC::default());
+    let mut daemon = loopback_daemon(coordinator_sender, clock.clone()).await;
+    let dataflow_id = Uuid::new_v4();
+    // The coordinator accepts `topic pub` only for a `--debug` dataflow.
+    let events_rx = spawn_sender_and_receiver(&mut daemon, dataflow_id, DEBUG, LOCAL_SENDER).await;
+
+    let (received, seq) =
+        topic_pub_until_received(&daemon, &events_rx, dataflow_id, "sender", "out").await;
+    match received.inner {
+        InterDaemonEvent::Output {
+            node_id,
+            output_id,
+            data,
+            ..
+        } => {
+            assert_eq!(node_id, NodeId::from("sender".to_string()));
+            assert_eq!(output_id, DataId::from("out".to_string()));
+            assert_eq!(data.as_deref(), Some(&[seq][..]));
+        }
+        other => panic!("expected the published output, got {other:?}"),
+    }
+}
+
+/// Publishes on `node/output`'s control topic from another session, as
+/// `dora topic pub` does through the coordinator, until the daemon forwards
+/// one of the messages to `events_rx` (messages for other outputs are
+/// skipped). Each message carries its own sequence
+/// number as payload; returns the received event and that number.
+async fn topic_pub_until_received(
+    daemon: &Daemon,
+    events_rx: &flume::Receiver<eyre::Result<Timestamped<InterDaemonEvent>>>,
+    dataflow_id: Uuid,
+    node: &str,
+    output: &str,
+) -> (Timestamped<InterDaemonEvent>, u8) {
+    let coordinator = other_zenoh_session(daemon).await;
+    let node = NodeId::from(node.to_string());
+    let output = DataId::from(output.to_string());
+    let topic = dora_core::topics::zenoh_daemon_control_topic(dataflow_id, &node, &output);
+    let clock = HLC::default();
+
+    // The daemon's subscription reaches the other session asynchronously,
+    // so a put before that arrives is lost; keep publishing until one lands.
+    for seq in 0..=u8::MAX {
+        let injected = Timestamped {
+            inner: InterDaemonEvent::Output {
+                dataflow_id,
+                node_id: node.clone(),
+                output_id: output.clone(),
+                metadata: metadata::Metadata::new(clock.new_timestamp()),
+                data: Some(AVec::from_slice(128, &[seq])),
+            },
+            timestamp: clock.new_timestamp(),
+        }
+        .serialize()
+        .unwrap();
+        coordinator.put(&topic, injected).await.unwrap();
+        if let Ok(Ok(event)) =
+            tokio::time::timeout(Duration::from_millis(100), events_rx.recv_async()).await
+        {
+            let event = event.unwrap();
+            let InterDaemonEvent::Output {
+                node_id,
+                output_id,
+                data,
+                ..
+            } = &event.inner
+            else {
+                panic!("expected the published output, got {event:?}");
+            };
+            // A late message for another output, left over from an earlier call.
+            if (node_id, output_id) != (&node, &output) {
+                continue;
+            }
+            let seq = data.as_deref().expect("published with data")[0];
+            return (event, seq);
+        }
+    }
+    panic!("the daemon never received a message published on {topic}");
+}
+
+/// Fails if the message numbered `seq` arrives again within 300 ms: the
+/// daemon subscribed to its control topic more than once.
+async fn assert_not_received_again(
+    events_rx: &flume::Receiver<eyre::Result<Timestamped<InterDaemonEvent>>>,
+    seq: u8,
+) {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for event in events_rx.drain() {
+        if let InterDaemonEvent::Output { data, .. } = event.unwrap().inner {
+            assert_ne!(
+                data.as_deref(),
+                Some(&[seq][..]),
+                "message {seq} arrived twice"
+            );
+        }
+    }
+}
+
+/// A `--debug` dataflow on `daemon` whose output `src/val`, of a node on this
+/// daemon, has no receiver yet, as `dora node connect` / `dora node add` find
+/// it.
+fn debug_dataflow_with_receiverless_source(
+    daemon: &mut Daemon,
+    dataflow_id: Uuid,
+) -> flume::Receiver<eyre::Result<Timestamped<InterDaemonEvent>>> {
+    let (events_tx, events_rx) = flume::bounded(100);
+    daemon.remote_daemon_events_tx = Some(events_tx);
+    let mut df = test_dataflow();
+    df.id = dataflow_id;
+    df.enable_debug_inspection = true;
+    // Outputs without receivers are pinned to the daemon path, which
+    // `dora node connect` requires.
+    let pinned = BTreeMap::from([(
+        DataId::from("val".to_string()),
+        dora_message::daemon_to_node::OutputRouting {
+            daemon_only: true,
+            ..Default::default()
+        },
+    )]);
+    let src = NodeId::from("src".to_string());
+    df.running_nodes.insert(
+        src.clone(),
+        running_node_with(BTreeMap::new(), Some(pinned)),
+    );
+    // As spawn does for every node of this daemon.
+    df.runtime_params.entry(src).or_default();
+    daemon.running.insert(dataflow_id, df);
+    events_rx
+}
+
+/// A receiver connected at runtime (`dora node connect`) to a node on the
+/// same daemon gets `dora topic pub` messages too, and a second one does not
+/// make the daemon subscribe twice (each message would arrive twice).
+#[tokio::test(flavor = "multi_thread")]
+async fn topic_pub_reaches_receivers_connected_at_runtime() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = loopback_daemon(coordinator_sender, Arc::new(HLC::default())).await;
+    let dataflow_id = Uuid::new_v4();
+    let events_rx = debug_dataflow_with_receiverless_source(&mut daemon, dataflow_id);
+
+    for target in ["sink-a", "sink-b"] {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = daemon
+            .handle_coordinator_event(
+                DaemonCoordinatorEvent::AddMapping {
+                    dataflow_id,
+                    source_node: NodeId::from("src".to_string()),
+                    source_output: DataId::from("val".to_string()),
+                    target_node: NodeId::from(target.to_string()),
+                    target_input: DataId::from("inp".to_string()),
+                },
+                reply_tx,
+            )
+            .await
+            .expect("AddMapping must not fail the daemon loop");
+        match reply_rx.await.expect("a reply must be sent") {
+            Some(DaemonCoordinatorReply::AddMappingResult(Ok(()))) => {}
+            other => panic!("expected AddMapping to succeed, got {other:?}"),
+        }
+    }
+
+    let (_, seq) = topic_pub_until_received(&daemon, &events_rx, dataflow_id, "src", "val").await;
+    assert_not_received_again(&events_rx, seq).await;
+}
+
+/// `dora node connect` of an edge that already exists, from a node on another
+/// daemon (a retry, say), adds no second subscription next to the one that
+/// edge got at spawn: every message from that daemon would arrive twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconnecting_an_edge_from_another_daemon_keeps_one_subscription() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = loopback_daemon(coordinator_sender, Arc::new(HLC::default())).await;
+    let dataflow_id = Uuid::new_v4();
+    let events_rx = spawn_sender_and_receiver(&mut daemon, dataflow_id, DEBUG, !LOCAL_SENDER).await;
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let _ = daemon
+        .handle_coordinator_event(
+            DaemonCoordinatorEvent::AddMapping {
+                dataflow_id,
+                source_node: NodeId::from("sender".to_string()),
+                source_output: DataId::from("out".to_string()),
+                target_node: NodeId::from("receiver".to_string()),
+                target_input: DataId::from("in".to_string()),
+            },
+            reply_tx,
+        )
+        .await
+        .expect("AddMapping must not fail the daemon loop");
+    match reply_rx.await.expect("a reply must be sent") {
+        Some(DaemonCoordinatorReply::AddMappingResult(Ok(()))) => {}
+        other => panic!("expected the existing edge to be accepted, got {other:?}"),
+    }
+
+    let (_, seq) =
+        topic_pub_until_received(&daemon, &events_rx, dataflow_id, "sender", "out").await;
+    assert_not_received_again(&events_rx, seq).await;
+}
+
+/// A node added at runtime (`dora node add`) with an input from a node on the
+/// same daemon gets `dora topic pub` messages too.
+// Spawns `/usr/bin/true` for real.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn topic_pub_reaches_a_node_added_at_runtime() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = loopback_daemon(coordinator_sender, Arc::new(HLC::default())).await;
+    let dataflow_id = Uuid::new_v4();
+    let events_rx = debug_dataflow_with_receiverless_source(&mut daemon, dataflow_id);
+
+    let descriptor: Descriptor = serde_json::from_value(serde_json::json!({
+        "nodes": [ {
+            "id": "late",
+            "path": "/usr/bin/true",
+            "inputs": { "in": "src/val", "own": "late/out" },
+            "outputs": ["out"],
+        } ],
+    }))
+    .unwrap();
+    let node = descriptor
+        .resolve_aliases_and_set_defaults()
+        .unwrap()
+        .into_values()
+        .next()
+        .unwrap();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let _ = daemon
+        .handle_coordinator_event(
+            DaemonCoordinatorEvent::AddNode {
+                dataflow_id,
+                node,
+                uv: false,
+            },
+            reply_tx,
+        )
+        .await
+        .expect("AddNode must not fail the daemon loop");
+    match reply_rx.await.expect("a reply must be sent") {
+        Some(DaemonCoordinatorReply::AddNodeResult(Ok(()))) => {}
+        other => panic!("expected AddNode to succeed, got {other:?}"),
+    }
+
+    topic_pub_until_received(&daemon, &events_rx, dataflow_id, "src", "val").await;
+    // A self-loop: the added node feeds itself.
+    topic_pub_until_received(&daemon, &events_rx, dataflow_id, "late", "out").await;
+}
+
+/// A producer added at runtime whose output already has a receiver on this
+/// daemon (added before it, or left from a removed incarnation) gets
+/// `dora topic pub` to that receiver too.
+// Spawns `/usr/bin/true` for real.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn topic_pub_reaches_a_receiver_added_before_its_producer() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = loopback_daemon(coordinator_sender, Arc::new(HLC::default())).await;
+    let dataflow_id = Uuid::new_v4();
+    let events_rx = debug_dataflow_with_receiverless_source(&mut daemon, dataflow_id);
+
+    for node in [
+        serde_json::json!({ "id": "sink", "path": "/usr/bin/true", "inputs": { "in": "late/val" } }),
+        serde_json::json!({ "id": "late", "path": "/usr/bin/true", "outputs": ["val"] }),
+    ] {
+        let descriptor: Descriptor =
+            serde_json::from_value(serde_json::json!({ "nodes": [node] })).unwrap();
+        let node = descriptor
+            .resolve_aliases_and_set_defaults()
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = daemon
+            .handle_coordinator_event(
+                DaemonCoordinatorEvent::AddNode {
+                    dataflow_id,
+                    node,
+                    uv: false,
+                },
+                reply_tx,
+            )
+            .await
+            .expect("AddNode must not fail the daemon loop");
+        match reply_rx.await.expect("a reply must be sent") {
+            Some(DaemonCoordinatorReply::AddNodeResult(Ok(()))) => {}
+            other => panic!("expected AddNode to succeed, got {other:?}"),
+        }
+    }
+
+    topic_pub_until_received(&daemon, &events_rx, dataflow_id, "late", "val").await;
+}
+
+/// A node added at runtime whose input comes from a node of this daemon that
+/// is not running right now (it exited, or is still starting) gets
+/// `dora topic pub` messages too: the producer is still this daemon's.
+// Spawns `/usr/bin/true` for real.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn topic_pub_reaches_a_node_added_while_its_producer_is_not_running() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = loopback_daemon(coordinator_sender, Arc::new(HLC::default())).await;
+    let dataflow_id = Uuid::new_v4();
+    let events_rx = debug_dataflow_with_receiverless_source(&mut daemon, dataflow_id);
+    // `src` exited: gone from `running_nodes`, still a node of this daemon.
+    daemon
+        .running
+        .get_mut(&dataflow_id)
+        .unwrap()
+        .running_nodes
+        .remove(&NodeId::from("src".to_string()));
+
+    let descriptor: Descriptor = serde_json::from_value(serde_json::json!({
+        "nodes": [ { "id": "late", "path": "/usr/bin/true", "inputs": { "in": "src/val" } } ],
+    }))
+    .unwrap();
+    let node = descriptor
+        .resolve_aliases_and_set_defaults()
+        .unwrap()
+        .into_values()
+        .next()
+        .unwrap();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let _ = daemon
+        .handle_coordinator_event(
+            DaemonCoordinatorEvent::AddNode {
+                dataflow_id,
+                node,
+                uv: false,
+            },
+            reply_tx,
+        )
+        .await
+        .expect("AddNode must not fail the daemon loop");
+    match reply_rx.await.expect("a reply must be sent") {
+        Some(DaemonCoordinatorReply::AddNodeResult(Ok(()))) => {}
+        other => panic!("expected AddNode to succeed, got {other:?}"),
+    }
+
+    topic_pub_until_received(&daemon, &events_rx, dataflow_id, "src", "val").await;
+}
+
+/// An added node whose input comes from a node that is not on this daemon (a
+/// coordinator from before #3675 can still send that) gets no `topic pub`
+/// subscription: this daemon would otherwise start pulling that remote
+/// output, which it never did for such a node.
+// Spawns `/usr/bin/true` for real.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn node_added_with_a_remote_source_adds_no_subscription() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = loopback_daemon(coordinator_sender, Arc::new(HLC::default())).await;
+    let dataflow_id = Uuid::new_v4();
+    let _events_rx = debug_dataflow_with_receiverless_source(&mut daemon, dataflow_id);
+
+    let descriptor: Descriptor = serde_json::from_value(serde_json::json!({
+        "nodes": [ { "id": "late", "path": "/usr/bin/true", "inputs": { "in": "elsewhere/val" } } ],
+    }))
+    .unwrap();
+    let node = descriptor
+        .resolve_aliases_and_set_defaults()
+        .unwrap()
+        .into_values()
+        .next()
+        .unwrap();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let _ = daemon
+        .handle_coordinator_event(
+            DaemonCoordinatorEvent::AddNode {
+                dataflow_id,
+                node,
+                uv: false,
+            },
+            reply_tx,
+        )
+        .await
+        .expect("AddNode must not fail the daemon loop");
+    match reply_rx.await.expect("a reply must be sent") {
+        Some(DaemonCoordinatorReply::AddNodeResult(Ok(()))) => {}
+        other => panic!("expected AddNode to succeed, got {other:?}"),
+    }
+    assert!(daemon.running[&dataflow_id].control_subscribed.is_empty());
+}
+
+/// Without `enable_debug_inspection` the coordinator refuses `topic pub`, so
+/// the daemon adds no subscription for a local output: nothing published on
+/// its control topic reaches the daemon.
+#[tokio::test(flavor = "multi_thread")]
+async fn non_debug_dataflow_adds_no_subscription_for_local_outputs() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let clock = Arc::new(HLC::default());
+    let mut daemon = loopback_daemon(coordinator_sender, clock.clone()).await;
+    let dataflow_id = Uuid::new_v4();
+    let events_rx = spawn_sender_and_receiver(&mut daemon, dataflow_id, !DEBUG, LOCAL_SENDER).await;
+
+    let other = other_zenoh_session(&daemon).await;
+    let sender = NodeId::from("sender".to_string());
+    let out = DataId::from("out".to_string());
+    let topic = dora_core::topics::zenoh_daemon_control_topic(dataflow_id, &sender, &out);
+    let message = Timestamped {
+        inner: InterDaemonEvent::Output {
+            dataflow_id,
+            node_id: sender,
+            output_id: out,
+            metadata: metadata::Metadata::new(clock.new_timestamp()),
+            data: None,
+        },
+        timestamp: clock.new_timestamp(),
+    }
+    .serialize()
+    .unwrap();
+    // A second after the link is up: a subscription, if declared, was
+    // declared before that, during spawn.
+    for _ in 0..10 {
+        other.put(&topic, message.clone()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        events_rx.is_empty(),
+        "a non-debug dataflow received a published message"
+    );
+}
+
+/// A daemon without an inter-daemon channel (`dora run`: no coordinator, so
+/// no `dora topic pub`) must still start a `--debug` dataflow whose outputs
+/// all go to local receivers.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_dataflow_spawns_without_an_inter_daemon_channel() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = daemon_reporting_to(coordinator_sender, Arc::new(HLC::default())).await;
+    assert!(daemon.remote_daemon_events_tx.is_none());
+    let descriptor: Descriptor = serde_json::from_value(serde_json::json!({
+        "nodes": [
+            { "id": "sender", "path": "/usr/bin/true", "outputs": ["out"] },
+            { "id": "receiver", "path": "/usr/bin/true", "inputs": { "in": "sender/out" } },
+        ],
+        // `dora run --debug`: only the missing channel keeps the daemon from
+        // subscribing.
+        "debug": { "enable_debug_inspection": true },
+    }))
+    .unwrap();
+    let nodes = descriptor.resolve_aliases_and_set_defaults().unwrap();
+    let spawn_nodes = nodes.keys().cloned().collect();
+    let result = daemon
+        .spawn_dataflow(
+            None,
+            Uuid::new_v4(),
+            std::env::temp_dir(),
+            nodes,
+            descriptor,
+            spawn_nodes,
+            false,
+            None,
+        )
+        .await;
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
+/// The daemon's own subscription on a local output's control topic must not
+/// count as a subscriber of that topic: a `--debug` dataflow would then
+/// publish every output for nobody (#3809), and the daemon would read its
+/// own messages back and deliver them a second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn own_control_subscriber_neither_triggers_publishing_nor_echoes() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let clock = Arc::new(HLC::default());
+    let mut daemon = loopback_daemon(coordinator_sender, clock.clone()).await;
+    let dataflow_id = Uuid::new_v4();
+    let events_rx = spawn_sender_and_receiver(&mut daemon, dataflow_id, DEBUG, LOCAL_SENDER).await;
+
+    for _ in 0..3 {
+        daemon
+            .send_out(
+                dataflow_id,
+                NodeId::from("sender".to_string()),
+                DataId::from("out".to_string()),
+                metadata::Metadata::new(clock.new_timestamp()),
+                Some(DataMessage::Vec(AVec::from_slice(128, &[1u8, 2, 3]))),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let sent = daemon.running[&dataflow_id]
+        .net_messages_sent
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        sent, 0,
+        "published to a control topic only the daemon itself subscribes to"
+    );
+    assert!(
+        events_rx.is_empty(),
+        "the daemon received its own published output back"
+    );
 }
 
 // -- Regression tests for dora-rs/dora#3201: a receiver whose event

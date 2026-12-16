@@ -35,7 +35,10 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 use uuid::Uuid;
-use zenoh::qos::{CongestionControl, Priority};
+use zenoh::{
+    qos::{CongestionControl, Priority},
+    sample::Locality,
+};
 
 /// Cap on `Daemon::warned_late_outputs`, so a daemon that serves many
 /// dataflows cannot accumulate an entry per (dataflow, node) forever.
@@ -119,6 +122,11 @@ async fn control_publisher<'a>(
         tracing::debug!("declaring control publisher on {publish_topic}");
         let publisher = session
             .declare_publisher(publish_topic)
+            // Only other sessions: this daemon also subscribes here, for
+            // `dora topic pub` on a local output (dora-rs/dora#4553). With the
+            // default `Locality::Any` it would read its own outputs back, and
+            // its own subscriber would count as a match for `has_subscribers`.
+            .allowed_destination(Locality::Remote)
             .congestion_control(CongestionControl::Drop)
             .express(true)
             .priority(Priority::RealTime)
