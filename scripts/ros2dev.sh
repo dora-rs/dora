@@ -19,7 +19,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-COMPOSE=(docker compose -f docker-compose.ros2dev.yml)
+COMPOSE=(docker compose -f docker/docker-compose.ros2dev.yml)
 
 require_daemon() {
   if ! docker info >/dev/null 2>&1; then

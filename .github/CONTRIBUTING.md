@@ -33,9 +33,9 @@ cargo fmt --all
 3. **Review**: Run `cargo clippy` and `cargo fmt` before submitting
 4. **Commit**: Use conventional commit format: `type(scope): description`
    - Types: `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `perf`, `ci`
-5. **Changelog**: Don't edit [`Changelog.md`](Changelog.md) in your PR; the maintainers write the entries when they prepare a release. If users can notice the change, say in the PR description what changed for them and anything they have to do, so the entry can be written from it.
+5. **Changelog**: Don't edit [`Changelog.md`](../Changelog.md) in your PR; the maintainers write the entries when they prepare a release. If users can notice the change, say in the PR description what changed for them and anything they have to do, so the entry can be written from it.
 
-See [docs/testing-guide.md](docs/testing-guide.md) for detailed testing patterns.
+See [docs/testing-guide.md](../docs/testing-guide.md) for detailed testing patterns.
 
 ## Continuous Integration (CI)
 

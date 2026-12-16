@@ -3,7 +3,7 @@ set -euo pipefail
 
 DISTRO=$1 CASE=$2 PROJECT=$3 SERVICE=$4
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
-compose=(docker compose -f "$ROOT/docker-compose.ros2-zenoh.yml" --profile "$DISTRO" -p "$PROJECT")
+compose=(docker compose -f "$ROOT/docker/docker-compose.ros2-zenoh.yml" --profile "$DISTRO" -p "$PROJECT")
 
 case "$CASE" in
   topic-pub) peer="topic_peer.py subscribe" ;;
