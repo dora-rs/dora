@@ -473,7 +473,7 @@ impl<E> KeyedQueue<E> {
 ///   placed in their chronological order. When yielding the next event, the scheduler iterates over
 ///   these queues in least-recently used order. This means that the queue corresponding to the
 ///   last yielded event will be checked last. The scheduler will return the oldest event from the
-///   first non-empty queue.
+///   first non-empty queue. Initially, the configured inputs are checked in ascending ID order.
 ///
 ///   The side effect of this change is that inputs events of different IDs are no longer in their
 ///   chronological order. This might lead to unexpected results for input events that are caused by
@@ -542,9 +542,13 @@ impl Scheduler {
         event_queues: HashMap<DataId, (usize, VecDeque<EventItem>)>,
         queue_policies: HashMap<DataId, QueuePolicy>,
     ) -> Self {
-        let topic = VecDeque::from_iter(event_queues.keys().cloned());
+        // Start the LRU order sorted by id, not in `HashMap` order, which is
+        // randomized per map and made the first round of inputs vary from run
+        // to run (dora-rs/dora#4573).
+        let mut last_used: Vec<_> = event_queues.keys().cloned().collect();
+        last_used.sort_unstable();
         Self {
-            last_used: topic,
+            last_used: last_used.into(),
             event_queues,
             queue_policies,
             dropped: HashMap::new(),
@@ -1497,6 +1501,72 @@ mod tests {
             sched.non_input.iter().any(is_all_inputs_closed),
             "AllInputsClosed must survive non-input queue overflow"
         );
+    }
+
+    // ---- dora-rs/dora#4573: initial input order is by id, not hash order ----
+
+    /// A scheduler with an empty queue of capacity 10 for each of `ids`.
+    fn scheduler_for(ids: &[&str]) -> Scheduler {
+        let queues = ids
+            .iter()
+            .map(|id| (DataId::from(id.to_string()), (10, VecDeque::new())))
+            .collect();
+        Scheduler::with_policies(queues, HashMap::new())
+    }
+
+    /// Drain the scheduler, returning the input id of each yielded input.
+    fn drain_input_ids(sched: &mut Scheduler) -> Vec<String> {
+        std::iter::from_fn(|| sched.next())
+            .filter_map(|e| input_id(&e).map(ToString::to_string))
+            .collect()
+    }
+
+    // `with_policies` takes a `HashMap`, whose iteration order is randomized
+    // per map. Seeding the LRU order from it made the first round of ready
+    // inputs come out in a different order from run to run. Each `HashMap`
+    // gets fresh hash keys, so 64 schedulers would expose hash order.
+    #[test]
+    fn initial_input_order_is_sorted_by_id() {
+        let ids = ["delta", "alpha", "echo", "charlie", "bravo"];
+        for _ in 0..64 {
+            let mut sched = scheduler_for(&ids);
+            for id in ids {
+                sched.add_event(make_input(id, MetadataParameters::new()));
+            }
+            assert_eq!(
+                drain_input_ids(&mut sched),
+                ["alpha", "bravo", "charlie", "delta", "echo"]
+            );
+        }
+    }
+
+    // After the sorted start, the served id moves to the back and empty queues
+    // are skipped without being rotated.
+    #[test]
+    fn lru_rotation_after_sorted_start() {
+        let mut sched = scheduler_for(&["c", "b", "a"]);
+        for id in ["a", "a", "c"] {
+            sched.add_event(make_input(id, MetadataParameters::new()));
+        }
+        // `b` is empty and skipped; `a` rotates behind `c`.
+        assert_eq!(drain_input_ids(&mut sched), ["a", "c", "a"]);
+
+        // LRU order is now [b, c, a]: `b` was never served, so it goes first.
+        for id in ["a", "b"] {
+            sched.add_event(make_input(id, MetadataParameters::new()));
+        }
+        assert_eq!(drain_input_ids(&mut sched), ["b", "a"]);
+    }
+
+    // An input with no configured queue joins the LRU order behind the
+    // configured inputs, whatever its id.
+    #[test]
+    fn unconfigured_input_starts_after_sorted_inputs() {
+        let mut sched = scheduler_for(&["c", "b"]);
+        for id in ["a", "c", "b"] {
+            sched.add_event(make_input(id, MetadataParameters::new()));
+        }
+        assert_eq!(drain_input_ids(&mut sched), ["b", "c", "a"]);
     }
 
     // A daemon `Stop` keeps its priority, even past a held `AllInputsClosed`.
