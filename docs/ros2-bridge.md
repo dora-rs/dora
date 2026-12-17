@@ -290,7 +290,7 @@ Event::Input { id, metadata, data } => {
 }
 ```
 
-Responses can arrive in any order -- the bridge correlates them by `request_id`, not by arrival order. Stale pending requests are evicted after 30 seconds. The maximum pending request queue is 64 -- additional requests are dropped when full.
+Responses can arrive in any order -- the bridge correlates them by `request_id`, not by arrival order. Stale pending requests are evicted after 30 seconds. The maximum pending request queue is 64 -- when it is full, additional requests are dropped on DDS and get the error reply `service request queue full` on Zenoh.
 
 ### Service Wait and Timeouts
 
@@ -1413,7 +1413,7 @@ have their own notes under [Discovery & RMW notes](#discovery--rmw-notes-native-
 - **`AMENT_PREFIX_PATH` required**: The bridge fails at startup if no ROS2 message definitions are found.
 - **Max 64 topics**: Multi-topic mode supports at most 64 topics per bridge node.
 - **Max 8 concurrent action goals**: Additional goals receive `Aborted` status (DDS without a `goal_response` input) or are rejected (native Zenoh, or with a `goal_response` input) when the limit is reached.
-- **Max 64 pending service requests (server)**: Requests are dropped when the queue is full.
+- **Max 64 pending service requests (server)**: When the queue is full, a request is dropped on DDS; on the Zenoh transport it gets the error reply `service request queue full`.
 
 ### Distro constraint
 
