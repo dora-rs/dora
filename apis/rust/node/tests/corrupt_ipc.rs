@@ -64,3 +64,40 @@ fn a_stream_cut_inside_the_end_marker_is_an_error() {
     bytes.truncate(bytes.len() - 4);
     assert_both_reject(&bytes);
 }
+
+/// Non-IPC garbage (all-zero, all-0xFF, and plain ASCII) must be rejected
+/// cleanly without panicking.
+#[test]
+fn garbage_bytes_are_an_error() {
+    for payload in [
+        vec![0u8; 8],
+        vec![0u8; 64],
+        vec![0xFFu8; 16],
+        b"not an arrow ipc stream".to_vec(),
+    ] {
+        assert_both_reject(&payload);
+    }
+}
+
+/// A continuation marker followed by a huge metadata length (`i32::MAX`) must
+/// fail with an error rather than attempting a huge allocation or panicking.
+#[test]
+fn huge_metadata_length_is_an_error() {
+    let bytes = hex("ffffffffffffff7f0000000000000000");
+    assert_both_reject(&bytes);
+}
+
+/// Truncating a valid IPC stream at any prefix length (other than stripping
+/// the entire optional 8-byte EOS marker) must be rejected by both decoders
+/// without panicking.
+#[test]
+fn every_truncated_prefix_of_valid_stream_is_an_error() {
+    let valid = encode_arrow_ipc(&vec![10u64, 20, 30, 40].into_arrow()).unwrap();
+    let without_eos = valid.len() - 8;
+    for len in 0..valid.len() {
+        if len == without_eos {
+            continue;
+        }
+        assert_both_reject(&valid[..len]);
+    }
+}
