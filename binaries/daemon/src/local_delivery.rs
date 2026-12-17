@@ -73,6 +73,11 @@ pub(crate) struct DrainSignal {
     /// Set when the node dropped its event stream deliberately, so a held
     /// delivery that finds its channel closed afterwards is not a loss.
     pub stream_dropped: AtomicBool,
+    /// Set while the node's `NextEvent` waits for an event this daemon does
+    /// not have yet (see `node_communication::Parked`). The node is waiting
+    /// on the daemon, not hung, so the health check does not count the wait
+    /// as silence.
+    pub parked: AtomicBool,
     /// Held deliveries per input, and the close events waiting for them.
     holds: Mutex<Holds>,
 }
