@@ -83,6 +83,54 @@ impl NodeConfigV2 {
             output_routing: None,
         }
     }
+
+    /// Moves the fields out into an exhaustive struct.
+    ///
+    /// Internal to dora: the code that consumes the config destructures the
+    /// result without `..`, so a newly added field fails to compile there
+    /// until it is handled.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> NodeConfigV2Parts {
+        let Self {
+            dataflow_id,
+            node_id,
+            run_config,
+            daemon_communication,
+            dataflow_descriptor,
+            dynamic,
+            write_events_to,
+            restart_count,
+            output_routing,
+        } = self;
+        NodeConfigV2Parts {
+            dataflow_id,
+            node_id,
+            run_config,
+            daemon_communication,
+            dataflow_descriptor,
+            dynamic,
+            write_events_to,
+            restart_count,
+            output_routing,
+        }
+    }
+}
+
+/// The fields of a [`NodeConfigV2`], from [`NodeConfigV2::into_parts`].
+///
+/// Exhaustive on purpose, and internal to dora: it gains every field that
+/// `NodeConfigV2` gains.
+#[doc(hidden)]
+pub struct NodeConfigV2Parts {
+    pub dataflow_id: DataflowId,
+    pub node_id: NodeId,
+    pub run_config: NodeRunConfig,
+    pub daemon_communication: Option<DaemonCommunication>,
+    pub dataflow_descriptor: serde_yaml::Value,
+    pub dynamic: bool,
+    pub write_events_to: Option<PathBuf>,
+    pub restart_count: u32,
+    pub output_routing: Option<BTreeMap<DataId, OutputRouting>>,
 }
 
 /// The configuration of a runtime node and its operators, passed from the
@@ -102,6 +150,21 @@ impl RuntimeConfigV2 {
     pub fn new(node: NodeConfigV2, operators: Vec<OperatorDefinition>) -> Self {
         Self { node, operators }
     }
+
+    /// Moves the fields out into an exhaustive struct; see
+    /// [`NodeConfigV2::into_parts`].
+    #[doc(hidden)]
+    pub fn into_parts(self) -> RuntimeConfigV2Parts {
+        let Self { node, operators } = self;
+        RuntimeConfigV2Parts { node, operators }
+    }
+}
+
+/// The fields of a [`RuntimeConfigV2`], from [`RuntimeConfigV2::into_parts`].
+#[doc(hidden)]
+pub struct RuntimeConfigV2Parts {
+    pub node: NodeConfigV2,
+    pub operators: Vec<OperatorDefinition>,
 }
 
 #[cfg(test)]

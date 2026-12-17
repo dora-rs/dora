@@ -777,6 +777,14 @@ NON_POSTCARD_MODULES = {
     "ws_protocol",
 }
 
+# Named-field modules whose readers and writers are built separately, so a
+# newer reader must decode an older writer's output: a node built against a
+# newer `dora-node-api` is spawned by an older daemon. A struct field added
+# there must be optional on decode (`#[serde(default)]`, or an `Option`),
+# otherwise the newer side rejects the older side's config. Elsewhere an
+# added named field stays a note.
+DEFAULT_REQUIRED_MODULES = {"node_config"}
+
 
 SERDE_WIRE_KEYS = (
     "rename",
@@ -823,6 +831,25 @@ def serde_wire_attrs(attrs: str) -> list[str]:
             if part.split("=")[0].strip() in SERDE_WIRE_KEYS:
                 kept.append(collapse_ws(part))
     return sorted(kept)
+
+
+def has_serde_default(attrs: str) -> bool:
+    """Whether `attrs` hold a serde `default` (bare or `default = "path"`)."""
+    return any(
+        part.split("=")[0].strip() == "default"
+        for attr in re.findall(r"#\[serde\(([^\]]*)\)\]", attrs)
+        for part in split_top_level(attr)
+    )
+
+
+def optional_fields(entries: list[str], container_default: bool) -> list[str]:
+    """Names of the struct fields that may be missing when decoding."""
+    names = []
+    for entry in entries:
+        name, _, ty = normalize_member(entry).partition(":")
+        if container_default or has_serde_default(entry) or ty.strip().startswith("Option<"):
+            names.append(name.strip())
+    return names
 
 
 def normalize_member(entry: str) -> str:
@@ -898,11 +925,13 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
                 continue
             kind, name = item.group(1), item.group(2)
             rest = item.end()
+            optional: list[str] = []
             if rest < len(text) and text[rest] == "{":
                 body, i = balanced_block(text, rest)
-                members = [
-                    normalize_member(e) for e in split_top_level(body) if e.strip()
-                ]
+                entries = [e for e in split_top_level(body) if e.strip()]
+                members = [normalize_member(e) for e in entries]
+                if kind == "struct":
+                    optional = optional_fields(entries, has_serde_default(joined))
             elif rest < len(text) and text[rest] == "(":
                 body, i = balanced_block(text, rest, "(", ")")
                 members = [
@@ -916,6 +945,7 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
                 "kind": kind,
                 "members": members,
                 "container": serde_wire_attrs(joined),
+                "optional": optional,
             }
     return types
 
@@ -1012,6 +1042,19 @@ def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]
                 reorder_note=note,
             )
         )
+        if old_type["kind"] == "struct" and name.split("::")[0] in DEFAULT_REQUIRED_MODULES:
+            old_names = {m.partition(":")[0].strip() for m in old_members}
+            for member in new_members:
+                field = member.partition(":")[0].strip()
+                if field not in old_names and field not in new_type.get("optional", []):
+                    findings.append(
+                        Finding(
+                            BREAK,
+                            f"`{name}` field `{field}` was added without "
+                            "#[serde(default)] (and is not an Option), so a newer "
+                            "reader rejects what an older writer sends",
+                        )
+                    )
     return findings
 
 

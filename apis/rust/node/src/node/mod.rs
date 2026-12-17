@@ -27,7 +27,7 @@ use dora_message::{
         FIN, FLUSH, FRAMING, FRAMING_ARROW_IPC, Metadata, MetadataParameters, Parameter,
         SCHEMA_HASH, SEGMENT_ID, SEQ, SESSION_ID,
     },
-    node_config::NodeConfigV2,
+    node_config::{NodeConfigV2, NodeConfigV2Parts},
     node_to_daemon::{DaemonRequest, DataMessage},
 };
 use eyre::WrapErr;
@@ -1225,7 +1225,7 @@ impl DoraNode {
         // stalls (dora-rs/dora#2856). A no-op on every other spawn path.
         crate::orphan_guard::arm_if_run_child();
 
-        let NodeConfigV2 {
+        let NodeConfigV2Parts {
             dataflow_id,
             node_id,
             run_config,
@@ -1235,8 +1235,7 @@ impl DoraNode {
             write_events_to,
             restart_count,
             output_routing,
-            ..
-        } = node_config;
+        } = node_config.into_parts();
         let clock = Arc::new(uhlc::HLC::default());
         let input_config = run_config.inputs.clone();
 

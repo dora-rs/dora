@@ -284,17 +284,40 @@ class JsonVariantBodyTest(unittest.TestCase):
         self.assertEqual(findings[0].level, BREAK)
 
     def test_node_config_is_named_on_the_wire(self):
-        # NodeConfigV2 travels as YAML/JSON, so appending a field only warns,
-        # while the same addition in the postcard `daemon_to_node` breaks.
+        # NodeConfigV2 travels as YAML/JSON, so appending a field that may be
+        # missing only warns, while the same addition in the postcard
+        # `daemon_to_node` breaks.
         struct = "#[derive(Serialize)] pub struct NodeConfigV2 {{ a: u8{extra} }}"
+        added = ", #[serde(default)] b: u8"
         for module, level in [("node_config.rs", WARN), ("daemon_to_node.rs", BREAK)]:
             findings = diff_wire_types(
                 parse_wire_types({module: struct.format(extra="")}),
-                parse_wire_types({module: struct.format(extra=", b: u8")}),
+                parse_wire_types({module: struct.format(extra=added)}),
             )
             levels = {f.level for f in findings}
             self.assertIn(level, levels, (module, findings))
             self.assertEqual(BREAK in levels, level == BREAK, (module, findings))
+
+    def test_node_config_field_must_be_optional_on_decode(self):
+        # A newer node decodes an older daemon's config, so a node_config
+        # field without a default breaks; serde(default), default = "path",
+        # a container default, or an Option do not.
+        struct = "#[derive(Deserialize)]{container} pub struct NodeConfigV2 {{ a: u8{extra} }}"
+        for container, extra, breaks in [
+            ("", ", b: u8", True),
+            ("", ", #[serde(default)] b: u8", False),
+            ("", ', #[serde(default = "two")] b: u8', False),
+            ("", ", #[serde(rename = \"c\")] b: u8", True),
+            ("", ", b: Option<u8>", False),
+            (" #[serde(default)]", ", b: u8", False),
+        ]:
+            findings = diff_wire_types(
+                parse_wire_types({"node_config.rs": struct.format(container=container, extra="")}),
+                parse_wire_types({"node_config.rs": struct.format(container=container, extra=extra)}),
+            )
+            self.assertEqual(
+                any(f.level == BREAK for f in findings), breaks, (container, extra, findings)
+            )
 
     def test_dispatch_is_keyed_on_the_module(self):
         # Through the real differ: the same struct-variant field addition is
