@@ -502,7 +502,9 @@ If a dataflow record write fails, the coordinator logs a warning and continues o
 
 ### Startup Recovery
 
-Nodes do not stop when the coordinator does. Their daemon keeps them running and tries to reconnect every second. If no attempt succeeds for 30 seconds, the daemon gives up and exits. While it is disconnected, the inputs the daemon produces itself, such as timer ticks, pause until it reconnects ([#4123](https://github.com/dora-rs/dora/issues/4123)).
+Nodes do not stop when the coordinator does. Their daemon keeps them running and tries to reconnect every second. The reconnect runs beside the daemon event loop rather than in place of it, so while it is disconnected the inputs the daemon produces itself, such as timer ticks, keep arriving, and `input_timeout` deadlines and node health checks keep being enforced. If no attempt succeeds for 30 seconds, the daemon gives up and exits ([#4123](https://github.com/dora-rs/dora/issues/4123)).
+
+While disconnected, the daemon forwards node logs to its own tracing output instead of waiting on the dead link, and it holds build and spawn results that complete in that window until the next connection. A link that stalls without closing is detected the same way: an outbound send that cannot be queued within a couple of seconds counts as a lost connection, so the daemon starts the reconnect instead of waiting on the writer.
 
 When the coordinator starts on a store that holds data from a previous run:
 
