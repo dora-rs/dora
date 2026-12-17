@@ -103,9 +103,33 @@ async fn send_log_line(
         .map_err(|_| ())
 }
 
+/// Tell the CLI that a topic subscription has ended because its dataflow
+/// finished, so `dora topic echo` and friends can exit.
+///
+/// Flush the frames already queued. The ended subscriber cannot enqueue more
+/// frames, and other subscriptions can keep publishing on the same connection.
+async fn send_topic_end(
+    ws_tx: &mut (impl futures::Sink<Message> + Unpin),
+    binary_rx: &mut mpsc::Receiver<crate::topic_subscriber::TopicFrame>,
+    subscription_id: Uuid,
+) -> Result<(), ()> {
+    for _ in 0..binary_rx.len() {
+        let Ok(frame) = binary_rx.try_recv() else {
+            break;
+        };
+        send_topic_frame(ws_tx, frame).await?;
+    }
+    let event = dora_message::ws_protocol::WsEvent {
+        event: "topic_end".to_owned(),
+        payload: serde_json::json!({ "subscription_id": subscription_id }),
+    };
+    let json = serde_json::to_string(&event).map_err(|_| ())?;
+    ws_tx.send(Message::Text(json.into())).await.map_err(|_| ())
+}
+
 /// Push one topic data frame to the CLI as `subscription_id ++ payload`.
 async fn send_topic_frame(
-    ws_tx: &mut futures::stream::SplitSink<WebSocket, Message>,
+    ws_tx: &mut (impl futures::Sink<Message> + Unpin),
     frame: crate::topic_subscriber::TopicFrame,
 ) -> Result<(), ()> {
     let mut data = Vec::with_capacity(16 + frame.payload.len());
@@ -197,7 +221,7 @@ pub(crate) async fn handle_control_ws(
     // cap are dropped and reported to the reader.
     let (log_tx, mut log_rx) = crate::log_subscriber::log_queue();
     // Channel for binary topic data frames
-    let (binary_tx, mut binary_rx) = crate::topic_subscriber::topic_frame_channel(64);
+    let (binary_tx, mut binary_rx, mut ended_rx) = crate::topic_subscriber::topic_frame_channel(64);
     let mut topic_subscriptions: Vec<Uuid> = Vec::new();
     let mut publish_session: Option<zenoh::Session> = None;
 
@@ -529,6 +553,12 @@ pub(crate) async fn handle_control_ws(
                     break;
                 }
             }
+            // A subscription whose dataflow has finished
+            Some(subscription_id) = ended_rx.recv() => {
+                if send_topic_end(&mut ws_tx, &mut binary_rx, subscription_id).await.is_err() {
+                    break;
+                }
+            }
         }
     }
 
@@ -765,24 +795,45 @@ mod tests {
         assert!(!same_machine("127.0.0.1:50000", None));
     }
 
-    /// A request whose reply is held back -- `WaitForBuild` is answered only
-    /// when the build ends -- must not stop the connection from forwarding
-    /// the log lines pushed to it meanwhile. Before the fix the WS loop sat in
-    /// `reply_rx.await`, so after 64 lines the coordinator's sends blocked
-    /// (and in production timed out, then dropped the subscriber). Pushes no
-    /// longer block, but an undrained queue still drops live lines past
-    /// `MAX_QUEUED_LOG_BYTES`, so the stand-in only replies once the client
-    /// has received every line: without the drain the test times out.
     #[tokio::test]
-    async fn logs_keep_flowing_while_a_reply_is_pending() {
-        use futures::{SinkExt as _, StreamExt as _};
-        use std::time::Duration;
-        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+    async fn topic_end_flush_only_sends_frames_queued_at_the_start() {
+        use crate::topic_subscriber::TopicFrame;
 
-        const LINES: usize = 500;
-        let (all_received_tx, all_received_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = mpsc::channel(2);
+        let ended_id = Uuid::new_v4();
+        let live_id = Uuid::new_v4();
+        tx.try_send(TopicFrame {
+            subscription_id: ended_id,
+            payload: Arc::new(vec![1]),
+        })
+        .unwrap();
 
-        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let mut messages = Vec::new();
+        {
+            let sink = futures::sink::unfold(&mut messages, |messages, message| {
+                if messages.is_empty() {
+                    // Another subscription publishes while the initial frame is sent.
+                    tx.try_send(TopicFrame {
+                        subscription_id: live_id,
+                        payload: Arc::new(vec![2]),
+                    })
+                    .unwrap();
+                }
+                messages.push(message);
+                std::future::ready(Ok::<_, ()>(messages))
+            });
+            futures::pin_mut!(sink);
+            send_topic_end(&mut sink, &mut rx, ended_id).await.unwrap();
+        }
+
+        assert!(matches!(
+            &messages[..],
+            [Message::Binary(_), Message::Text(_)]
+        ));
+        assert_eq!(rx.try_recv().unwrap().subscription_id, live_id);
+    }
+
+    async fn start_control_ws(event_tx: mpsc::Sender<Event>) -> SocketAddr {
         let clock = Arc::new(dora_core::uhlc::HLC::default());
         let app = axum::Router::new().route(
             "/",
@@ -807,6 +858,114 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
+        addr
+    }
+
+    #[tokio::test]
+    async fn topic_end_follows_queued_frames_on_the_control_socket() {
+        use crate::topic_subscriber::{TopicFrame, TopicSubscriber};
+        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let addr = start_control_ws(event_tx).await;
+        let subscription_id = Uuid::new_v4();
+        let coordinator = tokio::spawn(async move {
+            let Some(Event::Control(ControlEvent::TopicSubscribe {
+                sender, done_tx, ..
+            })) = event_rx.recv().await
+            else {
+                panic!("expected topic subscribe");
+            };
+            let mut subscriber = TopicSubscriber::new(Default::default(), sender);
+            for payload in [b"first".as_slice(), b"last".as_slice()] {
+                subscriber
+                    .send_frame(
+                        TopicFrame {
+                            subscription_id,
+                            payload: Arc::new(payload.to_vec()),
+                        },
+                        tokio::time::Instant::now(),
+                    )
+                    .unwrap();
+            }
+            subscriber.end(subscription_id);
+            // Both push channels are already ready when the handler sends the ack.
+            done_tx.send(Ok(subscription_id)).unwrap();
+            if let Some(Event::Control(ControlEvent::TopicUnsubscribe { done_tx, .. })) =
+                event_rx.recv().await
+            {
+                let _ = done_tx.send(());
+            }
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap();
+        let request = WsRequest {
+            id: Uuid::new_v4(),
+            method: "control".into(),
+            params: serde_json::to_value(ControlRequest::topic_subscribe(
+                Uuid::new_v4(),
+                vec![("node".to_owned().into(), "output".to_owned().into())],
+            ))
+            .unwrap(),
+        };
+        ws.send(ClientMessage::Text(
+            serde_json::to_string(&request).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let ack = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let ack: WsResponse = serde_json::from_str(&ack).unwrap();
+            assert_eq!(ack.id, request.id);
+            let reply: ControlRequestReply = serde_json::from_value(ack.result.unwrap()).unwrap();
+            assert!(matches!(reply, ControlRequestReply::TopicSubscribed {
+                subscription_id: id, ..
+            } if id == subscription_id));
+            for payload in [b"first".as_slice(), b"last".as_slice()] {
+                let message = ws.next().await.unwrap().unwrap();
+                let ClientMessage::Binary(frame) = message else {
+                    panic!("expected queued topic frame, got {message:?}");
+                };
+                assert_eq!(&frame[..16], subscription_id.as_bytes());
+                assert_eq!(&frame[16..], payload);
+            }
+            let end = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let end: dora_message::ws_protocol::WsEvent = serde_json::from_str(&end).unwrap();
+            assert_eq!(end.event, "topic_end");
+            assert_eq!(
+                end.payload["subscription_id"],
+                serde_json::json!(subscription_id)
+            );
+
+            ws.close(None).await.unwrap();
+            coordinator.await.unwrap();
+        })
+        .await
+        .expect("timed out waiting for topic frames and end event");
+    }
+
+    /// A request whose reply is held back -- `WaitForBuild` is answered only
+    /// when the build ends -- must not stop the connection from forwarding
+    /// the log lines pushed to it meanwhile. Before the fix the WS loop sat in
+    /// `reply_rx.await`, so after 64 lines the coordinator's sends blocked
+    /// (and in production timed out, then dropped the subscriber). Pushes no
+    /// longer block, but an undrained queue still drops live lines past
+    /// `MAX_QUEUED_LOG_BYTES`, so the stand-in only replies once the client
+    /// has received every line: without the drain the test times out.
+    #[tokio::test]
+    async fn logs_keep_flowing_while_a_reply_is_pending() {
+        use futures::{SinkExt as _, StreamExt as _};
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+        const LINES: usize = 500;
+        let (all_received_tx, all_received_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let addr = start_control_ws(event_tx).await;
 
         // Stand-in for the coordinator event loop: accept the log subscription,
         // then push LINES log lines and answer the pending request only after

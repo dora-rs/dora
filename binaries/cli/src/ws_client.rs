@@ -11,7 +11,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc as std_mpsc,
     },
 };
@@ -355,6 +355,8 @@ struct TopicBacklog {
     bytes: AtomicUsize,
     /// Frames dropped because the backlog was full.
     dropped: AtomicU64,
+    /// The coordinator told us the dataflow finished.
+    ended_cleanly: AtomicBool,
 }
 
 /// The session's end of a topic subscription.
@@ -408,6 +410,12 @@ impl TopicReceiver {
         self.rx.recv_timeout(timeout).map(|frame| self.taken(frame))
     }
 
+    /// After disconnection, whether the coordinator signalled that the
+    /// dataflow finished.
+    pub fn ended_cleanly(&self) -> bool {
+        self.backlog.ended_cleanly.load(Ordering::Acquire)
+    }
+
     /// How many frames were dropped so far because this receiver fell behind.
     pub fn dropped(&self) -> u64 {
         self.dropped_frames().get()
@@ -437,6 +445,28 @@ pub(crate) fn topic_channel(limits: TopicBufferLimits) -> (TopicSubscriber, Topi
         backlog: backlog.clone(),
     };
     (subscriber, TopicReceiver { rx, backlog })
+}
+
+/// The coordinator's `topic_end` event: the subscription's dataflow has
+/// finished, and every frame for it has already been sent. Dropping the
+/// subscriber's sender lets its receiver drain the queued frames and then see
+/// the end, so `dora topic echo` exits instead of waiting forever.
+fn end_topic_subscription(topic_subscribers: &mut TopicSubscribers, payload: &str) {
+    #[derive(serde::Deserialize)]
+    struct TopicEnd {
+        subscription_id: Uuid,
+    }
+    match serde_json::from_str::<TopicEnd>(payload) {
+        Ok(end) => {
+            if let Some(subscriber) = topic_subscribers.remove(&end.subscription_id) {
+                subscriber
+                    .backlog
+                    .ended_cleanly
+                    .store(true, Ordering::Release);
+            }
+        }
+        Err(e) => tracing::warn!("failed to parse topic_end event: {e}"),
+    }
 }
 
 /// Hand one binary WS frame (`subscription id ++ payload`) to its
@@ -594,6 +624,9 @@ async fn session_loop(ws_stream: WsStream, mut cmd_rx: mpsc::UnboundedReceiver<S
                                 && let Some(payload) = &frame.payload {
                                     let bytes = payload.get().as_bytes().to_vec();
                                     log_subscribers.retain(|tx| tx.send(Ok(bytes.clone())).is_ok());
+                                } else if event_name == "topic_end"
+                                && let Some(payload) = &frame.payload {
+                                    end_topic_subscription(&mut topic_subscribers, payload.get());
                                 }
                         } else if let Some(id) = frame.id {
                             handle_response(

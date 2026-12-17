@@ -777,11 +777,8 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
         .collect();
 
     let mut msg_count: u64 = 0;
-    // Whether the stream ended on its own rather than because we asked it to.
-    // The coordinator closes a subscriber that takes no frame for 10 s
-    // (`MAX_TOPIC_SUBSCRIBER_STALL`), and the CLI sees that as a bare
-    // `Disconnected` — indistinguishable from a clean finish unless we keep
-    // track (#3282).
+    // A disconnected receiver may mean the dataflow finished or the stream
+    // was interrupted. Only the latter warrants the warning below (#3282).
     let mut ended_unexpectedly = false;
     loop {
         // Check for Ctrl-C
@@ -833,7 +830,7 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
             Ok(Err(_)) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                ended_unexpectedly = true;
+                ended_unexpectedly = !data_rx.ended_cleanly();
                 break;
             }
         }

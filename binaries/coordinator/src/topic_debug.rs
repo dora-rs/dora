@@ -499,8 +499,8 @@ fn topic_stop_requests(
 /// the behavior a named call site: removing it from the event loop shows up
 /// in a code review as "no more callers of close_topic_subscribers_on_finish".
 pub(crate) fn close_topic_subscribers_on_finish(dataflow: &mut RunningDataflow) {
-    for subscriber in dataflow.topic_subscribers.values_mut() {
-        subscriber.close();
+    for (subscription_id, subscriber) in &mut dataflow.topic_subscribers {
+        subscriber.end(*subscription_id);
     }
 }
 
