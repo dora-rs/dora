@@ -681,7 +681,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-dora-operator-api = { workspace = true }
+dora-operator-api = "1"
 
 [lib]
 crate-type = ["cdylib"]
