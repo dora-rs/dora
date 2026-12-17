@@ -10,7 +10,8 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use dora_core::topics::{LOCALHOST, reserve_zenoh_endpoint};
 use dora_message::{
-    config::InputMapping, dynamic_node::DynamicNodePeering, id::NodeId, node_config::NodeConfigV2,
+    config::InputMapping, dynamic_node::DynamicNodePeering, id::NodeId,
+    node_config::NodeConfigV2 as NodeConfig,
 };
 use eyre::{Context, ContextCompat, bail};
 
@@ -25,7 +26,7 @@ impl RunningDataflow {
         node_id: &NodeId,
         daemon_endpoint: Option<&str>,
         planned_elsewhere: &BTreeSet<String>,
-    ) -> eyre::Result<(NodeConfigV2, DynamicNodePeering)> {
+    ) -> eyre::Result<(NodeConfig, DynamicNodePeering)> {
         let config = self
             .running_nodes
             .get(node_id)

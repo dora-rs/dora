@@ -6,7 +6,7 @@ use dora_core::topics::{
 };
 use dora_message::{
     daemon_to_node::DaemonReply,
-    dynamic_node::DynamicNodeConfigReplyV2,
+    dynamic_node::DynamicNodeConfigReplyV2 as DynamicNodeConfigReply,
     node_to_daemon::{DaemonRequest, DynamicNodeEvent, Timestamped},
 };
 use eyre::Context;
@@ -19,7 +19,7 @@ use tokio::{
 #[derive(Debug)]
 pub struct DynamicNodeEventWrapper {
     pub event: DynamicNodeEvent,
-    pub reply_tx: oneshot::Sender<Option<DynamicNodeConfigReplyV2>>,
+    pub reply_tx: oneshot::Sender<Option<DynamicNodeConfigReply>>,
 }
 
 pub async fn spawn_listener_loop(

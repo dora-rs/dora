@@ -25,7 +25,7 @@ use dora_message::{
     daemon_to_node::OutputRouting,
     descriptor::EnvValue,
     id::DataId,
-    node_config::{NodeConfigV2, RuntimeConfigV2},
+    node_config::{NodeConfigV2 as NodeConfig, RuntimeConfigV2 as RuntimeConfig},
 };
 use eyre::WrapErr;
 use std::{
@@ -839,7 +839,7 @@ impl Spawner {
         )
         .await?;
 
-        let mut node_config = NodeConfigV2::new(
+        let mut node_config = NodeConfig::new(
             dataflow_id,
             node_id.clone(),
             node.kind.run_config(),
@@ -888,7 +888,7 @@ impl Spawner {
         generation: u64,
         generation_counter: Arc<AtomicU64>,
         listener_shutdown: tokio::sync::watch::Sender<bool>,
-        node_config: NodeConfigV2,
+        node_config: NodeConfig,
         node_stderr_most_recent: Arc<ArrayQueue<String>>,
         last_activity: Arc<AtomicU64>,
         spawned_at: Arc<AtomicU64>,
@@ -959,7 +959,7 @@ impl Spawner {
                     python_env_dir.as_deref(),
                 )?;
 
-                let runtime_config = RuntimeConfigV2::new(node_config.clone(), n.operators.clone());
+                let runtime_config = RuntimeConfig::new(node_config.clone(), n.operators.clone());
 
                 command = command.current_dir(&node_working_dir);
                 command = self.compose_node_env(

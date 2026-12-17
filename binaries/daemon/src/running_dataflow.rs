@@ -15,7 +15,7 @@ use dora_message::{
     daemon_to_node::NodeEvent,
     descriptor::RestartPolicy,
     metadata::{self},
-    node_config::NodeConfigV2,
+    node_config::NodeConfigV2 as NodeConfig,
     node_to_daemon::Timestamped,
 };
 /// Default grace period before force-killing a stopped node. A stopped node is
@@ -108,7 +108,7 @@ pub struct RunningNode {
     /// a node being replaced) mints a higher generation into a *different*
     /// counter, so its events are still rejected (dora-rs/dora#2997).
     pub(crate) generation_counter: Arc<AtomicU64>,
-    pub(crate) node_config: NodeConfigV2,
+    pub(crate) node_config: NodeConfig,
     pub(crate) pid: Option<Arc<AtomicU32>>,
     pub(crate) restart_count: Arc<AtomicU32>,
     pub(crate) restart_policy: RestartPolicy,
@@ -1970,7 +1970,7 @@ mod tests {
             _listener_shutdown: None,
             generation: 7,
             generation_counter: Arc::new(AtomicU64::new(7)),
-            node_config: NodeConfigV2::new(
+            node_config: NodeConfig::new(
                 uuid::Uuid::nil(),
                 node_id.clone(),
                 dora_core::config::NodeRunConfig::default(),

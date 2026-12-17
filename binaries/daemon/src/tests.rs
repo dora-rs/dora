@@ -18,7 +18,7 @@ use dora_message::{
     descriptor::{Descriptor, RestartPolicy},
     id::OperatorId,
     metadata,
-    node_config::NodeConfigV2,
+    node_config::NodeConfigV2 as NodeConfig,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -1102,7 +1102,7 @@ fn test_running_node() -> RunningNode {
         _listener_shutdown: None,
         generation: 7,
         generation_counter: Arc::new(AtomicU64::new(7)),
-        node_config: NodeConfigV2::new(
+        node_config: NodeConfig::new(
             Uuid::nil(),
             NodeId::from("test".to_string()),
             NodeRunConfig::default(),

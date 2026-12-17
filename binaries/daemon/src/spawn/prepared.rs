@@ -16,7 +16,7 @@ use dora_message::{
     daemon_to_coordinator::{DataMessage, NodeExitStatus, Timestamped},
     descriptor::RestartPolicy,
     id::NodeId,
-    node_config::NodeConfigV2,
+    node_config::NodeConfigV2 as NodeConfig,
 };
 use dora_node_api::{DoraArray, Metadata, arrow_utils::encode_arrow_ipc};
 use eyre::{ContextCompat, WrapErr};
@@ -242,7 +242,7 @@ pub struct PreparedNode {
     /// node's TCP listener; a clone is stored in the RunningNode entry so
     /// retiring the node retires its listener (dora-rs/dora#2988).
     pub(super) listener_shutdown: tokio::sync::watch::Sender<bool>,
-    pub(super) node_config: NodeConfigV2,
+    pub(super) node_config: NodeConfig,
     pub(super) clock: Arc<HLC>,
     pub(super) daemon_tx: mpsc::Sender<Timestamped<Event>>,
     pub(super) node_stderr_most_recent: Arc<ArrayQueue<String>>,
@@ -1529,8 +1529,8 @@ mod tests {
         .expect("parse test node descriptor")
     }
 
-    fn test_node_config() -> NodeConfigV2 {
-        NodeConfigV2::new(
+    fn test_node_config() -> NodeConfig {
+        NodeConfig::new(
             uuid::Uuid::nil(),
             NodeId::from("test".to_string()),
             serde_yaml::from_str("inputs: {}\noutputs: []\n").expect("parse empty run config"),
