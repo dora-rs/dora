@@ -14,6 +14,91 @@ use tokio::sync::mpsc;
 /// not by entries, because a single line can be up to 1 MiB.
 pub(crate) const MAX_QUEUED_LOG_BYTES: usize = 16 * 1024 * 1024;
 
+/// Most log lines kept for one dataflow or build while no subscriber is
+/// attached (see [`LogBacklog`]).
+pub(crate) const MAX_BUFFERED_LOG_MESSAGES: usize = 10_000;
+
+/// Most bytes of log lines kept for one dataflow or build while no
+/// subscriber is attached (see [`LogBacklog`]).
+///
+/// A line can be up to 1 MiB, so the line cap alone let one dataflow hold
+/// about 10 GiB. Counted in raw text bytes, so the JSON replay a subscriber
+/// gets on attach (which skips that connection's byte cap) is of the same
+/// order as [`MAX_QUEUED_LOG_BYTES`], not strictly under it.
+pub(crate) const MAX_BUFFERED_LOG_BYTES: usize = MAX_QUEUED_LOG_BYTES;
+
+/// The log lines of a dataflow or build that arrived while no subscriber was
+/// attached, replayed to the first one that attaches.
+///
+/// Bounded by both [`MAX_BUFFERED_LOG_MESSAGES`] and
+/// [`MAX_BUFFERED_LOG_BYTES`]. Once either is reached, newer lines are
+/// dropped; the older ones are kept, so a subscriber that attaches later
+/// still sees the start of the run.
+#[derive(Debug, Default)]
+pub(crate) struct LogBacklog {
+    messages: Vec<LogMessage>,
+    bytes: usize,
+    /// Whether a line was dropped since the backlog was last taken.
+    dropped: bool,
+}
+
+impl LogBacklog {
+    /// Keep `message`, or drop it if the backlog is full.
+    ///
+    /// Returns `true` exactly once per fill, on the first line dropped, so
+    /// the caller logs a single "buffer full" warning.
+    pub(crate) fn push(&mut self, message: LogMessage) -> bool {
+        let size = approx_size(&message);
+        // Once a line is dropped, drop every later one too, even one that
+        // would still fit: the replay must stay an unbroken start of the run,
+        // since nothing tells the subscriber where a gap was.
+        if !self.dropped
+            && self.messages.len() < MAX_BUFFERED_LOG_MESSAGES
+            && self.bytes + size <= MAX_BUFFERED_LOG_BYTES
+        {
+            self.bytes += size;
+            self.messages.push(message);
+            false
+        } else {
+            !std::mem::replace(&mut self.dropped, true)
+        }
+    }
+
+    /// Take every kept line, leaving the backlog empty.
+    pub(crate) fn take(&mut self) -> Vec<LogMessage> {
+        std::mem::take(self).messages
+    }
+
+    /// Keep `message` as [`Self::push`] does, warning once per fill that
+    /// newer lines of `owner` (a dataflow or build) are being dropped.
+    pub(crate) fn push_or_warn(&mut self, message: LogMessage, owner: std::fmt::Arguments<'_>) {
+        if self.push(message) {
+            tracing::warn!(
+                "log buffer full for {owner} ({MAX_BUFFERED_LOG_MESSAGES} lines or {} MiB); \
+                 dropping further messages until a log subscriber attaches",
+                MAX_BUFFERED_LOG_BYTES >> 20,
+            );
+        }
+    }
+}
+
+/// The heap bytes `message` holds in its text fields, which is what can be
+/// large; the fixed-size fields are left out.
+fn approx_size(message: &LogMessage) -> usize {
+    let optional = [&message.target, &message.module_path, &message.file]
+        .into_iter()
+        .flatten()
+        .map(String::len)
+        .sum::<usize>();
+    let fields = message
+        .fields
+        .iter()
+        .flatten()
+        .map(|(key, value)| key.len() + value.len())
+        .sum::<usize>();
+    message.message.len() + optional + fields
+}
+
 /// Create the log queue of one WS connection: the coordinator pushes into
 /// the [`LogSink`] and the connection's task drains the [`LogQueue`].
 pub(crate) fn log_queue() -> (LogSink, LogQueue) {
@@ -196,6 +281,73 @@ impl LogSubscriber {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn line(text: String) -> LogMessage {
+        LogMessage {
+            build_id: None,
+            dataflow_id: None,
+            node_id: None,
+            daemon_id: None,
+            level: dora_message::common::LogLevel::Info.into(),
+            target: None,
+            module_path: None,
+            file: None,
+            line: None,
+            message: text,
+            timestamp: std::time::SystemTime::UNIX_EPOCH.into(),
+            fields: None,
+        }
+    }
+
+    /// Lines of up to 1 MiB each filled the backlog only at 10,000 of them,
+    /// about 10 GiB per dataflow; the byte cap stops it at 16 MiB.
+    #[test]
+    fn backlog_is_bounded_by_bytes() {
+        let mut backlog = LogBacklog::default();
+        let mut warnings = 0;
+        for _ in 0..100 {
+            if backlog.push(line("x".repeat(1 << 20))) {
+                warnings += 1;
+            }
+        }
+        assert_eq!(warnings, 1, "the full warning fires once");
+        let kept = backlog.take();
+        assert_eq!(kept.len(), MAX_BUFFERED_LOG_BYTES >> 20);
+        assert!(kept.iter().map(approx_size).sum::<usize>() <= MAX_BUFFERED_LOG_BYTES);
+    }
+
+    #[test]
+    fn backlog_is_bounded_by_lines() {
+        let mut backlog = LogBacklog::default();
+        let warnings = (0..MAX_BUFFERED_LOG_MESSAGES + 5)
+            .filter(|_| backlog.push(line("short".into())))
+            .count();
+        assert_eq!(warnings, 1, "the full warning fires once");
+        assert_eq!(backlog.take().len(), MAX_BUFFERED_LOG_MESSAGES);
+    }
+
+    /// A short line after a dropped long one is dropped too, so the replay
+    /// has no silent gap in the middle.
+    #[test]
+    fn backlog_keeps_no_line_after_a_dropped_one() {
+        let mut backlog = LogBacklog::default();
+        let almost_full = "x".repeat(MAX_BUFFERED_LOG_BYTES - 10);
+        assert!(!backlog.push(line(almost_full)));
+        assert!(backlog.push(line("y".repeat(100))), "does not fit: dropped");
+        assert!(!backlog.push(line("z".into())), "warns only once");
+        assert_eq!(backlog.take().len(), 1);
+    }
+
+    /// Taking the backlog for a subscriber empties it, so it can fill (and
+    /// warn) again from scratch.
+    #[test]
+    fn take_resets_the_backlog() {
+        let mut backlog = LogBacklog::default();
+        while !backlog.push(line("x".repeat(1 << 20))) {}
+        assert!(!backlog.take().is_empty());
+        assert!(!backlog.push(line("x".repeat(1 << 20))));
+        assert_eq!(backlog.take().len(), 1);
+    }
 
     #[test]
     fn close_marks_subscriber_closed() {

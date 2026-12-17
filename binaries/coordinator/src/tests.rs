@@ -330,7 +330,7 @@ fn test_running_dataflow(
         network_metrics: BTreeMap::new(),
         spawn_result: CachedResult::default(),
         stop_reply_senders: vec![],
-        buffered_log_messages: vec![],
+        buffered_log_messages: Default::default(),
         log_subscribers: vec![],
         topic_subscribers: BTreeMap::new(),
         pending_spawn_results: BTreeSet::new(),
@@ -6829,7 +6829,7 @@ fn test_running_build(daemon_id: DaemonId, backdate: bool) -> RunningBuild {
     RunningBuild {
         errors: Vec::new(),
         build_result: CachedResult::default(),
-        buffered_log_messages: Vec::new(),
+        buffered_log_messages: Default::default(),
         log_subscribers: Vec::new(),
         pending_build_results: pending,
         build_started_at: if backdate {

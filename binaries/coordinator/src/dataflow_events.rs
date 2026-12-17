@@ -2,9 +2,9 @@
 //! build and spawn results, log and topic-debug frames.
 
 use crate::{
-    Coordinator, DataflowEvent, MAX_ARCHIVED_DATAFLOWS, MAX_BUFFERED_LOG_MESSAGES,
-    broadcast_all_nodes_ready, buffer_log_message, cap_dataflow_results,
-    close_topic_subscribers_on_finish, finalize_build, handle_dataflow_spawn_result,
+    Coordinator, DataflowEvent, MAX_ARCHIVED_DATAFLOWS, broadcast_all_nodes_ready,
+    cap_dataflow_results, close_topic_subscribers_on_finish, finalize_build,
+    handle_dataflow_spawn_result,
     handlers::{dataflow_result, send_log_message, send_status_log_message, start_dataflow},
     replay_all_nodes_ready,
     state::{ArchivedDataflow, CachedResult, now_millis},
@@ -469,17 +469,13 @@ impl Coordinator {
 
     pub(crate) async fn handle_log(&mut self, message: LogMessage) -> eyre::Result<()> {
         // `dataflow_id`/`build_id` are `Copy`, so match them by value to
-        // leave `message` free to move into `buffer_log_message`.
+        // leave `message` free to move into the backlog.
         if let Some(dataflow_id) = message.dataflow_id {
             if let Some(dataflow) = self.running_dataflows.get_mut(&dataflow_id) {
                 if dataflow.log_subscribers.is_empty() {
-                    if buffer_log_message(&mut dataflow.buffered_log_messages, message) {
-                        tracing::warn!(
-                            "log buffer full for dataflow {dataflow_id} \
-                                     ({MAX_BUFFERED_LOG_MESSAGES} messages); dropping further \
-                                     messages until a log subscriber attaches"
-                        );
-                    }
+                    dataflow
+                        .buffered_log_messages
+                        .push_or_warn(message, format_args!("dataflow {dataflow_id}"));
                 } else {
                     send_log_message(&mut dataflow.log_subscribers, &message);
                 }
@@ -488,13 +484,9 @@ impl Coordinator {
             && let Some(build) = self.running_builds.get_mut(&build_id)
         {
             if build.log_subscribers.is_empty() {
-                if buffer_log_message(&mut build.buffered_log_messages, message) {
-                    tracing::warn!(
-                        "log buffer full for build {build_id} \
-                                 ({MAX_BUFFERED_LOG_MESSAGES} messages); dropping further \
-                                 messages until a log subscriber attaches"
-                    );
-                }
+                build
+                    .buffered_log_messages
+                    .push_or_warn(message, format_args!("build {build_id}"));
             } else {
                 send_log_message(&mut build.log_subscribers, &message);
             }
