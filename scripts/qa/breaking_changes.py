@@ -867,9 +867,11 @@ def diff_optional_fields(owner: str, old: dict, new: dict) -> list[Finding]:
     return findings
 
 
-def diff_required_defaults(name: str, old_type: dict, new_type: dict) -> list[Finding]:
+def diff_required_defaults(
+    name: str, old_type: dict, new_type: dict, owner: str | None = None
+) -> list[Finding]:
     """The `DEFAULT_REQUIRED_MODULES` / `_TYPES` rule for one type."""
-    owner = f"`{name}`"
+    owner = owner or f"`{name}`"
 
     def side(type_: dict, fields: list[str], variant: str | None = None) -> dict:
         def names(key: str) -> list[str]:
@@ -1230,6 +1232,33 @@ def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]
         )
         if requires_defaults(name):
             findings.extend(diff_required_defaults(name, old_type, new_type))
+    # The predecessors stay frozen and describe what every older 1.x peer
+    # reads and writes. Comparing a V2 type only with the last release would
+    # let a field become optional in one release and be left out by writers in
+    # the next, which the oldest readers still reject. So also compare it with
+    # the released predecessor. Such a break is permanent, so it is reported
+    # against every later baseline too.
+    reported = {f.detail for f in findings}
+    for name, predecessor in WIRE_PREDECESSORS.items():
+        # A substituted type was already compared with its predecessor above.
+        if name not in new or predecessor not in old or name in substituted:
+            continue
+        owner = f"`{name}` (vs. the frozen `{predecessor}` of older peers)"
+        for finding in diff_required_defaults(name, old[predecessor], new[name], owner):
+            # Skip what the comparison with the last release already reported.
+            if finding.detail.replace(owner, f"`{name}`", 1) not in reported:
+                findings.append(finding)
+        if predecessor in new and any(
+            old[predecessor].get(key) != new[predecessor].get(key)
+            for key in ("optional", "omittable")
+        ):
+            findings.append(
+                Finding(
+                    BREAK,
+                    f"`{predecessor}` changed which fields are optional; it is the "
+                    f"frozen reference for `{name}` and must stay as released",
+                )
+            )
     return findings
 
 

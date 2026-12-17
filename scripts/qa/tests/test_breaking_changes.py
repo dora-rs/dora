@@ -488,6 +488,62 @@ class JsonVariantBodyTest(unittest.TestCase):
             )
             self.assertTrue(any(f.level == BREAK for f in findings), (attr, findings))
 
+    def test_v2_is_also_checked_against_its_frozen_predecessor(self):
+        # 1.3 made `a` optional (fine against 1.2); 1.4 lets writers leave it
+        # out, which is fine against 1.3 but not for the 1.0-1.2 readers that
+        # the frozen NodeConfig still describes.
+        legacy = "#[derive(Serialize)] pub struct NodeConfig { a: u8 }"
+        v13 = "#[derive(Serialize)] #[non_exhaustive] pub struct NodeConfigV2 { #[serde(default)] a: u8 }"
+        v14 = (
+            "#[derive(Serialize)] #[non_exhaustive] pub struct NodeConfigV2"
+            ' { #[serde(default, skip_serializing_if = "z")] a: u8 }'
+        )
+        findings = diff_wire_types(
+            parse_wire_types({"daemon_to_node.rs": legacy, "node_config.rs": v13}),
+            parse_wire_types({"daemon_to_node.rs": legacy, "node_config.rs": v14}),
+        )
+        self.assertTrue(any(f.level == BREAK for f in findings), findings)
+        # Loosening the frozen predecessor doesn't hide it.
+        loosened = legacy.replace("{ a", "{ #[serde(default)] a")
+        findings = diff_wire_types(
+            parse_wire_types({"daemon_to_node.rs": legacy, "node_config.rs": v13}),
+            parse_wire_types({"daemon_to_node.rs": loosened, "node_config.rs": v14}),
+        )
+        self.assertGreaterEqual(sum(f.level == BREAK for f in findings), 2, findings)
+        # A required field added to V2 is reported once, not once per reference.
+        findings = diff_wire_types(
+            parse_wire_types({"daemon_to_node.rs": legacy, "node_config.rs": v13}),
+            parse_wire_types(
+                {"daemon_to_node.rs": legacy, "node_config.rs": v13.replace("u8 }", "u8, b: u8 }")}
+            ),
+        )
+        self.assertEqual(sum(f.level == BREAK for f in findings), 1, findings)
+        # Unchanged trees stay clean, and a new defaulted field is only a note.
+        for new in [v13, v13.replace("u8 }", "u8, #[serde(default)] b: u8 }")]:
+            findings = diff_wire_types(
+                parse_wire_types({"daemon_to_node.rs": legacy, "node_config.rs": v13}),
+                parse_wire_types({"daemon_to_node.rs": legacy, "node_config.rs": new}),
+            )
+            self.assertFalse(any(f.level == BREAK for f in findings), findings)
+
+    def test_v2_reply_is_also_checked_against_its_frozen_predecessor(self):
+        legacy = "#[derive(Serialize)] pub enum DynamicNodeConfigReply { NodeConfig { r: u8 } }"
+        v2 = (
+            "#[derive(Serialize)] #[non_exhaustive] pub enum DynamicNodeConfigReplyV2"
+            " {{ #[non_exhaustive] NodeConfig {{ {attr} r: u8 }} }}"
+        )
+        findings = diff_wire_types(
+            parse_wire_types({"dynamic_node.rs": legacy + " " + v2.format(attr="#[serde(default)]")}),
+            parse_wire_types(
+                {
+                    "dynamic_node.rs": legacy
+                    + " "
+                    + v2.format(attr='#[serde(default, skip_serializing_if = "z")]')
+                }
+            ),
+        )
+        self.assertTrue(any(f.level == BREAK for f in findings), findings)
+
     def test_dispatch_is_keyed_on_the_module(self):
         # Through the real differ: the same struct-variant field addition is
         # a WARN in a JSON-framed module and a BREAK in a postcard one.
