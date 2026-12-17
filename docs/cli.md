@@ -672,6 +672,44 @@ Limits:
   skipped as too large are not in the recording; `dora record` reports them
   when the run ends.
 
+#### `dora recording info`
+
+Show what a `.drec` recording holds, without replaying it.
+
+```
+dora recording info <RECORDING> [--json]
+```
+
+| Argument / Flag | Description |
+|-----------------|-------------|
+| `<RECORDING>` | The recording to inspect |
+| `--json` | Print the summary as JSON instead of a table |
+
+It prints the recording's format version, dataflow id, start time and length,
+whether it was finished cleanly, and for each `node/output` the number of
+messages, the total size of their Arrow payloads, and their average rate. For
+example:
+
+```
+Recording  capture.drec
+Format     version 2, finished cleanly
+Dataflow   019b0a5e-6e4f-7a51-9a1c-1f0b2c3d4e5f
+Started    2026-12-10 09:30:00 UTC
+Length     12.338 s
+Messages   1842 on 3 outputs, 41.2 MiB of data
+
+OUTPUT        MESSAGES  BYTES      RATE
+camera/image  370       40.9 MiB   30.0 Hz
+imu/sample    1450      310.5 KiB  117.5 Hz
+planner/cmd   22        2.1 KiB    1.8 Hz
+```
+
+The file is read once, record by record, so a large recording needs little
+memory. A recording that was not finished cleanly (a crash, or a second Ctrl-C
+in `dora record --proxy`) has no footer and may be missing its last messages;
+it is still summarized, and the `Format` line (or `"finished": false` in the
+JSON) says so. A record that does not decode is an error.
+
 ---
 
 ### Monitoring Commands

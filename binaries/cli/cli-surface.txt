@@ -258,6 +258,9 @@ dora recording export | --format <value>
 dora recording export | --topics <value>
 dora recording export | -o/--output <value>
 dora recording export | <input> (required)
+dora recording info
+dora recording info | --json
+dora recording info | <recording> (required)
 dora replay
 dora replay | --loop
 dora replay | --output-yaml <value>
