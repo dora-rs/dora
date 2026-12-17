@@ -353,6 +353,29 @@ static void result_requests_are_bounded(Ros2Context &context)
     std::cout << "result requests limited at " << requested << " unread answers" << std::endl;
 }
 
+// A message with no fields, like `std_msgs/Empty`, is a topic type too:
+// one published from C++ reaches a C++ subscription.
+int empty_message_topic(Ros2Context &context)
+{
+    auto events = empty_combined_events();
+    auto qos = qos_default();
+    qos.reliable = true;
+    auto node = context.new_node("/", "cxx_zenoh_empty");
+    auto topic = create_topic_std_msgs_Empty(*node, "/", "empty", qos);
+    auto subscription = create_subscription(*node, topic, qos, events);
+    auto publisher = create_publisher(*node, topic, qos);
+    publisher->publish(std_msgs::Empty{});
+    auto event = events.next();
+    if (!subscription->matches(event))
+    {
+        std::cerr << "the empty message did not reach the subscription" << std::endl;
+        return 1;
+    }
+    subscription->downcast(std::move(event));
+    std::cout << "empty message published and received" << std::endl;
+    return 0;
+}
+
 int run(int argc, char **argv);
 
 int main(int argc, char **argv)
@@ -522,7 +545,8 @@ int run(int argc, char **argv)
         publish_across_namespaces(*context, "/", "", "/") != 0 ||
         publish_across_namespaces(*context, "/robot1", "", "/robot1") != 0 ||
         publish_across_namespaces(*context, "/robot2", "/robot2", "") != 0 ||
-        keep_namespaces_apart(*context) != 0)
+        keep_namespaces_apart(*context) != 0 ||
+        empty_message_topic(*context) != 0)
     {
         return 1;
     }
