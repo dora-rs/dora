@@ -9,7 +9,7 @@ Add and remove nodes from running dataflows without restarting.
 dora node add --from-yaml new-node.yml --dataflow my-app
 
 # Remove a node (stops process + cleans up mappings)
-dora node remove my-app filter-node
+dora node remove --dataflow my-app filter-node
 
 # Connect two nodes (add a live mapping)
 dora node connect --dataflow my-app filter/output receiver/filtered
