@@ -296,8 +296,9 @@ def split_json_variant_bodies(
     and this must not be applied.
 
     A variant whose rendering carries a ` [serde: ..]` suffix (a wire-affecting
-    attribute on the variant or one of its fields) does not match the body
-    pattern and keeps the strict match -- the conservative direction.
+    attribute on the variant itself) does not match the body pattern and keeps
+    the strict match -- the conservative direction. Field attributes render
+    inside the braces (see `normalize_member`), so they don't.
     """
 
     def parse(members: list[str]) -> list[tuple[str, list[str] | None]]:
@@ -783,8 +784,10 @@ NON_POSTCARD_MODULES = {
 # built against an older one by a newer daemon. So every field must stay
 # optional on decode once it was (`#[serde(default)]`, or an `Option` without
 # a custom deserializer), a new field must be optional, and a new enum variant
-# breaks the older reader. Elsewhere in the JSON modules an added named field
-# stays a note.
+# breaks the older reader. A writer may only leave out (`skip_serializing_if`)
+# a field the older reader can do without. Elsewhere in the JSON modules an
+# added named field stays a note. Types nested in these (e.g.
+# `DynamicNodePeering`) are checked by their own module's rules only.
 DEFAULT_REQUIRED_MODULES = {"node_config"}
 # The same rule for single types elsewhere; for an enum it applies to the
 # fields of its struct variants.
@@ -828,42 +831,58 @@ def variant_bodies(members: list[str]) -> dict[str, list[str]]:
     }
 
 
-def diff_optional_fields(
-    owner: str,
-    old_fields: list[str],
-    new_fields: list[str],
-    old_optional: list[str],
-    new_optional: list[str],
-) -> list[Finding]:
-    """A field a newer reader requires but an older writer may leave out."""
+def diff_optional_fields(owner: str, old: dict, new: dict) -> list[Finding]:
+    """Fields one side may leave out while the other side requires them.
+
+    `old` and `new` hold `fields` (rendered members), `optional` (names a
+    reader lets be missing) and `omittable` (names a writer may leave out,
+    through `skip_serializing_if` and friends).
+    """
     findings = []
-    old_names = field_names(old_fields)
-    for name in field_names(new_fields):
-        if name in new_optional:
-            continue
-        if name not in old_names:
-            problem = "was added without #[serde(default)] (and is not a plain Option)"
-        elif name in old_optional:
-            problem = "is no longer optional on decode"
-        else:
-            continue
-        findings.append(
-            Finding(
-                BREAK,
-                f"{owner} field `{name}` {problem}, so a newer reader rejects "
-                "what an older writer sends",
+    old_names = field_names(old["fields"])
+
+    def report(name: str, problem: str) -> None:
+        findings.append(Finding(BREAK, f"{owner} field `{name}` {problem}"))
+
+    for name in field_names(new["fields"]):
+        if name not in new["optional"]:
+            if name not in old_names:
+                report(
+                    name,
+                    "was added without #[serde(default)] (and is not a plain Option), "
+                    "so a newer reader rejects what an older writer sends",
+                )
+                continue
+            if name in old["optional"] or name in old["omittable"]:
+                report(
+                    name,
+                    "is no longer optional on decode, but an older writer may "
+                    "leave it out",
+                )
+        if name in old_names and name in new["omittable"] and name not in old["optional"]:
+            report(
+                name,
+                "may now be left out by the writer, but an older reader requires it",
             )
-        )
     return findings
 
 
 def diff_required_defaults(name: str, old_type: dict, new_type: dict) -> list[Finding]:
     """The `DEFAULT_REQUIRED_MODULES` / `_TYPES` rule for one type."""
     owner = f"`{name}`"
-    old_optional, new_optional = old_type.get("optional", []), new_type.get("optional", [])
+
+    def side(type_: dict, fields: list[str], variant: str | None = None) -> dict:
+        def names(key: str) -> list[str]:
+            if variant is None:
+                return type_.get(key, [])
+            prefix = f"{variant}."
+            return [n[len(prefix) :] for n in type_.get(key, []) if n.startswith(prefix)]
+
+        return {"fields": fields, "optional": names("optional"), "omittable": names("omittable")}
+
     if old_type["kind"] == "struct":
         return diff_optional_fields(
-            owner, old_type["members"], new_type["members"], old_optional, new_optional
+            owner, side(old_type, old_type["members"]), side(new_type, new_type["members"])
         )
     findings = []
     old_variants = {variant_name(m) for m in old_type["members"]}
@@ -878,27 +897,21 @@ def diff_required_defaults(name: str, old_type: dict, new_type: dict) -> list[Fi
             )
     old_bodies = variant_bodies(old_type["members"])
     for variant, fields in variant_bodies(new_type["members"]).items():
-        if variant not in old_bodies:
-            continue
-
-        def of_variant(optional: list[str], variant: str = variant) -> list[str]:
-            return [o.split(".", 1)[1] for o in optional if o.startswith(f"{variant}.")]
-
-        findings.extend(
-            diff_optional_fields(
-                f"{owner} variant `{variant}`",
-                old_bodies[variant],
-                fields,
-                of_variant(old_optional),
-                of_variant(new_optional),
+        if variant in old_bodies:
+            findings.extend(
+                diff_optional_fields(
+                    f"{owner} variant `{variant}`",
+                    side(old_type, old_bodies[variant], variant),
+                    side(new_type, fields, variant),
+                )
             )
-        )
     return findings
 
 
 SERDE_WIRE_KEYS = (
     "rename",
     "rename_all",
+    "rename_all_fields",
     "flatten",
     "skip",
     "tag",
@@ -907,8 +920,6 @@ SERDE_WIRE_KEYS = (
     "with",
     "serialize_with",
     "deserialize_with",
-    "skip_serializing",
-    "skip_serializing_if",
     "skip_deserializing",
     "deny_unknown_fields",
     "transparent",
@@ -951,7 +962,7 @@ def serde_wire_attrs(attrs: str) -> list[str]:
 def serde_parts(attrs: str) -> list[tuple[str, str]]:
     """`(key, part)` for each item of the `#[serde(...)]` attributes in `attrs`."""
     return [
-        (part.split("=")[0].strip(), part)
+        (re.match(r"\s*(\w*)", part).group(1), part)
         for attr in re.findall(r"#\[serde\(([^\]]*)\)\]", attrs)
         for part in split_top_level(attr)
     ]
@@ -962,19 +973,21 @@ def has_serde_default(attrs: str) -> bool:
     return any(key == "default" for key, _ in serde_parts(attrs))
 
 
-def optional_fields(entries: list[str], container_default: bool) -> list[str]:
-    """Names of the struct fields that may be missing when decoding."""
-    names = []
+def decode_rules(entries: list[str], container_default: bool) -> tuple[list[str], list[str]]:
+    """Names of the struct fields that a reader lets be missing, and of those
+    that a writer may leave out."""
+    optional, omittable = [], []
     for entry in entries:
         name, _, ty = normalize_member(entry).partition(":")
+        keys = {key for key, _ in serde_parts(entry)}
         # serde treats a missing `Option` as `None` only without a custom
         # deserializer.
-        plain_option = ty.strip().startswith("Option<") and not any(
-            key in ("with", "deserialize_with") for key, _ in serde_parts(entry)
-        )
-        if container_default or has_serde_default(entry) or plain_option:
-            names.append(name.strip())
-    return names
+        plain_option = ty.strip().startswith("Option<") and not keys & {"with", "deserialize_with"}
+        if container_default or "default" in keys or plain_option:
+            optional.append(name.strip())
+        if keys & {"skip", "skip_serializing", "skip_serializing_if"}:
+            omittable.append(name.strip())
+    return optional, omittable
 
 
 def normalize_member(entry: str) -> str:
@@ -1059,20 +1072,21 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
             kind, name = item.group(1), item.group(2)
             rest = item.end()
             optional: list[str] = []
+            omittable: list[str] = []
             if rest < len(text) and text[rest] == "{":
                 body, i = balanced_block(text, rest)
                 entries = [e for e in split_top_level(body) if e.strip()]
                 members = [normalize_member(e) for e in entries]
                 if kind == "struct":
-                    optional = optional_fields(entries, has_serde_default(joined))
+                    optional, omittable = decode_rules(entries, has_serde_default(joined))
                 else:
                     for entry in entries:
                         bare = entry[collect_attribute_run(entry, 0)[1] :].strip()
                         if m := VARIANT_BODY_RE.match(bare):
-                            optional += [
-                                f"{m.group(1)}.{field}"
-                                for field in optional_fields(split_top_level(m.group(2)), False)
-                            ]
+                            fields = [f for f in split_top_level(m.group(2)) if f.strip()]
+                            opt, omit = decode_rules(fields, False)
+                            optional += [f"{m.group(1)}.{name}" for name in opt]
+                            omittable += [f"{m.group(1)}.{name}" for name in omit]
             elif rest < len(text) and text[rest] == "(":
                 body, i = balanced_block(text, rest, "(", ")")
                 members = [
@@ -1087,6 +1101,7 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
                 "members": members,
                 "container": serde_wire_attrs(joined),
                 "optional": optional,
+                "omittable": omittable,
             }
     return types
 

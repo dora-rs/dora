@@ -240,10 +240,12 @@ mod tests {
         let mut value = serde_yaml::to_value(v2()).unwrap();
         let map = value.as_mapping_mut().unwrap();
         map.insert("field_from_the_future".into(), 1.into());
-        map.remove("restart_count");
-        map.remove("output_routing");
+        for optional in ["restart_count", "output_routing", "write_events_to"] {
+            map.remove(optional);
+        }
         let config: NodeConfigV2 = serde_yaml::from_value(value).unwrap();
         assert_eq!(config.restart_count, 0);
         assert!(config.output_routing.is_none());
+        assert!(config.write_events_to.is_none());
     }
 }

@@ -414,6 +414,10 @@ class JsonVariantBodyTest(unittest.TestCase):
             ("", old_fields + ", c: Option<u8>", False),
             ("", old_fields + ', #[serde(deserialize_with = "de")] c: Option<u8>', True),
             ("", old_fields + ', #[serde(default, with = "w")] c: Option<u8>', False),
+            # leaving out a field the older reader has a default for is fine
+            ("", 'a: u8, #[serde(default, skip_serializing_if = "is_zero")] b: u8', False),
+            ("", 'a: u8, #[serde(rename(serialize = "c"), default)] b: u8', True),
+            (' #[serde(rename_all = "camelCase")]', old_fields, True),
         ]:
             findings = diff_wire_types(
                 parse_wire_types({"node_config.rs": base.format(container="", fields=old_fields)}),
@@ -451,6 +455,28 @@ class JsonVariantBodyTest(unittest.TestCase):
             ),
         )
         self.assertTrue(any(f.level == BREAK for f in findings), findings)
+
+    def test_skip_serializing_if_on_an_optional_field_is_compatible(self):
+        # A common touch-up in the descriptor: no finding at all.
+        old = "#[derive(Serialize)] pub struct D { #[serde(default)] a: Option<u8> }"
+        new = (
+            "#[derive(Serialize)] pub struct D { #[serde(default)]"
+            ' #[serde(skip_serializing_if = "Option::is_none")] a: Option<u8> }'
+        )
+        findings = diff_wire_types(
+            parse_wire_types({"descriptor.rs": old}), parse_wire_types({"descriptor.rs": new})
+        )
+        self.assertEqual(findings, [])
+
+    def test_serde_key_with_nested_arguments(self):
+        # `rename(serialize = ..)` and `rename_all_fields` move bytes.
+        enum = "#[derive(Serialize)]{attr} pub enum E {{ V {{ a: u8 }} }}"
+        for attr in [' #[serde(rename_all_fields = "camelCase")]', ' #[serde(rename(serialize = "F"))]']:
+            findings = diff_wire_types(
+                parse_wire_types({"dynamic_node.rs": enum.format(attr="")}),
+                parse_wire_types({"dynamic_node.rs": enum.format(attr=attr)}),
+            )
+            self.assertTrue(any(f.level == BREAK for f in findings), (attr, findings))
 
     def test_dispatch_is_keyed_on_the_module(self):
         # Through the real differ: the same struct-variant field addition is
