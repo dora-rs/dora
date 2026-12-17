@@ -211,6 +211,71 @@ pub struct DataflowResult {
     pub node_results: BTreeMap<NodeId, Result<(), NodeError>>,
 }
 
+/// JSON reply to a WebSocket topic subscribe request. The relay acknowledgment
+/// has the same wire shape as [`ControlRequestReply::TopicSubscribed`].
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[non_exhaustive]
+pub enum TopicSubscribeReply {
+    #[non_exhaustive]
+    TopicSubscribed {
+        subscription_id: Uuid,
+        #[serde(default)]
+        protocol_version: Option<u16>,
+        /// Present when the coordinator supplies Zenoh sources for a direct subscription.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zenoh_sources: Option<Vec<ZenohTopicSource>>,
+    },
+    Error(String),
+}
+
+impl TopicSubscribeReply {
+    /// Acknowledge a relayed topic subscription.
+    pub fn relayed(subscription_id: Uuid) -> Self {
+        Self::TopicSubscribed {
+            subscription_id,
+            protocol_version: Some(crate::TOPIC_DATA_PROTOCOL_VERSION),
+            zenoh_sources: None,
+        }
+    }
+
+    /// Acknowledge a direct subscription. The subscription id is nil because
+    /// the coordinator has no relay stream to unsubscribe from.
+    pub fn direct(zenoh_sources: Vec<ZenohTopicSource>) -> Self {
+        Self::TopicSubscribed {
+            subscription_id: Uuid::nil(),
+            protocol_version: Some(crate::TOPIC_DATA_PROTOCOL_VERSION),
+            zenoh_sources: Some(zenoh_sources),
+        }
+    }
+}
+
+/// Where a client reads some of a direct topic subscription's outputs: the
+/// zenoh endpoint of one daemon, and the outputs of that daemon's nodes.
+///
+/// One per daemon, because a zenoh client session links to a single endpoint
+/// (the first of its `connect` list it reaches), and a daemon forwards its own
+/// nodes' samples to the clients linked to it. So a client opens one session
+/// per source and subscribes there to that source's `topics` only.
+///
+/// `#[non_exhaustive]` and built with [`ZenohTopicSource::new`], so a field
+/// can be added (with `#[serde(default)]`) as a minor change.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[non_exhaustive]
+pub struct ZenohTopicSource {
+    /// The daemon's zenoh listen endpoint, e.g. `tcp/10.0.0.2:5456`.
+    pub endpoint: String,
+    /// The requested outputs this daemon's nodes publish, by the output ids
+    /// they publish under (the ids relayed frames carry, which for an
+    /// operator include its id, e.g. `op/image`).
+    pub topics: Vec<(NodeId, DataId)>,
+}
+
+impl ZenohTopicSource {
+    pub fn new(endpoint: String, topics: Vec<(NodeId, DataId)>) -> Self {
+        Self { endpoint, topics }
+    }
+}
+
 impl DataflowResult {
     pub fn ok_empty(uuid: Uuid, timestamp: uhlc::Timestamp) -> Self {
         Self {
@@ -275,6 +340,58 @@ impl std::fmt::Display for DataflowIdAndName {
             write!(f, "[{name}] {}", self.uuid)
         } else {
             write!(f, "[<unnamed>] {}", self.uuid)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A relayed reply keeps the exact shape older CLIs expect: the new field
+    /// is left out rather than sent as `null`.
+    #[test]
+    fn relayed_topic_subscribed_has_no_sources_field() {
+        let id = Uuid::from_u128(7);
+        let json = serde_json::to_value(TopicSubscribeReply::relayed(id)).unwrap();
+        let legacy = ControlRequestReply::TopicSubscribed {
+            subscription_id: id,
+            protocol_version: Some(crate::TOPIC_DATA_PROTOCOL_VERSION),
+        };
+        assert_eq!(json, serde_json::to_value(legacy).unwrap());
+        assert!(matches!(
+            serde_json::from_value::<ControlRequestReply>(json).unwrap(),
+            ControlRequestReply::TopicSubscribed { subscription_id, .. } if subscription_id == id
+        ));
+    }
+
+    /// A reply from a coordinator that predates `zenoh_sources` decodes as a
+    /// relayed subscription, and a direct reply round-trips its sources.
+    #[test]
+    fn topic_subscribed_sources_decode_from_older_and_newer_coordinators() {
+        let older = r#"{"TopicSubscribed":{"subscription_id":"00000000-0000-0000-0000-000000000007","protocol_version":2}}"#;
+        match serde_json::from_str(older).unwrap() {
+            TopicSubscribeReply::TopicSubscribed { zenoh_sources, .. } => {
+                assert_eq!(zenoh_sources, None)
+            }
+            other => panic!("expected TopicSubscribed, got {other:?}"),
+        }
+
+        let sources = vec![ZenohTopicSource::new(
+            "tcp/10.0.0.2:5456".to_string(),
+            vec![("camera".to_string().into(), "image".to_string().into())],
+        )];
+        let json = serde_json::to_string(&TopicSubscribeReply::direct(sources.clone())).unwrap();
+        match serde_json::from_str(&json).unwrap() {
+            TopicSubscribeReply::TopicSubscribed {
+                subscription_id,
+                zenoh_sources,
+                ..
+            } => {
+                assert_eq!(subscription_id, Uuid::nil());
+                assert_eq!(zenoh_sources, Some(sources));
+            }
+            other => panic!("expected TopicSubscribed, got {other:?}"),
         }
     }
 }

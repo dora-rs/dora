@@ -10,7 +10,7 @@ use dora_message::{common::Timestamped, daemon_to_daemon::InterDaemonEvent};
 
 use crate::{
     command::{
-        Executable, default_tracing,
+        Executable, stderr_tracing,
         topic::{
             catch_arrow_panic,
             selector::{TopicSelector, node_topic_inputs},
@@ -52,7 +52,7 @@ pub struct Info {
 
 impl Executable for Info {
     fn execute(self) -> eyre::Result<()> {
-        default_tracing()?;
+        stderr_tracing()?;
 
         info(self.coordinator, self.selector, self.duration)
     }
@@ -164,7 +164,7 @@ fn info(
 
     // Subscribe via WS
     let ws_topics = vec![(topic.node_id.clone(), topic.data_id.clone())];
-    let (_subscription_id, data_rx) = session.subscribe_topics(
+    let (_subscription_id, data_rx) = session.subscribe_topics_direct(
         dataflow_id,
         ws_topics,
         crate::ws_client::TopicBufferLimits::LIVE,
