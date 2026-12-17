@@ -319,6 +319,29 @@ class JsonVariantBodyTest(unittest.TestCase):
                 any(f.level == BREAK for f in findings), breaks, (container, extra, findings)
             )
 
+    def test_new_v2_type_is_checked_against_its_predecessor(self):
+        # Before a release carries NodeConfigV2, the baseline only has the
+        # legacy NodeConfig, which older daemons still send.
+        old = parse_wire_types(
+            {"daemon_to_node.rs": "#[derive(Serialize)] pub struct NodeConfig { a: u8 }"}
+        )
+        v2 = "#[derive(Serialize)] #[non_exhaustive] pub struct NodeConfigV2 {{ {fields} }}"
+        for fields, breaks in [
+            ("a: u8", False),
+            ("a: u8, #[serde(default)] b: u8", False),
+            ("a: u8, b: Option<u8>", False),
+            ("a: u8, b: u8", True),
+            ("#[serde(default)] b: u8", True),
+        ]:
+            new = parse_wire_types(
+                {
+                    "daemon_to_node.rs": "#[derive(Serialize)] pub struct NodeConfig { a: u8 }",
+                    "node_config.rs": v2.format(fields=fields),
+                }
+            )
+            findings = diff_wire_types(old, new)
+            self.assertEqual(any(f.level == BREAK for f in findings), breaks, (fields, findings))
+
     def test_dispatch_is_keyed_on_the_module(self):
         # Through the real differ: the same struct-variant field addition is
         # a WARN in a JSON-framed module and a BREAK in a postcard one.

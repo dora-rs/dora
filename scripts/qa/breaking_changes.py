@@ -785,6 +785,47 @@ NON_POSTCARD_MODULES = {
 # added named field stays a note.
 DEFAULT_REQUIRED_MODULES = {"node_config"}
 
+# A type in DEFAULT_REQUIRED_MODULES that replaced an older type with the
+# same serialized shape. Until a release carries the new type, the baseline
+# only has its predecessor, and older peers still send and read that one, so
+# the new type is checked against it.
+WIRE_PREDECESSORS = {
+    "node_config::NodeConfigV2": "daemon_to_node::NodeConfig",
+    "node_config::RuntimeConfigV2": "daemon_to_node::RuntimeConfig",
+}
+
+
+def field_names(members: list[str]) -> list[str]:
+    return [m.partition(":")[0].strip() for m in members]
+
+
+def diff_named_fields(owner: str, old_type: dict, new_type: dict) -> list[Finding]:
+    """Field additions and removals that break decoding between separately
+    built peers of a named-field struct (see DEFAULT_REQUIRED_MODULES)."""
+    findings = []
+    old_names = field_names(old_type["members"])
+    new_names = field_names(new_type["members"])
+    for field in new_names:
+        if field not in old_names and field not in new_type.get("optional", []):
+            findings.append(
+                Finding(
+                    BREAK,
+                    f"{owner} field `{field}` was added without #[serde(default)] "
+                    "(and is not an Option), so a newer reader rejects what an "
+                    "older writer sends",
+                )
+            )
+    for field in old_names:
+        if field not in new_names and field not in old_type.get("optional", []):
+            findings.append(
+                Finding(
+                    BREAK,
+                    f"{owner} field `{field}` was removed, but older readers "
+                    "require it",
+                )
+            )
+    return findings
+
 
 SERDE_WIRE_KEYS = (
     "rename",
@@ -1043,18 +1084,16 @@ def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]
             )
         )
         if old_type["kind"] == "struct" and name.split("::")[0] in DEFAULT_REQUIRED_MODULES:
-            old_names = {m.partition(":")[0].strip() for m in old_members}
-            for member in new_members:
-                field = member.partition(":")[0].strip()
-                if field not in old_names and field not in new_type.get("optional", []):
-                    findings.append(
-                        Finding(
-                            BREAK,
-                            f"`{name}` field `{field}` was added without "
-                            "#[serde(default)] (and is not an Option), so a newer "
-                            "reader rejects what an older writer sends",
-                        )
-                    )
+            findings.extend(diff_named_fields(f"`{name}`", old_type, new_type))
+    for name, predecessor in WIRE_PREDECESSORS.items():
+        if name in new and name not in old and predecessor in old:
+            findings.extend(
+                diff_named_fields(
+                    f"`{name}` (vs. its predecessor `{predecessor}`)",
+                    old[predecessor],
+                    new[name],
+                )
+            )
     return findings
 
 
