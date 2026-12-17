@@ -100,6 +100,101 @@ fn check_shared_library_names(nodes: &BTreeMap<NodeId, ResolvedNode>) -> eyre::R
     Ok(())
 }
 
+/// Validate the syntax of every `http://` / `https://` source URL across
+/// custom nodes and runtime operators without touching the filesystem or the
+/// network.
+///
+/// [`source_is_url`] only checks the scheme prefix, so malformed values such
+/// as `"http://"`, `"https:// "`, `"http:///node"`, `"http://\node"`, or an
+/// out-of-range port previously passed `dora validate` and skipped local path
+/// validation in `check_dataflow` with a TODO log. Running this in
+/// [`check_dataflow_static_resolved`] covers both `dora validate` and
+/// [`check_dataflow`] (`dora run`); `dora start` does not call
+/// `check_dataflow`. Spaces are left to `url::Url::parse` to match
+/// `dora_download::download_file`, while ASCII control characters are rejected.
+/// Error messages intentionally omit the raw URL so embedded credentials or
+/// presigned query tokens are never echoed.
+fn check_source_urls(nodes: &BTreeMap<NodeId, ResolvedNode>) -> eyre::Result<()> {
+    for node in nodes.values() {
+        match &node.kind {
+            descriptor::CoreNodeKind::Custom(custom) => {
+                if matches!(custom.source, dora_message::descriptor::NodeSource::Local) {
+                    let source = custom.path.as_str();
+                    if source != SHELL_SOURCE && source != DYNAMIC_SOURCE && source_is_url(source) {
+                        validate_source_url(&format!("node `{}`", node.id), source)?;
+                    }
+                }
+            }
+            descriptor::CoreNodeKind::Runtime(runtime) => {
+                for operator in &runtime.operators {
+                    let source = match &operator.config.source {
+                        OperatorSource::SharedLibrary(path) => path.as_str(),
+                        OperatorSource::Python(python_source) => python_source.source.as_str(),
+                        OperatorSource::Wasm(path) => path.as_str(),
+                    };
+                    if source_is_url(source) {
+                        validate_source_url(
+                            &format!("operator `{}/{}`", node.id, operator.id),
+                            source,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_source_url(owner: &str, raw: &str) -> eyre::Result<url::Url> {
+    // Reject ASCII control characters (`\n`, `\r`, `\t`, `\0`, ...) that
+    // WHATWG URL parsing would silently strip. Regular spaces are left to
+    // `url::Url::parse` so URLs accepted by `dora_download::download_file`
+    // (which percent-encodes path/query spaces and trims surrounding spaces)
+    // keep working.
+    if raw.chars().any(|c| c.is_ascii_control()) {
+        bail!("invalid source URL for {owner}: contains control characters");
+    }
+    // WHATWG URL parsing normalizes `http:///node` and `http://\node` to
+    // `http://node/`, turning a missing host / extra separator into a bogus
+    // hostname.
+    let after_scheme = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"));
+    if after_scheme.is_some_and(|rest| rest.starts_with(['/', '\\'])) {
+        bail!("invalid source URL for {owner}: missing host");
+    }
+    let parsed =
+        url::Url::parse(raw).map_err(|err| eyre!("invalid source URL for {owner}: {err}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("invalid source URL for {owner}: scheme must be `http` or `https`");
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        bail!("invalid source URL for {owner}: missing host");
+    }
+    Ok(parsed)
+}
+
+/// Format a source URL for logs without userinfo, query values, or fragment
+/// (matching `dora_download::redact_url`). Unparseable strings are never
+/// echoed back. Kept local because `dora-core` intentionally does not depend
+/// on `dora-download` (which pulls in `reqwest`/`rustls`/`sha2`), and
+/// `dora-download` is a leaf crate that does not depend on `dora-core`.
+fn redact_source_url(raw: &str) -> String {
+    let Ok(mut url) = url::Url::parse(raw) else {
+        return "<invalid URL>".to_owned();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    let had_query = url.query().is_some();
+    url.set_query(None);
+    url.set_fragment(None);
+    let mut shown = String::from(url);
+    if had_query {
+        shown.push_str("?<redacted>");
+    }
+    shown
+}
+
 /// Validate all ROS2 bridge configs on the *unresolved* descriptor.
 ///
 /// Run before [`Descriptor::resolve_aliases_and_set_defaults`] so a ROS2
@@ -137,6 +232,7 @@ fn check_dataflow_static_resolved(
     check_wiring_resolved(nodes)?;
 
     check_shared_library_names(nodes)?;
+    check_source_urls(nodes)?;
 
     // Check that nodes can resolve `send_stdout_as`, `send_logs_as`, `min_log_level`
     for node in nodes.values() {
@@ -174,7 +270,11 @@ pub fn check_dataflow(dataflow: &Descriptor, working_dir: &Path) -> eyre::Result
                     DYNAMIC_SOURCE => (),
                     source => {
                         if source_is_url(source) {
-                            info!("{source} is a URL."); // TODO: Implement url check.
+                            info!(
+                                "skipping path check for node `{}` (URL: {})",
+                                node.id,
+                                redact_source_url(source)
+                            );
                         } else if custom.build.is_some() {
                             info!("skipping path check for node with build command");
                         } else {
@@ -194,7 +294,12 @@ pub fn check_dataflow(dataflow: &Descriptor, working_dir: &Path) -> eyre::Result
                     match &operator_definition.config.source {
                         OperatorSource::SharedLibrary(path) => {
                             if source_is_url(path) {
-                                info!("{path} is a URL."); // TODO: Implement url check.
+                                info!(
+                                    "skipping path check for operator `{}/{}` (URL: {})",
+                                    node.id,
+                                    operator_definition.id,
+                                    redact_source_url(path)
+                                );
                             } else if operator_definition.config.build.is_some() {
                                 info!("skipping path check for operator with build command");
                             } else {
@@ -210,7 +315,12 @@ pub fn check_dataflow(dataflow: &Descriptor, working_dir: &Path) -> eyre::Result
                             has_python_operator = true;
                             let path = &python_source.source;
                             if source_is_url(path) {
-                                info!("{path} is a URL."); // TODO: Implement url check.
+                                info!(
+                                    "skipping path check for operator `{}/{}` (URL: {})",
+                                    node.id,
+                                    operator_definition.id,
+                                    redact_source_url(path)
+                                );
                             } else if operator_definition.config.build.is_some() {
                                 info!("skipping path check for operator with build command");
                             } else if !working_dir.join(path).exists() {
@@ -219,7 +329,12 @@ pub fn check_dataflow(dataflow: &Descriptor, working_dir: &Path) -> eyre::Result
                         }
                         OperatorSource::Wasm(path) => {
                             if source_is_url(path) {
-                                info!("{path} is a URL."); // TODO: Implement url check.
+                                info!(
+                                    "skipping path check for operator `{}/{}` (URL: {})",
+                                    node.id,
+                                    operator_definition.id,
+                                    redact_source_url(path)
+                                );
                             } else if operator_definition.config.build.is_some() {
                                 info!("skipping path check for operator with build command");
                             } else if !working_dir.join(path).exists() {
@@ -2198,6 +2313,201 @@ nodes:
             err.contains("no WASM library"),
             "missing source without a build command should still be rejected, got: {err}"
         );
+    }
+
+    #[test]
+    fn malformed_source_urls_are_rejected_for_custom_node_and_operators() {
+        let bad_urls = [
+            "http://",
+            "https://",
+            "https:// ",
+            "http:///node",
+            "http://\\node",
+            "https://\\node",
+            "http://example.com:99999/node",
+            "http://example.com:abc/node",
+            "http://exa mple.com/node",
+            "http://[invalid",
+            "http://?query=1",
+            "http://#fragment",
+            "https://example.com/node\n",
+        ];
+
+        for bad in bad_urls {
+            let quoted = serde_json::to_string(bad).unwrap();
+            let cases = [
+                (
+                    "custom-node",
+                    format!(
+                        "\
+nodes:
+  - id: custom-node
+    path: {quoted}
+    outputs:
+      - out
+"
+                    ),
+                ),
+                (
+                    "runtime-node/op1",
+                    format!(
+                        "\
+nodes:
+  - id: runtime-node
+    operators:
+      - id: op1
+        shared-library: {quoted}
+        outputs:
+          - out
+"
+                    ),
+                ),
+                (
+                    "runtime-node/op1",
+                    format!(
+                        "\
+nodes:
+  - id: runtime-node
+    operators:
+      - id: op1
+        python: {quoted}
+        outputs:
+          - out
+"
+                    ),
+                ),
+                (
+                    "runtime-node/op1",
+                    format!(
+                        "\
+nodes:
+  - id: runtime-node
+    operators:
+      - id: op1
+        wasm: {quoted}
+        outputs:
+          - out
+"
+                    ),
+                ),
+            ];
+
+            for (owner, yaml) in cases {
+                let dataflow = parse_dataflow(&yaml);
+                for err in [
+                    check_dataflow_static(&dataflow).expect_err(&format!(
+                        "check_dataflow_static accepted malformed URL {bad:?} for {owner}"
+                    )),
+                    check_dataflow(&dataflow, Path::new("/nonexistent-dora-validate-test"))
+                        .expect_err(&format!(
+                            "check_dataflow accepted malformed URL {bad:?} for {owner}"
+                        )),
+                ] {
+                    let msg = format!("{err:#}");
+                    assert!(
+                        msg.contains(owner) && msg.contains("invalid source URL"),
+                        "malformed URL {bad:?} for {owner} should mention owner and reason, got: {msg}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_source_url_error_does_not_echo_credentials() {
+        let cases = [
+            ("https://user:super-secret@:99999/node", "super-secret"),
+            (
+                "https://bad host/op.so?X-Amz-Signature=top-secret",
+                "top-secret",
+            ),
+        ];
+        for (bad, secret) in cases {
+            let quoted = serde_json::to_string(bad).unwrap();
+            let dataflow = parse_dataflow(&format!(
+                "\
+nodes:
+  - id: custom-node
+    path: {quoted}
+    outputs:
+      - out
+"
+            ));
+            let err = check_dataflow_static(&dataflow).expect_err("malformed URL must fail");
+            let msg = format!("{err:#}");
+            assert!(
+                !msg.contains(secret),
+                "error message leaked secret from malformed URL: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_source_urls_are_accepted_for_custom_node_and_operators() {
+        let cases = [
+            ("path", "https://example.com/node"),
+            ("shared-library", "http://localhost:8080/op.so"),
+            ("python", "http://127.0.0.1:8080/op.py"),
+            ("wasm", "http://[::1]:8080/op.wasm"),
+            (
+                "path",
+                "https://user:pass@example.com/node?X-Amz-Signature=abc#v1",
+            ),
+            // WHATWG `Url::parse` (used by `dora_download::download_file`)
+            // accepts and percent-encodes spaces in paths/queries and trims
+            // surrounding spaces, so validation must keep accepting them.
+            ("path", "https://example.com/my node.so"),
+            ("shared-library", "https://example.com/a?x=b c"),
+            ("wasm", "https://example.com/op.wasm "),
+        ];
+        for (field, url) in cases {
+            let quoted = serde_json::to_string(url).unwrap();
+            let yaml = if field == "path" {
+                format!(
+                    "\
+nodes:
+  - id: custom-node
+    path: {quoted}
+    outputs:
+      - out
+"
+                )
+            } else {
+                format!(
+                    "\
+nodes:
+  - id: runtime-node
+    operators:
+      - id: op1
+        {field}: {quoted}
+        outputs:
+          - out
+"
+                )
+            };
+            let dataflow = parse_dataflow(&yaml);
+            check_dataflow_static(&dataflow)
+                .unwrap_or_else(|err| panic!("expected {url} to pass static check: {err:#}"));
+            // Python operators also call `check_python_runtime()` at the end of
+            // `check_dataflow`, so skip full check only if the host lacks Python.
+            if field != "python" {
+                check_dataflow(&dataflow, Path::new("/nonexistent-dora-validate-test"))
+                    .unwrap_or_else(|err| panic!("expected {url} to pass full check: {err:#}"));
+            }
+        }
+    }
+
+    #[test]
+    fn redact_source_url_strips_userinfo_query_and_fragment() {
+        assert_eq!(
+            redact_source_url("https://user:TOKEN@example.com/op.so?X-Amz-Signature=abc#frag"),
+            "https://example.com/op.so?<redacted>"
+        );
+        assert_eq!(
+            redact_source_url("https://example.com/node"),
+            "https://example.com/node"
+        );
+        assert_eq!(redact_source_url("http://"), "<invalid URL>");
     }
 
     #[test]
