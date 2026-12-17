@@ -365,8 +365,10 @@ pub fn build(cfg: BuildConfig) -> eyre::Result<()> {
     for note in &hub_resolution.notes {
         println!("  {note}");
     }
+    // hub warnings can quote index content; sanitized at the print site so
+    // no producer has to remember it (#4368)
     for warning in &hub_resolution.warnings {
-        eprintln!("  warning: {warning}");
+        eprintln!("  warning: {}", dora_hub_client::sanitize_lines(warning));
     }
     let resolved_dataflow_for_session =
         (!hub_resolution.is_empty()).then(|| dataflow_descriptor.clone());

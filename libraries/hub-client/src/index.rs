@@ -246,9 +246,8 @@ impl IndexCatalog {
         for part in [namespace, name] {
             if !is_valid_key_part(part) {
                 // the key is untrusted — strip control chars before echoing
-                let shown: String = format!("{namespace}/{name}")
+                let shown: String = crate::sanitize(&format!("{namespace}/{name}"))
                     .chars()
-                    .filter(|c| !c.is_control())
                     .take(128)
                     .collect();
                 eyre::bail!("invalid package key `{shown}`");
@@ -307,8 +306,7 @@ impl IndexCatalog {
             .join(format!("{version}.yml"));
         self.confine(&path)?;
         let raw = read_capped(&path)?;
-        serde_yaml::from_str(&raw)
-            .with_context(|| format!("invalid index entry `{}`", path.display()))
+        parse_index_yaml(&raw).with_context(|| format!("invalid index entry `{}`", path.display()))
     }
 
     /// The confined on-disk path of a version entry file, for callers that
@@ -335,7 +333,7 @@ impl IndexCatalog {
         }
         self.confine(&path)?;
         let raw = read_capped(&path)?;
-        let meta = serde_yaml::from_str(&raw)
+        let meta = parse_index_yaml(&raw)
             .with_context(|| format!("invalid package metadata `{}`", path.display()))?;
         Ok(Some(meta))
     }
@@ -513,6 +511,17 @@ pub fn is_valid_key_part(part: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         && !part.starts_with('.')
+}
+
+/// Parse an index YAML file. serde's messages quote the file's content
+/// verbatim (an unknown key, a bad value), and a YAML key or string can hold
+/// any escaped character, so a hostile index could otherwise put terminal
+/// escapes or bidi overrides into an error that `dora build` / `dora run`
+/// print as-is (#4368). The message is sanitized where it is created, with
+/// newlines dropped too: serde's messages are single-line, so an embedded
+/// newline can only come from the file and would forge an extra output line.
+fn parse_index_yaml<T: serde::de::DeserializeOwned>(raw: &str) -> eyre::Result<T> {
+    serde_yaml::from_str(raw).map_err(|err| eyre::eyre!(crate::sanitize(&err.to_string())))
 }
 
 /// Read a small catalog file, bounding the read itself (a metadata-size
@@ -831,6 +840,31 @@ mod tests {
         let err = catalog.resolve(&parse_ref("dora-yolp@^0.5")).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("did you mean `dora-rs/dora-yolo`"), "{msg}");
+    }
+
+    /// serde's "unknown field" message quotes the key verbatim, and a
+    /// double-quoted YAML key can carry any escaped character: a hostile
+    /// index must not get ESC or bidi overrides into the error `dora build`
+    /// prints (#4368 review).
+    #[test]
+    fn parse_errors_do_not_quote_raw_control_characters() {
+        let (tmp, catalog) = fixture();
+        let pkg = tmp.path().join("dora-rs/dora-yolo");
+        let hostile = "\"\\e[31mX\\u202Eq\\nwarning: forged\": 1\n";
+        std::fs::write(pkg.join("0.7.0.yml"), hostile).unwrap();
+
+        let entry_err = catalog
+            .entry("dora-rs", "dora-yolo", &Version::new(0, 7, 0))
+            .unwrap_err();
+        let resolve_err = catalog.resolve(&parse_ref("dora-yolo@^0.7")).unwrap_err();
+        for err in [entry_err, resolve_err] {
+            let msg = format!("{err:#}");
+            assert!(msg.contains("[31mXq"), "{msg:?}");
+            assert!(!msg.contains('\x1b'), "{msg:?}");
+            assert!(!msg.contains('\u{202E}'), "{msg:?}");
+            // a newline in the key would forge an extra output line
+            assert!(!msg.contains('\n'), "{msg:?}");
+        }
     }
 
     #[test]

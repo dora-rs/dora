@@ -168,8 +168,9 @@ fn validate_dataflow(dataflow: &Path, strict_types: bool, offline: bool) -> eyre
         println!("All type annotations OK.");
     } else {
         println!("Type warnings:");
+        // hub warnings can quote index content (#4368)
         for w in &hub_resolution.warnings {
-            println!("  - {w}");
+            println!("  - {}", dora_hub_client::sanitize_lines(w));
         }
         for w in &injection.warnings {
             println!("  - {w}");

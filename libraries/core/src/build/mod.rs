@@ -269,7 +269,10 @@ pub fn validate_subdir(subdir: &str) -> eyre::Result<()> {
     let confined = !subdir.is_empty()
         && !subdir.starts_with(['/', '\\', '-', '~'])
         && !subdir.split(['/', '\\']).any(|c| c == "..")
-        && !subdir.contains(|c: char| c.is_control())
+        // anything the terminal filter would strip (controls, bidi
+        // overrides) is rejected outright: no repository path needs it, and an
+        // accepted subdir is echoed raw by `confine_subdir`
+        && crate::sanitize_for_terminal(subdir) == subdir
         && (subdir.len() < 2 || subdir.as_bytes()[1] != b':');
     if confined {
         Ok(())
@@ -277,10 +280,7 @@ pub fn validate_subdir(subdir: &str) -> eyre::Result<()> {
         eyre::bail!(
             "invalid git source subdir `{}`: must be a relative path inside \
              the repository",
-            subdir
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect::<String>()
+            crate::sanitize_for_terminal(subdir)
         )
     }
 }
@@ -567,6 +567,24 @@ mod tests {
         ] {
             assert!(validate_subdir(bad).is_err(), "{bad:?} should be invalid");
         }
+    }
+
+    /// The rejection echoes the (index-supplied) subdir: a bidi override in
+    /// it must not reach the terminal (#4368 / #4370 review).
+    #[test]
+    fn validate_subdir_error_strips_bidi_and_controls() {
+        let msg = validate_subdir("\u{202E}../x\x1b[2J")
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("`../x[2J`"), "{msg:?}");
+        assert!(
+            !msg.contains('\u{202E}') && !msg.contains('\x1b'),
+            "{msg:?}"
+        );
+        // an otherwise valid subdir with a bidi override is rejected too,
+        // not accepted and echoed later (#4370 review)
+        assert!(validate_subdir("node-hub/\u{202E}x").is_err());
+        assert!(validate_subdir("node-hub/x").is_ok());
     }
 
     #[cfg(unix)]

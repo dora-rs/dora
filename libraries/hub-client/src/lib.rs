@@ -19,6 +19,22 @@ pub mod transport;
 // re-exported so consumers can name version types without a separate dep
 pub use semver;
 
+/// Strip control and bidirectional/format characters from untrusted text
+/// (index content, a remote's git output) before it reaches a terminal.
+/// Newlines are dropped too; see [`sanitize_lines`] for multi-line text.
+///
+/// The filter itself is [`dora_core::sanitize_for_terminal`], so the hub
+/// client, the manifest validator and the build helpers in `dora-core` can
+/// never disagree on what is stripped.
+pub fn sanitize(s: &str) -> String {
+    dora_core::sanitize_for_terminal(s)
+}
+
+/// [`sanitize`] each line of `s`, keeping the line breaks (normalized to `\n`).
+pub fn sanitize_lines(s: &str) -> String {
+    s.lines().map(sanitize).collect::<Vec<_>>().join("\n")
+}
+
 /// The namespace bare package names resolve to (spec §7.2).
 pub const OFFICIAL_NAMESPACE: &str = "dora-rs";
 
@@ -110,10 +126,13 @@ pub fn validate_git_url(url: &str) -> eyre::Result<()> {
     // absolute paths are accepted for local repositories (tests, mirrors) —
     // both Unix (`/repo`) and Windows (`C:\repo`) forms
     let valid = SCHEMES.iter().any(|s| url.starts_with(s)) || is_local_path(url);
-    if !valid || url.contains(|c: char| c.is_control()) {
+    // a URL carrying anything `sanitize` would strip (controls, bidi
+    // overrides) is rejected outright: no git URL needs them, and an
+    // accepted one is echoed raw later (`dora hub fetch`, #4370 review)
+    if !valid || sanitize(url) != url {
         eyre::bail!(
             "invalid git URL `{}`: expected a https/ssh/file URL or absolute path",
-            url.chars().filter(|c| !c.is_control()).collect::<String>()
+            sanitize(url)
         );
     }
     // Defense-in-depth: reject a leading '-' in the host component.
@@ -138,7 +157,7 @@ pub fn validate_git_url(url: &str) -> eyre::Result<()> {
     if host.starts_with('-') {
         eyre::bail!(
             "invalid git URL `{}`: host component starts with '-' (option injection risk)",
-            url.chars().filter(|c| !c.is_control()).collect::<String>()
+            sanitize(url)
         );
     }
     Ok(())
@@ -160,7 +179,7 @@ pub fn validate_git_url_untrusted(url: &str) -> eyre::Result<()> {
             "index entry source `{}` is a local path; a public index must use an \
              https/ssh remote (set DORA_HUB_ALLOW_LOCAL_SOURCES=1 to allow local \
              sources for testing or mirrors)",
-            url.chars().filter(|c| !c.is_control()).collect::<String>()
+            sanitize(url)
         );
     }
     Ok(())
@@ -176,6 +195,43 @@ pub const OFFICIAL_INDEX_ALIAS: &str = "official";
 #[cfg(test)]
 mod tests {
     use super::{local_path_to_file_url, validate_git_url, validate_git_url_untrusted};
+
+    /// An index entry's `source.git` is echoed when rejected: bidi overrides
+    /// must be stripped along with controls (#4370 review).
+    #[test]
+    fn rejected_git_urls_are_sanitized() {
+        for result in [
+            validate_git_url("\u{202E}https://evil\x1b[2J"),
+            validate_git_url_untrusted("\u{202E}https://evil\x1b[2J"),
+        ] {
+            let msg = result.unwrap_err().to_string();
+            assert!(msg.contains("https://evil[2J"), "{msg:?}");
+            assert!(
+                !msg.contains('\u{202E}') && !msg.contains('\x1b'),
+                "{msg:?}"
+            );
+        }
+    }
+
+    /// An otherwise valid URL with a bidi override is rejected, not
+    /// accepted and echoed later.
+    #[test]
+    fn git_urls_with_bidi_overrides_are_rejected() {
+        let url = "https://github.com/acme/\u{202E}oloy";
+        assert!(validate_git_url(url).is_err());
+        assert!(validate_git_url_untrusted(url).is_err());
+        assert!(validate_git_url("https://github.com/acme/yolo").is_ok());
+    }
+
+    #[test]
+    fn sanitize_lines_keeps_line_breaks_only() {
+        use super::sanitize_lines;
+        assert_eq!(
+            sanitize_lines("a\x1b[31mb\r\nc\u{202E}d\n\te"),
+            "a[31mb\ncd\ne"
+        );
+        assert_eq!(sanitize_lines("one line"), "one line");
+    }
 
     #[test]
     fn untrusted_index_sources_reject_local_paths() {

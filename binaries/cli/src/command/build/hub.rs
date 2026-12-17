@@ -349,8 +349,8 @@ fn resolve_locked_git(
                 .as_deref()
                 .map(|r| format!(
                     " ({})",
-                    r.chars()
-                        .filter(|c| !c.is_control())
+                    dora_hub_client::sanitize(r)
+                        .chars()
                         .take(200)
                         .collect::<String>()
                 ))
@@ -747,11 +747,7 @@ pub fn resolve_hub_nodes(
                  but was fetched under namespace `{}` — the index may have been tampered with",
                 node.id,
                 reference.key(),
-                manifest
-                    .namespace
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .collect::<String>(),
+                dora_hub_client::sanitize(&manifest.namespace),
                 reference.namespace
             );
         }
@@ -985,6 +981,61 @@ mod tests {
             panic!("expected a platform-mismatch error");
         };
         assert!(err.to_string().contains("this host"), "{err}");
+    }
+
+    /// A yanked pin's `yank_reason` comes straight from the index entry: the
+    /// warning must not carry bidi overrides (only ESC was filtered before,
+    /// #4370 review).
+    #[test]
+    fn locked_git_yank_warning_strips_bidi_overrides() {
+        use dora_hub_client::index::IndexCatalog;
+        use dora_message::common::{GitSource, HubProvenance};
+
+        use super::{HubResolution, PackageRef, resolve_locked_git};
+
+        let rev = "a".repeat(40);
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("dora-rs/dora-yolo");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("0.5.1.yml"),
+            format!(
+                "manifest:\n  apiVersion: 1\n  name: dora-yolo\n  namespace: dora-rs\n  \
+                 runtime: python\n  entrypoint: dora-yolo\nsource:\n  \
+                 git: https://github.com/dora-rs/dora-hub\n  rev: {rev}\nyanked: true\n\
+                 yank_reason: \"safe\\u202Etxet\\e[2J\"\n"
+            ),
+        )
+        .unwrap();
+        let catalog = IndexCatalog::open(tmp.path()).unwrap();
+        let reference = PackageRef::parse("dora-rs/dora-yolo@^0.5").unwrap();
+        let pin = GitSource {
+            repo: "https://github.com/dora-rs/dora-hub".into(),
+            commit_hash: rev,
+            subdir: None,
+            hub: Some(HubProvenance {
+                name: reference.key(),
+                version: "0.5.1".into(),
+                manifest_digest: None,
+            }),
+        };
+        let mut resolution = HubResolution::default();
+        // later checks may still reject the pin; only the warning matters here
+        let _ = resolve_locked_git(
+            &pin,
+            &catalog,
+            &reference,
+            &"yolo".parse().unwrap(),
+            &mut resolution,
+        );
+        let warning = resolution
+            .warnings
+            .iter()
+            .find(|w| w.contains("has been yanked"))
+            .expect("a yank warning");
+        assert!(warning.contains("(safetxet[2J)"), "{warning:?}");
+        assert!(!warning.contains('\u{202E}'), "{warning:?}");
+        assert!(!warning.contains('\x1b'), "{warning:?}");
     }
 
     use super::{NodeManifest, register_shipped_types, resolve_hub_nodes};

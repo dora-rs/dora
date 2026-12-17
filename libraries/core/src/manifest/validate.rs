@@ -20,8 +20,8 @@ pub struct ManifestIssue {
 
 impl std::fmt::Display for ManifestIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // field/message embed untrusted manifest content — strip control
-        // characters so a hostile manifest cannot inject terminal escapes
+        // field/message embed untrusted manifest content — strip control and bidi
+        // characters so a hostile manifest cannot inject terminal escapes or reorder the line
         write_sanitized(f, &self.field)?;
         f.write_str(": ")?;
         write_sanitized(f, &self.message)
@@ -32,11 +32,12 @@ fn write_sanitized(f: &mut std::fmt::Formatter<'_>, s: &str) -> std::fmt::Result
     f.write_str(&sanitize(s))
 }
 
-/// Strip control characters from untrusted content destined for terminal
-/// output. Newlines are stripped too: no message is legitimately multi-line,
-/// and an embedded `\n` would let a manifest spoof additional output lines.
+/// Strip control and bidi/format characters from untrusted content destined
+/// for terminal output ([`crate::sanitize_for_terminal`]). Newlines are
+/// stripped too: no message is legitimately multi-line, and an embedded `\n`
+/// would let a manifest spoof additional output lines.
 pub(crate) fn sanitize(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+    crate::sanitize_for_terminal(s)
 }
 
 /// Environment variable names that could hijack the loader, the interpreter,
@@ -579,6 +580,19 @@ outputs:
         assert!(!rendered.contains('\x1b'), "{rendered:?}");
         assert!(!rendered.contains('\x07'), "{rendered:?}");
         assert!(rendered.contains("evil"), "{rendered:?}");
+    }
+
+    /// Bidi overrides are format characters (Cf), not controls: they must be
+    /// stripped too, or a hostile manifest can reorder the rendered line
+    /// (#4370 review).
+    #[test]
+    fn display_strips_bidi_overrides() {
+        let issue = ManifestIssue {
+            field: "types.acme/\u{2066}x\u{2069}".into(),
+            message: "`safe\u{202E}txet` is bad".into(),
+        };
+        let rendered = issue.to_string();
+        assert_eq!(rendered, "types.acme/x: `safetxet` is bad");
     }
 
     #[test]
