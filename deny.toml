@@ -41,7 +41,7 @@ allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "MIT",
-    "MIT-0",  # used by borrow-or-share via fluent-uri / jsonschema
+    "MIT-0",  # used by borrow-or-share via fluent-uri / boon
     "BSD-3-Clause",
     "BSD-2-Clause",
     "ISC",

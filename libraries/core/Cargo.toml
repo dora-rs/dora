@@ -17,7 +17,7 @@ workspace = true
 [features]
 build = ["dep:git2", "dep:url"]
 zenoh = ["dep:zenoh", "dep:json5"]
-config-schema = ["dep:jsonschema"]
+config-schema = ["dep:boon"]
 
 [dependencies]
 dora-message = { workspace = true }
@@ -49,9 +49,9 @@ zenoh = { workspace = true, optional = true }
 # via zenoh itself, so this adds no crate to the dependency graph.
 json5 = { version = "0.4", optional = true }
 # JSON Schema validation for `dora-node.yml`'s `config_schema`. Enabled only by
-# `dora-cli` (never in node builds). `default-features = false` turns off
-# `resolve-http` and `resolve-file` so validation never touches network or disk.
-jsonschema = { version = "0.66", default-features = false, optional = true }
+# `dora-cli` (never in node builds). External URL loading (including `file:`)
+# is blocked by a custom `NoExternalRefs` `boon::UrlLoader` in `config_schema.rs`.
+boon = { version = "0.6.1", optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

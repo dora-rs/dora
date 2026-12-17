@@ -85,7 +85,7 @@ impl NodeManifest {
             );
         } else if self.config_schema.is_some() && self.api_version < 2 {
             issue(
-                "apiVersion",
+                "config_schema",
                 format!(
                     "`config_schema` requires apiVersion 2 (got {})",
                     self.api_version
@@ -531,7 +531,7 @@ outputs:
         assert!(
             issues
                 .iter()
-                .any(|i| i.field == "apiVersion" && i.message.contains("apiVersion 2")),
+                .any(|i| i.field == "config_schema" && i.message.contains("apiVersion 2")),
             "apiVersion 1 with config_schema must fail: {issues:?}"
         );
 
