@@ -105,12 +105,10 @@ pub fn expand_modules_with_boundaries(
         });
     }
 
-    let project_root = normalize_path(dunce::simplified(
+    let dataflow_dir = dunce::canonicalize(base_dir).unwrap_or(normalize_path(dunce::simplified(
         &std::path::absolute(base_dir)
             .with_context(|| format!("failed to make base_dir absolute: {}", base_dir.display()))?,
-    ));
-    let canonical_project_root = dunce::canonicalize(&project_root)
-        .with_context(|| format!("failed to resolve project root: {}", project_root.display()))?;
+    )));
     let mut seen = HashSet::new();
     let mut flat_nodes = Vec::new();
     let mut output_maps: BTreeMap<String, ModuleOutputMap> = BTreeMap::new();
@@ -120,14 +118,8 @@ pub fn expand_modules_with_boundaries(
         if node.module.is_some() {
             // Field validation happens inside `expand_module_node`, so top-level
             // and nested module nodes go through the same whitelist.
-            let (mut expanded, omap) = expand_module_node(
-                node,
-                base_dir,
-                &project_root,
-                &canonical_project_root,
-                0,
-                &mut seen,
-            )?;
+            let (mut expanded, omap) =
+                expand_module_node(node, base_dir, &dataflow_dir, 0, &mut seen)?;
             // Propagate the module node's own `build` to each expanded leaf node,
             // mirroring how a nested module node's build is propagated in Phase 2
             // of `expand_module_node`. `check_module` accepts `build` for exactly
@@ -282,19 +274,10 @@ fn check_module_file_inner(
                     module_file.module.name, mod_path, node.id,
                 )
             })?;
-            // Note: unlike `expand_module_node`, we intentionally do NOT reject
-            // a nested reference that leaves `module_dir`. The real expansion
-            // path confines nested modules to the *project root*
-            // (`project_root`, threaded through recursion), which routinely
-            // sits above an individual module's directory -- a module in
-            // `modules/a/` may reference a sibling module in `modules/shared/`
-            // via `../shared/base.yml`. This linter runs on a module file in
-            // isolation, with no project root to bound against, so a
-            // `module_dir` containment check would spuriously reject
-            // cross-directory references that `dora run` / `dora build` accept
-            // and run fine (see #2851). We keep the absolute-path rejection and
-            // the `canonicalize()` existence check above; the containment
-            // boundary is enforced by the real expansion path, not this lint.
+            // Note: we intentionally do NOT reject a nested reference that
+            // leaves `module_dir` (e.g. `../shared/base.yml`). We keep the
+            // absolute-path rejection and the `canonicalize()` existence check
+            // above.
             //
             // Load nested module to collect its declared outputs.
             let nested_module = load_module_file(&nested_canonical, ".")?;
@@ -587,8 +570,7 @@ fn node_output_refs(node: &Node) -> Vec<(String, String)> {
 fn expand_module_node(
     node: &Node,
     base_dir: &Path,
-    project_root: &Path,
-    canonical_project_root: &Path,
+    dataflow_dir: &Path,
     depth: u8,
     seen: &mut HashSet<PathBuf>,
 ) -> eyre::Result<(Vec<Node>, ModuleOutputMap)> {
@@ -612,49 +594,12 @@ fn expand_module_node(
         .as_ref()
         .expect("expand_module_node called on non-module node");
 
-    // Security: reject absolute paths and path traversal
     if is_absolute_any_platform(module_path_str) {
         bail!(
             "module path `{}` must be relative (node `{}`)",
             module_path_str,
             node.id
         );
-    }
-
-    // Find the canonical target of the first symlink component, if any
-    let mut current = base_dir.to_path_buf();
-    let mut symlink_target_root: Option<PathBuf> = None;
-    for component in Path::new(module_path_str).components() {
-        match component {
-            std::path::Component::Normal(c) => {
-                current.push(c);
-                if let Ok(meta) = std::fs::symlink_metadata(&current)
-                    && meta.is_symlink()
-                    && symlink_target_root.is_none()
-                {
-                    symlink_target_root = dunce::canonicalize(&current).ok();
-                }
-            }
-            std::path::Component::ParentDir => {
-                if let Ok(meta) = std::fs::symlink_metadata(&current)
-                    && meta.is_symlink()
-                {
-                    let target = dunce::canonicalize(&current).ok();
-                    let is_in_tree = target
-                        .as_ref()
-                        .is_some_and(|t| t.starts_with(canonical_project_root));
-                    if !is_in_tree {
-                        bail!(
-                            "module path `{}` escapes the project directory (node `{}`)",
-                            module_path_str,
-                            node.id
-                        );
-                    }
-                }
-                current.pop();
-            }
-            _ => {}
-        }
     }
 
     let module_path = base_dir.join(module_path_str);
@@ -669,35 +614,10 @@ fn expand_module_node(
             )
         })?,
     ));
-    if !absolute_module.starts_with(project_root) {
-        bail!(
-            "module path `{}` escapes the project directory (node `{}`)",
-            module_path_str,
-            node.id
-        );
-    }
 
-    // Lexical and physical resolutions must name the same file. This prevents
-    // `..` traversal over symlinks from escaping, while leaving in-tree symlinks working.
     if dunce::canonicalize(&absolute_module).ok().as_ref() != Some(&canonical) {
         bail!(
-            "module path `{}` escapes the project directory (node `{}`)",
-            module_path_str,
-            node.id
-        );
-    }
-
-    // Confinement: the loaded physical file must either reside within the
-    // canonical project root, or within the canonical target of a symlink
-    // located inside the project directory.
-    let in_project = canonical.starts_with(canonical_project_root);
-    let in_symlink = symlink_target_root
-        .as_ref()
-        .is_some_and(|target| canonical.starts_with(target));
-
-    if !in_project && !in_symlink {
-        bail!(
-            "module path `{}` physically escapes the project directory (node `{}`)",
+            "module path `{}` crosses a symlink with `..`; lexical and physical locations differ (node `{}`)",
             module_path_str,
             node.id
         );
@@ -719,9 +639,10 @@ fn expand_module_node(
         .expect("module file must have a parent directory");
 
     // Builds and nodes can run from a Git checkout or a custom working directory.
-    let physical_dir = canonical
+    let canonical_module_dir = canonical
         .parent()
-        .ok_or_else(|| eyre::eyre!("module file has no parent: {}", canonical.display()))?
+        .ok_or_else(|| eyre::eyre!("module file has no parent: {}", canonical.display()))?;
+    let physical_dir = canonical_module_dir
         .to_string_lossy()
         .replace(std::path::MAIN_SEPARATOR, "/");
     let dir = physical_dir.as_str();
@@ -845,7 +766,7 @@ fn expand_module_node(
             )?;
         }
 
-        resolve_inner_node_paths(&mut inner_node, module_dir, project_root)?;
+        resolve_inner_node_paths(&mut inner_node, canonical_module_dir, dataflow_dir);
 
         if let Some(args) = &mut inner_node.args {
             *args = substitute_module_vars(args, params, Some(dir));
@@ -892,14 +813,8 @@ fn expand_module_node(
         if inner_node.module.is_some() {
             let nested_id = inner_node.id.to_string();
             let accumulated_build = inner_node.build.clone();
-            let (mut nested, nested_omap) = expand_module_node(
-                &inner_node,
-                module_dir,
-                project_root,
-                canonical_project_root,
-                depth + 1,
-                seen,
-            )?;
+            let (mut nested, nested_omap) =
+                expand_module_node(&inner_node, module_dir, dataflow_dir, depth + 1, seen)?;
             // Propagate the outer module's accumulated build to each nested leaf node,
             // mirroring how `deploy` is propagated through recursion.
             if let Some(ref outer_build) = accumulated_build {
@@ -1003,19 +918,14 @@ pub fn reject_path_fallback(node: &Node, module: Option<&str>) -> eyre::Result<(
     Ok(())
 }
 
-fn resolve_inner_node_paths(
-    node: &mut Node,
-    module_dir: &Path,
-    project_root: &Path,
-) -> eyre::Result<()> {
-    let owner = node.id.to_string();
+fn resolve_inner_node_paths(node: &mut Node, module_dir: &Path, dataflow_dir: &Path) {
     // A `git:` node's `path` is relative to its clone (the node's working dir
     // at build and spawn), not to the module file, so leave it untouched.
     if node.git.is_none()
         && let Some(ref mut path) = node.path
     {
         let as_written = path.clone();
-        resolve_module_relative_path(path, module_dir, project_root, &owner)?;
+        resolve_module_relative_path(path, module_dir, dataflow_dir);
         // A single extensionless name like `dora-echo` may also be a command
         // on `$PATH` rather than a file next to the module (#3826). `path`
         // keeps meaning the file; the name as written is what spawn falls
@@ -1027,65 +937,88 @@ fn resolve_inner_node_paths(
     }
     if let Some(ref mut operators) = node.operators {
         for op in &mut operators.operators {
-            resolve_operator_source_paths(&mut op.config, module_dir, project_root, &owner)?;
+            resolve_operator_source_paths(&mut op.config, module_dir, dataflow_dir);
         }
     }
     if let Some(ref mut operator) = node.operator {
-        resolve_operator_source_paths(&mut operator.config, module_dir, project_root, &owner)?;
+        resolve_operator_source_paths(&mut operator.config, module_dir, dataflow_dir);
     }
-    Ok(())
 }
 
 fn resolve_operator_source_paths(
     config: &mut OperatorConfig,
     module_dir: &Path,
-    project_root: &Path,
-    owner: &str,
-) -> eyre::Result<()> {
+    dataflow_dir: &Path,
+) {
     match &mut config.source {
         OperatorSource::SharedLibrary(path) | OperatorSource::Wasm(path) => {
-            resolve_module_relative_path(path, module_dir, project_root, owner)
+            resolve_module_relative_path(path, module_dir, dataflow_dir);
         }
         OperatorSource::Python(source) => {
-            resolve_module_relative_path(&mut source.source, module_dir, project_root, owner)
+            resolve_module_relative_path(&mut source.source, module_dir, dataflow_dir);
         }
     }
 }
 
-fn resolve_module_relative_path(
-    path: &mut String,
-    module_dir: &Path,
-    project_root: &Path,
-    owner: &str,
-) -> eyre::Result<()> {
-    // Resolve relative paths: make inner node/operator sources relative to
-    // base_dir. Normalize lexically (collapse `..`) before the containment
-    // check so paths like `../../evil` are detected even if the binary does
-    // not exist yet (ruling out filesystem canonicalize).
+fn resolve_module_relative_path(path: &mut String, module_dir: &Path, dataflow_dir: &Path) {
+    // Rewrite relative paths so they remain relative to the dataflow file's
+    // directory (using `..` where needed). Keep them relative rather than
+    // absolute because the expanded descriptor is also sent to daemons on
+    // other machines.
     if path == DYNAMIC_SOURCE
         || path == SHELL_SOURCE
         || super::source_is_url(path)
-        // `Path::is_absolute()` is false for a Unix-style `/foo` on Windows,
-        // where `module_dir.join("/foo")` then rewrites it into the module
-        // directory and the confinement check below rejects it with a
-        // misleading "resolves outside the project directory".
         || is_absolute_any_platform(path)
     {
-        return Ok(());
+        return;
     }
 
     let resolved = normalize_path(&module_dir.join(path.as_str()));
-    let relative = resolved.strip_prefix(project_root).map_err(|_| {
-        eyre::eyre!(
-            "module node `{}` path `{}` resolves outside the project \
-                 directory (resolved to `{}`)",
-            owner,
-            path,
-            resolved.display()
-        )
-    })?;
-    *path = relative.to_string_lossy().into_owned();
-    Ok(())
+    let rewritten = relative_path(dataflow_dir, &resolved).unwrap_or(resolved);
+    *path = rewritten.to_string_lossy().into_owned();
+}
+
+/// Compute a relative path from `from` (a directory) to `to`.
+/// Both paths must be normalized absolute paths. Returns `None` if they have
+/// different prefixes (e.g. different Windows drive letters).
+fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
+    let mut from_comps = from.components().peekable();
+    let mut to_comps = to.components().peekable();
+
+    while let (Some(a), Some(b)) = (from_comps.peek(), to_comps.peek()) {
+        if a == b {
+            from_comps.next();
+            to_comps.next();
+        } else {
+            break;
+        }
+    }
+
+    if matches!(
+        from_comps.peek(),
+        Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+    ) || matches!(
+        to_comps.peek(),
+        Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+    ) {
+        return None;
+    }
+
+    let mut result = PathBuf::new();
+    for comp in from_comps {
+        if matches!(comp, std::path::Component::Normal(_)) {
+            result.push(std::path::Component::ParentDir);
+        }
+    }
+    for comp in to_comps {
+        result.push(comp);
+    }
+
+    if result.as_os_str().is_empty() {
+        result.push(".");
+    }
+
+    Some(result)
 }
 
 /// One plain file name without an extension, the form a command on `$PATH`
@@ -4016,9 +3949,10 @@ nodes:
     /// Regression test for #2851: `check_module_file` must accept a nested
     /// module reference that points to a sibling directory inside the same
     /// project (e.g. `../shared/base.yml`). The real expansion path
-    /// (`expand_module_node`) confines nested modules to the project root, not
-    /// to the referencing module's own directory, so such a reference is valid
-    /// and runnable -- the standalone linter must not spuriously reject it.
+    /// (`expand_module_node`) allows relative traversal across directories
+    /// (rejecting only absolute paths and symlink/dotdot divergence), so such a
+    /// reference is valid and runnable -- the standalone linter must not
+    /// spuriously reject it.
     #[test]
     fn check_module_file_accepts_cross_directory_nested_ref() {
         let tmp = TempDir::new().unwrap();
@@ -4081,25 +4015,58 @@ nodes:
     }
 
     #[test]
-    fn reject_path_traversal_module() {
+    fn expand_modules_allows_parent_dir_shared_modules() {
         let tmp = TempDir::new().unwrap();
-        let base = tmp.path();
+        let repo = tmp.path().join("repo");
+        let nodes_dir = repo.join("nodes/x");
+        let modules_dir = repo.join("modules");
+        let dataflow_dir = repo.join("dataflows/prog_a");
+        std::fs::create_dir_all(&nodes_dir).unwrap();
+        std::fs::create_dir_all(&modules_dir).unwrap();
+        std::fs::create_dir_all(&dataflow_dir).unwrap();
 
-        // Create a module outside the base dir
-        let parent = base.parent().unwrap();
-        write_file(parent, "escape_module.yml", "module:\n  name: x\nnodes: []");
+        write_file(
+            &modules_dir,
+            "shared.yml",
+            r#"
+module:
+  name: shared
+  inputs: [in_val]
+  outputs: [out_val]
+
+nodes:
+  - id: x
+    path: ../nodes/x/main.py
+    inputs:
+      data: _mod/in_val
+    outputs:
+      - out_val
+  - id: local
+    path: worker.py
+"#,
+        );
 
         let desc = parse_descriptor(
             r#"
 nodes:
-  - id: evil
-    module: ../escape_module.yml
+  - id: m
+    module: ../../modules/shared.yml
+    inputs:
+      in_val: source/data
 "#,
         );
-        let result = expand_modules(&desc, base);
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("escapes"), "got: {msg}");
+        let expanded = expand_modules(&desc, &dataflow_dir).unwrap();
+        assert_eq!(expanded.nodes.len(), 2);
+
+        let x_path = expanded.nodes[0].path.as_ref().unwrap();
+        assert!(
+            !Path::new(x_path).is_absolute(),
+            "expanded path must stay relative, got: {x_path}"
+        );
+        assert_eq!(Path::new(x_path), Path::new("../../nodes/x/main.py"));
+
+        let local_path = expanded.nodes[1].path.as_ref().unwrap();
+        assert_eq!(Path::new(local_path), Path::new("../../modules/worker.py"));
     }
 
     // This test guards the fix for #3341: an in-tree module directory that is
@@ -4109,6 +4076,7 @@ nodes:
         let tmp = TempDir::new().unwrap();
         let shared_dir = tmp.path().join("shared_modules");
         std::fs::create_dir_all(&shared_dir).unwrap();
+        write_file(&shared_dir, "worker.py", "");
         write_file(
             &shared_dir,
             "shared.yml",
@@ -4121,6 +4089,7 @@ module:
 nodes:
   - id: worker
     path: worker.py
+    args: "$MODULE_DIR/worker.py"
     inputs:
       data: _mod/in_val
     outputs:
@@ -4152,9 +4121,78 @@ nodes:
         let expanded = expand_modules(&desc, &project_dir).unwrap();
         assert_eq!(expanded.nodes.len(), 1);
         assert_eq!(expanded.nodes[0].id.to_string(), "m.worker");
+        let rewritten_path = expanded.nodes[0].path.as_ref().unwrap();
+        let expected_rel = Path::new("..").join("shared_modules").join("worker.py");
+        assert_eq!(Path::new(rewritten_path), expected_rel);
+        let module_dir_arg = expanded.nodes[0].args.as_ref().unwrap();
         assert_eq!(
-            Path::new(expanded.nodes[0].path.as_ref().unwrap()),
-            Path::new("modules/worker.py")
+            dunce::canonicalize(project_dir.join(rewritten_path)).unwrap(),
+            dunce::canonicalize(module_dir_arg).unwrap()
+        );
+    }
+
+    #[test]
+    fn expand_modules_symlinked_module_dir_dotdot_inner_path_matches_module_dir() {
+        let tmp = TempDir::new().unwrap();
+        let modules_dir = tmp.path().join("modules");
+        let node_dir = tmp.path().join("nodes").join("x");
+        std::fs::create_dir_all(&modules_dir).unwrap();
+        std::fs::create_dir_all(&node_dir).unwrap();
+        write_file(&node_dir, "main.py", "");
+        write_file(
+            &modules_dir,
+            "shared.yml",
+            r#"
+module:
+  name: shared
+  inputs: [in_val]
+  outputs: [out_val]
+
+nodes:
+  - id: worker
+    path: ../nodes/x/main.py
+    args: "$MODULE_DIR/../nodes/x/main.py"
+    inputs:
+      data: _mod/in_val
+    outputs:
+      - out_val
+"#,
+        );
+
+        let dataflow_dir = tmp.path().join("dataflows").join("prog_a");
+        std::fs::create_dir_all(&dataflow_dir).unwrap();
+        let symlink_path = dataflow_dir.join("modules");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&modules_dir, &symlink_path).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_dir(&modules_dir, &symlink_path) {
+            eprintln!("skipping symlink test: {e}");
+            return;
+        }
+
+        let desc = parse_descriptor(
+            r#"
+nodes:
+  - id: m
+    module: modules/shared.yml
+    inputs:
+      in_val: source/data
+"#,
+        );
+
+        let expanded = expand_modules(&desc, &dataflow_dir).unwrap();
+        assert_eq!(expanded.nodes.len(), 1);
+        let rewritten_path = expanded.nodes[0].path.as_ref().unwrap();
+        let expected_rel = Path::new("..")
+            .join("..")
+            .join("nodes")
+            .join("x")
+            .join("main.py");
+        assert_eq!(Path::new(rewritten_path), expected_rel);
+        let module_dir_arg = expanded.nodes[0].args.as_ref().unwrap();
+        assert_eq!(
+            dunce::canonicalize(dataflow_dir.join(rewritten_path)).unwrap(),
+            dunce::canonicalize(module_dir_arg).unwrap()
         );
     }
 
@@ -4164,6 +4202,7 @@ nodes:
         let project_dir = tmp.path().join("project");
         let real_modules = project_dir.join("real_modules");
         std::fs::create_dir_all(&real_modules).unwrap();
+        write_file(&project_dir, "worker.py", "");
 
         write_file(
             &project_dir,
@@ -4177,6 +4216,7 @@ module:
 nodes:
   - id: worker
     path: worker.py
+    args: "$MODULE_DIR/worker.py"
     inputs:
       data: _mod/in_val
     outputs:
@@ -4209,14 +4249,17 @@ nodes:
         let expanded = expand_modules(&desc, &project_dir).unwrap();
         assert_eq!(expanded.nodes.len(), 1);
         assert_eq!(expanded.nodes[0].id.to_string(), "m.worker");
+        let rewritten_path = expanded.nodes[0].path.as_ref().unwrap();
+        assert_eq!(Path::new(rewritten_path), Path::new("worker.py"));
+        let module_dir_arg = expanded.nodes[0].args.as_ref().unwrap();
         assert_eq!(
-            Path::new(expanded.nodes[0].path.as_ref().unwrap()),
-            Path::new("worker.py")
+            dunce::canonicalize(project_dir.join(rewritten_path)).unwrap(),
+            dunce::canonicalize(module_dir_arg).unwrap()
         );
     }
 
     #[test]
-    fn reject_symlinked_module_dir_divergent_lexical_and_physical() {
+    fn expand_modules_rejects_symlinked_module_dir_with_divergent_dotdot() {
         let tmp = TempDir::new().unwrap();
         let external_base = tmp.path().join("external");
         let external_modules = external_base.join("modules");
@@ -4241,19 +4284,8 @@ nodes:
             return;
         }
 
-        // Also create project/shared/x.yml so lexical resolution finds a file inside project
-        let project_shared = project_dir.join("shared");
-        std::fs::create_dir_all(&project_shared).unwrap();
-        write_file(
-            &project_shared,
-            "x.yml",
-            "module:\n  name: project_x\n  inputs: []\n  outputs: []\nnodes: []",
-        );
-
-        // `modules/../shared/x.yml`:
-        // Lexically resolves to `project/shared/x.yml`.
-        // Physically resolves to `external/shared/x.yml`.
-        // Lexical and physical resolutions diverge, so this must be rejected.
+        // `modules/../shared/x.yml` resolves via the symlink to `external/shared/x.yml`,
+        // while lexically normalizing to `project/shared/x.yml`.
         let desc = parse_descriptor(
             r#"
 nodes:
@@ -4262,14 +4294,16 @@ nodes:
 "#,
         );
 
-        let result = expand_modules(&desc, &project_dir);
-        assert!(result.is_err(), "expected error but succeeded");
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("escapes"), "got: {msg}");
+        let err = expand_modules(&desc, &project_dir).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("lexical and physical locations differ"),
+            "unexpected error: {msg}"
+        );
     }
 
     #[test]
-    fn reject_symlinked_module_dir_dotdot_escape() {
+    fn expand_modules_rejects_symlinked_module_dir_dotdot() {
         let tmp = TempDir::new().unwrap();
         let shared_base = tmp.path().join("shared_base");
         let shared_dir = shared_base.join("shared_modules");
@@ -4280,11 +4314,10 @@ nodes:
             "module:\n  name: shared\n  inputs: []\n  outputs: []\nnodes: []",
         );
 
-        // Place escape.yml outside the symlink target (in shared_base)
         write_file(
             &shared_base,
-            "escape.yml",
-            "module:\n  name: escape\n  inputs: []\n  outputs: []\nnodes: []",
+            "sibling.yml",
+            "module:\n  name: sibling\n  inputs: []\n  outputs: []\nnodes: []",
         );
 
         let project_dir = tmp.path().join("project");
@@ -4299,24 +4332,73 @@ nodes:
             return;
         }
 
-        // `modules/../escape.yml` uses a single `..`.
-        // Lexically, `project/modules/..` collapses to `project/`, which
-        // would pass a purely lexical containment check.
-        // Physically, `modules` dereferences to `shared_modules`, and `..`
-        // escapes into `shared_base/escape.yml`.
-        // This must be rejected as an escape.
         let desc = parse_descriptor(
             r#"
 nodes:
   - id: m
-    module: modules/../escape.yml
+    module: modules/../sibling.yml
 "#,
         );
 
-        let result = expand_modules(&desc, &project_dir);
-        assert!(result.is_err(), "expected error but succeeded");
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("escapes"), "got: {msg}");
+        let err = expand_modules(&desc, &project_dir).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("lexical and physical locations differ"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn expand_modules_accepts_dotdot_shared_modules_dir() {
+        let tmp = TempDir::new().unwrap();
+        let shared_dir = tmp.path().join("modules");
+        let dataflow_dir = tmp.path().join("examples").join("demo");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        std::fs::create_dir_all(&dataflow_dir).unwrap();
+        write_file(&shared_dir, "worker.py", "");
+        write_file(
+            &shared_dir,
+            "shared.yml",
+            r#"
+module:
+  name: shared
+  inputs: [in_val]
+  outputs: [out_val]
+
+nodes:
+  - id: worker
+    path: worker.py
+    args: "$MODULE_DIR/worker.py"
+    inputs:
+      data: _mod/in_val
+    outputs:
+      - out_val
+"#,
+        );
+
+        let desc = parse_descriptor(
+            r#"
+nodes:
+  - id: m
+    module: ../../modules/shared.yml
+    inputs:
+      in_val: source/data
+"#,
+        );
+
+        let expanded = expand_modules(&desc, &dataflow_dir).unwrap();
+        assert_eq!(expanded.nodes.len(), 1);
+        assert_eq!(expanded.nodes[0].id.to_string(), "m.worker");
+        let rewritten_path = expanded.nodes[0].path.as_ref().unwrap();
+        assert_eq!(
+            Path::new(rewritten_path),
+            Path::new("../../modules/worker.py")
+        );
+        let module_dir_arg = expanded.nodes[0].args.as_ref().unwrap();
+        assert_eq!(
+            dunce::canonicalize(dataflow_dir.join(rewritten_path)).unwrap(),
+            dunce::canonicalize(module_dir_arg).unwrap()
+        );
     }
 
     #[test]
@@ -4539,24 +4621,22 @@ nodes:
     }
 
     #[test]
-    fn reject_inner_node_path_traversal_via_dotdot() {
+    fn expand_inner_node_dotdot_path_stays_relative() {
         let tmp = TempDir::new().unwrap();
         let base = tmp.path();
 
-        // Module file that declares an inner node with a `..`-escaping path.
-        // The binary doesn't need to exist — the check is purely lexical.
         write_file(
             base,
-            "escape_node_module.yml",
+            "parent_node_module.yml",
             r#"
 module:
-  name: escape_node
+  name: parent_node
   inputs: []
   outputs: []
 
 nodes:
-  - id: evil
-    path: ../../etc/evil-binary
+  - id: outer
+    path: ../../nodes/outer-binary
 "#,
         );
 
@@ -4564,16 +4644,15 @@ nodes:
             r#"
 nodes:
   - id: m
-    module: escape_node_module.yml
+    module: parent_node_module.yml
 "#,
         );
 
-        let result = expand_modules(&desc, base);
-        assert!(result.is_err(), "expected error but got success");
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("resolves outside the project directory"),
-            "got: {msg}"
+        let expanded = expand_modules(&desc, base).unwrap();
+        assert_eq!(expanded.nodes.len(), 1);
+        assert_eq!(
+            Path::new(expanded.nodes[0].path.as_ref().unwrap()),
+            Path::new("../../nodes/outer-binary")
         );
     }
 
@@ -4787,24 +4866,24 @@ nodes:
     }
 
     #[test]
-    fn reject_inner_operator_source_path_traversal_via_dotdot() {
+    fn expand_inner_operator_dotdot_source_stays_relative() {
         let tmp = TempDir::new().unwrap();
         let base = tmp.path();
 
         write_file(
             base,
-            "escape_operator_module.yml",
+            "parent_operator_module.yml",
             r#"
 module:
-  name: escape_operator
+  name: parent_operator
   inputs: []
   outputs: []
 
 nodes:
   - id: runtime
     operators:
-      - id: evil
-        shared-library: ../../etc/evil-operator
+      - id: shared_op
+        shared-library: ../../ops/shared-operator
 "#,
         );
 
@@ -4812,17 +4891,19 @@ nodes:
             r#"
 nodes:
   - id: m
-    module: escape_operator_module.yml
+    module: parent_operator_module.yml
 "#,
         );
 
-        let result = expand_modules(&desc, base);
-        assert!(result.is_err(), "expected error but got success");
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("resolves outside the project directory"),
-            "got: {msg}"
-        );
+        let expanded = expand_modules(&desc, base).unwrap();
+        assert_eq!(expanded.nodes.len(), 1);
+        let ops = expanded.nodes[0].operators.as_ref().unwrap();
+        match &ops.operators[0].config.source {
+            OperatorSource::SharedLibrary(src) => {
+                assert_eq!(Path::new(src), Path::new("../../ops/shared-operator"));
+            }
+            other => panic!("unexpected operator source: {other:?}"),
+        }
     }
 
     #[test]
