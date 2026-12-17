@@ -198,7 +198,8 @@ fn filename_from_url(url: &reqwest::Url) -> Option<String> {
 }
 
 /// Sanitize a candidate filename: strip path components to prevent traversal,
-/// reject null bytes and overly long names, trim trailing dots/spaces, and
+/// reject null bytes and overly long names, replace the characters Windows
+/// forbids in a file name with `_`, trim trailing dots/spaces, and
 /// reject Windows reserved device names. Returns `None` when nothing usable
 /// survives — e.g. `".."` or `"."` (which `Path::file_name` maps to `None`),
 /// a name over 255 bytes / containing a NUL, a name that is only dots and
@@ -207,7 +208,7 @@ fn filename_from_url(url: &reqwest::Url) -> Option<String> {
 /// `Path::file_name` returns `"dir"`.)
 ///
 /// The `Content-Disposition` header is attacker-influenced, so the returned
-/// name is a name a hostile server could pick. The two hardening steps below
+/// name is a name a hostile server could pick. The Windows hardening steps below
 /// are applied on **every** platform — not gated to Windows — both so the
 /// returned name always matches the file that is actually created and so the
 /// checks are exercised by the Linux PR gate. Rejecting a download literally
@@ -221,6 +222,15 @@ fn sanitize_filename(name: &str) -> Option<String> {
     if sanitized.contains('\0') || sanitized.len() > 255 {
         return None;
     }
+    // Windows refuses `< > : " | ? *` and control characters in a file name
+    // (`:` is NTFS's alternate-data-stream separator), so the final rename onto
+    // such a name fails and the download is lost. Replace each with `_`: the
+    // name stays recognisable and its extension survives. Each replaced
+    // character is one byte, so the length checked above is unchanged.
+    let sanitized = sanitized.replace(
+        |c: char| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_ascii_control(),
+        "_",
+    );
     // Windows silently strips trailing dots and spaces when creating a file, so
     // a name like `evil.` would land at a different path than the one returned.
     // Trim them and reject a name that trims away to nothing.
@@ -834,6 +844,42 @@ mod tests {
         // A name that is nothing but dots/spaces trims to empty and is rejected.
         assert_eq!(sanitize_filename("..."), None);
         assert_eq!(sanitize_filename("   "), None);
+    }
+
+    #[test]
+    fn sanitize_replaces_characters_windows_forbids() {
+        for (name, expected) in [
+            ("what?.bin", "what_.bin"),
+            ("model:v2.bin", "model_v2.bin"),
+            ("my \"weird\" name.bin", "my _weird_ name.bin"),
+            ("a|b<c>d*e.so", "a_b_c_d_e.so"),
+            ("tab\there\u{1f}.bin", "tab_here_.bin"),
+            ("del\u{7f}.bin", "del_.bin"),
+            // Non-ASCII characters are not touched.
+            ("modèle.bin", "modèle.bin"),
+        ] {
+            assert_eq!(
+                sanitize_filename(name),
+                Some(expected.to_string()),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_keeps_header_name_with_forbidden_characters_usable() {
+        assert_eq!(
+            resolve(
+                Some("attachment; filename=\"what?.bin\""),
+                "https://example.com/download"
+            ),
+            Some("what_.bin".to_string())
+        );
+        // The URL fallback is percent-decoded, so `%3F` reaches the same path.
+        assert_eq!(
+            resolve(None, "https://example.com/what%3F.bin"),
+            Some("what_.bin".to_string())
+        );
     }
 
     #[test]
