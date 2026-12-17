@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicI64, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
 };
 
 use thiserror::Error;
@@ -406,6 +406,7 @@ impl<T: Send + 'static> RawSubscription<T> {
         let callback_ingress = ingress.clone();
         let key = zenoh::key_expr::OwnedKeyExpr::try_from(key.to_owned())
             .map_err(|error| PubSubError::Session(error.to_string()))?;
+        let warned_too_large = AtomicBool::new(false);
         let builder = session.declare_subscriber(key).callback(move |sample| {
             if super::trace_enabled() {
                 eprintln!(
@@ -421,10 +422,22 @@ impl<T: Send + 'static> RawSubscription<T> {
             };
             let attachment = attachment.to_bytes();
             let payload = sample.payload().to_bytes();
-            if let Err(error) = callback_ingress.ingest(attachment.as_ref(), payload.as_ref())
-                && super::trace_enabled()
-            {
-                eprintln!("rmw_zenoh data sample rejected: {error}");
+            match callback_ingress.ingest(attachment.as_ref(), payload.as_ref()) {
+                // Printed once per subscription, so a stream of big samples
+                // does not flood the log. stderr, not `tracing`: a C++ or
+                // Rust node has no tracing subscriber unless it sets one up.
+                Err(error @ PubSubError::PayloadTooLarge { .. })
+                    if !warned_too_large.swap(true, Ordering::Relaxed) =>
+                {
+                    eprintln!(
+                        "warning: dropping a sample on `{}`: {error}",
+                        sample.key_expr()
+                    );
+                }
+                Err(error) if super::trace_enabled() => {
+                    eprintln!("rmw_zenoh data sample rejected: {error}");
+                }
+                _ => {}
             }
         });
         let advanced = qos.is_some_and(|value| value.durability == Durability::TransientLocal);

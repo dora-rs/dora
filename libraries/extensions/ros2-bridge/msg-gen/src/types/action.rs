@@ -427,7 +427,7 @@ impl Action {
                             &keys,
                             tokens,
                             &feedback_qos,
-                            ZENOH_ACTION_MAX_PAYLOAD,
+                            ZENOH_MAX_PAYLOAD,
                         ))?);
 
                         // The client holds its subscriptions, so `Closed` doesn't happen
