@@ -227,10 +227,11 @@ fn run_zenoh_topic_mode(
     for topic in resolve_topics(config)? {
         let (package, message_name) = parse_type_str(&topic.message_type)?;
         let identity = resolve_message(compatibility, &package, &message_name, &resolver)?;
-        let key = DataKey::new(domain_id, &topic.topic, &identity)?;
+        let name = zenoh_ros2_name(&topic.topic)?;
+        let key = DataKey::new(domain_id, &name, &identity)?;
         let qos = topic.qos.as_ref().unwrap_or(&config.qos).to_neutral_qos();
         let token = TopicToken {
-            name: topic.topic.clone(),
+            name,
             type_name: identity.dds_name.clone(),
             type_hash: identity.key_hash_component(),
             qos: ZenohQosMapping::from_ros_qos(&qos).to_string(),
@@ -326,7 +327,7 @@ fn run_zenoh_service_mode(
     let Ros2TransportConfig::Zenoh { compatibility, .. } = config.transport else {
         unreachable!()
     };
-    let name = config.service.as_deref().context("service name required")?;
+    let name = zenoh_ros2_name(config.service.as_deref().context("service name required")?)?;
     let (package, service_name) = parse_type_str(
         config
             .service_type
@@ -340,10 +341,10 @@ fn run_zenoh_service_mode(
         &TypeDescriptionResolver::from_ament_prefix_path(),
     )?;
     let domain_id = parse_ros_domain_id(std::env::var("ROS_DOMAIN_ID").ok().as_deref());
-    let key = DataKey::new(domain_id, name, &identity)?;
+    let key = DataKey::new(domain_id, &name, &identity)?;
     let qos = config.qos.to_neutral_qos();
     let token = TopicToken {
-        name: name.into(),
+        name,
         type_name: identity.dds_name.clone(),
         type_hash: identity.key_hash_component(),
         qos: ZenohQosMapping::from_ros_qos(&qos).to_string(),
@@ -546,7 +547,7 @@ fn run_zenoh_action_mode(
     let Ros2TransportConfig::Zenoh { compatibility, .. } = config.transport else {
         unreachable!()
     };
-    let action_name = config.action.as_deref().context("action name required")?;
+    let action_name = zenoh_ros2_name(config.action.as_deref().context("action name required")?)?;
     let (package, action_type) = parse_type_str(
         config
             .action_type
@@ -566,7 +567,7 @@ fn run_zenoh_action_mode(
     let status = resolve_message(compatibility, "action_msgs", "GoalStatusArray", &resolver)?;
     let domain = parse_ros_domain_id(std::env::var("ROS_DOMAIN_ID").ok().as_deref());
     let endpoints = dora_ros2_bridge::transport::action::ActionEndpoints::new(
-        action_name,
+        &action_name,
         &package,
         &action_type,
     );
@@ -3001,6 +3002,12 @@ fn absolute_ros2_name(name: &str) -> eyre::Result<ros2_client::Name> {
         .map_err(|e| eyre!("invalid ROS 2 name `{name}`: {e}"))
 }
 
+/// The name a Zenoh endpoint announces and builds its data key from: absolute,
+/// as rmw_zenoh announces names, and the same name the DDS path uses.
+fn zenoh_ros2_name(name: &str) -> eyre::Result<String> {
+    Ok(absolute_ros2_name(name)?.to_string())
+}
+
 fn parse_type_str(type_str: &str) -> eyre::Result<(String, String)> {
     let (pkg, type_name) = type_str
         .split_once('/')
@@ -3185,7 +3192,7 @@ mod dds_call_failure_tests {
 
 #[cfg(test)]
 mod ros2_name_tests {
-    use super::{absolute_ros2_name, ros2_client::NodeName};
+    use super::{absolute_ros2_name, ros2_client::NodeName, zenoh_ros2_name};
 
     #[test]
     fn a_namespaced_name_keeps_every_segment() {
@@ -3201,6 +3208,27 @@ mod ros2_name_tests {
             assert!(name.is_absolute(), "{configured}");
             assert_eq!(name.to_dds_name("rt", &node, ""), dds);
         }
+    }
+
+    /// rmw_zenoh announces absolute names, so a relative name in the YAML
+    /// must be announced with its leading `/` too, or ROS 2 peers never match
+    /// it (an action client waited 20 s for a server on `/fibonacci`).
+    #[test]
+    fn a_zenoh_name_is_announced_absolute() {
+        for (configured, announced) in [
+            ("fibonacci", "/fibonacci"),
+            ("/fibonacci", "/fibonacci"),
+            ("camera/image_raw", "/camera/image_raw"),
+        ] {
+            assert_eq!(zenoh_ros2_name(configured).unwrap(), announced);
+        }
+        let endpoints = dora_ros2_bridge::transport::action::ActionEndpoints::new(
+            &zenoh_ros2_name("fibonacci").unwrap(),
+            "example_interfaces",
+            "Fibonacci",
+        );
+        assert_eq!(endpoints.send_goal.name, "/fibonacci/_action/send_goal");
+        assert!(zenoh_ros2_name("/a//b").is_err());
     }
 
     #[test]
