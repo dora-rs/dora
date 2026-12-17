@@ -39,7 +39,7 @@ nodes:
 
 **`never`** (default) -- Node is not restarted. Failure propagates normally.
 
-**`on-failure`** -- Restart only when the node exits with a non-zero exit code. Clean exits (code 0) are not restarted.
+**`on-failure`** -- Restart only when the node exits with a non-zero exit code. Clean exits (code 0) are not restarted. A source node (one that never had data inputs) keeps being restarted until it exits cleanly, `max_restarts` is reached, or the dataflow is stopped. As with other restartable nodes, closing an output early does not notify downstream nodes until the node has exited for good.
 
 **`always`** -- Restart on any exit, except:
 - The dataflow was stopped by the user (`dora stop` or Ctrl-C)
@@ -53,7 +53,7 @@ When a node process exits, the daemon evaluates the restart decision in this ord
    - `Never` -> no restart
    - `OnFailure` -> restart only if exit code != 0
    - `Always` -> restart
-2. **Disable check**: Has `disable_restart` been set? (set when all inputs close or during manual stop via `stop_all`)
+2. **Disable check**: Has `disable_restart` been set? (set when all inputs close, except for `on-failure` source nodes, or during manual stop via `stop_all`)
 3. **Window check**: If `restart_window` is set and the window has elapsed since the first restart, reset the counter to 0
 4. **Limit check**: If `max_restarts > 0` and the window counter exceeds it, give up permanently
 5. **Backoff**: If `restart_delay` is set, sleep for the computed delay (re-checking `disable_restart` after waking)
