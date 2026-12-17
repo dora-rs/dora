@@ -19,7 +19,7 @@ pub struct TopicFrame {
 /// send timeouts gave, without the event loop spending that time waiting.
 pub(crate) const MAX_TOPIC_SUBSCRIBER_STALL: Duration = Duration::from_secs(10);
 
-/// Shortest gap between warnings about one subscriber's dropped frames.
+/// Minimum gap between warnings while a subscriber remains active.
 const DROP_WARNING_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The sending end of one CLI connection's topic-frame channel, shared by all
@@ -79,8 +79,8 @@ pub(crate) struct TopicSubscriber {
         Vec<(dora_message::id::NodeId, dora_message::id::DataId)>,
     >,
     sender: Option<TopicFrameSender>,
-    /// Frames dropped since the last warning about them.
-    dropped: u64,
+    /// Subscription ID and frames dropped since its last warning.
+    pending_drops: Option<(uuid::Uuid, u64)>,
     last_drop_warning: Option<Instant>,
 }
 
@@ -95,7 +95,7 @@ impl TopicSubscriber {
         Self {
             outputs_by_daemon,
             sender: Some(sender.into()),
-            dropped: 0,
+            pending_drops: None,
             last_drop_warning: None,
         }
     }
@@ -132,23 +132,38 @@ impl TopicSubscriber {
             }
             Err(TrySendError::Full(_)) => {
                 sender.stalled_since().get_or_insert(now);
-                self.dropped += 1;
-                if self
-                    .last_drop_warning
-                    .is_none_or(|last| now - last >= DROP_WARNING_INTERVAL)
-                {
-                    tracing::warn!(
-                        %subscription_id,
-                        "dropped {} topic debug frame(s): the CLI subscriber is not keeping up",
-                        self.dropped
-                    );
-                    self.dropped = 0;
-                    self.last_drop_warning = Some(now);
-                }
+                let (_, count) = self.pending_drops.get_or_insert((subscription_id, 0));
+                *count += 1;
+                self.flush_drop_warning_if_due(now);
                 Ok(FrameSent::Dropped)
             }
             Err(TrySendError::Closed(_)) => Err(eyre::eyre!("WS topic subscriber channel closed")),
         }
+    }
+
+    pub(crate) fn flush_drop_warning_if_due(&mut self, now: Instant) {
+        if self.pending_drops.is_some()
+            && self
+                .last_drop_warning
+                .is_none_or(|last| now.saturating_duration_since(last) >= DROP_WARNING_INTERVAL)
+        {
+            self.flush_drop_warning();
+            self.last_drop_warning = Some(now);
+        }
+    }
+
+    fn flush_drop_warning(&mut self) {
+        if let Some((subscription_id, count)) = self.pending_drops.take() {
+            tracing::warn!(
+                %subscription_id,
+                "dropped {count} topic debug frame(s): the CLI subscriber is not keeping up"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_drop_count(&self) -> u64 {
+        self.pending_drops.map_or(0, |(_, count)| count)
     }
 
     /// How long, as of `now`, this subscriber's connection has refused every
@@ -166,7 +181,14 @@ impl TopicSubscriber {
     }
 
     pub(crate) fn close(&mut self) {
+        self.flush_drop_warning();
         self.sender = None;
+    }
+}
+
+impl Drop for TopicSubscriber {
+    fn drop(&mut self) {
+        self.flush_drop_warning();
     }
 }
 
@@ -174,6 +196,31 @@ impl TopicSubscriber {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct WarningCount(Arc<AtomicUsize>);
+
+    impl tracing::Subscriber for WarningCount {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
 
     fn new_subscriber(
         capacity: usize,
@@ -198,6 +245,35 @@ mod tests {
         TopicFrame {
             subscription_id: uuid::Uuid::new_v4(),
             payload: std::sync::Arc::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn teardown_reports_pending_drops_once() {
+        for close in [false, true] {
+            let warnings = Arc::new(AtomicUsize::new(0));
+            tracing::subscriber::with_default(WarningCount(warnings.clone()), || {
+                let (mut sub, _receiver) = new_subscriber(1);
+                let subscription_id = uuid::Uuid::new_v4();
+                let frame = || TopicFrame {
+                    subscription_id,
+                    payload: Arc::default(),
+                };
+                let now = Instant::now();
+                assert_eq!(sub.send_frame(frame(), now).unwrap(), FrameSent::Queued);
+                for _ in 0..3 {
+                    assert_eq!(sub.send_frame(frame(), now).unwrap(), FrameSent::Dropped);
+                }
+                assert_eq!(sub.pending_drops, Some((subscription_id, 2)));
+                assert_eq!(warnings.load(Ordering::Relaxed), 1);
+                if close {
+                    sub.close();
+                    assert_eq!(warnings.load(Ordering::Relaxed), 2);
+                    assert_eq!(sub.pending_drops, None);
+                }
+                drop(sub);
+                assert_eq!(warnings.load(Ordering::Relaxed), 2);
+            });
         }
     }
 
@@ -229,5 +305,32 @@ mod tests {
             None,
             "a queued frame ends the stall"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warning_flushes_at_the_deadline_without_resetting_the_shared_stall() {
+        let (sender, _receiver) = topic_frame_channel(1);
+        let mut sub = TopicSubscriber::new(BTreeMap::new(), sender.clone());
+        let sibling = TopicSubscriber::new(BTreeMap::new(), sender);
+        let start = Instant::now();
+        assert_eq!(sub.send_frame(frame(), start).unwrap(), FrameSent::Queued);
+        assert_eq!(sub.send_frame(frame(), start).unwrap(), FrameSent::Dropped);
+        let pending = frame();
+        let subscription_id = pending.subscription_id;
+        let before_deadline = start + Duration::from_secs(1);
+        assert_eq!(
+            sub.send_frame(pending, before_deadline).unwrap(),
+            FrameSent::Dropped
+        );
+        sub.flush_drop_warning_if_due(before_deadline);
+        assert_eq!(sub.pending_drops, Some((subscription_id, 1)));
+
+        let deadline = start + DROP_WARNING_INTERVAL;
+        sub.flush_drop_warning_if_due(deadline);
+        assert_eq!(sub.pending_drops, None);
+        assert_eq!(sub.last_drop_warning, Some(deadline));
+        sub.flush_drop_warning_if_due(deadline + DROP_WARNING_INTERVAL);
+        assert_eq!(sub.last_drop_warning, Some(deadline));
+        assert_eq!(sibling.stalled_for(deadline), Some(DROP_WARNING_INTERVAL));
     }
 }
