@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use uuid::Uuid;
 
@@ -491,6 +491,11 @@ impl DaemonConnection {
     /// clones of one connection rather than independently per clone.
     const MAX_PENDING_REPLIES: usize = 256;
 
+    /// Maximum time to wait for room in a daemon's bounded WS send channel
+    /// before failing the dispatch, so one stalled daemon cannot block the
+    /// coordinator's single-threaded event loop forever.
+    const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
     /// Send a message to the daemon and wait for a reply.
     ///
     /// `message` is already-serialized JSON, so it is embedded into the envelope
@@ -503,6 +508,15 @@ impl DaemonConnection {
     /// is awaited separately through the returned [`PendingDaemonReply`], so
     /// a caller can release a lock that orders its sends before waiting.
     pub(crate) async fn send_request(&self, message: &[u8]) -> eyre::Result<PendingDaemonReply> {
+        self.send_request_with_timeout(message, Self::SEND_TIMEOUT)
+            .await
+    }
+
+    async fn send_request_with_timeout(
+        &self,
+        message: &[u8],
+        timeout: Duration,
+    ) -> eyre::Result<PendingDaemonReply> {
         let id = Uuid::new_v4();
         let params_str =
             std::str::from_utf8(message).map_err(|e| eyre!("outgoing message not UTF-8: {e}"))?;
@@ -520,14 +534,23 @@ impl DaemonConnection {
             pending.insert(id, reply_tx);
         }
 
-        if self.sender.send(json).await.is_err() {
-            // The send failed, so no reply will ever arrive for `id`. Remove the
-            // pending entry we just inserted; otherwise it lingers in the map
-            // until the connection is dropped, needlessly consuming one of the
-            // `MAX_PENDING_REPLIES` slots. Mirrors the cleanup on timeout in
-            // `PendingDaemonReply::wait`.
-            self.pending_replies.lock().await.remove(&id);
-            return Err(eyre!("WS daemon send channel closed"));
+        match tokio::time::timeout(timeout, self.sender.send(json)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                // The send failed, so no reply will ever arrive for `id`. Remove the
+                // pending entry we just inserted; otherwise it lingers in the map
+                // until the connection is dropped, needlessly consuming one of the
+                // `MAX_PENDING_REPLIES` slots. Mirrors the cleanup on timeout in
+                // `PendingDaemonReply::wait`.
+                self.pending_replies.lock().await.remove(&id);
+                return Err(eyre!("WS daemon send channel closed"));
+            }
+            Err(_) => {
+                self.pending_replies.lock().await.remove(&id);
+                return Err(eyre!(
+                    "timeout queuing request to daemon WS send channel (channel full)"
+                ));
+            }
         }
 
         Ok(PendingDaemonReply {
@@ -542,14 +565,21 @@ impl DaemonConnection {
     /// `message` is already-serialized JSON, so it is embedded into the envelope
     /// verbatim rather than re-parsed into a `serde_json::Value` first.
     pub(crate) async fn send(&self, message: &[u8]) -> eyre::Result<()> {
+        self.send_with_timeout(message, Self::SEND_TIMEOUT).await
+    }
+
+    async fn send_with_timeout(&self, message: &[u8], timeout: Duration) -> eyre::Result<()> {
         let params_str =
             std::str::from_utf8(message).map_err(|e| eyre!("outgoing message not UTF-8: {e}"))?;
         let id = Uuid::new_v4();
         let json = format!(r#"{{"id":"{id}","method":"daemon_event","params":{params_str}}}"#);
-        self.sender
-            .send(json)
-            .await
-            .map_err(|_| eyre!("WS daemon send channel closed"))
+        match tokio::time::timeout(timeout, self.sender.send(json)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(eyre!("WS daemon send channel closed")),
+            Err(_) => Err(eyre!(
+                "timeout queuing event to daemon WS send channel (channel full)"
+            )),
+        }
     }
 }
 
@@ -1271,6 +1301,44 @@ mod send_and_receive_tests {
         assert!(
             err.to_string().contains("daemon blew up"),
             "error should carry the daemon's message, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_request_times_out_and_cleans_pending_reply_when_channel_is_full() {
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send("occupy".to_string()).unwrap();
+        let pending: Arc<Mutex<HashMap<Uuid, oneshot::Sender<String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let conn = DaemonConnection::new(tx, pending.clone(), BTreeMap::new());
+
+        let result = conn
+            .send_request_with_timeout(b"{}", Duration::from_millis(20))
+            .await;
+
+        assert!(
+            result.is_err(),
+            "full channel must time out instead of hanging"
+        );
+        assert!(
+            pending.lock().await.is_empty(),
+            "pending reply leaked after enqueue timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_times_out_when_channel_is_full() {
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send("occupy".to_string()).unwrap();
+        let conn = DaemonConnection::new(tx, Arc::new(Mutex::new(HashMap::new())), BTreeMap::new());
+
+        let result = conn
+            .send_with_timeout(b"{}", Duration::from_millis(20))
+            .await;
+
+        assert!(
+            result.is_err(),
+            "full channel must time out instead of hanging"
         );
     }
 }

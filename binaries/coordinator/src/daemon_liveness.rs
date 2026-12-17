@@ -37,15 +37,12 @@ use std::{
 /// inbound heartbeats; disconnecting on one timeout tears down all of its
 /// dataflows over momentary congestion.
 ///
-/// This backstop bounds only the **no-traffic** wedge: a daemon whose command
+/// This backstop bounds the **no-traffic** wedge: a daemon whose command
 /// channel stays full while *no* command is routed to it is disconnected after
 /// this many consecutive heartbeat ticks (~30 s at the 3 s interval, matching
-/// the 30 s inbound-heartbeat liveness horizon). It does **not** bound the case
-/// where a command *is* routed to a wedged daemon first: `send_and_receive`
-/// awaits the same channel with no timeout, so that send blocks the
-/// single-threaded coordinator event loop before any further heartbeat tick can
-/// advance this counter. Bounding that enqueue is a separate change (it alters
-/// command-dispatch failure semantics); see the PR discussion.
+/// the 30 s inbound-heartbeat liveness horizon). Meanwhile, `DaemonConnection`
+/// bounds individual command/event channel enqueues with `SEND_TIMEOUT`, so a
+/// wedged daemon does not indefinitely block the coordinator event loop.
 pub(crate) const MAX_CONSECUTIVE_HEARTBEAT_SEND_TIMEOUTS: u32 = 10;
 
 /// Classification of one heartbeat-send attempt.
