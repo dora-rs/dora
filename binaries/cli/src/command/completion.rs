@@ -1,5 +1,8 @@
-use clap::{CommandFactory, ValueEnum};
+use std::ffi::OsStr;
+
+use clap::CommandFactory;
 use clap_complete::Shell;
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
 
 use crate::command::Executable;
 
@@ -29,6 +32,10 @@ PERSIST COMPLETION:
         eval "$(dora completion fish)"
     end
     # Then restart shell
+
+  PowerShell:
+    # Add to $PROFILE
+    dora completion powershell | Out-String | Invoke-Expression
 
 "#)]
 pub struct Completion {
@@ -61,23 +68,67 @@ impl Executable for Completion {
 fn get_shell() -> eyre::Result<Shell> {
     let pid =
         sysinfo::get_current_pid().map_err(|_| eyre::eyre!("Unable to get the current PID"))?;
-    let system = sysinfo::System::new_all();
-    let process = system
+    // Load only the two processes needed, not every process on the machine:
+    // this runs from shell startup files.
+    let mut system = sysinfo::System::new();
+    refresh_process(&mut system, pid);
+    let parent_pid = system
         .process(pid)
-        .ok_or(eyre::eyre!("Unable to get the current process"))?;
-    let parent_pid = process
+        .ok_or(eyre::eyre!("Unable to get the current process"))?
         .parent()
         .ok_or(eyre::eyre!("Unable to get the parent process PID"))?;
+    refresh_process(&mut system, parent_pid);
     let parent_process = system
         .process(parent_pid)
         .ok_or(eyre::eyre!("Unable to get the parent process"))?;
-    let current_shell = Shell::from_str(
-        parent_process
-            .name()
-            .to_str()
-            .ok_or(eyre::eyre!("Unable to get the shell name"))?,
-        true,
-    )
-    .map_err(|_| eyre::eyre!("Unable to get the shell type"))?;
-    Ok(current_shell)
+    let name = parent_process.name();
+    shell_from_process_name(name)
+        .ok_or_else(|| eyre::eyre!("unsupported shell `{}`", name.to_string_lossy()))
+}
+
+fn refresh_process(system: &mut sysinfo::System, pid: sysinfo::Pid) {
+    // `nothing()` still loads the process's name and parent.
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        false,
+        ProcessRefreshKind::nothing(),
+    );
+}
+
+/// Case-insensitive [`Shell::from_shell_path`], so `pwsh` and `PowerShell.exe` resolve.
+fn shell_from_process_name(name: &OsStr) -> Option<Shell> {
+    Shell::from_shell_path(name.to_str()?.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_from_process_name_detects_known_shells() {
+        for (name, shell) in [
+            ("bash", Shell::Bash),
+            ("zsh", Shell::Zsh),
+            ("fish", Shell::Fish),
+            ("elvish", Shell::Elvish),
+            ("pwsh", Shell::PowerShell),
+            ("pwsh.exe", Shell::PowerShell),
+            ("powershell.exe", Shell::PowerShell),
+            ("PowerShell.exe", Shell::PowerShell),
+            ("bash.exe", Shell::Bash),
+        ] {
+            assert_eq!(
+                shell_from_process_name(OsStr::new(name)),
+                Some(shell),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_from_process_name_rejects_unknown_processes() {
+        for name in ["", "cmd.exe", "sh", "python3", "explorer.exe"] {
+            assert_eq!(shell_from_process_name(OsStr::new(name)), None, "{name}");
+        }
+    }
 }
