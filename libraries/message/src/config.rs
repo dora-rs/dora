@@ -501,7 +501,7 @@ impl FromStr for InputMapping {
                             }
                         }
                     };
-                    let min_level = level_str.map(parse_log_level_str).transpose()?;
+                    let min_level = level_str.map(str::parse).transpose()?;
                     Self::Logs(LogSubscriptionFilter {
                         min_level,
                         node_filter,
@@ -530,21 +530,6 @@ impl FromStr for InputMapping {
         };
 
         Ok(mapping)
-    }
-}
-
-fn parse_log_level_str(s: &str) -> Result<crate::common::LogLevelOrStdout, String> {
-    use crate::common::{LogLevel, LogLevelOrStdout};
-    match s.to_lowercase().as_str() {
-        "stdout" => Ok(LogLevelOrStdout::Stdout),
-        "error" => Ok(LogLevelOrStdout::LogLevel(LogLevel::Error)),
-        "warn" => Ok(LogLevelOrStdout::LogLevel(LogLevel::Warn)),
-        "info" => Ok(LogLevelOrStdout::LogLevel(LogLevel::Info)),
-        "debug" => Ok(LogLevelOrStdout::LogLevel(LogLevel::Debug)),
-        "trace" => Ok(LogLevelOrStdout::LogLevel(LogLevel::Trace)),
-        other => Err(format!(
-            "unknown log level `{other}` (expected: stdout, error, warn, info, debug, trace)"
-        )),
     }
 }
 
