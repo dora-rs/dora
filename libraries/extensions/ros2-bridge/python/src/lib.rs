@@ -1042,6 +1042,7 @@ impl Ros2Node {
             result_type_info,
             feedback_type_info,
             goals: GoalSlots::new(MAX_CONCURRENT_GOALS),
+            result_history: VecDeque::new(),
         })
     }
 
@@ -1846,6 +1847,8 @@ pub struct Ros2ActionClient {
     result_type_info: TypeInfo<'static>,
     feedback_type_info: TypeInfo<'static>,
     goals: GoalSlots<String, ros2_client::action::GoalId>,
+    // A cancel can free a slot before the client collects the result.
+    result_history: VecDeque<(String, ros2_client::action::GoalId)>,
 }
 
 enum ActionClientBackend {
@@ -2072,6 +2075,11 @@ impl Ros2ActionClient {
         let gid = *self
             .goals
             .get(goal_id)
+            .or_else(|| {
+                self.result_history
+                    .iter()
+                    .find_map(|(key, id)| (key == goal_id).then_some(id))
+            })
             .with_context(|| format!("unknown goal_id {goal_id:?}"))?;
         let timeout = timeout_or(timeout_s, ACTION_RESULT_TIMEOUT_S);
         let result_type_info = self.result_type_info.clone();
@@ -2110,7 +2118,8 @@ impl Ros2ActionClient {
         })?;
         match out {
             Some((status, msg)) => {
-                self.goals.remove(&goal_id.to_owned());
+                self.goals.remove(goal_id);
+                self.result_history.retain(|(_, id)| *id != gid);
                 let status_str = status_enum_to_str(status);
                 let data = msg.0.context("action result contained no data")?;
                 Ok(Some((status_str, data.to_pyarrow(py)?.unbind())))
@@ -2120,7 +2129,11 @@ impl Ros2ActionClient {
     }
 
     /// Cancel a goal (`goal_id`) or all goals (`None`). Returns the
-    /// CancelGoalResponse return_code as an int. Frees the in-flight slot(s).
+    /// CancelGoalResponse return_code as an int. A cancel-all reply frees all
+    /// local slots, even for goals the server omits. By ID, accepted cancels
+    /// and replies for terminated or unknown goals free the slot.
+    /// `take_result` can use the last eight released IDs with uncollected
+    /// results, except IDs reported unknown.
     #[pyo3(signature = (goal_id=None, timeout_s=None))]
     pub fn cancel(
         &mut self,
@@ -2137,15 +2150,15 @@ impl Ros2ActionClient {
             None => ros2_client::action::GoalId::ZERO,
         };
         let stamp = ros2_client::builtin_interfaces::Time::ZERO;
-        let code = py.detach(|| match &self.client {
+        let response = py.detach(|| match &self.client {
             ActionClientBackend::Dds(client) => futures::executor::block_on(async {
                 let fut = client.async_cancel_goal(gid, stamp);
                 futures::pin_mut!(fut);
                 let delay = futures_timer::Delay::new(timeout);
                 match futures::future::select(fut, delay).await {
-                    futures::future::Either::Left((r, _)) => r
-                        .map(|resp| resp.return_code as i8)
-                        .map_err(|e| eyre!("cancel error: {e:?}")),
+                    futures::future::Either::Left((r, _)) => {
+                        r.map_err(|e| eyre!("cancel error: {e:?}"))
+                    }
                     futures::future::Either::Right(_) => eyre::bail!("cancel timed out"),
                 }
             }),
@@ -2162,20 +2175,48 @@ impl Ros2ActionClient {
                 })?;
                 let response =
                     futures::executor::block_on(client.cancel_goal.call(request, timeout))?;
-                let response: ros2_client::action::CancelGoalResponse = deserialize_cdr(&response)?;
-                Ok(response.return_code as i8)
+                deserialize_cdr(&response)
             }
         })?;
-        match goal_id {
-            Some(s) => {
-                self.goals.remove(&s.to_owned());
-            }
-            None => {
-                self.goals.clear();
-            }
-        }
-        Ok(code)
+        apply_cancel_response(
+            &mut self.goals,
+            &mut self.result_history,
+            goal_id,
+            &response,
+        );
+        Ok(response.return_code as i8)
     }
+}
+
+fn apply_cancel_response(
+    goals: &mut GoalSlots<String, ros2_client::action::GoalId>,
+    history: &mut VecDeque<(String, ros2_client::action::GoalId)>,
+    goal_id: Option<&str>,
+    response: &ros2_client::action::CancelGoalResponse,
+) {
+    use ros2_client::action_msgs::CancelGoalResponseEnum;
+
+    let mut keep_result = |key: String| {
+        if let Some(id) = goals.remove(&key) {
+            history.push_back((key, id));
+        }
+    };
+    for info in &response.goals_canceling {
+        keep_result(info.goal_id.uuid.to_string());
+    }
+    match (goal_id, response.return_code) {
+        // Cancel-all resets every local slot, including goals already finished or evicted.
+        (None, _) => {
+            history.extend(goals.iter().map(|(key, &id)| (key.clone(), id)));
+            goals.clear();
+        }
+        (Some(key), CancelGoalResponseEnum::GoalTerminated) => keep_result(key.to_owned()),
+        (Some(key), CancelGoalResponseEnum::UnknownGoal) => {
+            goals.remove(key);
+        }
+        _ => {}
+    }
+    history.drain(..history.len().saturating_sub(MAX_CONCURRENT_GOALS));
 }
 
 #[pymethods]
@@ -2556,12 +2597,13 @@ fn remember_finished_goal(finished: &mut VecDeque<ZenohServerGoal>, goal: ZenohS
 
 #[cfg(test)]
 mod zenoh_cancel_tests {
-    use super::ros2_client::action::{GoalId, GoalInfo, GoalStatusEnum};
+    use super::ros2_client::action::{CancelGoalResponse, GoalId, GoalInfo, GoalStatusEnum};
     use super::ros2_client::action_msgs::CancelGoalResponseEnum;
     use super::ros2_client::builtin_interfaces::Time;
     use super::{
         CancelableGoal, GoalSlots, MAX_CONCURRENT_GOALS, PythonServerGoal, ZenohCancelState,
-        ZenohServerGoal, answer_zenoh_cancel, process_cancel_request, remember_finished_goal,
+        ZenohServerGoal, answer_zenoh_cancel, apply_cancel_response, process_cancel_request,
+        remember_finished_goal,
     };
     use std::collections::VecDeque;
 
@@ -2595,6 +2637,102 @@ mod zenoh_cancel_tests {
         assert!(canceling.is_empty());
         assert_eq!(code, CancelGoalResponseEnum::GoalTerminated);
         assert_eq!(finished[0].status(), GoalStatusEnum::Succeeded);
+    }
+
+    #[test]
+    fn cancel_after_completion_frees_slots_and_keeps_results() {
+        let mut goals = GoalSlots::new(MAX_CONCURRENT_GOALS);
+        let mut history = VecDeque::new();
+        for _ in 0..MAX_CONCURRENT_GOALS {
+            let mut done = goal(GoalStatusEnum::Succeeded);
+            let key = done.id.uuid.to_string();
+            goals.insert(key.clone(), done.id).unwrap();
+            let request = by_id(done.id);
+            let (goals_canceling, return_code) = process_cancel_request([&mut done], &request);
+            assert_eq!(return_code, CancelGoalResponseEnum::GoalTerminated);
+            apply_cancel_response(
+                &mut goals,
+                &mut history,
+                Some(&key),
+                &CancelGoalResponse {
+                    return_code,
+                    goals_canceling,
+                },
+            );
+            assert_eq!(history.back(), Some(&(key, done.id)));
+        }
+        assert!(goals.is_empty());
+        let next = GoalId::new_random();
+        goals.insert(next.uuid.to_string(), next).unwrap();
+        assert_eq!(history.len(), MAX_CONCURRENT_GOALS);
+    }
+
+    #[test]
+    fn cancel_all_frees_slots_even_when_finished_goals_are_omitted() {
+        let mut goals = GoalSlots::new(MAX_CONCURRENT_GOALS);
+        let mut history = VecDeque::new();
+        let mut done = goal(GoalStatusEnum::Succeeded);
+        let mut running = goal(GoalStatusEnum::Executing);
+        let mut foreign = goal(GoalStatusEnum::Executing);
+        for id in [done.id, running.id] {
+            goals.insert(id.uuid.to_string(), id).unwrap();
+        }
+        let (goals_canceling, return_code) = process_cancel_request(
+            [&mut done, &mut running, &mut foreign],
+            &by_id(GoalId::ZERO),
+        );
+        assert_eq!(return_code, CancelGoalResponseEnum::None);
+        apply_cancel_response(
+            &mut goals,
+            &mut history,
+            None,
+            &CancelGoalResponse {
+                return_code,
+                goals_canceling,
+            },
+        );
+        for _ in 0..MAX_CONCURRENT_GOALS {
+            let next = GoalId::new_random();
+            goals.insert(next.uuid.to_string(), next).unwrap();
+        }
+        assert_eq!(history.len(), 2);
+        for id in [done.id, running.id] {
+            assert!(history.contains(&(id.uuid.to_string(), id)));
+        }
+
+        // DDS can reply Rejected when no goals are still cancelable.
+        apply_cancel_response(
+            &mut goals,
+            &mut history,
+            None,
+            &CancelGoalResponse {
+                return_code: CancelGoalResponseEnum::Rejected,
+                goals_canceling: vec![],
+            },
+        );
+        assert!(goals.is_empty());
+        assert_eq!(history.len(), MAX_CONCURRENT_GOALS);
+        assert!(!history.contains(&(done.id.uuid.to_string(), done.id)));
+        assert!(!history.contains(&(running.id.uuid.to_string(), running.id)));
+    }
+
+    #[test]
+    fn rejected_cancel_keeps_the_slot_but_unknown_goal_releases_it() {
+        let mut goals = GoalSlots::new(MAX_CONCURRENT_GOALS);
+        let mut history = VecDeque::new();
+        let id = GoalId::new_random();
+        let key = id.uuid.to_string();
+        goals.insert(key.clone(), id).unwrap();
+        let mut response = CancelGoalResponse {
+            return_code: CancelGoalResponseEnum::Rejected,
+            goals_canceling: vec![],
+        };
+        apply_cancel_response(&mut goals, &mut history, Some(&key), &response);
+        assert_eq!(goals.get(&key), Some(&id));
+        response.return_code = CancelGoalResponseEnum::UnknownGoal;
+        apply_cancel_response(&mut goals, &mut history, Some(&key), &response);
+        assert!(goals.is_empty());
+        assert!(history.is_empty());
     }
 
     /// A second cancel of the same goal finds it canceling: rcl answers
