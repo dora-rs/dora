@@ -5,7 +5,7 @@ use crate::{
     Coordinator, DataflowEvent, MAX_ARCHIVED_DATAFLOWS, MAX_BUFFERED_LOG_MESSAGES,
     broadcast_all_nodes_ready, buffer_log_message, cap_dataflow_results,
     close_topic_subscribers_on_finish, finalize_build, handle_dataflow_spawn_result,
-    handlers::{dataflow_result, send_log_message, send_status_log_message, start_dataflow},
+    handlers::{dataflow_result, send_log_message, send_status_log_message},
     replay_all_nodes_ready,
     state::{ArchivedDataflow, CachedResult, now_millis},
 };
@@ -93,224 +93,194 @@ impl Coordinator {
                 tracing::debug!(
                     "coordinator received DataflowFinishedOnDaemon ({daemon_id:?}, result: {result:?})"
                 );
-                match self.running_dataflows.entry(uuid) {
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        let dataflow = entry.get_mut();
-                        dataflow.daemons.remove(&daemon_id);
-                        tracing::info!(
-                            "removed machine id: {daemon_id} from dataflow: {:#?}",
-                            dataflow.uuid
-                        );
-                        self.dataflow_results
-                            .entry(uuid)
-                            .or_default()
-                            .insert(daemon_id, result);
-
-                        if dataflow.daemons.is_empty() {
-                            // If WaitForSpawn waiters are still pending, notify them
-                            // that the dataflow finished before spawn completed (e.g.,
-                            // a node crashed at startup or the build failed). A node
-                            // failure is set before archiving, so the archive keeps it
-                            // for a `WaitForSpawn` arriving later; a clean exit is set
-                            // after, so that late request still reads as a dataflow
-                            // that started and finished.
-                            let mut clean_exit_before_spawn = None;
-                            if !matches!(dataflow.spawn_result, CachedResult::Cached { .. }) {
-                                let node_errors: Vec<String> = self
-                                    .dataflow_results
-                                    .get(&uuid)
-                                    .into_iter()
-                                    .flat_map(|r| r.values())
-                                    .flat_map(|dr| dr.node_results.iter())
-                                    .filter_map(|(node_id, r)| {
-                                        r.as_ref().err().map(|e| format!("{node_id}: {e}"))
-                                    })
-                                    .collect();
-                                if node_errors.is_empty() {
-                                    clean_exit_before_spawn =
-                                        Some("dataflow exited before spawn completed");
-                                } else {
-                                    dataflow.spawn_result.set_result(Err(eyre!(
-                                        "dataflow failed to start:\n  {}",
-                                        node_errors.join("\n  ")
-                                    )));
-                                }
+                let finished = if let Some(dataflow) = self.running_dataflows.get_mut(&uuid) {
+                    dataflow.daemons.remove(&daemon_id);
+                    tracing::info!(
+                        "removed machine id: {daemon_id} from dataflow: {:#?}",
+                        dataflow.uuid
+                    );
+                    self.dataflow_results
+                        .entry(uuid)
+                        .or_default()
+                        .insert(daemon_id, result);
+                    dataflow.daemons.is_empty()
+                } else {
+                    // If the dataflow was previously archived by the
+                    // spawn-timeout watchdog (round-6 Finding 2), merge
+                    // the daemon's late-arriving completion result into
+                    // the synthetic `dataflow_results` entry so the
+                    // per-node details are surfaced via `dora list` /
+                    // `dora check` instead of being silently dropped.
+                    // Per-node `Err(FailedToSpawn(..))` entries
+                    // (synthesized at watchdog time) are overwritten
+                    // by the daemon's real per-node results where they
+                    // overlap, giving the user the best available
+                    // post-mortem info.
+                    if self.archived_dataflows.contains_key(&uuid) {
+                        let entry = self.dataflow_results.entry(uuid).or_default();
+                        let existing = entry.entry(daemon_id.clone()).or_insert_with(|| {
+                            DataflowDaemonResult {
+                                timestamp: result.timestamp,
+                                node_results: BTreeMap::new(),
                             }
-                            // Archive finished dataflow (cap at 200 to prevent unbounded growth)
-                            self.archived_dataflows
-                                .entry(uuid)
-                                .or_insert_with(|| ArchivedDataflow::from(entry.get()));
-                            while self.archived_dataflows.len() > MAX_ARCHIVED_DATAFLOWS {
-                                self.archived_dataflows.shift_remove_index(0);
-                            }
-                            let mut finished_dataflow = entry.remove();
-                            if let Some(msg) = clean_exit_before_spawn {
-                                finished_dataflow.spawn_result.set_result(Err(eyre!(msg)));
-                            }
-
-                            // Complete any pending restart on this dataflow.
-                            // The restart was deferred in `initiate_restart` so that
-                            // old nodes' Zenoh subscribers/declarations are fully
-                            // torn down before new nodes spawn, avoiding the race where
-                            // new nodes start before old nodes exit (dora-rs/dora#2082).
-                            //
-                            // This runs *before* close_topic_subscribers_on_finish
-                            // intentionally: the restart block only touches the
-                            // coordinator's `running_dataflows` map and `pending_restarts`
-                            // map, it does not interact with `finished_dataflow` or its
-                            // Zenoh-side state (which has already been cleaned up by the
-                            // daemons — that's why we're in this handler).
-                            if let Some(restart) = self.pending_restarts.remove(&uuid) {
-                                let name = restart.name.clone();
-                                match start_dataflow(
-                                    restart.descriptor,
-                                    restart.launch,
-                                    restart.name,
-                                    &mut self.daemon_connections,
-                                    &self.clock,
-                                    restart.uv,
-                                )
-                                .await
-                                {
-                                    Ok(new_dataflow) => {
-                                        let new_uuid = new_dataflow.uuid;
-                                        // Persist new dataflow as Pending
-                                        let mut new_df = new_dataflow;
-                                        if let Err(e) = new_df
-                                            .make_record(StoreDataflowStatus::Pending)
-                                            .and_then(|r| self.store.put_dataflow(&r))
-                                        {
-                                            tracing::warn!(
-                                                "failed to persist restarted dataflow: {e}"
-                                            );
-                                        }
-                                        self.running_dataflows.insert(new_uuid, new_df);
-                                        let _ = restart.reply_sender.send(Ok(
-                                            ControlRequestReply::DataflowRestarted {
-                                                old_uuid: uuid,
-                                                new_uuid,
-                                            },
-                                        ));
-                                    }
-                                    Err(err) => {
-                                        tracing::error!(
-                                            "failed to start dataflow during deferred restart of `{name:?}` ({uuid}): {err:#}"
-                                        );
-                                        let _ = restart.reply_sender.send(Err(eyre!(
-                                            "failed to start restarted dataflow: {err:#}"
-                                        )));
-                                    }
-                                }
-                            }
-
-                            close_topic_subscribers_on_finish(&mut finished_dataflow);
-                            let dataflow_id = finished_dataflow.uuid;
-                            send_status_log_message(
-                                &mut finished_dataflow.log_subscribers,
-                                &LogMessage {
-                                    build_id: None,
-                                    dataflow_id: Some(dataflow_id),
-                                    node_id: None,
-                                    daemon_id: None,
-                                    level: LogLevel::Info.into(),
-                                    target: Some("coordinator".into()),
-                                    module_path: None,
-                                    file: None,
-                                    line: None,
-                                    message: "dataflow finished".into(),
-                                    timestamp: self
-                                        .clock
-                                        .new_timestamp()
-                                        .get_time()
-                                        .to_system_time()
-                                        .into(),
-                                    fields: None,
-                                },
-                            );
-
-                            let reply = ControlRequestReply::DataflowStopped {
-                                uuid,
-                                result: self
-                                    .dataflow_results
-                                    .get(&uuid)
-                                    .map(|r| dataflow_result(r, uuid, &self.clock))
-                                    .unwrap_or_else(|| {
-                                        DataflowResult::ok_empty(uuid, self.clock.new_timestamp())
-                                    }),
-                            };
-                            // Persist: dataflow finished
-                            let final_status = dataflow_store_status(
-                                self.dataflow_results
-                                    .get(&uuid)
-                                    .into_iter()
-                                    .flat_map(|results| results.values()),
-                            );
-                            if let Err(e) = finished_dataflow
-                                .make_record(final_status)
-                                .and_then(|r| self.store.put_dataflow(&r))
+                        });
+                        existing.timestamp = result.timestamp;
+                        existing.node_results.extend(result.node_results);
+                    } else {
+                        match self.store.get_dataflow(&uuid) {
+                            // A finish report the daemon queued on a connection
+                            // that died is resent when it reconnects (#3612).
+                            // When the coordinator processed the disconnect
+                            // first, `cleanup_disconnected_daemons_from_running_dataflows`
+                            // took the dataflow out of `running_dataflows` and
+                            // `begin_orphaned_dataflow_reclaim` left it
+                            // `Recovering`; the resend lands here.
+                            Ok(Some(record))
+                                if record.status == StoreDataflowStatus::Recovering =>
                             {
-                                tracing::warn!("failed to persist dataflow finish: {e}");
+                                self.record_resent_finish_report(record, daemon_id, result);
                             }
-
-                            for sender in finished_dataflow.stop_reply_senders {
-                                let _ = sender.send(Ok(reply.clone()));
+                            Ok(_) => {
+                                tracing::warn!("dataflow not running on DataflowFinishedOnDaemon",);
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "failed to look up dataflow {uuid} on \
+                                     DataflowFinishedOnDaemon: {e}"
+                                );
                             }
                         }
                     }
-                    std::collections::hash_map::Entry::Vacant(_) => {
-                        // If the dataflow was previously archived by the
-                        // spawn-timeout watchdog (round-6 Finding 2), merge
-                        // the daemon's late-arriving completion result into
-                        // the synthetic `dataflow_results` entry so the
-                        // per-node details are surfaced via `dora list` /
-                        // `dora check` instead of being silently dropped.
-                        // Per-node `Err(FailedToSpawn(..))` entries
-                        // (synthesized at watchdog time) are overwritten
-                        // by the daemon's real per-node results where they
-                        // overlap, giving the user the best available
-                        // post-mortem info.
-                        if self.archived_dataflows.contains_key(&uuid) {
-                            let entry = self.dataflow_results.entry(uuid).or_default();
-                            let existing = entry.entry(daemon_id.clone()).or_insert_with(|| {
-                                DataflowDaemonResult {
-                                    timestamp: result.timestamp,
-                                    node_results: BTreeMap::new(),
-                                }
-                            });
-                            existing.timestamp = result.timestamp;
-                            existing.node_results.extend(result.node_results);
-                        } else {
-                            match self.store.get_dataflow(&uuid) {
-                                // A finish report the daemon queued on a connection
-                                // that died is resent when it reconnects (#3612).
-                                // When the coordinator processed the disconnect
-                                // first, `cleanup_disconnected_daemons_from_running_dataflows`
-                                // took the dataflow out of `running_dataflows` and
-                                // `begin_orphaned_dataflow_reclaim` left it
-                                // `Recovering`; the resend lands here.
-                                Ok(Some(record))
-                                    if record.status == StoreDataflowStatus::Recovering =>
-                                {
-                                    self.record_resent_finish_report(record, daemon_id, result);
-                                }
-                                Ok(_) => {
-                                    tracing::warn!(
-                                        "dataflow not running on DataflowFinishedOnDaemon",
-                                    );
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "failed to look up dataflow {uuid} on \
-                                         DataflowFinishedOnDaemon: {e}"
-                                    );
-                                }
+                    false
+                };
+
+                if finished {
+                    // Commit any stop or restart whose `StopResult`s have
+                    // already arrived before removing `uuid` from
+                    // `running_dataflows`, so `stop_reply_senders` and
+                    // `pending_restarts` are populated ahead of teardown.
+                    self.commit_answered_stops_for(uuid).await;
+                    // Mark any still-waiting stop/restart (e.g. a daemon
+                    // finished spontaneously before handling `StopDataflow`).
+                    self.stops.mark_dataflow_finished(uuid);
+
+                    if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                        self.running_dataflows.entry(uuid)
+                    {
+                        let dataflow = entry.get_mut();
+                        // If WaitForSpawn waiters are still pending, notify them
+                        // that the dataflow finished before spawn completed (e.g.,
+                        // a node crashed at startup or the build failed). A node
+                        // failure is set before archiving, so the archive keeps it
+                        // for a `WaitForSpawn` arriving later; a clean exit is set
+                        // after, so that late request still reads as a dataflow
+                        // that started and finished.
+                        let mut clean_exit_before_spawn = None;
+                        if !matches!(dataflow.spawn_result, CachedResult::Cached { .. }) {
+                            let node_errors: Vec<String> = self
+                                .dataflow_results
+                                .get(&uuid)
+                                .into_iter()
+                                .flat_map(|r| r.values())
+                                .flat_map(|dr| dr.node_results.iter())
+                                .filter_map(|(node_id, r)| {
+                                    r.as_ref().err().map(|e| format!("{node_id}: {e}"))
+                                })
+                                .collect();
+                            if node_errors.is_empty() {
+                                clean_exit_before_spawn =
+                                    Some("dataflow exited before spawn completed");
+                            } else {
+                                dataflow.spawn_result.set_result(Err(eyre!(
+                                    "dataflow failed to start:\n  {}",
+                                    node_errors.join("\n  ")
+                                )));
                             }
+                        }
+                        // Archive finished dataflow (cap at 200 to prevent unbounded growth)
+                        self.archived_dataflows
+                            .entry(uuid)
+                            .or_insert_with(|| ArchivedDataflow::from(entry.get()));
+                        while self.archived_dataflows.len() > MAX_ARCHIVED_DATAFLOWS {
+                            self.archived_dataflows.shift_remove_index(0);
+                        }
+                        let mut finished_dataflow = entry.remove();
+                        if let Some(msg) = clean_exit_before_spawn {
+                            finished_dataflow.spawn_result.set_result(Err(eyre!(msg)));
+                        }
+
+                        // Complete any pending restart on this dataflow.
+                        // The restart was deferred in `handle_restart` so that
+                        // old nodes' Zenoh subscribers/declarations are fully
+                        // torn down before new nodes spawn, avoiding the race where
+                        // new nodes start before old nodes exit (dora-rs/dora#2082).
+                        //
+                        // This runs *before* close_topic_subscribers_on_finish
+                        // intentionally: the restart block only touches the
+                        // coordinator's `running_dataflows` map and `pending_restarts`
+                        // map, it does not interact with `finished_dataflow` or its
+                        // Zenoh-side state (which has already been cleaned up by the
+                        // daemons — that's why we're in this handler).
+                        if let Some(restart) = self.pending_restarts.remove(&uuid) {
+                            self.complete_pending_restart(uuid, restart).await;
+                        }
+
+                        close_topic_subscribers_on_finish(&mut finished_dataflow);
+                        let dataflow_id = finished_dataflow.uuid;
+                        send_status_log_message(
+                            &mut finished_dataflow.log_subscribers,
+                            &LogMessage {
+                                build_id: None,
+                                dataflow_id: Some(dataflow_id),
+                                node_id: None,
+                                daemon_id: None,
+                                level: LogLevel::Info.into(),
+                                target: Some("coordinator".into()),
+                                module_path: None,
+                                file: None,
+                                line: None,
+                                message: "dataflow finished".into(),
+                                timestamp: self
+                                    .clock
+                                    .new_timestamp()
+                                    .get_time()
+                                    .to_system_time()
+                                    .into(),
+                                fields: None,
+                            },
+                        );
+
+                        let reply = ControlRequestReply::DataflowStopped {
+                            uuid,
+                            result: self
+                                .dataflow_results
+                                .get(&uuid)
+                                .map(|r| dataflow_result(r, uuid, &self.clock))
+                                .unwrap_or_else(|| {
+                                    DataflowResult::ok_empty(uuid, self.clock.new_timestamp())
+                                }),
+                        };
+                        // Persist: dataflow finished
+                        let final_status = dataflow_store_status(
+                            self.dataflow_results
+                                .get(&uuid)
+                                .into_iter()
+                                .flat_map(|results| results.values()),
+                        );
+                        if let Err(e) = finished_dataflow
+                            .make_record(final_status)
+                            .and_then(|r| self.store.put_dataflow(&r))
+                        {
+                            tracing::warn!("failed to persist dataflow finish: {e}");
+                        }
+
+                        for sender in finished_dataflow.stop_reply_senders {
+                            let _ = sender.send(Ok(reply.clone()));
                         }
                     }
                 }
                 // Bound finished-history growth (active multi-daemon entries
-                // are preserved). Done after the match so `running_dataflows`
-                // is no longer borrowed by the `entry(uuid)` scrutinee.
+                // are preserved).
                 cap_dataflow_results(&mut self.dataflow_results, &self.running_dataflows);
             }
         }

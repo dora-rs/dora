@@ -10,7 +10,7 @@
 //!
 use crate::{
     events::set_up_ctrlc_handler,
-    handlers::{handle_destroy, stop_dataflow},
+    handlers::handle_destroy,
     state::{ArchivedDataflow, CachedResult, PendingRestart, RunningBuild, RunningDataflow},
 };
 pub use control::ControlEvent;
@@ -18,11 +18,10 @@ use dora_coordinator_store::DataflowStatus as StoreDataflowStatus;
 pub use dora_coordinator_store::{self, CoordinatorStore, InMemoryStore};
 use dora_core::uhlc::HLC;
 use dora_message::{
-    BuildId, DataflowId, common::DaemonId, coordinator_to_cli::ControlRequestReply,
-    daemon_to_coordinator::DataflowDaemonResult,
+    BuildId, DataflowId, common::DaemonId, daemon_to_coordinator::DataflowDaemonResult,
 };
 pub use events::{DaemonRequest, DataflowEvent, Event};
-use eyre::{Result, WrapErr, eyre};
+use eyre::{Result, WrapErr};
 use futures::{Future, Stream, StreamExt, stream::FuturesUnordered};
 use futures_concurrency::stream::Merge;
 use indexmap::IndexMap;
@@ -122,6 +121,7 @@ mod ready_barrier;
 mod run;
 mod spawn_build;
 mod state;
+mod stop_dispatch;
 #[cfg(test)]
 mod tests;
 mod topic_debug;
@@ -372,6 +372,8 @@ pub(crate) struct Coordinator {
     pub(crate) daemon_connections: DaemonConnections,
     /// Node-lifecycle changes in flight or waiting, per dataflow.
     pub(crate) topology: topology_lane::TopologyLanes,
+    /// Off-loop `StopDataflow` dispatches (for `Stop` and `Restart`).
+    pub(crate) stops: stop_dispatch::StopDispatches,
     pub(crate) clock: Arc<HLC>,
     pub(crate) store: Arc<dyn CoordinatorStore>,
     pub(crate) span_store: SpanStore,
@@ -489,7 +491,8 @@ async fn start_inner(
         resent_finish_reports: HashMap::new(),
         archived_dataflows: IndexMap::new(),
         daemon_connections: DaemonConnections::with_peer_addrs(daemon_peer_addrs),
-        topology: topology_lane::TopologyLanes::new(topology_tx),
+        topology: topology_lane::TopologyLanes::new(topology_tx.clone()),
+        stops: stop_dispatch::StopDispatches::new(topology_tx),
         clock,
         store,
         span_store,
@@ -612,12 +615,16 @@ async fn start_inner(
                     .handle_topology_reply(dataflow_id, change_id)
                     .await?
             }
+            Event::StopReply { stop_id } => {
+                coordinator.handle_stop_reply(stop_id).await?;
+            }
         }
 
         // Whatever event just ran may have removed a daemon (exit, watchdog,
-        // re-registration): a topology change waiting on it will not be
+        // re-registration): a topology change or stop waiting on it will not be
         // answered, so fail it now instead of at its timeout.
         coordinator.fail_topology_changes_of_gone_daemons().await;
+        coordinator.fail_stops_of_gone_daemons().await;
 
         // warn if event handling took too long -> the main loop should never be blocked for too long
         let elapsed = start.elapsed();
@@ -632,91 +639,4 @@ async fn start_inner(
     tracing::info!("stopped");
 
     Ok(())
-}
-
-/// Restart a running dataflow: stop it, then re-start with the stored descriptor.
-#[allow(clippy::too_many_arguments)]
-/// Phase-1 of a two-phase restart: sends `StopDataflow` to all daemons
-/// and registers a `PendingRestart`. The actual start of the replacement
-/// dataflow is deferred until all daemons report `DataflowFinishedOnDaemon`
-/// (processed in the event loop), guaranteeing old nodes' Zenoh subscribers
-/// and declarations are torn down before new nodes spawn (dora-rs/dora#2082).
-async fn initiate_restart(
-    dataflow_uuid: uuid::Uuid,
-    grace_duration: Option<Duration>,
-    force: bool,
-    running_dataflows: &mut HashMap<uuid::Uuid, RunningDataflow>,
-    pending_restarts: &mut HashMap<uuid::Uuid, PendingRestart>,
-    daemon_connections: &mut DaemonConnections,
-    clock: &HLC,
-    store: &dyn CoordinatorStore,
-    reply_sender: tokio::sync::oneshot::Sender<eyre::Result<ControlRequestReply>>,
-) {
-    // Guard against double-restart FIRST: reject duplicate requests before
-    // touching any daemon state or sending StopDataflow side effects.
-    if pending_restarts.contains_key(&dataflow_uuid) {
-        let _ = reply_sender.send(Err(eyre!(
-            "dataflow `{dataflow_uuid}` is already being restarted – wait for it to finish"
-        )));
-        return;
-    }
-    // 1. Extract descriptor, name, and uv from the running dataflow
-    let (descriptor, name, uv, launch) = {
-        let Some(df) = running_dataflows.get(&dataflow_uuid) else {
-            let _ = reply_sender.send(Err(eyre!(
-                "no running dataflow with UUID `{dataflow_uuid}`"
-            )));
-            return;
-        };
-        (
-            df.descriptor.clone(),
-            df.name.clone(),
-            df.uv,
-            df.launch.clone(),
-        )
-    };
-
-    // 2. Stop the old dataflow
-    match stop_dataflow(
-        running_dataflows,
-        dataflow_uuid,
-        daemon_connections,
-        clock.new_timestamp(),
-        grace_duration,
-        force,
-    )
-    .await
-    {
-        Ok(dataflow) => {
-            if let Err(e) = dataflow
-                .make_record(StoreDataflowStatus::Stopping)
-                .and_then(|r| store.put_dataflow(&r))
-            {
-                tracing::warn!("failed to persist dataflow stopping: {e}");
-            }
-        }
-        Err(err) => {
-            let _ = reply_sender.send(Err(err));
-            return;
-        }
-    }
-
-    // 3. Register the deferred restart — the event loop will complete it
-    //    when all daemons report `DataflowFinishedOnDaemon`.
-    //    Stale entries are drained in the daemon-disconnect cleanup path
-    //    so a daemon crash after StopDataflow does not hang the caller.
-    pending_restarts.insert(
-        dataflow_uuid,
-        PendingRestart {
-            descriptor,
-            name,
-            uv,
-            launch,
-            reply_sender,
-        },
-    );
-    // Logged (rather than left silent) so a test can poll for the exact
-    // moment the restart becomes cancellable via a `Stop`, instead of
-    // guessing a fixed delay.
-    tracing::info!(dataflow = %dataflow_uuid, "restart pending; waiting for dataflow to finish stopping");
 }
