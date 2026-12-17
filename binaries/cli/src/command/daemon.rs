@@ -13,7 +13,7 @@ use eyre::Context;
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tokio::runtime::Builder;
 #[cfg(feature = "tracing")]
@@ -198,7 +198,7 @@ impl Executable for Daemon {
         let env_options = dora_daemon::EnvOptions::default()
             .allow_shell_nodes(self.allow_shell_nodes)
             .local_listen_port(self.local_listen_port)
-            .zenoh_config_overlay(self.zenoh_config_overlay.clone());
+            .zenoh_config_overlay(absolute_overlay_path(self.zenoh_config_overlay.as_deref())?);
 
         let mut builder = Builder::new_multi_thread();
         builder.enable_all();
@@ -400,9 +400,41 @@ fn parse_labels(s: &str) -> Result<BTreeMap<String, String>, String> {
     Ok(map)
 }
 
+/// Resolve `--zenoh-config-overlay` against the daemon's working directory
+/// once. The daemon also exports the path to every node it spawns, and nodes
+/// run in their dataflow's working directory, where a relative path would name
+/// a different (or no) file.
+fn absolute_overlay_path(path: Option<&Path>) -> eyre::Result<Option<PathBuf>> {
+    path.map(|path| {
+        std::path::absolute(path).wrap_err_with(|| {
+            format!(
+                "failed to resolve --zenoh-config-overlay `{}`",
+                path.display()
+            )
+        })
+    })
+    .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_labels;
+
+    #[test]
+    fn a_relative_overlay_path_is_resolved_against_the_daemon_cwd() {
+        let resolved = super::absolute_overlay_path(Some(std::path::Path::new("overlay.json5")))
+            .unwrap()
+            .unwrap();
+        // Not compared against `current_dir()`: other tests in this binary
+        // change the process cwd, so a second read could see another one.
+        assert!(resolved.is_absolute(), "{}", resolved.display());
+        assert!(
+            resolved.ends_with("overlay.json5"),
+            "{}",
+            resolved.display()
+        );
+        assert_eq!(super::absolute_overlay_path(None).unwrap(), None);
+    }
 
     #[test]
     fn parse_labels_trims_keys_and_values() {
