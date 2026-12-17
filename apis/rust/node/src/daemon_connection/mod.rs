@@ -3,7 +3,7 @@ use dora_core::{config::NodeId, uhlc::Timestamp};
 use dora_message::{
     DataflowId,
     daemon_to_node::DaemonReply,
-    dynamic_node::DynamicNodeConfigReply,
+    dynamic_node::DynamicNodeConfigReplyV2 as DynamicNodeConfigReply,
     node_to_daemon::{DaemonRequest, NodeRegisterRequest, Timestamped},
 };
 use eyre::{Context, bail, eyre};

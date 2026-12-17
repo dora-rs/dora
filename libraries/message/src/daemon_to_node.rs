@@ -17,12 +17,18 @@ use crate::{
 pub use crate::common::{DataMessage, SharedMemoryId, Timestamped};
 
 // Passed via env variable
+/// Superseded by [`RuntimeConfigV2`](crate::node_config::RuntimeConfigV2),
+/// which the daemon sends and which has the same serialized shape. Kept
+/// unchanged for code that builds or destructures it.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeConfig {
     pub node: NodeConfig,
     pub operators: Vec<OperatorDefinition>,
 }
 
+/// Superseded by [`NodeConfigV2`](crate::node_config::NodeConfigV2), which
+/// the daemon sends and which has the same serialized shape. Kept unchanged
+/// for code that builds or destructures it; new fields go to `NodeConfigV2`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NodeConfig {
     pub dataflow_id: DataflowId,

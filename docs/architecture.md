@@ -292,7 +292,7 @@ Nodes talk to their daemon over TCP; it is the only daemon-to-node transport. Th
 - `TCP_NODELAY` is enabled
 - Frame format: `[8-byte u64 LE length][postcard payload]`
 - Max message: 64 MiB (`MAX_MESSAGE_BYTES`). A frame body that stalls for more than 30 s (`TCP_READ_TIMEOUT`) closes the connection; idle connections between requests are not timed out
-- A dynamic node (started outside the daemon) first asks the daemon's dynamic-node listener for its `NodeConfig`: port 53291 by default (`DORA_DAEMON_LOCAL_LISTEN_PORT_DEFAULT`), overridable with `DORA_DAEMON_LOCAL_LISTEN_PORT`. That listener answers only `NodeConfig` requests, with a JSON `DynamicNodeConfigReply`; the node's `NodeConfig` includes its `daemon_communication`, and the connection described above follows
+- A dynamic node (started outside the daemon) first asks the daemon's dynamic-node listener for its `NodeConfig`: port 53291 by default (`DORA_DAEMON_LOCAL_LISTEN_PORT_DEFAULT`), overridable with `DORA_DAEMON_LOCAL_LISTEN_PORT`. That listener answers only `NodeConfig` requests, with a JSON `DynamicNodeConfigReplyV2`; the node's `NodeConfig` includes its `daemon_communication`, and the connection described above follows
 
 **Node → Daemon requests:** `Register`, `Subscribe`, `SendMessage`, `OutputSent`, `CloseOutputs`, `OutputsDone`, `NextEvent`, `EventStreamDropped`, `NodeConfig`, `ExtensionStore`, `ExtensionLoad`, `ExtensionDrop`, `ExtensionRequest`.
 

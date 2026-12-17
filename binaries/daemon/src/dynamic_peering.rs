@@ -10,7 +10,8 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use dora_core::topics::{LOCALHOST, reserve_zenoh_endpoint};
 use dora_message::{
-    config::InputMapping, daemon_to_node::NodeConfig, dynamic_node::DynamicNodePeering, id::NodeId,
+    config::InputMapping, dynamic_node::DynamicNodePeering, id::NodeId,
+    node_config::NodeConfigV2 as NodeConfig,
 };
 use eyre::{Context, ContextCompat, bail};
 

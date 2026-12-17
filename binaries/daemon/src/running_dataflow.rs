@@ -12,9 +12,10 @@ use dora_core::{
     uhlc::HLC,
 };
 use dora_message::{
-    daemon_to_node::{NodeConfig, NodeEvent},
+    daemon_to_node::NodeEvent,
     descriptor::RestartPolicy,
     metadata::{self},
+    node_config::NodeConfigV2 as NodeConfig,
     node_to_daemon::Timestamped,
 };
 /// Default grace period before force-killing a stopped node. A stopped node is
@@ -1969,17 +1970,14 @@ mod tests {
             _listener_shutdown: None,
             generation: 7,
             generation_counter: Arc::new(AtomicU64::new(7)),
-            node_config: NodeConfig {
-                dataflow_id: uuid::Uuid::nil(),
-                node_id: node_id.clone(),
-                run_config: dora_core::config::NodeRunConfig::default(),
-                daemon_communication: None,
-                dataflow_descriptor: serde_yaml::Value::Null,
-                dynamic: false,
-                write_events_to: None,
-                restart_count: 0,
-                output_routing: None,
-            },
+            node_config: NodeConfig::new(
+                uuid::Uuid::nil(),
+                node_id.clone(),
+                dora_core::config::NodeRunConfig::default(),
+                None,
+                serde_yaml::Value::Null,
+                false,
+            ),
             pid: None,
             restart_count: Arc::new(AtomicU32::new(0)),
             restart_policy: RestartPolicy::Never,

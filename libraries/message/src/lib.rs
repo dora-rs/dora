@@ -174,6 +174,7 @@ pub mod daemon_to_daemon;
 
 pub mod daemon_to_node;
 pub mod dynamic_node;
+pub mod node_config;
 pub mod node_to_daemon;
 
 pub mod cli_to_coordinator;

@@ -22,9 +22,10 @@ use dora_message::{
     DataflowId,
     common::LogLevel,
     daemon_to_coordinator::Timestamped,
-    daemon_to_node::{NodeConfig, OutputRouting, RuntimeConfig},
+    daemon_to_node::OutputRouting,
     descriptor::EnvValue,
     id::DataId,
+    node_config::{NodeConfigV2 as NodeConfig, RuntimeConfigV2 as RuntimeConfig},
 };
 use eyre::WrapErr;
 use std::{
@@ -838,17 +839,16 @@ impl Spawner {
         )
         .await?;
 
-        let node_config = NodeConfig {
+        let mut node_config = NodeConfig::new(
             dataflow_id,
-            node_id: node_id.clone(),
-            run_config: node.kind.run_config(),
-            daemon_communication: Some(daemon_communication),
-            dataflow_descriptor: self.descriptor_for_nodes()?,
-            dynamic: node.kind.dynamic(),
-            write_events_to,
-            restart_count: 0,
-            output_routing: Some(output_routing),
-        };
+            node_id.clone(),
+            node.kind.run_config(),
+            Some(daemon_communication),
+            self.descriptor_for_nodes()?,
+            node.kind.dynamic(),
+        );
+        node_config.write_events_to = write_events_to;
+        node_config.output_routing = Some(output_routing);
 
         let mut logger = logger
             .try_clone()
@@ -959,10 +959,7 @@ impl Spawner {
                     python_env_dir.as_deref(),
                 )?;
 
-                let runtime_config = RuntimeConfig {
-                    node: node_config.clone(),
-                    operators: n.operators.clone(),
-                };
+                let runtime_config = RuntimeConfig::new(node_config.clone(), n.operators.clone());
 
                 command = command.current_dir(&node_working_dir);
                 command = self.compose_node_env(

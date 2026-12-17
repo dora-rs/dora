@@ -21,12 +21,13 @@ use dora_core::{
 };
 use dora_message::{
     DataflowId,
-    daemon_to_node::{DaemonCommunication, DaemonReply, NodeConfig, OutputRouting},
-    dynamic_node::{DynamicNodeConfigReply, DynamicNodePeering},
+    daemon_to_node::{DaemonCommunication, DaemonReply, OutputRouting},
+    dynamic_node::{DynamicNodeConfigReplyV2 as DynamicNodeConfigReply, DynamicNodePeering},
     metadata::{
         FIN, FLUSH, FRAMING, FRAMING_ARROW_IPC, Metadata, MetadataParameters, Parameter,
         SCHEMA_HASH, SEGMENT_ID, SEQ, SESSION_ID,
     },
+    node_config::{NodeConfigV2 as NodeConfig, NodeConfigV2Parts as NodeConfigParts},
     node_to_daemon::{DaemonRequest, DataMessage},
 };
 use eyre::WrapErr;
@@ -1159,19 +1160,16 @@ impl DoraNode {
                 .wrap_err("failed to set up tracing subscriber")?;
         }
 
-        let node_config = NodeConfig {
-            dataflow_id: DataflowId::new_v4(),
-            node_id: "test-node"
+        let node_config = NodeConfig::new(
+            DataflowId::new_v4(),
+            "test-node"
                 .parse()
                 .map_err(|e| NodeError::Init(format!("{e}")))?,
-            run_config: NodeRunConfig::default(),
-            daemon_communication: Some(DaemonCommunication::Interactive),
-            dataflow_descriptor: serde_yaml::Value::Null,
-            dynamic: false,
-            write_events_to: None,
-            restart_count: 0,
-            output_routing: None,
-        };
+            NodeRunConfig::default(),
+            Some(DaemonCommunication::Interactive),
+            serde_yaml::Value::Null,
+            false,
+        );
         let (mut node, events) = Self::init(node_config)?;
         node.interactive = true;
         Ok((node, events))
@@ -1189,19 +1187,16 @@ impl DoraNode {
         output: TestingOutput,
         options: TestingOptions,
     ) -> NodeResult<(Self, EventStream)> {
-        let node_config = NodeConfig {
-            dataflow_id: DataflowId::new_v4(),
-            node_id: "test-node"
+        let node_config = NodeConfig::new(
+            DataflowId::new_v4(),
+            "test-node"
                 .parse()
                 .map_err(|e| NodeError::Init(format!("{e}")))?,
-            run_config: NodeRunConfig::default(),
-            daemon_communication: None,
-            dataflow_descriptor: serde_yaml::Value::Null,
-            dynamic: false,
-            write_events_to: None,
-            restart_count: 0,
-            output_routing: None,
-        };
+            NodeRunConfig::default(),
+            None,
+            serde_yaml::Value::Null,
+            false,
+        );
         let testing_comm = TestingCommunication {
             input,
             output,
@@ -1230,7 +1225,7 @@ impl DoraNode {
         // stalls (dora-rs/dora#2856). A no-op on every other spawn path.
         crate::orphan_guard::arm_if_run_child();
 
-        let NodeConfig {
+        let NodeConfigParts {
             dataflow_id,
             node_id,
             run_config,
@@ -1240,7 +1235,7 @@ impl DoraNode {
             write_events_to,
             restart_count,
             output_routing,
-        } = node_config;
+        } = node_config.into_parts();
         let clock = Arc::new(uhlc::HLC::default());
         let input_config = run_config.inputs.clone();
 
@@ -2844,6 +2839,7 @@ impl DoraNodeBuilder {
             DynamicNodeConfigReply::NodeConfig {
                 result: Ok(node_config),
                 zenoh,
+                ..
             } => DoraNode::init_with_options(node_config, None, zenoh),
             DynamicNodeConfigReply::NodeConfig {
                 result: Err(error), ..
@@ -2851,6 +2847,12 @@ impl DoraNodeBuilder {
                 let capped: String = error.chars().take(512).collect();
                 Err(NodeError::Init(format!(
                     "failed to get node config from daemon: {capped}"
+                )))
+            }
+            other => {
+                let capped: String = format!("{other:?}").chars().take(512).collect();
+                Err(NodeError::Init(format!(
+                    "unexpected node config reply from daemon: {capped}"
                 )))
             }
         }

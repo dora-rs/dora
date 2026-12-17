@@ -5,8 +5,8 @@
 //! nodes at spawn time (`spawn_nodes` — the set this daemon was told to run),
 //! not from the descriptor's `deploy` section, which is scheduling *intent*
 //! that label-based placement can resolve differently. The result is delivered
-//! to each node via [`NodeConfig::output_routing`]
-//! (`dora_message::daemon_to_node::NodeConfig`).
+//! to each node via `NodeConfigV2::output_routing`
+//! (`dora_message::node_config::NodeConfigV2`).
 //!
 //! Policy (see the `OutputRouting` docs for the consumer-side contract):
 //! - a consumer declaring **backpressure** pins the output to the daemon path.

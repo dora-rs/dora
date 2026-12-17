@@ -14,7 +14,10 @@ use dora_core::{
     config::{DataId, OperatorId},
     descriptor::OperatorConfig,
 };
-use dora_message::daemon_to_node::{NodeConfig, RuntimeConfig};
+use dora_message::node_config::{
+    NodeConfigV2 as NodeConfig, RuntimeConfigV2 as RuntimeConfig,
+    RuntimeConfigV2Parts as RuntimeConfigParts,
+};
 use dora_node_api::{DoraNode, Event, StopCause};
 use eyre::{Context, Result, bail};
 use futures::{Stream, StreamExt};
@@ -50,10 +53,10 @@ pub fn main(runner: impl OperatorRunner) -> eyre::Result<()> {
             .wrap_err("env variable DORA_RUNTIME_CONFIG must be set")?;
         serde_yaml::from_str(&raw).context("failed to deserialize runtime config")?
     };
-    let RuntimeConfig {
+    let RuntimeConfigParts {
         node: config,
         operators,
-    } = config;
+    } = config.into_parts();
     let node_id = config.node_id.clone();
     #[cfg(feature = "tracing")]
     {
