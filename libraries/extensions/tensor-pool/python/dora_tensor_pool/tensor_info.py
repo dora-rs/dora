@@ -84,8 +84,10 @@ def get_tensor_info(tensor: torch.Tensor) -> dict:
     """Serialize a tensor into a ``tensor_info`` dict containing pointer,
     size, dtype, shape, and device.
 
-    This is the canonical way to pass tensor metadata to tensor-pool
-    operations such as ``register_tensor_pool`` and ``write_tensor_pool``.
+    ``register_tensor_pool`` and ``write_tensor_pool`` now take the tensor
+    itself and read its address through DLPack; pass the tensor directly.
+    They still accept this dict for compatibility, but read only its
+    ``"tensor"`` entry, never ``"ptr"`` or ``"size"``.
 
     The dict also holds the tensor that ``ptr`` points into, so the memory
     stays valid for as long as the dict is alive.
@@ -101,7 +103,7 @@ def get_tensor_info(tensor: torch.Tensor) -> dict:
         # A non-contiguous input is copied above, and nothing else references
         # that copy: without this entry it is freed on return and `ptr` points
         # at memory the allocator hands to the next tensor. The Rust side reads
-        # only the keys above, so it ignores this one.
+        # only this key (through DLPack) and ignores the others.
         "tensor": tensor,
     }
 

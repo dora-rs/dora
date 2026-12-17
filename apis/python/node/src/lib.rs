@@ -703,29 +703,34 @@ impl Node {
     /// present when this wheel was built with the `tensor-pool` feature; see
     /// `libraries/extensions/tensor-pool/README.md`.
     ///
+    /// `tensor`: the source tensor, as any object supporting DLPack
+    /// (`__dlpack__`), such as a torch tensor (CPU or CUDA) or numpy array. Its address and size are read from the DLPack export. A
+    /// legacy `dora_tensor_pool.get_tensor_info` dict is still accepted and
+    /// read through its `"tensor"` entry; raw `"ptr"` values are not.
+    ///
     /// `machine`: target machine id for a cross-machine pool — the daemon
     /// mirrors the pool there. `None` registers a local pool. `name`:
     /// explicit `/dev/shm` segment name (dora-owned `dora_pool_*` namespace
     /// only); `None` derives a machine-qualified name from `DORA_MACHINE_ID`
     /// when set.
     ///
-    /// :type tensor_info: dict
+    /// :type tensor: object
     /// :type device: str, optional
     /// :type machine: str, optional
     /// :type name: str, optional
     /// :rtype: pyarrow.Array
     #[cfg(feature = "tensor-pool")]
-    #[pyo3(signature = (tensor_info, device="cpu".to_string(), machine=None, name=None))]
+    #[pyo3(signature = (tensor, device="cpu".to_string(), machine=None, name=None))]
     pub fn register_tensor_pool(
         &self,
-        tensor_info: &Bound<'_, PyDict>,
+        tensor: &Bound<'_, PyAny>,
         device: String,
         machine: Option<String>,
         name: Option<String>,
         py: Python,
     ) -> eyre::Result<Py<PyAny>> {
         self.with_pool(py, |pool| {
-            pool.register_tensor_pool(tensor_info, device, machine, name, py)
+            pool.register_tensor_pool(tensor, device, machine, name, py)
         })
     }
 
@@ -733,19 +738,21 @@ impl Node {
     ///
     /// **Opt-in extension, outside the 1.0 compatibility guarantees.**
     ///
+    /// `tensor` is taken as in `register_tensor_pool`.
+    ///
     /// :type tensor_pool_id: pyarrow.Array
-    /// :type tensor_info: dict
+    /// :type tensor: object
     /// :rtype: None
     #[cfg(feature = "tensor-pool")]
-    #[pyo3(signature = (tensor_pool_id, tensor_info))]
+    #[pyo3(signature = (tensor_pool_id, tensor))]
     pub fn write_tensor_pool(
         &self,
         tensor_pool_id: Py<PyAny>,
-        tensor_info: &Bound<'_, PyDict>,
+        tensor: &Bound<'_, PyAny>,
         py: Python,
     ) -> eyre::Result<()> {
         self.with_pool(py, |pool| {
-            pool.write_tensor_pool(tensor_pool_id, tensor_info, py)
+            pool.write_tensor_pool(tensor_pool_id, tensor, py)
         })
     }
 

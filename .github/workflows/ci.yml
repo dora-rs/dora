@@ -648,6 +648,12 @@ jobs:
       # in apis/python/node/pyproject.toml enables it for the wheel, so the
       # two builds can't share pyo3 artifacts either way; running the tests
       # first keeps a unit-test failure from waiting behind the wheel build.
+      # numpy is the DLPack producer for the tensor-pool test that exercises
+      # the `unsafe` capsule reads (`dlpack::tests::numpy_array_through_dlpack`).
+      # Installed into setup-python's interpreter, the one the test binaries
+      # embed. That test fails instead of skipping when `CI` is set.
+      - name: Install numpy for the PyO3 unit tests
+        run: python -m pip install numpy
       - name: Test PyO3 crates (unit tests)
         run: make qa-test-python
         # These binaries link libpython dynamically, so the loader needs the
