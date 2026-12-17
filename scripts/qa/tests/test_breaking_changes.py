@@ -332,6 +332,8 @@ class JsonVariantBodyTest(unittest.TestCase):
             ("a: u8, b: Option<u8>", False),
             ("a: u8, b: u8", True),
             ("#[serde(default)] b: u8", True),
+            ("a: String", True),
+            ('#[serde(rename = "c")] a: u8', True),
         ]:
             new = parse_wire_types(
                 {
@@ -341,6 +343,23 @@ class JsonVariantBodyTest(unittest.TestCase):
             )
             findings = diff_wire_types(old, new)
             self.assertEqual(any(f.level == BREAK for f in findings), breaks, (fields, findings))
+
+    def test_new_v2_container_matches_its_predecessor(self):
+        # RuntimeConfigV2 holds a NodeConfigV2 where RuntimeConfig holds a
+        # NodeConfig: same shape, so no finding.
+        legacy = (
+            "#[derive(Serialize)] pub struct NodeConfig { a: u8 }"
+            " #[derive(Serialize)] pub struct RuntimeConfig { node: NodeConfig }"
+        )
+        v2 = (
+            "#[derive(Serialize)] pub struct NodeConfigV2 { a: u8 }"
+            " #[derive(Serialize)] pub struct RuntimeConfigV2 { node: NodeConfigV2 }"
+        )
+        findings = diff_wire_types(
+            parse_wire_types({"daemon_to_node.rs": legacy}),
+            parse_wire_types({"daemon_to_node.rs": legacy, "node_config.rs": v2}),
+        )
+        self.assertEqual(findings, [])
 
     def test_dispatch_is_keyed_on_the_module(self):
         # Through the real differ: the same struct-variant field addition is

@@ -1018,6 +1018,36 @@ def read_wire_sources(root: Path) -> dict[str, str]:
 def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]:
     """Findings between two `parse_wire_types` results."""
     findings: list[Finding] = []
+    # A replacement type the baseline doesn't have yet is checked in full
+    # against the type it replaces, which older peers still send and read.
+    # Inside such a type, other replacement types are spelled by their
+    # predecessors' names, so `node: NodeConfigV2` matches `node: NodeConfig`.
+    substituted = {
+        name: predecessor
+        for name, predecessor in WIRE_PREDECESSORS.items()
+        if name in new and name not in old and predecessor in old
+    }
+    if substituted:
+        renames = {
+            name.split("::")[-1]: predecessor.split("::")[-1]
+            for name, predecessor in WIRE_PREDECESSORS.items()
+        }
+
+        def respell(member: str) -> str:
+            return re.sub(
+                r"\b(" + "|".join(map(re.escape, renames)) + r")\b",
+                lambda m: renames[m.group(1)],
+                member,
+            )
+
+        old = {**old, **{name: old[pred] for name, pred in substituted.items()}}
+        new = {
+            **new,
+            **{
+                name: {**new[name], "members": [respell(m) for m in new[name]["members"]]}
+                for name in substituted
+            },
+        }
     for name, old_type in old.items():
         if name not in new:
             findings.append(Finding(BREAK, f"`{name}` removed from the wire protocol"))
@@ -1085,15 +1115,6 @@ def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]
         )
         if old_type["kind"] == "struct" and name.split("::")[0] in DEFAULT_REQUIRED_MODULES:
             findings.extend(diff_named_fields(f"`{name}`", old_type, new_type))
-    for name, predecessor in WIRE_PREDECESSORS.items():
-        if name in new and name not in old and predecessor in old:
-            findings.extend(
-                diff_named_fields(
-                    f"`{name}` (vs. its predecessor `{predecessor}`)",
-                    old[predecessor],
-                    new[name],
-                )
-            )
     return findings
 
 
