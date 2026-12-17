@@ -769,6 +769,41 @@ impl Daemon {
                         }
                     }
 
+                    // `dora topic pub` reaches the edges this node adds on this
+                    // daemon (dora-rs/dora#4553): its inputs from a node of this
+                    // daemon (running or not: `runtime_params` holds every node
+                    // spawned or added here until it is removed), and its
+                    // outputs that already have a receiver here (one added
+                    // before it, or itself). Only local producers: a
+                    // coordinator from before #3675 can still place an added
+                    // node away from its producers. The node is already
+                    // spawned, so a failure here only costs that, and must not
+                    // fail the add.
+                    let mut outputs = crate::dataflow_lifecycle::outputs_with_local_receivers(
+                        dataflow, &node_id,
+                    );
+                    for input in inputs.values() {
+                        if let InputMapping::User(mapping) = &input.mapping
+                            && dataflow.runtime_params.contains_key(&mapping.source)
+                        {
+                            outputs.push(OutputId(mapping.source.clone(), mapping.output.clone()));
+                        }
+                    }
+                    for output_id in outputs {
+                        if let Err(err) = crate::dataflow_lifecycle::subscribe_for_topic_pub(
+                            &self.zenoh_session,
+                            self.remote_daemon_events_tx.as_ref(),
+                            dataflow,
+                            &output_id,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                "`dora topic pub` won't reach `{node_id}`'s edge {output_id:?}: {err:?}"
+                            );
+                        }
+                    }
+
                     if is_dynamic {
                         dataflow.dynamic_nodes.insert(node_id.clone());
                     }
@@ -1396,7 +1431,8 @@ impl Daemon {
                 // explicit `AddMappingResult` so the coordinator can pattern-
                 // match the outcome (same class as #1682's AddNodeResult).
                 let result = if let Some(dataflow) = self.running.get_mut(&dataflow_id) {
-                    dataflow
+                    let output_id = OutputId(source_node.clone(), source_output.clone());
+                    let result = dataflow
                         .check_add_mapping(
                             &source_node,
                             &source_output,
@@ -1407,10 +1443,28 @@ impl Daemon {
                             dataflow.add_mapping(
                                 source_node,
                                 source_output,
-                                target_node,
+                                target_node.clone(),
                                 target_input,
                             );
-                        })
+                        });
+                    // Let `dora topic pub` reach the new receiver too
+                    // (dora-rs/dora#4553); a no-op for an output that already
+                    // has a subscription. The edge itself is in place, so a
+                    // failure here only costs that.
+                    if result.is_ok()
+                        && let Err(err) = crate::dataflow_lifecycle::subscribe_for_topic_pub(
+                            &self.zenoh_session,
+                            self.remote_daemon_events_tx.as_ref(),
+                            dataflow,
+                            &output_id,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            "`dora topic pub` won't reach `{target_node}` via {output_id:?}: {err:?}"
+                        );
+                    }
+                    result
                 } else {
                     Err(format!("no running dataflow with ID `{dataflow_id}`"))
                 };
