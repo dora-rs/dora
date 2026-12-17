@@ -473,3 +473,119 @@ async fn wait_for_service_ignores_qos_like_rmw_zenoh() {
     .await
     .unwrap();
 }
+
+/// A session no other process can find.
+async fn isolated_session() -> zenoh::Session {
+    let mut config = zenoh::Config::default();
+    config
+        .insert_json5("scouting/multicast/enabled", "false")
+        .unwrap();
+    config
+        .insert_json5("scouting/gossip/enabled", "false")
+        .unwrap();
+    config.insert_json5("listen/endpoints", "[]").unwrap();
+    zenoh::open(config).await.unwrap()
+}
+
+/// Sends three calls to a server that never reads or answers, with room for
+/// two, and returns the first call to finish while the other two still wait.
+async fn third_call_to_a_full_server(key: &'static str) -> Result<Vec<u8>, ServiceError> {
+    use dora_ros2_bridge::transport::zenoh::service::{RawServiceClient, RawServiceServer};
+    use std::sync::Arc;
+
+    let session = isolated_session().await;
+    let _server = RawServiceServer::declare(&session, key, 2, Duration::from_secs(30))
+        .await
+        .unwrap();
+    let client = Arc::new(
+        RawServiceClient::declare(&session, key, [12; 16], 64)
+            .await
+            .unwrap(),
+    );
+    let mut calls: Vec<_> = (0u8..3)
+        .map(|value| {
+            let client = client.clone();
+            tokio::spawn(async move { client.call(vec![value], Duration::from_secs(30)).await })
+        })
+        .collect();
+    let (first, _, rest) = tokio::time::timeout(
+        Duration::from_secs(5),
+        futures::future::select_all(calls.iter_mut()),
+    )
+    .await
+    .expect("one call ends long before its timeout");
+    assert!(
+        rest.iter().all(|call| !call.is_finished()),
+        "more than one call ended"
+    );
+    for call in calls {
+        call.abort();
+    }
+    first.unwrap()
+}
+
+/// A request that finds every pending slot taken is answered with an error
+/// that says so, not dropped (which the client reports as a timeout at once).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_over_the_pending_limit_gets_a_queue_full_error() {
+    let result = third_call_to_a_full_server("dora/test/pending-full").await;
+    assert!(
+        matches!(&result, Err(ServiceError::Remote(message)) if message == "service request queue full"),
+        "got {result:?}"
+    );
+}
+
+/// The same when the server answered two requests it has not read yet, so
+/// they no longer count as pending but still fill its request channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_finds_the_channel_full_gets_a_queue_full_error() {
+    use dora_ros2_bridge::transport::zenoh::{attachment::Attachment, service::RawServiceServer};
+
+    let session = isolated_session().await;
+    let key = "dora/test/channel-full";
+    let server = RawServiceServer::declare(&session, key, 2, Duration::from_secs(30))
+        .await
+        .unwrap();
+    let query = |sequence_number: i64| {
+        let session = session.clone();
+        async move {
+            let attachment = Attachment {
+                sequence_number,
+                source_timestamp_ns: 0,
+                gid: [13; 16],
+            };
+            session
+                .get(key)
+                .target(zenoh::query::QueryTarget::AllComplete)
+                .consolidation(zenoh::query::ConsolidationMode::None)
+                .payload(vec![1])
+                .attachment(attachment.encode().unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    let next_reply = |replies: zenoh::handlers::FifoChannelHandler<zenoh::query::Reply>| async move {
+        tokio::time::timeout(Duration::from_secs(5), replies.recv_async())
+            .await
+            .expect("the query is answered or ends in time")
+            .expect("the query ended without a reply")
+    };
+    for sequence_number in [1, 2] {
+        let replies = query(sequence_number).await;
+        // The server answers without reading the request from its channel.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.reply(id(sequence_number, 13), &[2]).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the request becomes pending");
+        assert!(next_reply(replies).await.result().is_ok());
+    }
+    let reply = next_reply(query(3).await).await;
+    let error = reply.result().expect_err("an error reply");
+    assert_eq!(
+        String::from_utf8_lossy(&error.payload().to_bytes()),
+        "service request queue full"
+    );
+}
