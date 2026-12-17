@@ -91,6 +91,50 @@ fn serial_empty_device_path_rejects() {
 }
 
 #[test]
+fn serial_two_slash_unix_path_rejects() {
+    // `serial://dev/ttyUSB0` (a typo for `serial:///dev/ttyUSB0`) parses
+    // with host `dev` and path `/ttyUSB0`; it must not validate as device
+    // `dev`, and the error should point at the three-slash form.
+    let url = Url::parse("serial://dev/ttyUSB0?baud=57600").unwrap();
+    assert_config_err_with(transport::validate(&url), "serial:///");
+}
+
+#[test]
+fn serial_host_form_with_port_rejects() {
+    let url = Url::parse("serial://COM1:7?baud=57600").unwrap();
+    assert!(matches!(
+        transport::validate(&url),
+        Err(BridgeError::Config(_))
+    ));
+    let url = Url::parse("serial://COM1:7/x").unwrap();
+    assert!(matches!(
+        transport::validate(&url),
+        Err(BridgeError::Config(_))
+    ));
+}
+
+#[test]
+fn serial_root_path_rejects() {
+    let url = Url::parse("serial:///?baud=57600").unwrap();
+    assert!(matches!(
+        transport::validate(&url),
+        Err(BridgeError::Config(_))
+    ));
+}
+
+#[test]
+fn serial_valid_forms_still_validate() {
+    for url in [
+        "serial:///dev/ttyUSB0?baud=57600",
+        "serial://COM1?baud=57600",
+        "serial://COM1/?baud=57600",
+    ] {
+        let url = Url::parse(url).unwrap();
+        assert!(transport::validate(&url).is_ok(), "{url} should validate");
+    }
+}
+
+#[test]
 fn default_serial_baud_constant_is_115200() {
     assert_eq!(transport::DEFAULT_SERIAL_BAUD, 115_200);
 }
