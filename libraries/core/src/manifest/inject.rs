@@ -380,11 +380,11 @@ fn inject_port_types(
 /// Validate a `git:` node's `config:` block against a `dora-node.yml` found in
 /// its freshly cloned `node_working_dir` (called by `dora build` after cloning).
 ///
-/// Looks for `dora-node.yml` using the same containment walk as adjacent local
-/// manifests, falling back to `<node_working_dir>/dora-node.yml` when the
-/// node's `path:` is a bare command name (such as a Python console script).
-/// Returns `Ok(())` when no manifest or no `config_schema` is present, and an
-/// error listing all schema or config violations otherwise.
+/// Looks for `dora-node.yml` using the exact same `find_manifest_for`
+/// containment walk and `entrypoint` match as adjacent local manifests, so a
+/// multi-node repo's root `dora-node.yml` never gets applied to another node.
+/// Returns `Ok(())` when no matching manifest or no `config_schema` is present,
+/// and an error listing all schema or config violations otherwise.
 pub fn validate_cloned_git_node_config(
     node: &dora_message::descriptor::ResolvedNode,
     node_working_dir: &Path,
@@ -393,17 +393,10 @@ pub fn validate_cloned_git_node_config(
         return Ok(());
     };
     let mut scratch = InjectionResult::default();
-    let found =
-        find_manifest_for(&custom.path, node_working_dir, &node.id, &mut scratch).or_else(|| {
-            let root_manifest = node_working_dir.join(MANIFEST_FILENAME);
-            if root_manifest.is_file() {
-                NodeManifest::read(&root_manifest)
-                    .ok()
-                    .map(|manifest| (root_manifest, manifest))
-            } else {
-                None
-            }
-        });
+    let found = find_manifest_for(&custom.path, node_working_dir, &node.id, &mut scratch);
+    for warning in &scratch.warnings {
+        tracing::warn!("{warning}");
+    }
     let Some((manifest_path, manifest)) = found else {
         return Ok(());
     };
@@ -411,6 +404,14 @@ pub fn validate_cloned_git_node_config(
         return Ok(());
     };
     let source_label = manifest_path.display().to_string();
+    if manifest.api_version < 2 {
+        eyre::bail!(
+            "node \"{}\": invalid `config_schema` in {}: `config_schema` requires apiVersion 2 (got {})",
+            node.id,
+            sanitize(&source_label),
+            manifest.api_version
+        );
+    }
     let schema_errors = super::config_schema::validate_schema_definition(schema);
     if !schema_errors.is_empty() {
         eyre::bail!(
@@ -1451,5 +1452,147 @@ nodes:
             .unwrap_err()
             .to_string();
         assert!(err.contains("worker") && err.contains("/rate_hz"), "{err}");
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn validate_cloned_git_node_config_ignores_unrelated_root_manifest() {
+        use crate::descriptor::DescriptorExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_manifest(
+            tmp.path(),
+            r#"
+apiVersion: 2
+name: node-a
+namespace: dora-rs
+runtime: rust
+entrypoint: target/release/node-a
+config_schema:
+  type: object
+  required: [device]
+  additionalProperties: false
+  properties:
+    device:
+      type: string
+"#,
+        );
+        // Node B lives in the same repo clone with a different entrypoint and
+        // must NOT be validated against node-a's root manifest.
+        let df_b = dataflow(
+            r#"
+nodes:
+  - id: b
+    git: https://example.com/monorepo.git
+    path: target/release/node-b
+    config:
+      rate_hz: 5
+"#,
+        );
+        let node_b = df_b
+            .resolve_aliases_and_set_defaults()
+            .unwrap()
+            .remove(&"b".parse().unwrap())
+            .unwrap();
+        validate_cloned_git_node_config(&node_b, tmp.path()).unwrap();
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn api_version_1_with_config_schema_errors_uniformly_across_all_sources() {
+        use crate::descriptor::DescriptorExt;
+
+        let v1_manifest_yaml = r#"
+apiVersion: 1
+name: dora-v1-node
+namespace: dora-rs
+runtime: rust
+entrypoint: target/release/dora-v1-node
+outputs:
+  status:
+    type: std/core/v1/String
+config_schema:
+  type: object
+  properties:
+    rate_hz:
+      type: integer
+"#;
+        let tmp = tempfile::tempdir().unwrap();
+        write_manifest(tmp.path(), v1_manifest_yaml);
+        let mut registry = TypeRegistry::new();
+
+        // 1. Adjacent local manifest via `inject_adjacent_manifests`.
+        let mut local_df = dataflow(
+            r#"
+nodes:
+  - id: local_n
+    path: target/release/dora-v1-node
+    outputs: [status]
+"#,
+        );
+        let local_res = inject_adjacent_manifests(&mut local_df, tmp.path(), &mut registry);
+        assert!(
+            local_res
+                .errors
+                .iter()
+                .any(|e| e.contains("requires apiVersion 2")),
+            "adjacent local manifest must produce hard error: {local_res:?}"
+        );
+        assert_eq!(
+            local_df.nodes[0]
+                .output_types
+                .get("status")
+                .map(String::as_str),
+            Some("std/core/v1/String"),
+            "port contracts must still be injected alongside config_schema error"
+        );
+
+        // 2. Hub manifest via `apply_manifest_contracts`.
+        let manifest = NodeManifest::parse(v1_manifest_yaml).unwrap();
+        let mut hub_df = dataflow(
+            r#"
+nodes:
+  - id: hub_n
+    path: target/release/dora-v1-node
+    outputs: [status]
+"#,
+        );
+        let mut hub_res = InjectionResult::default();
+        apply_manifest_contracts(
+            &mut hub_df.nodes[0],
+            &manifest,
+            "dora-rs/dora-v1-node@0.1.0",
+            &registry,
+            &mut hub_res,
+        );
+        assert!(
+            hub_res
+                .errors
+                .iter()
+                .any(|e| e.contains("requires apiVersion 2")),
+            "hub manifest must produce hard error: {hub_res:?}"
+        );
+
+        // 3. Plain `git:` node post-clone via `validate_cloned_git_node_config`.
+        let git_df = dataflow(
+            r#"
+nodes:
+  - id: git_n
+    git: https://example.com/repo.git
+    path: target/release/dora-v1-node
+"#,
+        );
+        let git_node = git_df
+            .resolve_aliases_and_set_defaults()
+            .unwrap()
+            .remove(&"git_n".parse().unwrap())
+            .unwrap();
+        let git_err = validate_cloned_git_node_config(&git_node, tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            git_err.contains("requires apiVersion 2"),
+            "git manifest must produce hard error: {git_err}"
+        );
     }
 }
