@@ -32,6 +32,14 @@ Crate: `dora-node-api-c` (builds as `staticlib`)
 
 The Node API is used by standalone C executables that participate in an Dora dataflow as external processes. The daemon spawns the process and sets environment variables that the node reads during initialization.
 
+**Pointer contracts.** Breaking any of these is undefined behavior:
+
+- A `dora_context` argument is a pointer returned by `init_dora_context_from_env` that has not been freed yet, or `NULL` where a function below allows it.
+- A `dora_event` argument is a non-`NULL` pointer returned by `dora_next_event` that has not been freed yet, unless a function below allows `NULL`. `dora_next_event` returns `NULL` at the end of the stream, so check its result before calling the `read_dora_*` functions.
+- Every out-pointer (`out_ptr`, `out_len`) must be non-`NULL`, suitably aligned for its type, and writable.
+- Every (pointer, length) input pair must be readable for `length` bytes and must not be modified during the call. The bytes need not be NUL-terminated.
+- A context or event must not be used by two threads at the same time, except that several threads may read the same event concurrently. See the header for each function's thread-safety contract.
+
 ### Initialization
 
 #### `init_dora_context_from_env`
@@ -50,7 +58,9 @@ The returned pointer must be passed to all subsequent Node API calls that expect
 void free_dora_context(void *dora_context);
 ```
 
-Frees a context previously created by `init_dora_context_from_env`. Each context must be freed exactly once. After freeing, the pointer must not be used again.
+Frees a context previously created by `init_dora_context_from_env`. Each context must be freed exactly once. After freeing, the pointer must not be used again. Passing `NULL` (for example the result of a failed `init_dora_context_from_env`) is a no-op.
+
+Events received from this context stay valid after it is freed, and must still be freed with `free_dora_event`.
 
 ### Event Loop
 
@@ -60,7 +70,7 @@ Frees a context previously created by `init_dora_context_from_env`. Each context
 void *dora_next_event(void *dora_context);
 ```
 
-Blocks until the next event is available for this node. Returns an opaque pointer to the event, or `NULL` when all event streams have closed (indicating the node should exit).
+Blocks until the next event is available for this node. Returns an opaque pointer to the event, or `NULL` when all event streams have closed (indicating the node should exit). Also returns `NULL` if `dora_context` is `NULL`.
 
 The returned pointer must not be dereferenced directly. Use the `read_dora_*` functions to extract the event type and payload. Free the event with `free_dora_event` when done.
 
@@ -70,7 +80,7 @@ The returned pointer must not be dereferenced directly. Use the `read_dora_*` fu
 void free_dora_event(void *dora_event);
 ```
 
-Frees an event previously returned by `dora_next_event`. Each event must be freed exactly once. After freeing, the event pointer and all derived pointers (from `read_dora_input_id`, `read_dora_input_data`) become invalid.
+Frees an event previously returned by `dora_next_event`. Each event must be freed exactly once. After freeing, the event pointer and all derived pointers (from `read_dora_input_id`, `read_dora_input_data`) become invalid. Passing `NULL` is a no-op.
 
 ### Event Inspection
 
@@ -88,7 +98,7 @@ Returns the type of the given event. See [DoraEventType](#doraeventtype) for pos
 void read_dora_input_id(void *dora_event, char **out_ptr, size_t *out_len);
 ```
 
-Reads the input ID from an `DoraEventType_Input` event. Writes the string start pointer to `*out_ptr` and its byte length to `*out_len`. The string is valid UTF-8 but **not** null-terminated; use `out_len` to determine its bounds.
+Reads the input ID from an `DoraEventType_Input` event. `dora_event`, `out_ptr` and `out_len` must be non-`NULL`. Writes the string start pointer to `*out_ptr` and its byte length to `*out_len`. The string is valid UTF-8 but **not** null-terminated; use `out_len` to determine its bounds.
 
 If the event is not an input event, sets `*out_ptr = NULL` and `*out_len = 0`.
 
@@ -100,7 +110,7 @@ The returned pointer borrows from the event. It becomes invalid after `free_dora
 void read_dora_input_data(void *dora_event, char **out_ptr, size_t *out_len);
 ```
 
-Reads the raw data bytes from an `DoraEventType_Input` event. Writes the data start pointer to `*out_ptr` and its byte length to `*out_len`.
+Reads the raw data bytes from an `DoraEventType_Input` event. `dora_event`, `out_ptr` and `out_len` must be non-`NULL`. Writes the data start pointer to `*out_ptr` and its byte length to `*out_len`.
 
 Sets `*out_ptr = NULL` and `*out_len = 0` if the event is not an input event or the input carries no data.
 
@@ -143,7 +153,7 @@ Sends output data to all downstream subscribers. The output ID (`id_ptr`/`id_len
 
 Returns `0` on success, `-1` on error. Errors are logged via `tracing`.
 
-Returns `-1` immediately if any pointer argument is `NULL`.
+Returns `-1` immediately if `dora_context` or `id_ptr` is `NULL`. `id_ptr` must be readable for `id_len` bytes. If `data_len` is greater than zero, `data_ptr` must be readable for `data_len` bytes, and `NULL` with a non-zero length returns `-1`. `data_ptr = NULL` with `data_len = 0` sends an empty payload. The data is copied before the call returns, so the caller keeps ownership of both buffers.
 
 ### Logging
 
@@ -163,7 +173,7 @@ Sends a structured log message through the Dora logging pipeline. Both `level` a
 
 Valid log levels: `"error"`, `"warn"`, `"info"`, `"debug"`, `"trace"`.
 
-Returns `0` on success, `-1` on error. Returns `-1` immediately if any pointer argument is `NULL`.
+Returns `0` on success, `-1` on error. Returns `-1` immediately if any pointer argument is `NULL`. `level_ptr` must be readable for `level_len` bytes and `msg_ptr` for `msg_len` bytes.
 
 ### Enums
 
