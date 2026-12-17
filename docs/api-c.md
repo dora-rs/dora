@@ -82,6 +82,8 @@ enum DoraEventType read_dora_event_type(void *dora_event);
 
 Returns the type of the given event. See [DoraEventType](#doraeventtype) for possible values.
 
+A `NULL` event, which `dora_next_event` returns once all event streams have closed, reads as `DoraEventType_Stop`.
+
 #### `read_dora_input_id`
 
 ```c
@@ -90,7 +92,7 @@ void read_dora_input_id(void *dora_event, char **out_ptr, size_t *out_len);
 
 Reads the input ID from an `DoraEventType_Input` event. Writes the string start pointer to `*out_ptr` and its byte length to `*out_len`. The string is valid UTF-8 but **not** null-terminated; use `out_len` to determine its bounds.
 
-If the event is not an input event, sets `*out_ptr = NULL` and `*out_len = 0`.
+If the event is `NULL` or not an input event, sets `*out_ptr = NULL` and `*out_len = 0`.
 
 The returned pointer borrows from the event. It becomes invalid after `free_dora_event` is called.
 
@@ -102,7 +104,7 @@ void read_dora_input_data(void *dora_event, char **out_ptr, size_t *out_len);
 
 Reads the raw data bytes from an `DoraEventType_Input` event. Writes the data start pointer to `*out_ptr` and its byte length to `*out_len`.
 
-Sets `*out_ptr = NULL` and `*out_len = 0` if the event is not an input event or the input carries no data.
+Sets `*out_ptr = NULL` and `*out_len = 0` if the event is `NULL` or not an input event, or the input carries no data.
 
 Currently only `UInt8` Arrow arrays are supported. Any other Arrow data type, and a `UInt8` array with null slots (whose bytes are unspecified), also yields `*out_ptr = NULL` and `*out_len = 0` and logs an error, so a `NULL` result does not by itself mean the message was empty. Future versions will use the Arrow C Data Interface for full type support.
 
@@ -114,7 +116,7 @@ The returned pointer borrows from the event. It becomes invalid after `free_dora
 unsigned long long read_dora_input_timestamp(void *dora_event);
 ```
 
-Returns the hybrid logical clock timestamp from an input event's metadata. Returns `0` if the event is not an input event.
+Returns the hybrid logical clock timestamp from an input event's metadata. Returns `0` if the event is `NULL` or not an input event.
 
 The value is an NTP64 timestamp, **not** nanoseconds: a 32.32 fixed-point number whose upper 32 bits are whole seconds since the UNIX epoch and whose lower 32 bits are the fraction of a second in units of 2^-32 s (the lowest bits carry the hybrid logical clock's counter). Convert it before comparing it with a wall-clock reading, for example to compute latency:
 
@@ -143,7 +145,7 @@ Sends output data to all downstream subscribers. The output ID (`id_ptr`/`id_len
 
 Returns `0` on success, `-1` on error. Errors are logged via `tracing`.
 
-Returns `-1` immediately if any pointer argument is `NULL`.
+Returns `-1` immediately if `dora_context` or `id_ptr` is `NULL`, or if `data_ptr` is `NULL` with a non-zero `data_len`. `data_ptr = NULL` with `data_len = 0` sends an empty message.
 
 ### Logging
 
