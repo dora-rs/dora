@@ -471,7 +471,7 @@ impl Message {
                                 .map_err(|error| dora_ros2_bridge::transport::zenoh::pubsub::PubSubError::Decode(error.to_string()))
                         });
                         let subscription = futures::executor::block_on(
-                            dora_ros2_bridge::transport::zenoh::pubsub::NodeSubscription::declare(node, key.as_str(), token, &neutral, 32, 16 * 1024 * 1024, decoder)
+                            dora_ros2_bridge::transport::zenoh::pubsub::NodeSubscription::declare(node, key.as_str(), token, &neutral, 32, ZENOH_MAX_PAYLOAD, decoder)
                         )?;
                         Box::pin(futures_lite::stream::unfold(subscription, |sub| async {
                             let item: Result<ffi::#struct_raw_name, String> = sub.recv_async().await
@@ -654,6 +654,19 @@ mod codegen_tests {
                 "expected the default through `super::ffi` in:\n{generated}"
             );
         }
+    }
+
+    // A generated Zenoh subscription takes messages up to the shared 64 MiB
+    // limit; it was 16 MiB and silently dropped anything bigger.
+    #[test]
+    fn a_zenoh_subscription_uses_the_shared_payload_limit() {
+        let message = message_with_member("data");
+        let (_def, impls) = message.topic_def("test_pkg");
+        let impls = impls.into_token_stream().to_string();
+        assert!(
+            impls.contains("& neutral , 32 , ZENOH_MAX_PAYLOAD , decoder"),
+            "{impls}"
+        );
     }
 
     // cxx implements `Vec<T>` for a shared struct only in the bridge that

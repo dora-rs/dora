@@ -554,10 +554,10 @@ fn generate_default_impls(create_cxx_bridge: bool) -> proc_macro2::TokenStream {
         pub const ACTION_MAX_CONCURRENT_GOALS: usize = 16;
         pub const ACTION_GOAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-        /// Largest feedback or status message a generated action client
-        /// accepts on native Zenoh.
+        /// Largest message a generated subscription or action client accepts
+        /// on native Zenoh, the same as the YAML bridge and Python.
         #[cfg(feature = "rmw-zenoh")]
-        pub const ZENOH_ACTION_MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+        pub const ZENOH_MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 
         /// The transport's id for a request a generated service server handed to
         /// C++ under an opaque `u64` token.
@@ -810,7 +810,7 @@ fn generate_package_rust_imports_for_cxx() -> proc_macro2::TokenStream {
         };
         #[cfg(feature = "rmw-zenoh")]
         #[allow(unused_imports)]
-        use crate::ros2::default_impl::{ZENOH_ACTION_MAX_PAYLOAD, neutral_qos};
+        use crate::ros2::default_impl::{ZENOH_MAX_PAYLOAD, neutral_qos};
         #[cfg(feature = "rmw-zenoh")]
         #[allow(unused_imports)]
         use crate::ros2::default_impl::{zenoh_full_name, zenoh_service_endpoint};

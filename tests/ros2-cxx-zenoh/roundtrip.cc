@@ -353,6 +353,30 @@ static void result_requests_are_bounded(Ros2Context &context)
     std::cout << "result requests limited at " << requested << " unread answers" << std::endl;
 }
 
+// A message over 16 MiB (a big image or point cloud) reaches a C++
+// subscription, like it reaches the YAML bridge and Python.
+int large_message_topic(Ros2Context &context)
+{
+    auto events = empty_combined_events();
+    auto qos = qos_default();
+    qos.reliable = true;
+    auto node = context.new_node("/", "cxx_zenoh_large");
+    auto topic = create_topic_std_msgs_String(*node, "/", "large", qos);
+    auto subscription = create_subscription(*node, topic, qos, events);
+    auto publisher = create_publisher(*node, topic, qos);
+    std_msgs::String message{};
+    message.data = std::string(17 * 1024 * 1024, 'x');
+    publisher->publish(message);
+    auto event = events.next();
+    if (!subscription->matches(event) || subscription->downcast(std::move(event)).data.size() != 17 * 1024 * 1024)
+    {
+        std::cerr << "the 17 MiB message did not arrive whole" << std::endl;
+        return 1;
+    }
+    std::cout << "17 MiB message published and received" << std::endl;
+    return 0;
+}
+
 int run(int argc, char **argv);
 
 int main(int argc, char **argv)
@@ -522,7 +546,8 @@ int run(int argc, char **argv)
         publish_across_namespaces(*context, "/", "", "/") != 0 ||
         publish_across_namespaces(*context, "/robot1", "", "/robot1") != 0 ||
         publish_across_namespaces(*context, "/robot2", "/robot2", "") != 0 ||
-        keep_namespaces_apart(*context) != 0)
+        keep_namespaces_apart(*context) != 0 ||
+        large_message_topic(*context) != 0)
     {
         return 1;
     }
