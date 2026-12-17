@@ -259,19 +259,22 @@ impl IndexCatalog {
 
     /// All published versions of a package, including yanked ones.
     pub fn versions(&self, namespace: &str, name: &str) -> eyre::Result<Vec<Version>> {
+        Ok(self.lookup_versions(namespace, name)?.unwrap_or_default())
+    }
+
+    /// Return `None` only if the package directory is missing.
+    fn lookup_versions(&self, namespace: &str, name: &str) -> eyre::Result<Option<Vec<Version>>> {
         let dir = self.package_dir(namespace, name)?;
         self.confine(&dir)?;
-        let mut versions = Vec::new();
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
-            // unknown package = no versions; other IO errors (permissions,
-            // …) must not masquerade as package-not-found
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(versions),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
                 return Err(err)
                     .with_context(|| format!("failed to list versions in `{}`", dir.display()));
             }
         };
+        let mut versions = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("yml") {
@@ -288,7 +291,7 @@ impl IndexCatalog {
             }
         }
         versions.sort();
-        Ok(versions)
+        Ok(Some(versions))
     }
 
     /// Read one version's index entry.
@@ -343,14 +346,19 @@ impl IndexCatalog {
     /// Resolve a reference to the highest non-yanked version satisfying its
     /// requirement (spec §7.2).
     pub fn resolve(&self, reference: &PackageRef) -> eyre::Result<ResolvedVersion> {
-        let versions = self.versions(&reference.namespace, &reference.name)?;
-        if versions.is_empty() {
+        let Some(versions) = self.lookup_versions(&reference.namespace, &reference.name)? else {
             eyre::bail!(
                 "package `{}` not found in the index{}",
                 reference.key(),
                 self.suggest(reference)
                     .map(|s| format!(" — did you mean `{s}`?"))
                     .unwrap_or_default()
+            );
+        };
+        if versions.is_empty() {
+            eyre::bail!(
+                "package `{}` has no published versions in the index",
+                reference.key()
             );
         }
         // Note: matching follows the cargo convention — prerelease versions
@@ -493,7 +501,7 @@ impl IndexCatalog {
                 let dist = edit_distance(&reference.name, &name);
                 (format!("{ns}/{name}"), dist)
             })
-            .filter(|(_, dist)| *dist <= 2)
+            .filter(|(_, dist)| (1..=2).contains(dist))
             .min_by_key(|(_, dist)| *dist)
             .map(|(key, _)| key)
     }
@@ -826,8 +834,24 @@ mod tests {
     }
 
     #[test]
+    fn package_without_parseable_versions_does_not_suggest_a_typo() {
+        let (tmp, catalog) = fixture();
+        let pkg = tmp.path().join("dora-rs/dora-yolp");
+        std::fs::create_dir(&pkg).unwrap();
+        std::fs::write(pkg.join("package.yml"), "description: x\n").unwrap();
+        std::fs::write(pkg.join("v1.0.0.yml"), "x: 1\n").unwrap();
+
+        let err = catalog.resolve(&parse_ref("dora-yolp")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "package `dora-rs/dora-yolp` has no published versions in the index"
+        );
+    }
+
+    #[test]
     fn unknown_package_suggests_close_name() {
         let (_tmp, catalog) = fixture();
+        assert!(catalog.versions("dora-rs", "dora-yolp").unwrap().is_empty());
         let err = catalog.resolve(&parse_ref("dora-yolp@^0.5")).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("did you mean `dora-rs/dora-yolo`"), "{msg}");
