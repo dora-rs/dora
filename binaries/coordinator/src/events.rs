@@ -102,6 +102,13 @@ pub enum Event {
         dataflow_id: Uuid,
         change_id: Uuid,
     },
+    /// Every daemon's answer (or timeout/failure) for an off-loop `StopDataflow`
+    /// dispatch is ready (see `stop_dispatch`). The answers stay with the
+    /// in-flight stop so a finish event or disconnect handled ahead of this
+    /// event can still commit or fail it without waiting out `TCP_READ_TIMEOUT`.
+    StopReply {
+        stop_id: Uuid,
+    },
 }
 
 impl Event {
@@ -133,6 +140,7 @@ impl Event {
             Event::DaemonStateCatchUpAck { .. } => "DaemonStateCatchUpAck",
             Event::DaemonNodeStopped { .. } => "DaemonNodeStopped",
             Event::TopologyReply { .. } => "TopologyReply",
+            Event::StopReply { .. } => "StopReply",
         }
     }
 }

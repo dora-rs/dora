@@ -20,10 +20,12 @@ use dora_message::coordinator_to_daemon::{
 use dora_message::descriptor::Descriptor;
 use dora_message::{
     common::{NodeError, NodeErrorCause, NodeExitStatus},
+    coordinator_to_cli::ControlRequestReply,
     daemon_to_coordinator::DaemonCoordinatorReply,
     descriptor::{Node, ResolvedNode},
     id::NodeId,
 };
+use eyre::eyre;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use tokio::time::{Duration as TokioDuration, timeout};
@@ -2256,6 +2258,7 @@ async fn applied_param_changes_are_acked_and_pruned_from_the_state_log() {
         otel_metrics: crate::otel_metrics::new_shared(),
         abort_handle: futures::stream::abortable(futures::stream::empty::<()>()).1,
         topology: crate::topology_lane::TopologyLanes::detached(),
+        stops: crate::stop_dispatch::StopDispatches::detached(),
     };
 
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -2330,6 +2333,7 @@ async fn wait_for_spawn_after_a_failed_spawn_reports_the_failure() {
         otel_metrics: crate::otel_metrics::new_shared(),
         abort_handle: futures::stream::abortable(futures::stream::empty::<()>()).1,
         topology: crate::topology_lane::TopologyLanes::detached(),
+        stops: crate::stop_dispatch::StopDispatches::detached(),
     };
     coordinator
         .handle_spawn_result(dataflow_id, daemon_id, Err(eyre!("no such binary")))
@@ -2393,6 +2397,7 @@ async fn wait_for_spawn_after_an_early_node_exit(
         otel_metrics: crate::otel_metrics::new_shared(),
         abort_handle: futures::stream::abortable(futures::stream::empty::<()>()).1,
         topology: crate::topology_lane::TopologyLanes::detached(),
+        stops: crate::stop_dispatch::StopDispatches::detached(),
     };
     let result = DataflowDaemonResult {
         timestamp: coordinator.clock.new_timestamp(),
@@ -3353,6 +3358,7 @@ fn test_coordinator(
         otel_metrics: crate::otel_metrics::new_shared(),
         abort_handle: futures::stream::abortable(futures::stream::empty::<()>()).1,
         topology: crate::topology_lane::TopologyLanes::detached(),
+        stops: crate::stop_dispatch::StopDispatches::detached(),
     }
 }
 
@@ -7209,32 +7215,30 @@ async fn restart_relaunches_with_the_original_launch_context() {
     running_dataflows.insert(dataflow_id, df);
 
     let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
-    let clock = Arc::new(HLC::default());
-    let mut pending_restarts = HashMap::new();
+    let (internal_tx, mut internal_rx) = tokio::sync::mpsc::channel::<Event>(8);
+    let mut coordinator = test_coordinator(running_dataflows, daemon_connections, store);
+    coordinator.stops = crate::stop_dispatch::StopDispatches::new(internal_tx);
+
     let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
-    initiate_restart(
-        dataflow_id,
-        None,
-        false,
-        &mut running_dataflows,
-        &mut pending_restarts,
-        &mut daemon_connections,
-        &clock,
-        store.as_ref(),
-        reply_tx,
-    )
-    .await;
+    coordinator
+        .handle_restart(dataflow_id, None, false, reply_tx)
+        .await;
+    let Some(Event::StopReply { stop_id }) = internal_rx.recv().await else {
+        panic!("expected StopReply event");
+    };
+    coordinator.handle_stop_reply(stop_id).await.unwrap();
 
     // What the event loop does once every daemon reports the old one done.
-    let restart = pending_restarts
+    let restart = coordinator
+        .pending_restarts
         .remove(&dataflow_id)
         .expect("restart should be pending");
     let new_dataflow = crate::handlers::start_dataflow(
         restart.descriptor,
         restart.launch,
         restart.name,
-        &mut daemon_connections,
-        &clock,
+        &mut coordinator.daemon_connections,
+        &coordinator.clock,
         restart.uv,
     )
     .await
@@ -7295,6 +7299,7 @@ async fn auto_recovery_respawns_with_the_original_launch_context() {
         otel_metrics: crate::otel_metrics::new_shared(),
         abort_handle: futures::stream::abortable(futures::stream::empty::<()>()).1,
         topology: crate::topology_lane::TopologyLanes::detached(),
+        stops: crate::stop_dispatch::StopDispatches::detached(),
     };
 
     // The daemon reconnects reporting no running dataflows.
@@ -7354,21 +7359,12 @@ async fn initiate_restart_rejects_duplicate_request() {
 
     let (dup_tx, dup_rx) = tokio::sync::oneshot::channel();
     let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
-    let clock = Arc::new(HLC::default());
-    let mut daemon_connections = DaemonConnections::default();
+    let mut coordinator = test_coordinator(running_dataflows, DaemonConnections::default(), store);
+    coordinator.pending_restarts = pending_restarts;
 
-    initiate_restart(
-        dataflow_id,
-        None,
-        false,
-        &mut running_dataflows,
-        &mut pending_restarts,
-        &mut daemon_connections,
-        &clock,
-        store.as_ref(),
-        dup_tx,
-    )
-    .await;
+    coordinator
+        .handle_restart(dataflow_id, None, false, dup_tx)
+        .await;
 
     // duplicate must be rejected with an error
     let result = dup_rx
@@ -7382,7 +7378,7 @@ async fn initiate_restart_rejects_duplicate_request() {
 
     // original PendingRestart must not be overwritten
     assert_eq!(
-        pending_restarts.len(),
+        coordinator.pending_restarts.len(),
         1,
         "original PendingRestart must not be overwritten by duplicate"
     );
@@ -7597,6 +7593,7 @@ async fn node_topology_changes_are_persisted() {
         otel_metrics: crate::otel_metrics::new_shared(),
         abort_handle: futures::stream::abortable(futures::stream::empty::<()>()).1,
         topology: crate::topology_lane::TopologyLanes::new(topology_tx),
+        stops: crate::stop_dispatch::StopDispatches::detached(),
     };
 
     let stored_nodes = || {
@@ -9506,6 +9503,16 @@ mod lifecycle_stall {
                         "RemoveMapping",
                         DaemonCoordinatorReply::RemoveMappingResult(Ok(())),
                     ),
+                    DaemonCoordinatorEvent::StopDataflow { .. } => {
+                        ("StopDataflow", DaemonCoordinatorReply::StopResult(Ok(())))
+                    }
+                    DaemonCoordinatorEvent::ReloadDataflow { .. } => (
+                        "ReloadDataflow",
+                        DaemonCoordinatorReply::ReloadResult(Ok(())),
+                    ),
+                    DaemonCoordinatorEvent::Spawn(_) => {
+                        ("Spawn", DaemonCoordinatorReply::TriggerSpawnResult(Ok(())))
+                    }
                     _ => continue,
                 };
                 let delay = match policy {
@@ -9576,6 +9583,10 @@ mod lifecycle_stall {
                     .handle_topology_reply(dataflow_id, change_id)
                     .await
                     .unwrap(),
+                Event::StopReply { stop_id } => c.handle_stop_reply(stop_id).await.unwrap(),
+                Event::Dataflow { uuid, event } => {
+                    c.handle_dataflow_event(uuid, event).await.unwrap()
+                }
                 Event::DaemonNodeStopped {
                     daemon_id,
                     dataflow_id,
@@ -9589,6 +9600,7 @@ mod lifecycle_stall {
                 other => panic!("unexpected event in test loop: {other:?}"),
             }
             c.fail_topology_changes_of_gone_daemons().await;
+            c.fail_stops_of_gone_daemons().await;
         }
         c
     }
@@ -9600,6 +9612,7 @@ mod lifecycle_stall {
         b_id: DaemonId,
         a_connection_id: Uuid,
         a_applied: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        b_applied: Arc<std::sync::Mutex<Vec<&'static str>>>,
         b_heartbeats: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
         topology_rx: mpsc::Receiver<Event>,
     }
@@ -9618,7 +9631,8 @@ mod lifecycle_stall {
         let a = fake_daemon(policy_a);
         let b = fake_daemon(policy_b);
         let a_connection_id = a.connection.connection_id;
-        let (a_applied, b_heartbeats) = (a.applied.clone(), b.heartbeats.clone());
+        let (a_applied, b_applied, b_heartbeats) =
+            (a.applied.clone(), b.applied.clone(), b.heartbeats.clone());
         let mut conns = DaemonConnections::default();
         conns.add(a_id.clone(), a.connection);
         conns.add(b_id.clone(), b.connection);
@@ -9630,7 +9644,8 @@ mod lifecycle_stall {
         );
         let (topology_tx, topology_rx) = mpsc::channel::<Event>(64);
         let mut coordinator = test_coordinator(flows, conns, store);
-        coordinator.topology = crate::topology_lane::TopologyLanes::new(topology_tx);
+        coordinator.topology = crate::topology_lane::TopologyLanes::new(topology_tx.clone());
+        coordinator.stops = crate::stop_dispatch::StopDispatches::new(topology_tx);
         Fixture {
             coordinator,
             dataflow_id,
@@ -9638,6 +9653,7 @@ mod lifecycle_stall {
             b_id,
             a_connection_id,
             a_applied,
+            b_applied,
             b_heartbeats,
             topology_rx,
         }
@@ -10528,6 +10544,649 @@ mod lifecycle_stall {
             "a healthy daemon was disconnected in {} of {ROUNDS} rounds",
             ROUNDS - ok
         );
+    }
+
+    // ---- #4513: Stop / Restart / Reload must not stall the event loop ----
+
+    fn empty_finish(clock: &HLC) -> DataflowDaemonResult {
+        DataflowDaemonResult {
+            timestamp: clock.new_timestamp(),
+            node_results: BTreeMap::from([("sender".to_string().into(), Ok(()))]),
+        }
+    }
+
+    /// Regression for #4513: `dora stop` on a dataflow whose daemon is
+    /// unreachable must not block the coordinator's event loop. `dora list`
+    /// issued 2 s later must answer promptly, and a healthy bystander daemon
+    /// must keep getting heartbeats and stay connected across the 30 s wait.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn stop_wait_does_not_starve_heartbeats_or_list() {
+        let Fixture {
+            coordinator,
+            dataflow_id,
+            b_id,
+            b_heartbeats,
+            topology_rx,
+            ..
+        } = fixture(ReplyPolicy::Never);
+        let (events_tx, events_rx) = mpsc::channel::<Event>(64);
+        let driver = async {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            let t0 = tokio::time::Instant::now();
+            let stop_reply = send_control(
+                &events_tx,
+                ControlRequest::Stop {
+                    dataflow_uuid: dataflow_id,
+                    grace_duration: None,
+                    force: false,
+                },
+            )
+            .await;
+
+            // Keep bystander `b` heartbeating while `a` is hung on `StopDataflow`.
+            let mut list_took = None;
+            for tick in 1..=10 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                events_tx
+                    .send(Event::DaemonHeartbeat {
+                        daemon_id: b_id.clone(),
+                        ft_stats: None,
+                    })
+                    .await
+                    .unwrap();
+                if tick == 1 {
+                    let list_t0 = tokio::time::Instant::now();
+                    let list_reply = send_control(&events_tx, ControlRequest::List).await;
+                    let list = list_reply.await.unwrap().expect("list must succeed");
+                    assert!(matches!(list, ControlRequestReply::DataflowList(_)));
+                    list_took = Some(list_t0.elapsed());
+                }
+            }
+
+            let during = b_heartbeats
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| **t > t0)
+                .count();
+            let stop_outcome = stop_reply.await.expect("stop reply sender dropped");
+            let stop_took = t0.elapsed();
+            events_tx.send(Event::CtrlC).await.unwrap();
+            (list_took.unwrap(), during, stop_outcome, stop_took)
+        };
+        let (c, (list_took, during, stop_outcome, stop_took)) =
+            tokio::join!(serial_loop(coordinator, events_rx, topology_rx), driver);
+
+        assert!(
+            list_took < Duration::from_secs(1),
+            "`dora list` took {list_took:?} while `dora stop` waited on an unreachable daemon"
+        );
+        assert!(
+            during >= 5,
+            "bystander daemon only received {during} heartbeats during the 20 s window"
+        );
+        assert!(
+            c.daemon_connections.get(&b_id).is_some(),
+            "healthy bystander daemon must not be disconnected by the watchdog"
+        );
+        let err = stop_outcome.expect_err("stop on hung daemon must fail");
+        assert!(
+            format!("{err:#}").contains("failed to stop dataflow"),
+            "{err:#}"
+        );
+        assert!(stop_took >= Duration::from_secs(20), "took {stop_took:?}");
+        assert!(c.stops.is_idle());
+    }
+
+    /// `dora restart` shares `StopDataflow` phase-1: an unreachable daemon must
+    /// not starve heartbeats or other CLI requests, and must leave no entry in
+    /// `pending_restarts`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn restart_wait_does_not_starve_heartbeats_or_list() {
+        let Fixture {
+            coordinator,
+            dataflow_id,
+            b_heartbeats,
+            topology_rx,
+            ..
+        } = fixture(ReplyPolicy::Never);
+        let (events_tx, events_rx) = mpsc::channel::<Event>(64);
+        let driver = async {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            let t0 = tokio::time::Instant::now();
+            let restart_reply = send_control(
+                &events_tx,
+                ControlRequest::Restart {
+                    dataflow_uuid: dataflow_id,
+                    grace_duration: None,
+                    force: false,
+                },
+            )
+            .await;
+
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let list_t0 = tokio::time::Instant::now();
+            let list_reply = send_control(&events_tx, ControlRequest::List).await;
+            let _ = list_reply.await.unwrap().expect("list must succeed");
+            let list_took = list_t0.elapsed();
+
+            tokio::time::sleep(Duration::from_secs(23)).await;
+            let during = b_heartbeats
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| **t > t0)
+                .count();
+            let outcome = restart_reply.await.expect("restart reply sender dropped");
+            events_tx.send(Event::CtrlC).await.unwrap();
+            (list_took, during, outcome)
+        };
+        let (c, (list_took, during, outcome)) =
+            tokio::join!(serial_loop(coordinator, events_rx, topology_rx), driver);
+        assert!(
+            list_took < Duration::from_secs(1),
+            "list took {list_took:?}"
+        );
+        assert!(during >= 5, "got only {during} heartbeats");
+        assert!(outcome.is_err(), "{}", describe(&outcome));
+        assert!(c.pending_restarts.is_empty());
+        assert!(c.stops.is_idle());
+    }
+
+    /// `dora reload` against a hung daemon must not stall heartbeats or `list`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn reload_wait_does_not_starve_heartbeats_or_list() {
+        let Fixture {
+            coordinator,
+            dataflow_id,
+            b_heartbeats,
+            topology_rx,
+            ..
+        } = fixture(ReplyPolicy::Never);
+        let (events_tx, events_rx) = mpsc::channel::<Event>(64);
+        let driver = async {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            let t0 = tokio::time::Instant::now();
+            let reload_reply = send_control(
+                &events_tx,
+                ControlRequest::Reload {
+                    dataflow_id,
+                    node_id: "sender".to_string().into(),
+                    operator_id: None,
+                },
+            )
+            .await;
+
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let list_t0 = tokio::time::Instant::now();
+            let list_reply = send_control(&events_tx, ControlRequest::List).await;
+            let _ = list_reply.await.unwrap().expect("list must succeed");
+            let list_took = list_t0.elapsed();
+
+            tokio::time::sleep(Duration::from_secs(23)).await;
+            let during = b_heartbeats
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| **t > t0)
+                .count();
+            let outcome = reload_reply.await.expect("reload reply sender dropped");
+            events_tx.send(Event::CtrlC).await.unwrap();
+            (list_took, during, outcome)
+        };
+        let (_c, (list_took, during, outcome)) =
+            tokio::join!(serial_loop(coordinator, events_rx, topology_rx), driver);
+        assert!(
+            list_took < Duration::from_secs(1),
+            "list took {list_took:?}"
+        );
+        assert!(during >= 5, "got only {during} heartbeats");
+        let err = outcome.expect_err("reload on hung daemon must fail");
+        assert!(
+            format!("{err:#}").contains("failed to send/receive reload message"),
+            "{err:#}"
+        );
+    }
+
+    /// Multi-daemon best-effort stop: daemon `a` sorts before `b` and is hung,
+    /// while `b` is healthy. `b` must receive `StopDataflow` immediately (not
+    /// after `a`'s 30 s timeout), and the aggregated error must report `1 of 2`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn stop_reaches_healthy_daemon_without_waiting_on_hung_daemon() {
+        let Fixture {
+            mut coordinator,
+            dataflow_id,
+            b_id,
+            b_applied,
+            topology_rx,
+            ..
+        } = fixture_with(
+            ReplyPolicy::Never,
+            ReplyPolicy::After(Duration::from_millis(10)),
+        );
+        coordinator
+            .running_dataflows
+            .get_mut(&dataflow_id)
+            .unwrap()
+            .daemons
+            .insert(b_id.clone());
+        let (events_tx, events_rx) = mpsc::channel::<Event>(64);
+        let driver = async {
+            let stop_reply = send_control(
+                &events_tx,
+                ControlRequest::Stop {
+                    dataflow_uuid: dataflow_id,
+                    grace_duration: None,
+                    force: false,
+                },
+            )
+            .await;
+            // After 1 s (well before `a`'s 30 s timeout), `b` must already have
+            // received and applied `StopDataflow`.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let b_at_1s = b_applied.lock().unwrap().clone();
+            let outcome = stop_reply.await.unwrap();
+            events_tx.send(Event::CtrlC).await.unwrap();
+            (b_at_1s, outcome)
+        };
+        let (c, (b_at_1s, outcome)) =
+            tokio::join!(serial_loop(coordinator, events_rx, topology_rx), driver);
+        assert_eq!(
+            b_at_1s,
+            ["StopDataflow"],
+            "healthy daemon `b` must be stopped immediately without waiting on `a`"
+        );
+        let err = outcome.expect_err("hung daemon `a` must fail the stop");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("1 of 2 daemon(s)"), "{msg}");
+        assert!(msg.contains("a"), "{msg}");
+        assert!(c.stops.is_idle());
+    }
+
+    /// A stop stuck on one dataflow's daemon must not delay stopping another
+    /// dataflow on a healthy daemon.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn stop_on_one_dataflow_does_not_block_stop_on_another() {
+        let Fixture {
+            mut coordinator,
+            dataflow_id: df1,
+            b_id,
+            topology_rx,
+            ..
+        } = fixture_with(
+            ReplyPolicy::Never,
+            ReplyPolicy::After(Duration::from_millis(10)),
+        );
+        let df2 = DataflowId::from(Uuid::new_v4());
+        coordinator.running_dataflows.insert(
+            df2,
+            test_running_dataflow(df2, b_id.clone(), "sender".to_string().into()),
+        );
+        let clock = coordinator.clock.clone();
+        let (events_tx, events_rx) = mpsc::channel::<Event>(64);
+        let driver = async {
+            let t0 = tokio::time::Instant::now();
+            let stuck = send_control(
+                &events_tx,
+                ControlRequest::Stop {
+                    dataflow_uuid: df1,
+                    grace_duration: None,
+                    force: false,
+                },
+            )
+            .await;
+            let healthy = send_control(
+                &events_tx,
+                ControlRequest::Stop {
+                    dataflow_uuid: df2,
+                    grace_duration: None,
+                    force: false,
+                },
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            events_tx
+                .send(Event::Dataflow {
+                    uuid: df2,
+                    event: DataflowEvent::DataflowFinishedOnDaemon {
+                        daemon_id: b_id.clone(),
+                        result: empty_finish(&clock),
+                    },
+                })
+                .await
+                .unwrap();
+            let healthy_outcome = healthy.await.unwrap();
+            let healthy_took = t0.elapsed();
+            let stuck_outcome = stuck.await.unwrap();
+            events_tx.send(Event::CtrlC).await.unwrap();
+            (healthy_outcome, healthy_took, stuck_outcome)
+        };
+        let (c, (healthy_outcome, healthy_took, stuck_outcome)) =
+            tokio::join!(serial_loop(coordinator, events_rx, topology_rx), driver);
+        assert!(
+            matches!(healthy_outcome, Ok(ControlRequestReply::DataflowStopped { uuid, .. }) if uuid == df2),
+            "{}",
+            describe(&healthy_outcome)
+        );
+        assert!(
+            healthy_took < Duration::from_secs(2),
+            "healthy stop took {healthy_took:?} behind a hung stop"
+        );
+        assert!(stuck_outcome.is_err());
+        assert!(c.stops.is_idle());
+    }
+
+    /// `DataflowFinishedOnDaemon` overtaking `Event::StopReply` on merged
+    /// streams must still deliver `DataflowStopped` with the node results and
+    /// ignore the late `StopReply`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn stop_succeeds_when_finish_event_arrives_before_stop_reply() {
+        let Fixture {
+            mut coordinator,
+            dataflow_id,
+            a_id,
+            mut topology_rx,
+            ..
+        } = fixture(ReplyPolicy::After(Duration::from_millis(10)));
+        let (reply_tx, reply_rx) = oneshot::channel();
+        coordinator
+            .handle_stop(dataflow_id, None, false, reply_tx)
+            .await
+            .unwrap();
+        // Let the fake daemon send `StopResult(Ok(()))`, producing `StopReply`,
+        // but process `DataflowFinishedOnDaemon` BEFORE handling `StopReply`.
+        let Some(Event::StopReply { stop_id }) = topology_rx.recv().await else {
+            panic!("expected StopReply");
+        };
+        let finish = empty_finish(&coordinator.clock);
+        coordinator
+            .handle_dataflow_event(
+                dataflow_id,
+                DataflowEvent::DataflowFinishedOnDaemon {
+                    daemon_id: a_id,
+                    result: finish,
+                },
+            )
+            .await
+            .unwrap();
+
+        let reply = reply_rx.await.unwrap().expect("stop must succeed");
+        let ControlRequestReply::DataflowStopped { uuid, result } = reply else {
+            panic!("expected DataflowStopped, got {reply:?}");
+        };
+        assert_eq!(uuid, dataflow_id);
+        assert!(
+            result
+                .node_results
+                .contains_key(&NodeId::from("sender".to_string()))
+        );
+
+        // Late `StopReply` is a clean no-op.
+        coordinator.handle_stop_reply(stop_id).await.unwrap();
+        assert!(coordinator.stops.is_idle());
+    }
+
+    /// Same race for `Restart`: `DataflowFinishedOnDaemon` arrives after the
+    /// daemon already sent `StopResult(Ok(()))`, before `Event::StopReply` is
+    /// processed. The coordinator must commit the restart ahead of teardown and
+    /// spawn the replacement dataflow.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn restart_completes_when_finish_event_arrives_before_stop_reply() {
+        let Fixture {
+            mut coordinator,
+            dataflow_id,
+            a_id,
+            mut topology_rx,
+            ..
+        } = fixture(ReplyPolicy::After(Duration::from_millis(10)));
+        // Make the daemon unnamed or deploy-matched so `start_dataflow` can
+        // place `sender` on it when phase-2 runs.
+        coordinator
+            .running_dataflows
+            .get_mut(&dataflow_id)
+            .unwrap()
+            .descriptor
+            .nodes[0]
+            .deploy = Some(deploy_from(serde_json::json!({ "machine": "a" })));
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        coordinator
+            .handle_restart(dataflow_id, None, false, reply_tx)
+            .await;
+        let Some(Event::StopReply { stop_id }) = topology_rx.recv().await else {
+            panic!("expected StopReply");
+        };
+        let finish = empty_finish(&coordinator.clock);
+        coordinator
+            .handle_dataflow_event(
+                dataflow_id,
+                DataflowEvent::DataflowFinishedOnDaemon {
+                    daemon_id: a_id,
+                    result: finish,
+                },
+            )
+            .await
+            .unwrap();
+
+        let reply = reply_rx.await.unwrap().expect("restart must succeed");
+        let ControlRequestReply::DataflowRestarted { old_uuid, new_uuid } = reply else {
+            panic!("expected DataflowRestarted, got {reply:?}");
+        };
+        assert_eq!(old_uuid, dataflow_id);
+        assert_ne!(new_uuid, dataflow_id);
+        assert!(coordinator.running_dataflows.contains_key(&new_uuid));
+        assert!(coordinator.pending_restarts.is_empty());
+
+        coordinator.handle_stop_reply(stop_id).await.unwrap();
+        assert!(coordinator.stops.is_idle());
+    }
+
+    /// Spontaneous finish race: the dataflow finishes on its own BEFORE the
+    /// daemon replies `StopResult(Ok(()))` (its `already_finished` path). Once
+    /// `Event::StopReply` arrives, the restart must still spawn the replacement.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn restart_completes_when_dataflow_finishes_before_stop_result_is_sent() {
+        let Fixture {
+            mut coordinator,
+            dataflow_id,
+            a_id,
+            mut topology_rx,
+            ..
+        } = fixture(ReplyPolicy::After(Duration::from_millis(500)));
+        coordinator
+            .running_dataflows
+            .get_mut(&dataflow_id)
+            .unwrap()
+            .descriptor
+            .nodes[0]
+            .deploy = Some(deploy_from(serde_json::json!({ "machine": "a" })));
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        coordinator
+            .handle_restart(dataflow_id, None, false, reply_tx)
+            .await;
+
+        // Finish arrives before the daemon sends `StopResult` (still 500 ms away).
+        let finish = empty_finish(&coordinator.clock);
+        coordinator
+            .handle_dataflow_event(
+                dataflow_id,
+                DataflowEvent::DataflowFinishedOnDaemon {
+                    daemon_id: a_id,
+                    result: finish,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!coordinator.running_dataflows.contains_key(&dataflow_id));
+
+        // Now the daemon's `StopResult(Ok(()))` arrives.
+        let Some(Event::StopReply { stop_id }) = topology_rx.recv().await else {
+            panic!("expected StopReply");
+        };
+        coordinator.handle_stop_reply(stop_id).await.unwrap();
+
+        let reply = reply_rx.await.unwrap().expect("restart must succeed");
+        let ControlRequestReply::DataflowRestarted { old_uuid, new_uuid } = reply else {
+            panic!("expected DataflowRestarted, got {reply:?}");
+        };
+        assert_eq!(old_uuid, dataflow_id);
+        assert!(coordinator.running_dataflows.contains_key(&new_uuid));
+        assert!(coordinator.stops.is_idle());
+    }
+
+    /// An explicit `Stop` arriving while a `Restart`'s `StopDataflow` replies
+    /// are still in flight must cancel the restart immediately (matching
+    /// `cancel_pending_restart`) and reject duplicate restarts in the meantime.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn explicit_stop_cancels_in_flight_restart_and_duplicate_restart_is_rejected() {
+        let Fixture {
+            mut coordinator,
+            dataflow_id,
+            ..
+        } = fixture(ReplyPolicy::Never);
+        let (restart1_tx, restart1_rx) = oneshot::channel();
+        coordinator
+            .handle_restart(dataflow_id, None, false, restart1_tx)
+            .await;
+
+        // Duplicate restart while the first is still awaiting StopResult.
+        let (restart2_tx, restart2_rx) = oneshot::channel();
+        coordinator
+            .handle_restart(dataflow_id, None, false, restart2_tx)
+            .await;
+        let dup_err = restart2_rx
+            .await
+            .unwrap()
+            .expect_err("duplicate restart must be rejected");
+        assert!(
+            dup_err.to_string().contains("already being restarted"),
+            "{dup_err}"
+        );
+
+        // Explicit Stop cancels the in-flight restart right away.
+        let (stop_tx, _stop_rx) = oneshot::channel();
+        coordinator
+            .handle_stop(dataflow_id, None, true, stop_tx)
+            .await
+            .unwrap();
+        let cancel_err = restart1_rx
+            .await
+            .unwrap()
+            .expect_err("explicit stop must cancel in-flight restart");
+        assert!(
+            cancel_err
+                .to_string()
+                .contains("stopped before the restart could complete"),
+            "{cancel_err}"
+        );
+        assert!(coordinator.pending_restarts.is_empty());
+        assert!(!coordinator.stops.has_in_flight_restart(&dataflow_id));
+    }
+
+    /// If the owning daemon disconnects while `dora stop` is waiting for its
+    /// reply, the stop must fail immediately rather than waiting out the 30 s
+    /// `TCP_READ_TIMEOUT`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn daemon_disconnect_fails_in_flight_stop_without_waiting_for_timeout() {
+        let Fixture {
+            coordinator,
+            dataflow_id,
+            a_id,
+            a_connection_id,
+            topology_rx,
+            ..
+        } = fixture(ReplyPolicy::Never);
+        let (events_tx, events_rx) = mpsc::channel::<Event>(64);
+        let driver = async {
+            let t0 = tokio::time::Instant::now();
+            let stop_reply = send_control(
+                &events_tx,
+                ControlRequest::Stop {
+                    dataflow_uuid: dataflow_id,
+                    grace_duration: None,
+                    force: false,
+                },
+            )
+            .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            events_tx
+                .send(Event::DaemonExit {
+                    daemon_id: a_id.clone(),
+                    connection_id: a_connection_id,
+                })
+                .await
+                .unwrap();
+            let outcome = stop_reply.await.unwrap();
+            let took = t0.elapsed();
+            events_tx.send(Event::CtrlC).await.unwrap();
+            (outcome, took)
+        };
+        let (c, (outcome, took)) =
+            tokio::join!(serial_loop(coordinator, events_rx, topology_rx), driver);
+        let err = outcome.expect_err("stop must fail when daemon disconnects");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("disconnected before it replied"), "{msg}");
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+        assert!(c.stops.is_idle());
+    }
+
+    /// In a 2-daemon `Restart`, if daemon `a` answers `StopResult(Ok(()))` and
+    /// then disconnects while daemon `b` is still slow, the restart must be
+    /// cancelled right away instead of hanging or respawning without `a`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn daemon_disconnect_cancels_in_flight_restart_immediately() {
+        let Fixture {
+            mut coordinator,
+            dataflow_id,
+            a_id,
+            b_id,
+            a_connection_id,
+            topology_rx,
+            ..
+        } = fixture_with(
+            ReplyPolicy::After(Duration::from_millis(10)),
+            ReplyPolicy::Never,
+        );
+        coordinator
+            .running_dataflows
+            .get_mut(&dataflow_id)
+            .unwrap()
+            .daemons
+            .insert(b_id);
+        let (events_tx, events_rx) = mpsc::channel::<Event>(64);
+        let driver = async {
+            let t0 = tokio::time::Instant::now();
+            let restart_reply = send_control(
+                &events_tx,
+                ControlRequest::Restart {
+                    dataflow_uuid: dataflow_id,
+                    grace_duration: None,
+                    force: false,
+                },
+            )
+            .await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            events_tx
+                .send(Event::DaemonExit {
+                    daemon_id: a_id.clone(),
+                    connection_id: a_connection_id,
+                })
+                .await
+                .unwrap();
+            let outcome = restart_reply.await.unwrap();
+            let took = t0.elapsed();
+            events_tx.send(Event::CtrlC).await.unwrap();
+            (outcome, took)
+        };
+        let (c, (outcome, took)) =
+            tokio::join!(serial_loop(coordinator, events_rx, topology_rx), driver);
+        let err = outcome.expect_err("restart must fail when a daemon disconnects");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("disconnected"), "{msg}");
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+        assert!(c.pending_restarts.is_empty());
+        assert!(c.stops.is_idle());
     }
 }
 

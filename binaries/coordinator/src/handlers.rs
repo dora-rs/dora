@@ -2,8 +2,8 @@ use crate::{
     log_subscriber::{Admission, LogSubscriber},
     run::{SpawnedDataflow, resolve_daemon, spawn_dataflow},
     state::{
-        self, ArchivedDataflow, CachedResult, DaemonConnection, DaemonConnections, RunningBuild,
-        RunningDataflow,
+        self, ArchivedDataflow, CachedResult, DaemonConnection, DaemonConnections,
+        PendingDaemonReply, RunningBuild, RunningDataflow,
     },
     topic_subscriber::{FrameSent, MAX_TOPIC_SUBSCRIBER_STALL, TopicSubscriber},
 };
@@ -272,6 +272,34 @@ pub(crate) async fn send_heartbeat_message(
         .wrap_err("failed to send heartbeat message to daemon")
 }
 
+pub(crate) fn parse_stop_reply(reply_raw: &[u8]) -> eyre::Result<()> {
+    match serde_json::from_slice(reply_raw)
+        .wrap_err("failed to deserialize stop reply from daemon")?
+    {
+        DaemonCoordinatorReply::StopResult(result) => result
+            .map_err(|e| eyre!(e))
+            .wrap_err("failed to stop dataflow")?,
+        other => bail!("unexpected reply after sending stop: {other:?}"),
+    }
+    Ok(())
+}
+
+pub(crate) fn format_stop_errors(
+    dataflow_uuid: Uuid,
+    total_daemons: usize,
+    errors: &[(DaemonId, eyre::Report)],
+) -> eyre::Report {
+    let daemon_list = errors
+        .iter()
+        .map(|(id, err)| format!("{id}: {err:#}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    eyre!(
+        "failed to stop dataflow `{dataflow_uuid}` on {} of {total_daemons} daemon(s): {daemon_list}",
+        errors.len(),
+    )
+}
+
 pub(crate) async fn stop_dataflow<'a>(
     running_dataflows: &'a mut HashMap<Uuid, RunningDataflow>,
     dataflow_uuid: Uuid,
@@ -308,15 +336,7 @@ pub(crate) async fn stop_dataflow<'a>(
                 .send_and_receive(&message)
                 .await
                 .wrap_err("failed to send/receive stop message")?;
-            match serde_json::from_slice(&reply_raw)
-                .wrap_err("failed to deserialize stop reply from daemon")?
-            {
-                DaemonCoordinatorReply::StopResult(result) => result
-                    .map_err(|e| eyre!(e))
-                    .wrap_err("failed to stop dataflow")?,
-                other => bail!("unexpected reply after sending stop: {other:?}"),
-            }
-            Ok(())
+            parse_stop_reply(&reply_raw)
         }
         .await;
 
@@ -326,15 +346,10 @@ pub(crate) async fn stop_dataflow<'a>(
     }
 
     if !errors.is_empty() {
-        let daemon_list = errors
-            .iter()
-            .map(|(id, err)| format!("{id}: {err:#}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(eyre!(
-            "failed to stop dataflow `{dataflow_uuid}` on {} of {} daemon(s): {daemon_list}",
-            errors.len(),
+        return Err(format_stop_errors(
+            dataflow_uuid,
             dataflow.daemons.len(),
+            &errors,
         ));
     }
 
@@ -343,14 +358,29 @@ pub(crate) async fn stop_dataflow<'a>(
     Ok(dataflow)
 }
 
-pub(crate) async fn reload_dataflow(
+pub(crate) fn parse_reload_reply(reply_raw: &[u8]) -> eyre::Result<()> {
+    match serde_json::from_slice(reply_raw)
+        .wrap_err("failed to deserialize reload reply from daemon")?
+    {
+        DaemonCoordinatorReply::ReloadResult(result) => result
+            .map_err(|e| eyre!(e))
+            .wrap_err("failed to reload dataflow")?,
+        other => bail!("unexpected reply after sending reload: {other:?}"),
+    }
+    Ok(())
+}
+
+/// Queue `ReloadDataflow` to every daemon of `dataflow_id` without awaiting
+/// their replies in the coordinator event loop. The caller waits on the
+/// returned [`PendingDaemonReply`] handles in a spawned task.
+pub(crate) async fn dispatch_reload_dataflow(
     running_dataflows: &HashMap<Uuid, RunningDataflow>,
     dataflow_id: Uuid,
     node_id: NodeId,
     operator_id: Option<OperatorId>,
-    daemon_connections: &mut DaemonConnections,
+    daemon_connections: &DaemonConnections,
     timestamp: uhlc::Timestamp,
-) -> eyre::Result<()> {
+) -> eyre::Result<Vec<PendingDaemonReply>> {
     let Some(dataflow) = running_dataflows.get(&dataflow_id) else {
         bail!("No running dataflow found with UUID `{dataflow_id}`")
     };
@@ -363,27 +393,28 @@ pub(crate) async fn reload_dataflow(
         timestamp,
     })?;
 
+    let mut connections = Vec::with_capacity(dataflow.daemons.len());
     for machine_id in &dataflow.daemons {
         let daemon_connection = daemon_connections
-            .get_mut(machine_id)
+            .get(machine_id)
             .wrap_err("no daemon connection")?;
+        connections.push(daemon_connection);
+    }
 
-        let reply_raw = daemon_connection
-            .send_and_receive(&message)
-            .await
-            .wrap_err("failed to send/receive reload message")?;
-        match serde_json::from_slice(&reply_raw)
-            .wrap_err("failed to deserialize reload reply from daemon")?
-        {
-            DaemonCoordinatorReply::ReloadResult(result) => result
-                .map_err(|e| eyre!(e))
-                .wrap_err("failed to reload dataflow")?,
-            other => bail!("unexpected reply after sending reload: {other:?}"),
+    let mut pending = Vec::with_capacity(connections.len());
+    for daemon_connection in connections {
+        match daemon_connection.send_request(&message).await {
+            Ok(reply) => pending.push(reply),
+            Err(err) => {
+                for queued in pending {
+                    queued.forget().await;
+                }
+                return Err(err).wrap_err("failed to send/receive reload message");
+            }
         }
     }
-    tracing::info!("successfully reloaded dataflow `{dataflow_id}`");
 
-    Ok(())
+    Ok(pending)
 }
 
 /// Send a single-node command (restart or stop) to the appropriate daemon.

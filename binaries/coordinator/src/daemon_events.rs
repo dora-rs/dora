@@ -158,6 +158,8 @@ impl Coordinator {
             // While the dataflows are still running: the disconnect below can
             // take one out of `running_dataflows` (#4161).
             self.commit_answered_topology_changes(&disconnected).await;
+            self.commit_answered_stops_for_daemons(&disconnected).await;
+            self.cancel_in_flight_restarts_for_affected_daemons(&disconnected);
             let disconnect_actions = cleanup_disconnected_daemons_from_running_dataflows(
                 &mut self.running_dataflows,
                 &disconnected,
@@ -345,6 +347,8 @@ impl Coordinator {
             // While the dataflows are still running: the disconnect below can
             // take one out of `running_dataflows` (#4161).
             self.commit_answered_topology_changes(&disconnected).await;
+            self.commit_answered_stops_for_daemons(&disconnected).await;
+            self.cancel_in_flight_restarts_for_affected_daemons(&disconnected);
             let disconnect_actions = cleanup_disconnected_daemons_from_running_dataflows(
                 &mut self.running_dataflows,
                 &disconnected,
