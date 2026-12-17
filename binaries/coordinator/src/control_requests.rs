@@ -560,8 +560,10 @@ impl Coordinator {
                     );
                 } else if self.archived_dataflows.contains_key(&dataflow_id) {
                     // Dataflow already finished before the CLI could subscribe.
-                    // Acknowledge the subscription so the CLI doesn't error, then
-                    // drop `sender` immediately — the closed channel signals EOF.
+                    // Acknowledge the subscription so the CLI doesn't error.
+                    // Dropping `sender` does not end the CLI's stream: it is a
+                    // clone of the connection's shared log queue. The CLI finds
+                    // out the dataflow finished with a `Check` request instead.
                     let _ = found_tx.send(true);
                 } else {
                     let _ = found_tx.send(false);

@@ -19,7 +19,10 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use clap::Args;
-use dora_message::{cli_to_coordinator::ControlRequest, common::LogMessage, id::NodeId};
+use dora_message::{
+    cli_to_coordinator::ControlRequest, common::LogMessage,
+    coordinator_to_cli::ControlRequestReply, id::NodeId,
+};
 use eyre::{Context, Result, bail};
 use uuid::Uuid;
 
@@ -1278,6 +1281,49 @@ fn follow_subscription_level(
         .fold(as_filter(level), std::cmp::max)
 }
 
+/// How long a followed log stream may stay silent before the CLI asks the
+/// coordinator whether the dataflow is still running.
+const FOLLOW_FINISH_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Ends a followed log stream once its dataflow has finished.
+///
+/// Yields items as they arrive. After `poll` without one, it asks `finished`;
+/// once that says yes, it keeps yielding until the stream has been quiet for
+/// another `poll`, then ends. A failed check counts as "still running". It
+/// also ends if the stream closes.
+struct FollowUntilFinished {
+    poll: std::time::Duration,
+    finished: bool,
+}
+
+impl FollowUntilFinished {
+    fn new(poll: std::time::Duration) -> Self {
+        Self {
+            poll,
+            finished: false,
+        }
+    }
+
+    fn next<T>(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<T>,
+        finished: &mut impl FnMut() -> Result<bool>,
+    ) -> Option<T> {
+        use std::sync::mpsc::RecvTimeoutError;
+        loop {
+            match rx.recv_timeout(self.poll) {
+                Ok(item) => return Some(item),
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) if self.finished => return None,
+                Err(RecvTimeoutError::Timeout) => match finished() {
+                    Ok(finished) => self.finished = finished,
+                    Err(err) => tracing::debug!("{err:?}"),
+                },
+            }
+        }
+    }
+}
+
 /// Subscribe to coordinator log stream with time/grep/node filtering.
 ///
 /// `node`, when set, restricts the stream to messages from that single node —
@@ -1327,7 +1373,27 @@ fn stream_logs_from_coordinator(
         Err(err) => return Err(err).wrap_err("failed to subscribe to logs"),
     };
 
-    while let Ok(raw) = log_rx.recv() {
+    // The coordinator can't close this stream (it shares the connection's log
+    // channel), so ask whether the dataflow is still running when it is quiet.
+    // Once `Check` says stopped, lines still on their way are printed until the
+    // stream has been quiet for another poll. A 1.2+ coordinator sends queued
+    // lines ahead of the reply; 1.0 and 1.1 send them just after it.
+    // `Check` also says stopped while a dataflow whose daemons all
+    // disconnected waits for one to come back (Recovering). The coordinator
+    // drops its log subscribers then, after logging that it is waiting, so
+    // this follow would receive nothing more either way.
+    let mut dataflow_finished = || -> Result<bool> {
+        let reply = send_control_request(
+            session,
+            &ControlRequest::Check {
+                dataflow_uuid: uuid,
+            },
+        )
+        .wrap_err("failed to check whether the dataflow is still running")?;
+        Ok(matches!(reply, ControlRequestReply::DataflowStopped { .. }))
+    };
+    let mut follow = FollowUntilFinished::new(FOLLOW_FINISH_POLL);
+    while let Some(raw) = follow.next(&log_rx, &mut dataflow_finished) {
         let raw = match raw {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -2451,5 +2517,108 @@ mod tests {
             follow_subscription_level(&level, &node_filters),
             log::LevelFilter::Trace
         );
+    }
+
+    fn short_follow() -> FollowUntilFinished {
+        FollowUntilFinished::new(std::time::Duration::from_millis(20))
+    }
+
+    /// A dataflow that had already finished when `--follow` subscribed: the
+    /// stream stays open but silent, and following must still end.
+    #[test]
+    fn follow_ends_when_a_silent_stream_belongs_to_a_finished_dataflow() {
+        let (_tx, rx) = std::sync::mpsc::channel::<u32>();
+        let mut checks = 0;
+        let mut finished = || {
+            checks += 1;
+            Ok(true)
+        };
+        assert_eq!(short_follow().next(&rx, &mut finished), None);
+        assert_eq!(checks, 1);
+    }
+
+    /// A dataflow that is still running keeps the follow going across quiet
+    /// periods, and the lines it logs later are still delivered.
+    #[test]
+    fn follow_keeps_waiting_while_the_dataflow_runs() {
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        let mut checks = 0;
+        let mut finished = || {
+            checks += 1;
+            if checks == 3 {
+                tx.send(7).unwrap();
+            }
+            Ok(false)
+        };
+        assert_eq!(short_follow().next(&rx, &mut finished), Some(7));
+        assert_eq!(checks, 3);
+    }
+
+    /// Lines queued by the time the finish is reported are delivered before
+    /// the follow ends.
+    #[test]
+    fn follow_delivers_lines_queued_before_the_finish_was_seen() {
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        let mut finished = || {
+            tx.send(1).unwrap();
+            tx.send(2).unwrap();
+            Ok(true)
+        };
+        let mut follow = short_follow();
+        assert_eq!(follow.next(&rx, &mut finished), Some(1));
+        assert_eq!(follow.next(&rx, &mut finished), Some(2));
+        assert_eq!(follow.next(&rx, &mut finished), None);
+    }
+
+    /// A coordinator before 1.2 sends the reply to `Check` ahead of lines
+    /// it had already queued, so a line arriving shortly after the finish is
+    /// reported must still be delivered.
+    #[test]
+    fn follow_delivers_a_line_that_arrives_just_after_the_finish() {
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        let mut tx = Some(tx);
+        let mut late_sender = None;
+        let mut finished = || {
+            let tx = tx.take().expect("the finish is checked once");
+            late_sender = Some(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                tx.send(9).unwrap();
+                tx
+            }));
+            Ok(true)
+        };
+        // A poll long enough that a late-scheduled sender still beats it on a
+        // loaded runner; the line itself arrives after about 5 ms.
+        let mut follow = FollowUntilFinished::new(std::time::Duration::from_millis(500));
+        assert_eq!(follow.next(&rx, &mut finished), Some(9));
+        assert_eq!(follow.next(&rx, &mut finished), None);
+        drop(late_sender);
+    }
+
+    #[test]
+    fn follow_ends_when_the_stream_closes() {
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        drop(tx);
+        let mut never = || -> Result<bool> { panic!("a closed stream needs no check") };
+        assert_eq!(short_follow().next(&rx, &mut never), None);
+    }
+
+    /// A check that fails (say the coordinator is going away) is not an end
+    /// of the dataflow: the follow keeps waiting, and ends when the stream
+    /// closes.
+    #[test]
+    fn a_failed_check_keeps_the_follow_going() {
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        let mut tx = Some(tx);
+        let mut checks = 0;
+        let mut failing = || -> Result<bool> {
+            checks += 1;
+            if checks == 2 {
+                tx.take();
+            }
+            bail!("WS session closed")
+        };
+        assert_eq!(short_follow().next(&rx, &mut failing), None);
+        assert_eq!(checks, 2);
     }
 }
