@@ -468,6 +468,16 @@ class JsonVariantBodyTest(unittest.TestCase):
         )
         self.assertEqual(findings, [])
 
+    def test_skip_serializing_if_breaks_postcard(self):
+        # A skipped field shifts every later byte of a positional message.
+        old = "#[derive(Serialize)] pub struct R { a: u16, b: u8 }"
+        new = '#[derive(Serialize)] pub struct R { #[serde(skip_serializing_if = "z")] a: u16, b: u8 }'
+        findings = diff_wire_types(
+            parse_wire_types({"node_to_daemon.rs": old}),
+            parse_wire_types({"node_to_daemon.rs": new}),
+        )
+        self.assertTrue(any(f.level == BREAK for f in findings), findings)
+
     def test_serde_key_with_nested_arguments(self):
         # `rename(serialize = ..)` and `rename_all_fields` move bytes.
         enum = "#[derive(Serialize)]{attr} pub enum E {{ V {{ a: u8 }} }}"

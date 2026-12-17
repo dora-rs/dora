@@ -950,13 +950,21 @@ def collect_attribute_run(text: str, i: int) -> tuple[list[str], int]:
         attrs.append(text[start:i])
 
 
-def serde_wire_attrs(attrs: str) -> list[str]:
+# Keys that only move bytes under positional postcard: there a skipped field
+# shifts every later one. In the named-field modules leaving out a field the
+# reader has a default for is compatible; for the node config types the
+# `DEFAULT_REQUIRED_*` rule checks that the reader has one.
+POSTCARD_WIRE_KEYS = ("skip_serializing", "skip_serializing_if")
+
+
+def serde_wire_attrs(attrs: str, postcard: bool = False) -> list[str]:
     """The serde keys in `attrs` that change what goes on the wire.
 
     `default`, `alias` and friends only widen decoding, so they are dropped:
     treating them as changes would fail the gate on a strictly compatible edit.
     """
-    return sorted(collapse_ws(part) for key, part in serde_parts(attrs) if key in SERDE_WIRE_KEYS)
+    keys = SERDE_WIRE_KEYS + (POSTCARD_WIRE_KEYS if postcard else ())
+    return sorted(collapse_ws(part) for key, part in serde_parts(attrs) if key in keys)
 
 
 def serde_parts(attrs: str) -> list[tuple[str, str]]:
@@ -990,18 +998,20 @@ def decode_rules(entries: list[str], container_default: bool) -> tuple[list[str]
     return optional, omittable
 
 
-def normalize_member(entry: str) -> str:
+def normalize_member(entry: str, postcard: bool = False) -> str:
     """A member as the wire sees it: name, type, and the serde keys that move
     bytes."""
     attrs, after = collect_attribute_run(entry, 0)
     if variant := VARIANT_BODY_RE.match(entry[after:].strip()):
         # A struct variant: each field keeps its own serde keys, so the
         # variant's body can still be split into fields.
-        fields = [normalize_member(f) for f in split_top_level(variant.group(2)) if f.strip()]
-        kept = serde_wire_attrs(" ".join(attrs))
+        fields = [
+            normalize_member(f, postcard) for f in split_top_level(variant.group(2)) if f.strip()
+        ]
+        kept = serde_wire_attrs(" ".join(attrs), postcard)
         suffix = f" [serde: {', '.join(kept)}]" if kept else ""
         return f"{variant.group(1)} {{ {', '.join(fields)} }}{suffix}"
-    kept = serde_wire_attrs(entry)
+    kept = serde_wire_attrs(entry, postcard)
     entry = collapse_ws(re.sub(r"#\[[^\]]*\]", " ", entry))
     entry = re.sub(r"^pub(\([^)]*\))?\s+", "", entry)
     # A trailing comma inside a braced variant payload is rustfmt's choice, not
@@ -1055,6 +1065,7 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
         # silently overwrite the other, shrinking the checked set on both
         # sides at once so the gate still reported "ok".
         module = "::".join(Path(rel).with_suffix("").parts)
+        postcard = module.split("::")[0] not in NON_POSTCARD_MODULES
         i = 0
         while True:
             at = text.find("#[", i)
@@ -1076,7 +1087,7 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
             if rest < len(text) and text[rest] == "{":
                 body, i = balanced_block(text, rest)
                 entries = [e for e in split_top_level(body) if e.strip()]
-                members = [normalize_member(e) for e in entries]
+                members = [normalize_member(e, postcard) for e in entries]
                 if kind == "struct":
                     optional, omittable = decode_rules(entries, has_serde_default(joined))
                 else:
@@ -1090,7 +1101,7 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
             elif rest < len(text) and text[rest] == "(":
                 body, i = balanced_block(text, rest, "(", ")")
                 members = [
-                    f"{idx}: {normalize_member(f)}"
+                    f"{idx}: {normalize_member(f, postcard)}"
                     for idx, f in enumerate(split_top_level(body))
                 ]
             else:
