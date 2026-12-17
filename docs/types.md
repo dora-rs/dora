@@ -98,7 +98,7 @@ types:
         type: Quaternion       # resolved to std/math/v1/Quaternion
 ```
 
-Short names (e.g., `Vector3`) are resolved by unique suffix match across all registered types. If a short name is ambiguous (multiple types share it), use the full URN (e.g., `std/math/v1/Vector3`).
+Short names (e.g., `Vector3`) resolve in the referencing type's own package first, then by unique suffix match across all registered types; within a named non-`std/` package's struct fields, a unique user-defined (non-`std/`) type also takes precedence over a `std/` type of the same name. If a short name is ambiguous across multiple user packages, use the full URN (e.g., `std/math/v1/Vector3`).
 
 ### List Types
 
@@ -169,6 +169,26 @@ types:
 | `BoundingBox` | Struct | x, y, width, height (Float32), confidence (Float32), label (Utf8) | 2D bounding box |
 | `Detection` | Struct | boxes (List\<BoundingBox\>) | Object detection result |
 | `Segmentation` | Struct | width, height, num_classes (UInt32), mask (LargeBinary), class_names (List\<Utf8\>) | Pixel-level segmentation mask |
+
+### `std/tensor/v1`
+
+| Type | Arrow Type | Parameters | Fields | Description |
+|------|-----------|------------|--------|-------------|
+| `Tensor` | Struct | `dtype`, `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Dense N-dimensional tensor |
+| `Embedding` | Struct | `dtype`, `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Dense embedding vector or batch |
+| `Logits` | Struct | `dtype`, `rank` | dtype (Utf8), shape (List\<UInt64\>), data (LargeBinary) | Unnormalized model output scores |
+
+```yaml
+output_types:
+  embedding: std/tensor/v1/Embedding[dtype=f32,rank=1]
+```
+
+**Payload & matching contract:**
+- **Parameters:** Omitted `dtype` or `rank` parameters act as wildcards during static matching (same as other parameterized `std` types).
+- **`dtype` field (`Utf8`):** Non-null. Uses the same short element names as the URN parameter (`f16`, `bf16`, `f32`, `f64`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `bool`, where `bool` is 1 byte per element). Note that `tensor-pool` uses longer strings such as `"float32"`/`"int64"` in its separate zero-copy shmem metadata.
+- **`data` layout (`LargeBinary`) & cardinality:** Each message carries one non-null `Struct` row (`dtype`, `shape`, `data` are all `nullable: false`); batching uses a leading dimension in `shape` (for example `[batch, dim]` with `rank=2`) rather than multiple rows. Element bytes in `data` are dense row-major (C-contiguous) and little-endian with `data.len() == product(shape) * size_of(dtype)` (`product([]) == 1` for 0-D scalars) and `shape.len() == rank` when `rank` is specified. `Struct` fields are used instead of Arrow extension types (`arrow.fixed_shape_tensor`) because `dora` schema validation currently materializes primitive Arrow types directly.
+- **Semantic separation:** `Embedding` and `Logits` intentionally share `Tensor`'s wire fields while remaining incompatible in `dora validate` (unless explicitly connected to `std/core/v1/Bytes`) to prevent wiring raw tensors or logits into embedding ports by mistake.
+- **Device placement & validation scope:** Device placement (such as CUDA) is a transport concern handled by `tensor-pool`, not part of the type URN. Like other `Struct`-backed standard types, `std/tensor/v1` types are checked statically by `dora validate` and `dora build` and skipped by `DORA_RUNTIME_TYPE_CHECK`.
 
 ## Validation Rules
 
