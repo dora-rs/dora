@@ -51,6 +51,9 @@ pub struct DataflowSession {
     /// detect any on-disk edit since the build. `None` for non-hub dataflows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_fingerprint: Option<String>,
+    /// True when the last `dora build` applied `--hub-override` checkouts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_hub_overrides: bool,
 }
 
 impl Default for DataflowSession {
@@ -63,6 +66,7 @@ impl Default for DataflowSession {
             build_fingerprint: None,
             resolved_dataflow: None,
             source_fingerprint: None,
+            has_hub_overrides: false,
         }
     }
 }
@@ -307,6 +311,7 @@ impl DataflowSession {
         self.git_sources.clear();
         // the desugared hub descriptor was produced by the invalidated build
         self.resolved_dataflow = None;
+        self.has_hub_overrides = false;
         self.build_fingerprint = Some(current);
         if had_build_id {
             tracing::info!(
