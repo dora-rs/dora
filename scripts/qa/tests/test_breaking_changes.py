@@ -361,6 +361,22 @@ class JsonVariantBodyTest(unittest.TestCase):
         )
         self.assertEqual(findings, [])
 
+    def test_new_v2_reply_is_checked_against_its_predecessor(self):
+        legacy = (
+            "#[derive(Serialize)] pub enum DynamicNodeConfigReply"
+            " { NodeConfig { result: Result<NodeConfig, String> } }"
+        )
+        v2 = (
+            "#[derive(Serialize)] #[non_exhaustive] pub enum DynamicNodeConfigReplyV2"
+            " {{ #[non_exhaustive] NodeConfig {{ {attr} result: Result<NodeConfigV2, String> }} }}"
+        )
+        for attr, breaks in [("", False), ('#[serde(rename = "res")]', True)]:
+            findings = diff_wire_types(
+                parse_wire_types({"dynamic_node.rs": legacy}),
+                parse_wire_types({"dynamic_node.rs": legacy + " " + v2.format(attr=attr)}),
+            )
+            self.assertEqual(any(f.level == BREAK for f in findings), breaks, (attr, findings))
+
     def test_dispatch_is_keyed_on_the_module(self):
         # Through the real differ: the same struct-variant field addition is
         # a WARN in a JSON-framed module and a BREAK in a postcard one.

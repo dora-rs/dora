@@ -785,13 +785,14 @@ NON_POSTCARD_MODULES = {
 # added named field stays a note.
 DEFAULT_REQUIRED_MODULES = {"node_config"}
 
-# A type in DEFAULT_REQUIRED_MODULES that replaced an older type with the
+# A type that replaced an older type with the
 # same serialized shape. Until a release carries the new type, the baseline
 # only has its predecessor, and older peers still send and read that one, so
 # the new type is checked against it.
 WIRE_PREDECESSORS = {
     "node_config::NodeConfigV2": "daemon_to_node::NodeConfig",
     "node_config::RuntimeConfigV2": "daemon_to_node::RuntimeConfig",
+    "dynamic_node::DynamicNodeConfigReplyV2": "dynamic_node::DynamicNodeConfigReply",
 }
 
 
