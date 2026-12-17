@@ -9,8 +9,8 @@ use dora_message::{
     ws_protocol::WsResponse,
 };
 use eyre::eyre;
-use futures::{Sink, SinkExt, StreamExt};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use futures::{Sink, SinkExt, StreamExt, stream::FuturesUnordered};
+use std::{collections::VecDeque, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tokio_tungstenite::tungstenite::Message;
@@ -494,10 +494,12 @@ async fn run_coordinator_ws_writer<Tx>(
 /// forwards commands to the daemon's main event loop over `tx`, awaits each
 /// reply, and routes responses/pongs to the writer over `internal_tx`.
 ///
-/// Each command's reply is awaited before the next frame is read, so at most
-/// one command is in flight — unchanged from the pre-split loop. The reply
-/// await cannot deadlock because the writer drains `send_rx` independently
-/// (dora-rs/dora#3164).
+/// Command replies and `tx` backpressure are awaited concurrently with
+/// `ws_rx.next()` so that inbound replies to daemon->coordinator requests
+/// (e.g. `ResolveMachineResult` routed via `COORDINATOR_PENDING`) are never
+/// blocked behind an in-flight command whose handler is itself awaiting
+/// `resolve_machine` (dora-rs/dora#4581). The outbound writer drains `send_rx`
+/// independently (dora-rs/dora#3164).
 async fn run_coordinator_ws_reader<Rx, E>(
     mut ws_rx: Rx,
     tx: mpsc::Sender<Timestamped<CoordinatorEvent>>,
@@ -507,99 +509,136 @@ async fn run_coordinator_ws_reader<Rx, E>(
     Rx: Stream<Item = Result<Message, E>> + Unpin,
     E: std::fmt::Display,
 {
-    while let Some(msg) = ws_rx.next().await {
-        let text = match msg {
-            Ok(Message::Text(text)) => text,
-            Ok(Message::Close(_)) => break,
-            Ok(Message::Ping(data)) => {
-                // Route the pong through the writer (the sole ws_tx owner).
-                if internal_tx
-                    .send(OutboundFrame::Ws(Message::Pong(data)))
-                    .await
-                    .is_err()
-                {
+    async fn await_reply(
+        request_id: Uuid,
+        needs_reply: bool,
+        reply_rx: oneshot::Receiver<Option<DaemonCoordinatorReply>>,
+    ) -> (Uuid, bool, Option<Option<DaemonCoordinatorReply>>) {
+        (request_id, needs_reply, reply_rx.await.ok())
+    }
+
+    let mut pending_to_daemon: VecDeque<Timestamped<CoordinatorEvent>> = VecDeque::new();
+    let mut pending_replies = FuturesUnordered::new();
+
+    loop {
+        tokio::select! {
+            msg = ws_rx.next() => {
+                let Some(msg) = msg else {
                     break;
+                };
+                let text = match msg {
+                    Ok(Message::Text(text)) => text,
+                    Ok(Message::Close(_)) => break,
+                    Ok(Message::Ping(data)) => {
+                        // Route the pong through the writer (the sole ws_tx owner).
+                        if internal_tx
+                            .send(OutboundFrame::Ws(Message::Pong(data)))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(_) => continue,
+                    Err(e) => {
+                        tracing::warn!("WS coordinator connection error: {e}");
+                        break;
+                    }
+                };
+
+                // Replies to our own daemon→coordinator requests (e.g. ResolveMachine)
+                // arrive in the same daemon_event envelope as commands, but with a
+                // different params type (`Timestamped<ResolveMachineReply>`) that the
+                // typed `CoordinatorCommandRaw` parse below would reject. Route them to
+                // the pending caller by id before the command parse.
+                if let Ok(reply) = serde_json::from_str::<ReplyRouteRaw>(&text) {
+                    let pending = COORDINATOR_PENDING
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&reply.id);
+                    if let Some(tx) = pending {
+                        let _ = tx.send(reply.params.unwrap_or(serde_json::Value::Null));
+                        continue;
+                    }
                 }
-                continue;
-            }
-            Ok(_) => continue,
-            Err(e) => {
-                tracing::warn!("WS coordinator connection error: {e}");
-                break;
-            }
-        };
 
-        // Replies to our own daemon→coordinator requests (e.g. ResolveMachine)
-        // arrive in the same daemon_event envelope as commands, but with a
-        // different params type (`Timestamped<ResolveMachineReply>`) that the
-        // typed `CoordinatorCommandRaw` parse below would reject. Route them to
-        // the pending caller by id before the command parse.
-        if let Ok(reply) = serde_json::from_str::<ReplyRouteRaw>(&text) {
-            let pending = COORDINATOR_PENDING
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&reply.id);
-            if let Some(tx) = pending {
-                let _ = tx.send(reply.params.unwrap_or(serde_json::Value::Null));
-                continue;
-            }
-        }
+                // Parse directly from raw text to preserve u128 fidelity for uhlc::ID
+                // inside timestamps.
+                let raw: CoordinatorCommandRaw = match serde_json::from_str(&text) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!("failed to parse coordinator WS message: {e}");
+                        continue;
+                    }
+                };
 
-        // Parse directly from raw text to preserve u128 fidelity for uhlc::ID
-        // inside timestamps.
-        let raw: CoordinatorCommandRaw = match serde_json::from_str(&text) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("failed to parse coordinator WS message: {e}");
-                continue;
-            }
-        };
+                let request_id = raw.id;
+                let needs_reply = raw.method == "daemon_command";
+                let event = raw.params;
 
-        let request_id = raw.id;
-        let needs_reply = raw.method == "daemon_command";
-        let event = raw.params;
-
-        if let Err(err) = clock.update_with_timestamp(&event.timestamp) {
-            tracing::warn!("failed to update daemon clock: {err}");
-        }
-
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if tx
-            .send(Timestamped {
-                inner: CoordinatorEvent {
-                    event: event.inner,
-                    reply_tx,
-                },
-                timestamp: event.timestamp,
-            })
-            .await
-            .is_err()
-        {
-            break;
-        }
-
-        let Ok(reply) = reply_rx.await else {
-            tracing::warn!("daemon sent no reply");
-            continue;
-        };
-
-        if let Some(reply) = reply {
-            if needs_reply
-                && let Some(json) = encode_reply(request_id, &reply)
-                && internal_tx
-                    .send(OutboundFrame::Ws(Message::Text(json.into())))
-                    .await
-                    .is_err()
-            {
-                break;
-            }
-            if let DaemonCoordinatorReply::DestroyResult { notify, .. } = reply {
-                if let Some(notify) = notify {
-                    // Hand the notify to the writer so it fires only after the
-                    // response above has been flushed, then closes the socket.
-                    let _ = internal_tx.send(OutboundFrame::DestroyNotify(notify)).await;
+                if let Err(err) = clock.update_with_timestamp(&event.timestamp) {
+                    tracing::warn!("failed to update daemon clock: {err}");
                 }
-                break;
+
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let ev = Timestamped {
+                    inner: CoordinatorEvent {
+                        event: event.inner,
+                        reply_tx,
+                    },
+                    timestamp: event.timestamp,
+                };
+
+                if pending_to_daemon.is_empty() {
+                    match tx.try_send(ev) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(ev)) => {
+                            pending_to_daemon.push_back(ev);
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                } else {
+                    pending_to_daemon.push_back(ev);
+                }
+
+                pending_replies.push(await_reply(request_id, needs_reply, reply_rx));
+            }
+            reserve = tx.reserve(), if !pending_to_daemon.is_empty() => {
+                match reserve {
+                    Ok(permit) => {
+                        if let Some(ev) = pending_to_daemon.pop_front() {
+                            permit.send(ev);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            Some((request_id, needs_reply, reply)) = pending_replies.next(), if !pending_replies.is_empty() => {
+                let Some(reply) = reply else {
+                    tracing::warn!("daemon sent no reply");
+                    continue;
+                };
+
+                if let Some(reply) = reply {
+                    if needs_reply
+                        && let Some(json) = encode_reply(request_id, &reply)
+                        && internal_tx
+                            .send(OutboundFrame::Ws(Message::Text(json.into())))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                    if let DaemonCoordinatorReply::DestroyResult { notify, .. } = reply {
+                        if let Some(notify) = notify {
+                            // Hand the notify to the writer so it fires only after the
+                            // response above has been flushed, then closes the socket.
+                            let _ = internal_tx.send(OutboundFrame::DestroyNotify(notify)).await;
+                        }
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1164,6 +1203,93 @@ mod tests {
             internal_rx.try_recv().is_err(),
             "a routed reply must not produce an outbound response frame"
         );
+
+        drop(ws_in_tx);
+        reader.await.unwrap();
+    }
+
+    /// Regression test for dora-rs/dora#4581: `run_coordinator_ws_reader` must
+    /// keep reading inbound frames (including `ResolveMachineResult` replies)
+    /// even when earlier coordinator commands are still awaiting a reply from
+    /// the daemon main loop or `tx` is full.
+    #[cfg(feature = "tensor-pool")]
+    #[tokio::test]
+    async fn ws_reader_routes_resolve_machine_reply_while_commands_are_in_flight() {
+        let clock = Arc::new(HLC::default());
+
+        let (ws_in_tx, ws_in_rx) = mpsc::channel::<Result<Message, std::io::Error>>(8);
+        let (tx, mut rx) = mpsc::channel::<Timestamped<CoordinatorEvent>>(1);
+        let (internal_tx, mut internal_rx) = mpsc::channel::<OutboundFrame>(8);
+        let reader = tokio::spawn(run_coordinator_ws_reader(
+            ReceiverStream::new(ws_in_rx),
+            tx,
+            internal_tx,
+            clock.clone(),
+        ));
+
+        let (sender, mut outbound_rx) = CoordinatorSender::for_test();
+        let resolve = tokio::spawn({
+            let clock = clock.clone();
+            async move { resolve_machine(&sender, &clock, "machine-a").await }
+        });
+
+        let request = outbound_rx
+            .recv()
+            .await
+            .expect("resolve_machine must send a request");
+        let request_id = serde_json::from_str::<serde_json::Value>(&request).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // While the daemon main loop is parked in `resolve_machine` (not
+        // draining `rx` yet), send two coordinator commands — enough to fill
+        // `tx` (capacity 1) and queue a second command behind it — followed by
+        // the `ResolveMachineResult` reply.
+        for _ in 0..2 {
+            let cmd_id = Uuid::new_v4();
+            let params_json = serde_json::to_string(&Timestamped {
+                inner: DaemonCoordinatorEvent::AllNodesReady {
+                    dataflow_id: Uuid::new_v4(),
+                    exited_before_subscribe: Vec::new(),
+                },
+                timestamp: clock.new_timestamp(),
+            })
+            .unwrap();
+            let cmd_json =
+                format!(r#"{{"id":"{cmd_id}","method":"daemon_command","params":{params_json}}}"#);
+            ws_in_tx
+                .send(Ok(Message::Text(cmd_json.into())))
+                .await
+                .unwrap();
+        }
+
+        let reply = format!(
+            r#"{{"id":"{request_id}","method":"daemon_event","params":{{"inner":{{"ResolveMachineResult":{{"found":true,"address":"127.0.0.1:6021"}}}}}}}}"#
+        );
+        ws_in_tx
+            .send(Ok(Message::Text(reply.into())))
+            .await
+            .unwrap();
+
+        let resolved = tokio::time::timeout(Duration::from_secs(1), resolve)
+            .await
+            .expect("resolve_machine deadlocked behind in-flight coordinator commands (#4581)")
+            .unwrap();
+        assert_eq!(resolved, Some("127.0.0.1:6021".parse().unwrap()));
+
+        // Now the main loop unblocks and processes both queued commands.
+        for _ in 0..2 {
+            let ev = rx.recv().await.expect("command must reach main loop");
+            let _ = ev
+                .inner
+                .reply_tx
+                .send(Some(DaemonCoordinatorReply::StopResult(Ok(()))));
+            assert!(
+                matches!(internal_rx.recv().await, Some(OutboundFrame::Ws(_))),
+                "command reply must be forwarded to writer"
+            );
+        }
 
         drop(ws_in_tx);
         reader.await.unwrap();
