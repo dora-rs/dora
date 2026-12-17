@@ -784,6 +784,44 @@ NON_POSTCARD_MODULES = {
 # otherwise the newer side rejects the older side's config. Elsewhere an
 # added named field stays a note.
 DEFAULT_REQUIRED_MODULES = {"node_config"}
+# The same rule for single types elsewhere; for an enum it applies to the
+# fields of its struct variants.
+DEFAULT_REQUIRED_TYPES = {"dynamic_node::DynamicNodeConfigReplyV2"}
+
+
+def requires_defaults(name: str) -> bool:
+    return name.split("::")[0] in DEFAULT_REQUIRED_MODULES or name in DEFAULT_REQUIRED_TYPES
+
+
+def variant_fields(members: list[str]) -> dict[str, list[str]]:
+    """`variant -> field names` for the struct variants among `members`."""
+    out = {}
+    for member in members:
+        if m := VARIANT_BODY_RE.match(member):
+            out[m.group(1)] = field_names(split_top_level(m.group(2)))
+    return out
+
+
+def diff_variant_defaults(owner: str, old_type: dict, new_type: dict) -> list[Finding]:
+    """A field added to an existing struct variant must be optional on decode."""
+    findings = []
+    old_variants = variant_fields(old_type["members"])
+    for variant, fields in variant_fields(new_type["members"]).items():
+        for field in fields:
+            if (
+                variant in old_variants
+                and field not in old_variants[variant]
+                and f"{variant}.{field}" not in new_type.get("optional", [])
+            ):
+                findings.append(
+                    Finding(
+                        BREAK,
+                        f"{owner} variant `{variant}` field `{field}` was added "
+                        "without #[serde(default)] (and is not an Option), so a "
+                        "newer reader rejects what an older writer sends",
+                    )
+                )
+    return findings
 
 # A type that replaced an older type with the
 # same serialized shape. Until a release carries the new type, the baseline
@@ -974,6 +1012,14 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
                 members = [normalize_member(e) for e in entries]
                 if kind == "struct":
                     optional = optional_fields(entries, has_serde_default(joined))
+                else:
+                    for entry in entries:
+                        bare = entry[collect_attribute_run(entry, 0)[1] :].strip()
+                        if m := VARIANT_BODY_RE.match(bare):
+                            optional += [
+                                f"{m.group(1)}.{field}"
+                                for field in optional_fields(split_top_level(m.group(2)), False)
+                            ]
             elif rest < len(text) and text[rest] == "(":
                 body, i = balanced_block(text, rest, "(", ")")
                 members = [
@@ -1114,8 +1160,11 @@ def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]
                 reorder_note=note,
             )
         )
-        if old_type["kind"] == "struct" and name.split("::")[0] in DEFAULT_REQUIRED_MODULES:
-            findings.extend(diff_named_fields(f"`{name}`", old_type, new_type))
+        if requires_defaults(name):
+            if old_type["kind"] == "struct":
+                findings.extend(diff_named_fields(f"`{name}`", old_type, new_type))
+            else:
+                findings.extend(diff_variant_defaults(f"`{name}`", old_type, new_type))
     return findings
 
 
