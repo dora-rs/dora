@@ -298,7 +298,7 @@ fn visualize_user_mapping(
                     } else {
                         format!("{output} as {input_id}{type_label}")
                     };
-                    writeln!(flowchart, "  {source} -- {data} --> {target}").unwrap();
+                    writeln!(flowchart, "  {source} -- \"{data}\" --> {target}").unwrap();
                     source_found = true;
                 }
             }
@@ -318,7 +318,11 @@ fn visualize_user_mapping(
                     } else {
                         format!("{output} as {input_id}{type_label}")
                     };
-                    writeln!(flowchart, "  {source}/{operator_id} -- {data} --> {target}").unwrap();
+                    writeln!(
+                        flowchart,
+                        "  {source}/{operator_id} -- \"{data}\" --> {target}"
+                    )
+                    .unwrap();
                     source_found = true;
                 }
             }
@@ -331,9 +335,15 @@ fn visualize_user_mapping(
 
 /// Format a type URN as a short label for graph edges.
 /// Extracts the type name from the URN (e.g. `std/media/v1/Image` -> ` [Image]`).
+///
+/// `output_types` values are not restricted to known URNs, so the short name
+/// is escaped like a `description`: `dora graph` embeds the flowchart in an
+/// HTML page, where a raw `<`/`>` would be parsed as markup. The callers also
+/// quote the whole edge label, since in an unquoted `-- … -->` label Mermaid
+/// link tokens (`---`) and statement separators (`;`) stay live.
 fn format_type_label(urn: &str) -> String {
     let short = crate::types::urn_short_name(urn);
-    format!(" [{short}]")
+    format!(" [{}]", escape_mermaid_label(short))
 }
 
 #[cfg(test)]
@@ -523,5 +533,67 @@ nodes:
         // The `#` from an introduced entity must not be re-escaped into `#35;`.
         assert_eq!(escape_mermaid_label(r#"""#), "#quot;");
         assert!(!escape_mermaid_label(r#"""#).contains("#35;"));
+    }
+
+    /// An `output_types` value is an arbitrary string (an unknown URN only
+    /// warns), and its short name lands in the edge label. `dora graph`
+    /// writes the flowchart unescaped into an HTML page, so a `<`/`>`/`"`
+    /// left raw there is parsed as markup before Mermaid even runs.
+    #[test]
+    fn output_type_label_is_escaped_in_edge() {
+        let yaml = r#"
+nodes:
+  - id: cam
+    path: ./cam
+    outputs: [image]
+    output_types:
+      image: 'x/<img src=x onerror=alert(1)>"'
+  - id: sink
+    path: ./sink
+    inputs:
+      image: cam/image
+"#;
+        let desc: Descriptor = serde_yaml::from_str(yaml).expect("parse");
+        let resolved = desc.resolve_aliases_and_set_defaults().expect("resolve");
+        let flowchart = visualize_nodes_with_boundaries(&resolved, &ModuleBoundaries::default());
+
+        assert!(
+            flowchart
+                .contains(r#"cam -- "image [#lt;img src=x onerror=alert(1)#gt;#quot;]" --> sink"#),
+            "type label must be escaped like a description; got:\n{flowchart}"
+        );
+        assert!(
+            !flowchart.contains("<img"),
+            "raw markup from output_types reached the flowchart; got:\n{flowchart}"
+        );
+    }
+
+    /// The edge label is quoted: unquoted, a type carrying Mermaid link syntax
+    /// (`---`, `;`) splits the edge into extra statements — here a `click …
+    /// call` handler that runs script under the template's `loose` security
+    /// level.
+    #[test]
+    fn output_type_with_mermaid_syntax_stays_one_quoted_edge() {
+        let yaml = r#"
+nodes:
+  - id: cam
+    path: ./cam
+    outputs: [image]
+    output_types:
+      image: 'x/a --- b; click cam call eval(alert`pwned`); z -- q'
+  - id: sink
+    path: ./sink
+    inputs:
+      image: cam/image
+"#;
+        let desc: Descriptor = serde_yaml::from_str(yaml).expect("parse");
+        let resolved = desc.resolve_aliases_and_set_defaults().expect("resolve");
+        let flowchart = visualize_nodes_with_boundaries(&resolved, &ModuleBoundaries::default());
+
+        assert!(
+            flowchart.lines().any(|line| line
+                == r#"  cam -- "image [a --- b; click cam call eval(alert`pwned`); z -- q]" --> sink"#),
+            "the whole edge label must be one quoted string; got:\n{flowchart}"
+        );
     }
 }
