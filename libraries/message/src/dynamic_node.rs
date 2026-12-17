@@ -5,8 +5,11 @@
 //! The `NodeConfig` variant and `result` retain the legacy JSON shape. Old
 //! clients ignore `zenoh`; new clients default it when an old daemon replies.
 
-use crate::daemon_to_node::NodeConfig;
+use crate::{daemon_to_node::NodeConfig, node_config::NodeConfigV2};
 
+/// The legacy reply, carrying the exhaustive [`NodeConfig`].
+///
+/// Superseded by [`DynamicNodeConfigReplyV2`], which has the same JSON shape.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum DynamicNodeConfigReply {
     NodeConfig {
@@ -14,6 +17,33 @@ pub enum DynamicNodeConfigReply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         zenoh: Option<DynamicNodePeering>,
     },
+}
+
+/// The daemon's reply to a dynamic node's config request.
+///
+/// Same JSON shape as [`DynamicNodeConfigReply`], but carries a
+/// [`NodeConfigV2`], which can gain fields in a minor release. Build it with
+/// [`DynamicNodeConfigReplyV2::node_config`]; match it with
+/// `DynamicNodeConfigReplyV2::NodeConfig { result, zenoh, .. }`.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum DynamicNodeConfigReplyV2 {
+    #[non_exhaustive]
+    NodeConfig {
+        result: Result<NodeConfigV2, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zenoh: Option<DynamicNodePeering>,
+    },
+}
+
+impl DynamicNodeConfigReplyV2 {
+    #[doc(hidden)]
+    pub fn node_config(
+        result: Result<NodeConfigV2, String>,
+        zenoh: Option<DynamicNodePeering>,
+    ) -> Self {
+        Self::NodeConfig { result, zenoh }
+    }
 }
 
 /// A dynamic node's listener and the local graph neighbours it must dial.
@@ -57,6 +87,56 @@ mod tests {
         let DynamicNodeConfigReply::NodeConfig { zenoh, .. } =
             serde_json::from_slice(&encoded).unwrap();
         assert_eq!(zenoh.unwrap().connect, ["tcp/127.0.0.1:1235"]);
+    }
+
+    fn peering() -> DynamicNodePeering {
+        DynamicNodePeering {
+            listen: "tcp/127.0.0.1:1234".into(),
+            connect: vec!["tcp/127.0.0.1:1235".into()],
+        }
+    }
+
+    #[test]
+    fn legacy_client_accepts_v2_reply() {
+        let config = NodeConfigV2::new(
+            uuid::Uuid::nil(),
+            "dynamic".to_owned().into(),
+            Default::default(),
+            None,
+            serde_yaml::Value::Null,
+            true,
+        );
+        let reply = DynamicNodeConfigReplyV2::node_config(Ok(config), Some(peering()));
+        let encoded = serde_json::to_vec(&reply).unwrap();
+        let DynamicNodeConfigReply::NodeConfig { result, zenoh } =
+            serde_json::from_slice(&encoded).unwrap();
+        assert!(result.unwrap().dynamic);
+        assert_eq!(zenoh, Some(peering()));
+        let old: DaemonReply = serde_json::from_slice(&encoded).unwrap();
+        assert!(matches!(old, DaemonReply::NodeConfig { result: Ok(c) } if c.dynamic));
+    }
+
+    #[test]
+    fn v2_client_accepts_legacy_replies() {
+        for zenoh in [None, Some(peering())] {
+            for result in [Ok(config()), Err("no node with ID `dynamic`".into())] {
+                let success = result.is_ok();
+                let encoded = serde_json::to_vec(&DynamicNodeConfigReply::NodeConfig {
+                    result,
+                    zenoh: zenoh.clone(),
+                })
+                .unwrap();
+                let DynamicNodeConfigReplyV2::NodeConfig {
+                    result,
+                    zenoh: decoded,
+                } = serde_json::from_slice(&encoded).unwrap();
+                assert_eq!(result.is_ok(), success);
+                if let Ok(config) = result {
+                    assert!(config.dynamic);
+                }
+                assert_eq!(decoded, zenoh);
+            }
+        }
     }
 
     #[test]

@@ -766,6 +766,9 @@ WIRE_DIR = "libraries/message/src"
 #   with named keys, so additive fields are backward- and forward-compatible.
 NON_POSTCARD_MODULES = {
     "dynamic_node",  # additive JSON bootstrap envelope; ordinary node IPC stays postcard
+    # NodeConfigV2/RuntimeConfigV2: YAML in DORA_NODE_CONFIG/DORA_RUNTIME_CONFIG,
+    # JSON inside dynamic_node::DynamicNodeConfigReplyV2; never postcard.
+    "node_config",
     "descriptor",
     "daemon_to_coordinator",
     "coordinator_to_daemon",

@@ -14,9 +14,9 @@ use dora_message::{
     DataflowId,
     common::{LogLevel, LogMessage, LogMessageHelper},
     daemon_to_coordinator::{DataMessage, NodeExitStatus, Timestamped},
-    daemon_to_node::NodeConfig,
     descriptor::RestartPolicy,
     id::NodeId,
+    node_config::NodeConfigV2,
 };
 use dora_node_api::{DoraArray, Metadata, arrow_utils::encode_arrow_ipc};
 use eyre::{ContextCompat, WrapErr};
@@ -242,7 +242,7 @@ pub struct PreparedNode {
     /// node's TCP listener; a clone is stored in the RunningNode entry so
     /// retiring the node retires its listener (dora-rs/dora#2988).
     pub(super) listener_shutdown: tokio::sync::watch::Sender<bool>,
-    pub(super) node_config: NodeConfig,
+    pub(super) node_config: NodeConfigV2,
     pub(super) clock: Arc<HLC>,
     pub(super) daemon_tx: mpsc::Sender<Timestamped<Event>>,
     pub(super) node_stderr_most_recent: Arc<ArrayQueue<String>>,
@@ -1529,19 +1529,15 @@ mod tests {
         .expect("parse test node descriptor")
     }
 
-    fn test_node_config() -> NodeConfig {
-        NodeConfig {
-            dataflow_id: uuid::Uuid::nil(),
-            node_id: NodeId::from("test".to_string()),
-            run_config: serde_yaml::from_str("inputs: {}\noutputs: []\n")
-                .expect("parse empty run config"),
-            daemon_communication: None,
-            dataflow_descriptor: serde_yaml::Value::Null,
-            dynamic: false,
-            write_events_to: None,
-            restart_count: 0,
-            output_routing: None,
-        }
+    fn test_node_config() -> NodeConfigV2 {
+        NodeConfigV2::new(
+            uuid::Uuid::nil(),
+            NodeId::from("test".to_string()),
+            serde_yaml::from_str("inputs: {}\noutputs: []\n").expect("parse empty run config"),
+            None,
+            serde_yaml::Value::Null,
+            false,
+        )
     }
 
     fn test_prepared_node(

@@ -14,10 +14,11 @@ use crossbeam::queue::ArrayQueue;
 use dora_core::config::InputMapping;
 use dora_message::{
     coordinator_to_daemon::{StateCatchUpEntry, StateCatchUpOperation},
-    daemon_to_node::{NodeConfig, NodeEvent},
+    daemon_to_node::NodeEvent,
     descriptor::{Descriptor, RestartPolicy},
     id::OperatorId,
     metadata,
+    node_config::NodeConfigV2,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -1101,17 +1102,14 @@ fn test_running_node() -> RunningNode {
         _listener_shutdown: None,
         generation: 7,
         generation_counter: Arc::new(AtomicU64::new(7)),
-        node_config: NodeConfig {
-            dataflow_id: Uuid::nil(),
-            node_id: NodeId::from("test".to_string()),
-            run_config: NodeRunConfig::default(),
-            daemon_communication: None,
-            dataflow_descriptor: serde_yaml::Value::Null,
-            dynamic: false,
-            write_events_to: None,
-            restart_count: 0,
-            output_routing: None,
-        },
+        node_config: NodeConfigV2::new(
+            Uuid::nil(),
+            NodeId::from("test".to_string()),
+            NodeRunConfig::default(),
+            None,
+            serde_yaml::Value::Null,
+            false,
+        ),
         pid: None,
         restart_count: Arc::new(AtomicU32::new(0)),
         restart_policy: RestartPolicy::Never,

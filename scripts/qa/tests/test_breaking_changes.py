@@ -283,6 +283,19 @@ class JsonVariantBodyTest(unittest.TestCase):
         )
         self.assertEqual(findings[0].level, BREAK)
 
+    def test_node_config_is_named_on_the_wire(self):
+        # NodeConfigV2 travels as YAML/JSON, so appending a field only warns,
+        # while the same addition in the postcard `daemon_to_node` breaks.
+        struct = "#[derive(Serialize)] pub struct NodeConfigV2 {{ a: u8{extra} }}"
+        for module, level in [("node_config.rs", WARN), ("daemon_to_node.rs", BREAK)]:
+            findings = diff_wire_types(
+                parse_wire_types({module: struct.format(extra="")}),
+                parse_wire_types({module: struct.format(extra=", b: u8")}),
+            )
+            levels = {f.level for f in findings}
+            self.assertIn(level, levels, (module, findings))
+            self.assertEqual(BREAK in levels, level == BREAK, (module, findings))
+
     def test_dispatch_is_keyed_on_the_module(self):
         # Through the real differ: the same struct-variant field addition is
         # a WARN in a JSON-framed module and a BREAK in a postcard one.

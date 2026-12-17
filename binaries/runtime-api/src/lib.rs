@@ -14,7 +14,7 @@ use dora_core::{
     config::{DataId, OperatorId},
     descriptor::OperatorConfig,
 };
-use dora_message::daemon_to_node::{NodeConfig, RuntimeConfig};
+use dora_message::node_config::{NodeConfigV2, RuntimeConfigV2};
 use dora_node_api::{DoraNode, Event, StopCause};
 use eyre::{Context, Result, bail};
 use futures::{Stream, StreamExt};
@@ -45,14 +45,15 @@ pub use operator::{
 /// [`OperatorRunner::run_operator`] on the main thread. Each per-language
 /// backend calls this with its own runner.
 pub fn main(runner: impl OperatorRunner) -> eyre::Result<()> {
-    let config: RuntimeConfig = {
+    let config: RuntimeConfigV2 = {
         let raw = std::env::var("DORA_RUNTIME_CONFIG")
             .wrap_err("env variable DORA_RUNTIME_CONFIG must be set")?;
         serde_yaml::from_str(&raw).context("failed to deserialize runtime config")?
     };
-    let RuntimeConfig {
+    let RuntimeConfigV2 {
         node: config,
         operators,
+        ..
     } = config;
     let node_id = config.node_id.clone();
     #[cfg(feature = "tracing")]
@@ -166,7 +167,7 @@ fn queue_sizes(
 #[tracing::instrument(skip(operator_events, operator_channels, allocator), level = "trace")]
 async fn run(
     operators: HashMap<OperatorId, OperatorConfig>,
-    config: NodeConfig,
+    config: NodeConfigV2,
     operator_events: impl Stream<Item = RuntimeEvent> + Unpin,
     mut operator_channels: HashMap<OperatorId, flume::Sender<Event>>,
     init_done: oneshot::Receiver<Result<()>>,

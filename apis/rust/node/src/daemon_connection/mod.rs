@@ -3,7 +3,7 @@ use dora_core::{config::NodeId, uhlc::Timestamp};
 use dora_message::{
     DataflowId,
     daemon_to_node::DaemonReply,
-    dynamic_node::DynamicNodeConfigReply,
+    dynamic_node::DynamicNodeConfigReplyV2,
     node_to_daemon::{DaemonRequest, NodeRegisterRequest, Timestamped},
 };
 use eyre::{Context, bail, eyre};
@@ -33,7 +33,7 @@ impl DaemonChannel {
         &mut self,
         node_id: NodeId,
         timestamp: Timestamp,
-    ) -> eyre::Result<DynamicNodeConfigReply> {
+    ) -> eyre::Result<DynamicNodeConfigReplyV2> {
         let Self::Tcp(stream) = self else {
             bail!("dynamic node configuration requires a TCP daemon connection");
         };

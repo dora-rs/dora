@@ -1,6 +1,6 @@
 use dora_message::{
     daemon_to_node::DaemonReply,
-    dynamic_node::DynamicNodeConfigReply,
+    dynamic_node::DynamicNodeConfigReplyV2,
     node_to_daemon::{DaemonRequest, Timestamped},
 };
 use eyre::Context;
@@ -14,7 +14,7 @@ use std::{
 pub(super) fn request_dynamic_node_config(
     connection: &mut TcpStream,
     request: &Timestamped<DaemonRequest>,
-) -> eyre::Result<DynamicNodeConfigReply> {
+) -> eyre::Result<DynamicNodeConfigReplyV2> {
     send_message(connection, request)?;
     receive_reply(connection, |raw| Ok(serde_json::from_slice(raw)?))
 }

@@ -21,12 +21,13 @@ use dora_core::{
 };
 use dora_message::{
     DataflowId,
-    daemon_to_node::{DaemonCommunication, DaemonReply, NodeConfig, OutputRouting},
-    dynamic_node::{DynamicNodeConfigReply, DynamicNodePeering},
+    daemon_to_node::{DaemonCommunication, DaemonReply, OutputRouting},
+    dynamic_node::{DynamicNodeConfigReplyV2, DynamicNodePeering},
     metadata::{
         FIN, FLUSH, FRAMING, FRAMING_ARROW_IPC, Metadata, MetadataParameters, Parameter,
         SCHEMA_HASH, SEGMENT_ID, SEQ, SESSION_ID,
     },
+    node_config::NodeConfigV2,
     node_to_daemon::{DaemonRequest, DataMessage},
 };
 use eyre::WrapErr;
@@ -925,7 +926,7 @@ impl DoraNode {
         // normal execution (started by dora daemon)
         match std::env::var("DORA_NODE_CONFIG") {
             Ok(raw) => {
-                let node_config: NodeConfig =
+                let node_config: NodeConfigV2 =
                     serde_yaml::from_str(&raw).context("failed to deserialize node config")?;
                 return Self::init(node_config);
             }
@@ -1159,19 +1160,16 @@ impl DoraNode {
                 .wrap_err("failed to set up tracing subscriber")?;
         }
 
-        let node_config = NodeConfig {
-            dataflow_id: DataflowId::new_v4(),
-            node_id: "test-node"
+        let node_config = NodeConfigV2::new(
+            DataflowId::new_v4(),
+            "test-node"
                 .parse()
                 .map_err(|e| NodeError::Init(format!("{e}")))?,
-            run_config: NodeRunConfig::default(),
-            daemon_communication: Some(DaemonCommunication::Interactive),
-            dataflow_descriptor: serde_yaml::Value::Null,
-            dynamic: false,
-            write_events_to: None,
-            restart_count: 0,
-            output_routing: None,
-        };
+            NodeRunConfig::default(),
+            Some(DaemonCommunication::Interactive),
+            serde_yaml::Value::Null,
+            false,
+        );
         let (mut node, events) = Self::init(node_config)?;
         node.interactive = true;
         Ok((node, events))
@@ -1189,19 +1187,16 @@ impl DoraNode {
         output: TestingOutput,
         options: TestingOptions,
     ) -> NodeResult<(Self, EventStream)> {
-        let node_config = NodeConfig {
-            dataflow_id: DataflowId::new_v4(),
-            node_id: "test-node"
+        let node_config = NodeConfigV2::new(
+            DataflowId::new_v4(),
+            "test-node"
                 .parse()
                 .map_err(|e| NodeError::Init(format!("{e}")))?,
-            run_config: NodeRunConfig::default(),
-            daemon_communication: None,
-            dataflow_descriptor: serde_yaml::Value::Null,
-            dynamic: false,
-            write_events_to: None,
-            restart_count: 0,
-            output_routing: None,
-        };
+            NodeRunConfig::default(),
+            None,
+            serde_yaml::Value::Null,
+            false,
+        );
         let testing_comm = TestingCommunication {
             input,
             output,
@@ -1215,13 +1210,13 @@ impl DoraNode {
     /// Internal initialization routine that should not be used outside of Dora.
     #[doc(hidden)]
     #[tracing::instrument]
-    pub fn init(node_config: NodeConfig) -> NodeResult<(Self, EventStream)> {
+    pub fn init(node_config: NodeConfigV2) -> NodeResult<(Self, EventStream)> {
         Self::init_with_options(node_config, None, None)
     }
 
     #[tracing::instrument(skip(testing_communication))]
     fn init_with_options(
-        node_config: NodeConfig,
+        node_config: NodeConfigV2,
         testing_communication: Option<TestingCommunication>,
         dynamic_peering: Option<DynamicNodePeering>,
     ) -> NodeResult<(Self, EventStream)> {
@@ -1230,7 +1225,7 @@ impl DoraNode {
         // stalls (dora-rs/dora#2856). A no-op on every other spawn path.
         crate::orphan_guard::arm_if_run_child();
 
-        let NodeConfig {
+        let NodeConfigV2 {
             dataflow_id,
             node_id,
             run_config,
@@ -1240,6 +1235,7 @@ impl DoraNode {
             write_events_to,
             restart_count,
             output_routing,
+            ..
         } = node_config;
         let clock = Arc::new(uhlc::HLC::default());
         let input_config = run_config.inputs.clone();
@@ -2841,11 +2837,12 @@ impl DoraNodeBuilder {
             .wrap_err("failed to request node config from daemon")?;
 
         match reply {
-            DynamicNodeConfigReply::NodeConfig {
+            DynamicNodeConfigReplyV2::NodeConfig {
                 result: Ok(node_config),
                 zenoh,
+                ..
             } => DoraNode::init_with_options(node_config, None, zenoh),
-            DynamicNodeConfigReply::NodeConfig {
+            DynamicNodeConfigReplyV2::NodeConfig {
                 result: Err(error), ..
             } => {
                 let capped: String = error.chars().take(512).collect();
@@ -2853,6 +2850,9 @@ impl DoraNodeBuilder {
                     "failed to get node config from daemon: {capped}"
                 )))
             }
+            other => Err(NodeError::Init(format!(
+                "unexpected node config reply from daemon: {other:?}"
+            ))),
         }
     }
 }
