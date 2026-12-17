@@ -46,18 +46,15 @@ pub(crate) struct LaunchContext {
 /// The [`LaunchContext`] of each dataflow that lost every daemon and was
 /// removed from `running_dataflows` by an orphan reclaim.
 ///
-/// The persisted record does not carry it, so without this the entry that
-/// `reestablish_running_dataflow` rebuilds on reconnect would get
-/// [`LaunchContext::unknown`], and a later `dora restart` would relaunch with
-/// no build, a fresh session and no working directory. Kept in memory only:
-/// a coordinator restart still loses it. Entries whose dataflow is no longer
-/// `Recovering` are dropped by the recovery-timeout sweep.
+/// The persisted record carries the same context, so a coordinator restart
+/// restores it from the store. This map covers the in-process reclaim
+/// window, including a reclaim whose persist failed. Entries whose dataflow
+/// is no longer `Recovering` are dropped by the recovery-timeout sweep.
 pub(crate) type ReclaimedLaunches = HashMap<DataflowId, LaunchContext>;
 
 impl LaunchContext {
-    /// For a dataflow whose launch context was not kept (one recovered from
-    /// the store): a fresh session with no build, run in the daemon's own
-    /// working directory.
+    /// For a dataflow whose launch context was not stored: a fresh session
+    /// with no build, run in the daemon's own working directory.
     pub(crate) fn unknown() -> Self {
         Self {
             build_id: None,
@@ -990,7 +987,18 @@ impl RunningDataflow {
             store_generation: record.generation,
             last_recovery_attempt: BTreeMap::new(),
             uv: record.uv,
-            launch: LaunchContext::unknown(),
+            // A coordinator restart has no in-memory reclaim map. The record
+            // is what keeps `dora restart` on the original build, session,
+            // working directory and events directory (dora-rs/dora#3709).
+            launch: match record.session_id {
+                Some(session_id) => LaunchContext {
+                    build_id: record.build_id,
+                    session_id,
+                    local_working_dir: record.local_working_dir.clone(),
+                    write_events_to: record.write_events_to.clone(),
+                },
+                None => LaunchContext::unknown(),
+            },
             state_log_sequence: 0,
             state_log: Vec::new(),
             daemon_ack_sequence: daemons.iter().map(|d| (d.clone(), 0)).collect(),
@@ -1063,6 +1071,10 @@ impl RunningDataflow {
             generation: self.store_generation,
             created_at: self.created_at,
             updated_at: now_millis(),
+            build_id: self.launch.build_id,
+            session_id: Some(self.launch.session_id),
+            local_working_dir: self.launch.local_working_dir.clone(),
+            write_events_to: self.launch.write_events_to.clone(),
         })
     }
 }

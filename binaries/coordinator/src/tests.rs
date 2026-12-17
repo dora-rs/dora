@@ -735,6 +735,10 @@ fn reconcile_reestablishes_running_dataflow_after_reconnect() {
         uv: false,
         ready_barrier_released: false,
         barrier_exited_before_subscribe: Vec::new(),
+        build_id: None,
+        session_id: None,
+        local_working_dir: None,
+        write_events_to: None,
         generation: 3,
         created_at: 7,
         updated_at: 7,
@@ -806,6 +810,10 @@ fn reconnecting_daemon_is_owed_a_barrier_replay_only_after_release() {
         uv: false,
         ready_barrier_released: false,
         barrier_exited_before_subscribe: Vec::new(),
+        build_id: None,
+        session_id: None,
+        local_working_dir: None,
+        write_events_to: None,
         generation: 3,
         created_at: 7,
         updated_at: 7,
@@ -930,6 +938,10 @@ fn a_reconstructed_dataflow_still_owes_the_replay() {
         uv: false,
         ready_barrier_released: true,
         barrier_exited_before_subscribe: Vec::new(),
+        build_id: None,
+        session_id: None,
+        local_working_dir: None,
+        write_events_to: None,
         generation: 3,
         created_at: 7,
         updated_at: 7,
@@ -988,6 +1000,10 @@ fn a_reconstructed_dataflow_keeps_the_failed_barrier_verdict() {
         uv: false,
         ready_barrier_released: true,
         barrier_exited_before_subscribe: vec![node_id.to_string()],
+        build_id: None,
+        session_id: None,
+        local_working_dir: None,
+        write_events_to: None,
         generation: 3,
         created_at: 7,
         updated_at: 7,
@@ -2023,10 +2039,11 @@ async fn disconnect_reclaims_orphaned_running_dataflow() {
     );
 }
 
-/// An orphan reclaim removes the live entry, and the persisted record does
-/// not carry the launch context. It must survive the reclaim anyway, or the
-/// entry rebuilt when the daemon reconnects would make a later `dora restart`
-/// relaunch with no build, a fresh session and no working directory.
+/// An orphan reclaim removes the live entry. The launch context has to be
+/// there when the daemon reconnects, or a later `dora restart` relaunches
+/// with no build, a fresh session and no working directory. The in-memory
+/// map covers a reclaim whose persist failed; a successful persist is also
+/// on the record, which is what a coordinator restart reads.
 #[tokio::test]
 async fn launch_context_survives_orphan_reclaim_and_reconnect() {
     let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
@@ -2088,6 +2105,46 @@ async fn launch_context_survives_orphan_reclaim_and_reconnect() {
     assert!(reclaimed_launches.is_empty());
 }
 
+/// A coordinator restart has no in-memory reclaim map. The launch context
+/// has to come back from the persisted record, or the entry rebuilt when a
+/// daemon reports the dataflow makes a later `dora restart` relaunch with
+/// no build, a fresh session and no working directory (dora-rs/dora#3709).
+#[tokio::test]
+async fn launch_context_survives_coordinator_restart() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let daemon_id = DaemonId::new(Some("restarted".to_string()));
+    let node_id: dora_core::config::NodeId = "sender".to_string().into();
+    let launch = crate::state::LaunchContext {
+        build_id: Some(BuildId::generate()),
+        session_id: dora_message::SessionId::generate(),
+        local_working_dir: Some("/home/user/project".into()),
+        write_events_to: Some("/home/user/events".into()),
+    };
+    let mut df = test_running_dataflow(dataflow_id, daemon_id.clone(), node_id.clone());
+    df.launch = launch.clone();
+    store
+        .put_dataflow(&df.make_record(StoreDataflowStatus::Running).unwrap())
+        .unwrap();
+
+    // Process restart: nothing in memory, only what `make_record` wrote.
+    let record = store.get_dataflow(&dataflow_id).unwrap().unwrap();
+    assert_eq!(record.session_id, Some(launch.session_id));
+    assert_eq!(record.build_id, launch.build_id);
+    assert_eq!(record.local_working_dir, launch.local_working_dir);
+    assert_eq!(record.write_events_to, launch.write_events_to);
+
+    let mut running_dataflows = HashMap::new();
+    let _ = reestablish_running_dataflow(
+        &mut running_dataflows,
+        &mut HashMap::new(),
+        &record,
+        &daemon_id,
+        std::slice::from_ref(&node_id),
+    );
+    assert_eq!(running_dataflows[&dataflow_id].launch, launch);
+}
+
 #[test]
 fn resolve_param_target_returns_running_daemon_for_active_node() {
     let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
@@ -2131,6 +2188,10 @@ fn resolve_param_target_returns_persisted_only_for_known_stopped_dataflow() {
         uv: false,
         ready_barrier_released: false,
         barrier_exited_before_subscribe: Vec::new(),
+        build_id: None,
+        session_id: None,
+        local_working_dir: None,
+        write_events_to: None,
         generation: 1,
         created_at: 0,
         updated_at: 0,
@@ -7876,6 +7937,10 @@ fn recovering_record_with_nodes(
         uv: false,
         ready_barrier_released: true,
         barrier_exited_before_subscribe: Vec::new(),
+        build_id: None,
+        session_id: None,
+        local_working_dir: None,
+        write_events_to: None,
         generation: 1,
         created_at: 0,
         updated_at: crate::state::now_millis(),

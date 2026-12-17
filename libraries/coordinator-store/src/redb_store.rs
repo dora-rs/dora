@@ -38,7 +38,7 @@ const NODE_PARAM_TOMBSTONES: TableDefinition<&str, u128> =
 /// this constant, so `open()` rejects old-format databases up front instead
 /// of decoding old rows into errors that get silently dropped by the
 /// `list_*` methods below.
-const SCHEMA_VERSION: u32 = 5; // v5: record encoding moved from bincode to postcard
+const SCHEMA_VERSION: u32 = 6; // v6: DataflowRecord persists launch context (#3709)
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 
 /// Create `path` with owner-only permissions (`0o600`) on Unix if it does not
@@ -705,6 +705,10 @@ mod tests {
             uv: false,
             ready_barrier_released: false,
             barrier_exited_before_subscribe: Vec::new(),
+            build_id: None,
+            session_id: None,
+            local_working_dir: None,
+            write_events_to: None,
         };
 
         store.put_dataflow(&record).unwrap();
@@ -762,6 +766,10 @@ mod tests {
                 uv: false,
                 ready_barrier_released: false,
                 barrier_exited_before_subscribe: Vec::new(),
+                build_id: None,
+                session_id: None,
+                local_working_dir: None,
+                write_events_to: None,
             })
             .unwrap();
 
@@ -898,6 +906,10 @@ mod tests {
             uv: false,
             ready_barrier_released: false,
             barrier_exited_before_subscribe: Vec::new(),
+            build_id: None,
+            session_id: None,
+            local_working_dir: None,
+            write_events_to: None,
         };
 
         store.put_dataflow(&record).unwrap();
@@ -933,6 +945,10 @@ mod tests {
                 uv: false,
                 ready_barrier_released: false,
                 barrier_exited_before_subscribe: Vec::new(),
+                build_id: None,
+                session_id: None,
+                local_working_dir: None,
+                write_events_to: None,
             };
             store.put_dataflow(&record).unwrap();
         }
@@ -944,6 +960,56 @@ mod tests {
             assert_eq!(loaded.name.as_deref(), Some("persistent"));
             assert_eq!(loaded.status, crate::DataflowStatus::Running);
         }
+    }
+
+    /// Launch context is part of the postcard record, so it survives the
+    /// reopen a coordinator restart performs (dora-rs/dora#3709).
+    #[test]
+    fn launch_context_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("launch.redb");
+        let uuid = Uuid::new_v4();
+        let session_id = dora_message::SessionId::generate();
+        let build_id = dora_message::BuildId::generate();
+        let working_dir = std::path::PathBuf::from("/home/user/project");
+        let events_dir = std::path::PathBuf::from("/home/user/events");
+
+        {
+            let store = RedbStore::open(&db_path).unwrap();
+            store
+                .put_dataflow(&DataflowRecord {
+                    uuid,
+                    name: None,
+                    descriptor_json: "nodes: []".into(),
+                    status: crate::DataflowStatus::Running,
+                    daemon_ids: vec![],
+                    generation: 1,
+                    created_at: 1,
+                    updated_at: 2,
+                    node_to_daemon: Default::default(),
+                    uv: false,
+                    ready_barrier_released: false,
+                    barrier_exited_before_subscribe: Vec::new(),
+                    build_id: Some(build_id),
+                    session_id: Some(session_id),
+                    local_working_dir: Some(working_dir.clone()),
+                    write_events_to: Some(events_dir.clone()),
+                })
+                .unwrap();
+        }
+
+        let store = RedbStore::open(&db_path).unwrap();
+        let loaded = store.get_dataflow(&uuid).unwrap().unwrap();
+        assert_eq!(loaded.build_id, Some(build_id));
+        assert_eq!(loaded.session_id, Some(session_id));
+        assert_eq!(
+            loaded.local_working_dir.as_deref(),
+            Some(working_dir.as_path())
+        );
+        assert_eq!(
+            loaded.write_events_to.as_deref(),
+            Some(events_dir.as_path())
+        );
     }
 
     #[test]
@@ -1177,6 +1243,10 @@ mod tests {
                     uv: false,
                     ready_barrier_released: true,
                     barrier_exited_before_subscribe: Vec::new(),
+                    build_id: None,
+                    session_id: None,
+                    local_working_dir: None,
+                    write_events_to: None,
                 })
                 .unwrap();
             store
@@ -1851,6 +1921,10 @@ mod tests {
             uv: false,
             ready_barrier_released: false,
             barrier_exited_before_subscribe: Vec::new(),
+            build_id: None,
+            session_id: None,
+            local_working_dir: None,
+            write_events_to: None,
             generation: 1,
             created_at: 1,
             updated_at: 1,

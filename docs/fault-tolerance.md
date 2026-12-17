@@ -508,7 +508,7 @@ When the coordinator starts on a store that holds data from a previous run:
 
 1. It clears the stored daemon records; daemons register again when they reconnect.
 2. Every dataflow record with a non-final status (`Pending`, `Running`, `Stopping`, `Recovering`) is marked `Recovering` and written back. `Succeeded` and `Failed` records are left unchanged.
-3. When a daemon reconnects, it reports the dataflows it is still running. The coordinator moves each reported `Recovering` record back to `Running` and rebuilds the dataflow from the record and the nodes the daemon reported, so `dora list`, `dora stop` and `dora logs` work for it again. A record that is `Succeeded`, or `Failed` with `terminal: true`, is not revived; the coordinator stops its nodes instead.
+3. When a daemon reconnects, it reports the dataflows it is still running. The coordinator moves each reported `Recovering` record back to `Running` and rebuilds the dataflow from the record and the nodes the daemon reported, so `dora list`, `dora stop` and `dora logs` work for it again. The rebuild keeps the launch context stored with the record (the build, the session, the working directory, and the events directory), so a later `dora restart` resolves relative node paths and built artifacts the same way the original run did. A record that is `Succeeded`, or `Failed` with `terminal: true`, is not revived; the coordinator stops its nodes instead.
 4. The rebuilt dataflow gets its persisted params again: a daemon that missed the start barrier release gets the release and the params replayed, and a dataflow that runs on a single daemon gets its params replayed when that daemon reports. Params deleted while a daemon was away are removed from its nodes.
 5. A record no daemon has reported 60 seconds after it became `Recovering` is marked `Failed { error: "recovery timeout (60s): no daemon reconnected", terminal: true }`.
 
@@ -534,7 +534,7 @@ The redb database includes a `meta` table with a `schema_version` key. On open:
 - If the stored version matches the binary's version, the database opens normally
 - If there is a mismatch, the database is rejected with an error
 
-This prevents silent data corruption when the serialization format of stored records changes between Dora versions. The current version is `SCHEMA_VERSION` in `libraries/coordinator-store/src/redb_store.rs`. A store written with a different version is rejected with an error that names both versions. `dora up` adds a hint to rerun it with `--recreate-store`; `dora coordinator` run directly prints only the error (see [Migrating from 0.x](migration-from-0.x.md#the-coordinator-store)).
+This prevents silent data corruption when the serialization format of stored records changes between Dora versions. The current version is `SCHEMA_VERSION` in `libraries/coordinator-store/src/redb_store.rs` (6: each dataflow record also stores its launch context). A store written with a different version is rejected with an error that names both versions. `dora up` adds a hint to rerun it with `--recreate-store`; `dora coordinator` run directly prints only the error (see [Migrating from 0.x](migration-from-0.x.md#the-coordinator-store)).
 
 ### Integrity Check
 
