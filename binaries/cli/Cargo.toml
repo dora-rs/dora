@@ -107,10 +107,6 @@ path = "src/lib.rs"
 # rlib only -- the `dora_cli` extension module is built from apis/python/cli.
 # Re-adding `cdylib` here would build a second, empty `dora_cli` .so per build.
 
-[package.metadata.dist]
-# Enable dora-cli binary to be distributed
-dist = true
-
 # Used unconditionally by `dora daemon --rt` and the coordinator umask, so it
 # must not depend on `redb-backend` (`--no-default-features` builds, #4071).
 [target.'cfg(unix)'.dependencies]

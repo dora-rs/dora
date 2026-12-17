@@ -33,7 +33,7 @@ services:
       timeout: 2s
       retries: 60
     volumes:
-      - .:/workspace:ro
+      - ..:/workspace:ro
   kilted-router:
     profiles: [kilted]
     image: ros:kilted-ros-base@sha256:5a91562b35fe8ce33082df7221ec564c0172ae9b242352a45562deb1ddbf2702
@@ -49,4 +49,4 @@ services:
       timeout: 2s
       retries: 60
     volumes:
-      - .:/workspace:ro
+      - ..:/workspace:ro
