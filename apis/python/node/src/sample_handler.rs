@@ -326,7 +326,12 @@ impl SampleHandler {
         // Prepare the UInt8 IPC header once, then size and fill the sample from
         // it — avoids rebuilding the layout + IPC headers for the length query.
         let prepared = ipc_encode::PreparedUint8Ipc::new(data_length)?;
-        let mut sample = node.run(py, |node| node.allocate_data_sample(prepared.byte_len()))?;
+        // Allocate for this output's delivery path: an output pinned to the
+        // daemon path gets a heap buffer, not shared memory it would only copy
+        // out of again (#4542).
+        let mut sample = node.run(py, |node| {
+            node.allocate_data_sample_for_output(&data_id, prepared.byte_len())
+        })?;
         let data_offset = prepared.encode_header_into(&mut sample)?;
         Ok(Self {
             node,
