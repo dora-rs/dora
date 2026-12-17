@@ -93,7 +93,7 @@ fn create_custom_node(
     template_scripts: &str,
     use_path_deps: bool,
 ) -> Result<(), eyre::ErrReport> {
-    super::validate_name("node", &name, false)?;
+    super::validate_cmake_node_name(&name)?;
 
     // create directories
     let root = path.as_deref().unwrap_or_else(|| Path::new(&name));
