@@ -69,14 +69,41 @@ pub(crate) const CROSS_DATA_AUTH_MAGIC: [u8; 9] = *b"DORA_AUTH";
 pub(crate) const AUTH_OK: u8 = 1;
 pub(crate) const AUTH_FAIL: u8 = 0;
 
+/// Longest token, in bytes, the receive side reads. Enforced on the send
+/// side too, so an over-long [`CROSS_DATA_AUTH_TOKEN_ENV`] is reported as
+/// a configuration error instead of as a peer rejection (#4336).
+pub(crate) const MAX_AUTH_TOKEN_LEN: usize = 4096;
+
+/// Refuse a configured token over [`MAX_AUTH_TOKEN_LEN`]: no peer can send
+/// or accept one, so every handshake with it would fail. Checked before any
+/// connection is opened or any handshake byte read, on both sides.
+pub(crate) fn check_auth_token_len(token: &str) -> Result<(), String> {
+    if token.len() > MAX_AUTH_TOKEN_LEN {
+        Err(token_too_long(token.len()))
+    } else {
+        Ok(())
+    }
+}
+
+fn token_too_long(len: usize) -> String {
+    format!(
+        "{CROSS_DATA_AUTH_TOKEN_ENV} is {len} bytes, over the \
+         {MAX_AUTH_TOKEN_LEN}-byte limit of the direct-TCP handshake; \
+         set a shorter token on every daemon"
+    )
+}
+
 /// Send-side handshake: runs once right after connecting, before any
 /// data frame. The peer closes the connection on rejection, which
-/// surfaces here as a read error or `AUTH_FAIL` byte.
+/// surfaces here as a read error or `AUTH_FAIL` byte. A token over
+/// [`MAX_AUTH_TOKEN_LEN`] is refused before anything is written, since
+/// the peer would reject it unread whatever it holds.
 pub(crate) async fn auth_handshake_send(
     stream: &mut tokio::net::TcpStream,
     token: &str,
 ) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
+    check_auth_token_len(token)?;
     stream
         .write_all(&CROSS_DATA_AUTH_MAGIC)
         .await
@@ -131,6 +158,15 @@ async fn auth_handshake_reply(stream: &mut tokio::net::TcpStream, reply: u8) -> 
 /// answered with `AUTH_FAIL` here.
 async fn auth_handshake_check(stream: &mut tokio::net::TcpStream) -> Result<(), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Before reading anything: with its own token over the limit no peer can
+    // match it, and a peer holding the same token sends nothing at all, so a
+    // later check would only ever see an early EOF (#4336).
+    if let Some(own) = cross_data_auth_token()
+        && let Err(e) = check_auth_token_len(&own)
+    {
+        let _ = stream.write_all(&[AUTH_FAIL]).await;
+        return Err(e);
+    }
     let mut magic = [0u8; 9];
     stream
         .read_exact(&mut magic)
@@ -146,9 +182,11 @@ async fn auth_handshake_check(stream: &mut tokio::net::TcpStream) -> Result<(), 
         .await
         .map_err(|e| format!("auth handshake read failed: {e}"))?;
     let len = u32::from_be_bytes(len_bytes) as usize;
-    if len > 4096 {
+    if len > MAX_AUTH_TOKEN_LEN {
         let _ = stream.write_all(&[AUTH_FAIL]).await;
-        return Err(format!("auth token too long ({len} bytes)"));
+        return Err(format!(
+            "peer auth token too long ({len} bytes, limit {MAX_AUTH_TOKEN_LEN})"
+        ));
     }
     let mut token = vec![0u8; len];
     stream
