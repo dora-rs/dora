@@ -94,14 +94,15 @@ fn restart_backoff(
 /// How often a restart backoff re-checks whether the restart was cancelled.
 const RESTART_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// The restarts a node has used in its current `restart_window`.
+/// The restarts a node has used in its current fixed `restart_window`.
 ///
-/// The window opens at the first restart in it, not at spawn:
-/// `docs/fault-tolerance.md` measures it "from the first restart in the
-/// current window". With a spawn anchor, a node that ran for most of a window
-/// and then crash-looped spent part of its budget in that window and got a
-/// fresh one moments later, so a burst could get up to twice `max_restarts`
-/// restarts.
+/// The window opens at the first restart in it, not at spawn, matching
+/// `docs/fault-tolerance.md` ("measured from the first restart in the current
+/// window"). With a spawn anchor, a node that ran cleanly for most of a window
+/// and then started crash-looping spent part of its budget in that first window
+/// and immediately got a fresh one. Because this is still a fixed window rather
+/// than a sliding one, a burst that straddles the end of a window opened by an
+/// earlier crash will still open a new window once `restart_window` elapses.
 #[derive(Debug, Default)]
 struct RestartWindow {
     start: Option<tokio::time::Instant>,
