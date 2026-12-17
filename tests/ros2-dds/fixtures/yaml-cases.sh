@@ -22,7 +22,12 @@ yaml_case() {
     yaml-service-client-dropped) set -- yaml-bridge-service/dataflow-client.yml "service_peer.py server --drop 4-6 --delay 0.5 --expect-requests 7" client service /add_two_ints "Received response to request 7: sum = 77" ;;
     yaml-service-client-concurrent) set -- yaml-bridge-service/dataflow-client.yml "service_peer.py server --delay 2.5 --expect-concurrent 2" client service /add_two_ints "Received response to request 2: sum = 22" ;;
     yaml-action-server) set -- yaml-bridge-action-server/dataflow.yml "action_peer.py client --no-cancel" server action /fibonacci "" ;;
-    yaml-action-server-cancel) set -- yaml-bridge-action-server/dataflow.yml "action_peer.py client" server action /fibonacci "" ;;
+    # The handler computes one step per 250 ms tick, so the peer's default
+    # order 8 finishes ~2 s after acceptance. Order 40 leaves ~10 s for the
+    # cancel to land, well inside the peer's 20 s cancel and 30 s result
+    # timeouts, and a canceled goal still ends right away. (The handler also
+    # keeps a cancel that is delivered before its goal, #4440.)
+    yaml-action-server-cancel) set -- yaml-bridge-action-server/dataflow.yml "action_peer.py client --order 40" server action /fibonacci "" ;;
     yaml-action-server-accept) set -- yaml-bridge-action-server/dataflow-accept.yml "action_peer.py client --no-cancel" server action /fibonacci "" ;;
     yaml-action-server-reject) set -- yaml-bridge-action-server/dataflow-accept.yml "action_peer.py client --order 50 --expect-reject" server action /fibonacci "Rejected" ;;
     yaml-action-client) set -- yaml-bridge-action/dataflow.yml "action_peer.py server" client action /fibonacci "Result: sequence=" ;;
