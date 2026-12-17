@@ -268,7 +268,7 @@ fn check_not_null<E: serde::ser::Error>(
 
 /// The maximum length of a `string<=N>` (bytes) or `wstring<=N>` (UTF-16
 /// code units), or `None` for an unbounded `string`/`wstring`.
-fn string_bound(ty: &GenericString) -> Option<usize> {
+pub(crate) fn string_bound(ty: &GenericString) -> Option<usize> {
     match ty {
         GenericString::BoundedString(max) | GenericString::BoundedWString(max) => Some(*max),
         GenericString::String | GenericString::WString => None,
