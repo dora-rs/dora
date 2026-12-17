@@ -4911,3 +4911,79 @@ async fn output_closed_waits_for_a_full_publish_queue() {
         "unexpected event"
     );
 }
+
+/// `dora node remove` closes the removed producer's local consumers right
+/// away, and must do the same for consumers on other daemons. The removed
+/// node's later exit is swallowed as stale (it is gone from
+/// `running_nodes`), so it cannot publish the `OutputClosed` either; a
+/// producer that is killed, or crashes, before sending `OutputsDone` left the
+/// remote consumer's input open for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn remove_node_closes_remote_consumers() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let clock = Arc::new(HLC::default());
+    let mut daemon = daemon_reporting_to(coordinator_sender, clock.clone()).await;
+
+    let (publish_tx, mut publish_rx) = mpsc::channel(8);
+    daemon.zenoh_publish_tx = publish_tx;
+    let dataflow_id = Uuid::new_v4();
+    let node_id = NodeId::from("producer".to_string());
+    let output_id = OutputId(node_id.clone(), DataId::from("out".to_string()));
+    let mut dataflow = test_dataflow();
+    dataflow
+        .running_nodes
+        .insert(node_id.clone(), test_running_node());
+    dataflow.open_external_mappings.insert(output_id.clone());
+    daemon.running.insert(dataflow_id, dataflow);
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let _status = daemon
+        .handle_coordinator_event(
+            DaemonCoordinatorEvent::RemoveNode {
+                dataflow_id,
+                node_id: node_id.clone(),
+                grace_duration: None,
+            },
+            reply_tx,
+        )
+        .await
+        .expect("RemoveNode must not fail the daemon loop");
+    match reply_rx.await.expect("a reply must be sent") {
+        Some(DaemonCoordinatorReply::RemoveNodeResult(Ok(()))) => {}
+        other => panic!("expected RemoveNode to succeed, got {other:?}"),
+    }
+
+    let closed = publish_rx
+        .try_recv()
+        .expect("RemoveNode must publish OutputClosed for a remote-only output");
+    let event = Timestamped::<InterDaemonEvent>::deserialize_inter_daemon_event(&closed.serialized)
+        .unwrap();
+    assert!(
+        matches!(
+            event.inner,
+            InterDaemonEvent::OutputClosed { node_id: ref n, output_id: ref o, .. }
+                if *n == node_id && *o == output_id.1
+        ),
+        "unexpected event"
+    );
+
+    // The removed node keeps running through its stop grace period. An
+    // output it sends then must not be published after the close, or the
+    // remote consumer would see `Input` events on an input it was told is
+    // closed.
+    daemon
+        .send_out(
+            dataflow_id,
+            node_id.clone(),
+            output_id.1.clone(),
+            metadata::Metadata::new(clock.new_timestamp()),
+            Some(DataMessage::Vec(AVec::from_slice(128, &[1u8, 2, 3, 4]))),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        publish_rx.try_recv().is_err(),
+        "a removed node's late output must not follow its OutputClosed"
+    );
+}

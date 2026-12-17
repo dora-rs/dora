@@ -933,8 +933,46 @@ impl Daemon {
                 // no process handle to wait on). What it does not cover —
                 // stores made during the stop grace window — is picked up by
                 // the second reclaim on the dropped exit event.
+                //
+                // The same dropped exit would close the removed node's
+                // consumers on other daemons (the closure above closed only
+                // the local ones), so publish their `OutputClosed` here too.
+                // Without it, a removed producer that is killed or crashes
+                // before sending `OutputsDone` leaves a remote consumer's
+                // input open for good; a later `OutputsDone` repeats the
+                // event, which the receiving daemon ignores. The node's
+                // remote edges are then dropped, like its local `mappings`
+                // above, so an output it sends during the grace period is
+                // not published after the close.
                 if result.is_ok() {
                     self.reclaim_extensions(dataflow_id, &node_id);
+                    let remote_outputs: Vec<DataId> = self
+                        .running
+                        .get(&dataflow_id)
+                        .map(|dataflow| {
+                            dataflow
+                                .open_external_mappings
+                                .iter()
+                                .filter(|output| output.0 == node_id)
+                                .map(|output| output.1.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if let Err(err) = self
+                        .send_output_closed_events(dataflow_id, node_id.clone(), remote_outputs)
+                        .await
+                    {
+                        tracing::warn!(
+                            %dataflow_id,
+                            %node_id,
+                            "failed to close the removed node's remote outputs: {err:?}"
+                        );
+                    }
+                    if let Some(dataflow) = self.running.get_mut(&dataflow_id) {
+                        dataflow
+                            .open_external_mappings
+                            .retain(|output| output.0 != node_id);
+                    }
                 }
 
                 // Outside the closure because it is async. Why removal
