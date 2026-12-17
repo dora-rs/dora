@@ -3,7 +3,7 @@ use std::convert::TryFrom;
 use nom::{
     IResult, Parser,
     branch::alt,
-    bytes::complete::{is_not, tag, tag_no_case, take_while},
+    bytes::complete::{is_not, tag, tag_no_case, take_while1},
     character::complete::{char, digit1, hex_digit1, none_of, oct_digit1, one_of, space0},
     combinator::{eof, map, map_res, opt, recognize, rest, success, value, verify},
     multi::{many0, separated_list1},
@@ -83,9 +83,10 @@ fn integer_literal(s: &str) -> IResult<&str, i128> {
             (
                 flag_if_exist,
                 tag_no_case("0b"),
-                separated_list1(char('_'), take_while(|c| c == '0' || c == '1')),
+                opt(char('_')),
+                separated_list1(char('_'), take_while1(|c| c == '0' || c == '1')),
             ),
-            |(flag, _, digits)| i128::from_str_radix(&format!("{}{}", flag, digits.join("")), 2),
+            |(flag, _, _, digits)| i128::from_str_radix(&format!("{}{}", flag, digits.join("")), 2),
         ),
         map_res(
             (
@@ -388,5 +389,21 @@ mod test {
         assert!(basic_type_sequence(BasicType::I32, "[,]").is_err());
         assert!(string_literal_sequence("[,]").is_err());
         Ok(())
+    }
+    #[test]
+    fn test_binary_integer_literal_underscores() {
+        // Valid binary literals (including a single underscore after the 0b prefix, per rosidl)
+        assert_eq!(integer_literal("0b0").unwrap(), ("", 0));
+        assert_eq!(integer_literal("0b1010").unwrap(), ("", 0b1010));
+        assert_eq!(integer_literal("0b1010_0101").unwrap(), ("", 0b1010_0101));
+        assert_eq!(integer_literal("0B10_11").unwrap(), ("", 0b1011));
+        assert_eq!(integer_literal("-0b1_0").unwrap(), ("", -2));
+        assert_eq!(integer_literal("0b_1").unwrap(), ("", 1));
+
+        // Malformed underscores must leave unparsed input behind
+        assert_eq!(integer_literal("0b1_").unwrap(), ("_", 1));
+        assert_eq!(integer_literal("0b1__0").unwrap(), ("__0", 1));
+        assert_eq!(integer_literal("0b__1").unwrap(), ("b__1", 0));
+        assert_eq!(integer_literal("0b_").unwrap(), ("b_", 0));
     }
 }
