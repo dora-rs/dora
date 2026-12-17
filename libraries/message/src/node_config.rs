@@ -170,14 +170,18 @@ pub struct RuntimeConfigV2Parts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon_to_node::{NodeConfig, RuntimeConfig};
+    use crate::daemon_to_node::{NodeConfig, RequiredAcker, RuntimeConfig};
 
+    /// A config with every field set to a non-default value.
     fn v2() -> NodeConfigV2 {
         let mut config = NodeConfigV2::new(
             uuid::Uuid::from_u128(7),
             "node".to_owned().into(),
-            Default::default(),
-            Some(DaemonCommunication::Interactive),
+            serde_yaml::from_str("inputs:\n  tick: dora/timer/millis/10\noutputs: [out]\n")
+                .unwrap(),
+            Some(DaemonCommunication::Tcp {
+                socket_addr: "127.0.0.1:1234".parse().unwrap(),
+            }),
             serde_yaml::Value::String("descriptor".into()),
             true,
         );
@@ -187,45 +191,46 @@ mod tests {
             DataId::from("out".to_owned()),
             OutputRouting {
                 daemon_only: true,
-                ..Default::default()
+                required_ackers: [RequiredAcker {
+                    node_id: "sink".to_owned().into(),
+                    input_id: DataId::from("in".to_owned()),
+                }]
+                .into(),
             },
         )]));
         config
     }
 
-    fn assert_same(old: &NodeConfig, new: &NodeConfigV2) {
-        assert_eq!(old.dataflow_id, new.dataflow_id);
-        assert_eq!(old.node_id, new.node_id);
-        assert!(matches!(
-            old.daemon_communication,
-            Some(DaemonCommunication::Interactive)
-        ));
-        assert_eq!(old.dataflow_descriptor, new.dataflow_descriptor);
-        assert_eq!(old.dynamic, new.dynamic);
-        assert_eq!(old.write_events_to, new.write_events_to);
-        assert_eq!(old.restart_count, new.restart_count);
-        assert_eq!(old.output_routing, new.output_routing);
+    /// `T` decodes what `U` encodes, and encodes it again to the same text,
+    /// in YAML (the env variables) and JSON (the dynamic-node reply).
+    fn assert_same_shape<T, U>(value: &U)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+        U: serde::Serialize,
+    {
+        let yaml = serde_yaml::to_string(value).unwrap();
+        let decoded: T = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(serde_yaml::to_string(&decoded).unwrap(), yaml);
+        let json = serde_json::to_string(value).unwrap();
+        let decoded: T = serde_json::from_str(&json).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
     }
 
     #[test]
-    fn yaml_matches_node_config_both_ways() {
+    fn node_config_has_the_legacy_shape_both_ways() {
         let new = v2();
-        let old: NodeConfig = serde_yaml::from_str(&serde_yaml::to_string(&new).unwrap()).unwrap();
-        assert_same(&old, &new);
-        let back: NodeConfigV2 =
-            serde_yaml::from_str(&serde_yaml::to_string(&old).unwrap()).unwrap();
-        assert_same(&old, &back);
+        assert_same_shape::<NodeConfig, _>(&new);
+        let old: NodeConfig = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_same_shape::<NodeConfigV2, _>(&old);
     }
 
     #[test]
-    fn yaml_matches_runtime_config_both_ways() {
+    fn runtime_config_has_the_legacy_shape_both_ways() {
         let new = RuntimeConfigV2::new(v2(), Vec::new());
+        assert_same_shape::<RuntimeConfig, _>(&new);
         let old: RuntimeConfig =
-            serde_yaml::from_str(&serde_yaml::to_string(&new).unwrap()).unwrap();
-        assert_same(&old.node, &new.node);
-        let back: RuntimeConfigV2 =
-            serde_yaml::from_str(&serde_yaml::to_string(&old).unwrap()).unwrap();
-        assert_same(&old.node, &back.node);
+            serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_same_shape::<RuntimeConfigV2, _>(&old);
     }
 
     #[test]

@@ -777,92 +777,122 @@ NON_POSTCARD_MODULES = {
     "ws_protocol",
 }
 
-# Named-field modules whose readers and writers are built separately, so a
-# newer reader must decode an older writer's output: a node built against a
-# newer `dora-node-api` is spawned by an older daemon. A struct field added
-# there must be optional on decode (`#[serde(default)]`, or an `Option`),
-# otherwise the newer side rejects the older side's config. Elsewhere an
-# added named field stays a note.
+# Types whose readers and writers are built separately, so a newer reader
+# must decode what an older writer sends and the other way round: a node built
+# against a newer `dora-node-api` is spawned by an older daemon, and a node
+# built against an older one by a newer daemon. So every field must stay
+# optional on decode once it was (`#[serde(default)]`, or an `Option` without
+# a custom deserializer), a new field must be optional, and a new enum variant
+# breaks the older reader. Elsewhere in the JSON modules an added named field
+# stays a note.
 DEFAULT_REQUIRED_MODULES = {"node_config"}
 # The same rule for single types elsewhere; for an enum it applies to the
 # fields of its struct variants.
 DEFAULT_REQUIRED_TYPES = {"dynamic_node::DynamicNodeConfigReplyV2"}
+
+# A type that replaced an older type with the same serialized shape. Until a
+# release carries the new type, the baseline only has its predecessor, which
+# older peers still send and read, so the new type is checked against it.
+WIRE_PREDECESSORS = {
+    "node_config::NodeConfigV2": "daemon_to_node::NodeConfig",
+    "node_config::RuntimeConfigV2": "daemon_to_node::RuntimeConfig",
+    "dynamic_node::DynamicNodeConfigReplyV2": "dynamic_node::DynamicNodeConfigReply",
+}
+# Inside a substituted type, other replacement types are spelled by their
+# predecessors' names, so `node: NodeConfigV2` matches `node: NodeConfig`.
+PREDECESSOR_NAMES = {
+    name.split("::")[-1]: predecessor.split("::")[-1]
+    for name, predecessor in WIRE_PREDECESSORS.items()
+}
+PREDECESSOR_NAME_RE = re.compile(r"\b(" + "|".join(map(re.escape, PREDECESSOR_NAMES)) + r")\b")
 
 
 def requires_defaults(name: str) -> bool:
     return name.split("::")[0] in DEFAULT_REQUIRED_MODULES or name in DEFAULT_REQUIRED_TYPES
 
 
-def variant_fields(members: list[str]) -> dict[str, list[str]]:
-    """`variant -> field names` for the struct variants among `members`."""
-    out = {}
-    for member in members:
-        if m := VARIANT_BODY_RE.match(member):
-            out[m.group(1)] = field_names(split_top_level(m.group(2)))
-    return out
-
-
-def diff_variant_defaults(owner: str, old_type: dict, new_type: dict) -> list[Finding]:
-    """A field added to an existing struct variant must be optional on decode."""
-    findings = []
-    old_variants = variant_fields(old_type["members"])
-    for variant, fields in variant_fields(new_type["members"]).items():
-        for field in fields:
-            if (
-                variant in old_variants
-                and field not in old_variants[variant]
-                and f"{variant}.{field}" not in new_type.get("optional", [])
-            ):
-                findings.append(
-                    Finding(
-                        BREAK,
-                        f"{owner} variant `{variant}` field `{field}` was added "
-                        "without #[serde(default)] (and is not an Option), so a "
-                        "newer reader rejects what an older writer sends",
-                    )
-                )
-    return findings
-
-# A type that replaced an older type with the
-# same serialized shape. Until a release carries the new type, the baseline
-# only has its predecessor, and older peers still send and read that one, so
-# the new type is checked against it.
-WIRE_PREDECESSORS = {
-    "node_config::NodeConfigV2": "daemon_to_node::NodeConfig",
-    "node_config::RuntimeConfigV2": "daemon_to_node::RuntimeConfig",
-    "dynamic_node::DynamicNodeConfigReplyV2": "dynamic_node::DynamicNodeConfigReply",
-}
-
-
 def field_names(members: list[str]) -> list[str]:
     return [m.partition(":")[0].strip() for m in members]
 
 
-def diff_named_fields(owner: str, old_type: dict, new_type: dict) -> list[Finding]:
-    """Field additions and removals that break decoding between separately
-    built peers of a named-field struct (see DEFAULT_REQUIRED_MODULES)."""
+def variant_name(member: str) -> str:
+    return re.match(r"\w*", member).group(0)
+
+
+def variant_bodies(members: list[str]) -> dict[str, list[str]]:
+    """`variant -> its fields` for the struct variants among `members`."""
+    return {
+        m.group(1): [f for f in split_top_level(m.group(2)) if f.strip()]
+        for member in members
+        if (m := VARIANT_BODY_RE.match(member))
+    }
+
+
+def diff_optional_fields(
+    owner: str,
+    old_fields: list[str],
+    new_fields: list[str],
+    old_optional: list[str],
+    new_optional: list[str],
+) -> list[Finding]:
+    """A field a newer reader requires but an older writer may leave out."""
     findings = []
-    old_names = field_names(old_type["members"])
-    new_names = field_names(new_type["members"])
-    for field in new_names:
-        if field not in old_names and field not in new_type.get("optional", []):
+    old_names = field_names(old_fields)
+    for name in field_names(new_fields):
+        if name in new_optional:
+            continue
+        if name not in old_names:
+            problem = "was added without #[serde(default)] (and is not a plain Option)"
+        elif name in old_optional:
+            problem = "is no longer optional on decode"
+        else:
+            continue
+        findings.append(
+            Finding(
+                BREAK,
+                f"{owner} field `{name}` {problem}, so a newer reader rejects "
+                "what an older writer sends",
+            )
+        )
+    return findings
+
+
+def diff_required_defaults(name: str, old_type: dict, new_type: dict) -> list[Finding]:
+    """The `DEFAULT_REQUIRED_MODULES` / `_TYPES` rule for one type."""
+    owner = f"`{name}`"
+    old_optional, new_optional = old_type.get("optional", []), new_type.get("optional", [])
+    if old_type["kind"] == "struct":
+        return diff_optional_fields(
+            owner, old_type["members"], new_type["members"], old_optional, new_optional
+        )
+    findings = []
+    old_variants = {variant_name(m) for m in old_type["members"]}
+    for member in new_type["members"]:
+        if variant_name(member) not in old_variants:
             findings.append(
                 Finding(
                     BREAK,
-                    f"{owner} field `{field}` was added without #[serde(default)] "
-                    "(and is not an Option), so a newer reader rejects what an "
-                    "older writer sends",
+                    f"{owner} variant `{variant_name(member)}` was added, which an "
+                    "older reader cannot decode",
                 )
             )
-    for field in old_names:
-        if field not in new_names and field not in old_type.get("optional", []):
-            findings.append(
-                Finding(
-                    BREAK,
-                    f"{owner} field `{field}` was removed, but older readers "
-                    "require it",
-                )
+    old_bodies = variant_bodies(old_type["members"])
+    for variant, fields in variant_bodies(new_type["members"]).items():
+        if variant not in old_bodies:
+            continue
+
+        def of_variant(optional: list[str], variant: str = variant) -> list[str]:
+            return [o.split(".", 1)[1] for o in optional if o.startswith(f"{variant}.")]
+
+        findings.extend(
+            diff_optional_fields(
+                f"{owner} variant `{variant}`",
+                old_bodies[variant],
+                fields,
+                of_variant(old_optional),
+                of_variant(new_optional),
             )
+        )
     return findings
 
 
@@ -875,6 +905,16 @@ SERDE_WIRE_KEYS = (
     "untagged",
     "content",
     "with",
+    "serialize_with",
+    "deserialize_with",
+    "skip_serializing",
+    "skip_serializing_if",
+    "skip_deserializing",
+    "deny_unknown_fields",
+    "transparent",
+    "from",
+    "try_from",
+    "into",
 )
 
 
@@ -905,21 +945,21 @@ def serde_wire_attrs(attrs: str) -> list[str]:
     `default`, `alias` and friends only widen decoding, so they are dropped:
     treating them as changes would fail the gate on a strictly compatible edit.
     """
-    kept = []
-    for attr in re.findall(r"#\[serde\(([^\]]*)\)\]", attrs):
-        for part in split_top_level(attr):
-            if part.split("=")[0].strip() in SERDE_WIRE_KEYS:
-                kept.append(collapse_ws(part))
-    return sorted(kept)
+    return sorted(collapse_ws(part) for key, part in serde_parts(attrs) if key in SERDE_WIRE_KEYS)
+
+
+def serde_parts(attrs: str) -> list[tuple[str, str]]:
+    """`(key, part)` for each item of the `#[serde(...)]` attributes in `attrs`."""
+    return [
+        (part.split("=")[0].strip(), part)
+        for attr in re.findall(r"#\[serde\(([^\]]*)\)\]", attrs)
+        for part in split_top_level(attr)
+    ]
 
 
 def has_serde_default(attrs: str) -> bool:
     """Whether `attrs` hold a serde `default` (bare or `default = "path"`)."""
-    return any(
-        part.split("=")[0].strip() == "default"
-        for attr in re.findall(r"#\[serde\(([^\]]*)\)\]", attrs)
-        for part in split_top_level(attr)
-    )
+    return any(key == "default" for key, _ in serde_parts(attrs))
 
 
 def optional_fields(entries: list[str], container_default: bool) -> list[str]:
@@ -927,7 +967,12 @@ def optional_fields(entries: list[str], container_default: bool) -> list[str]:
     names = []
     for entry in entries:
         name, _, ty = normalize_member(entry).partition(":")
-        if container_default or has_serde_default(entry) or ty.strip().startswith("Option<"):
+        # serde treats a missing `Option` as `None` only without a custom
+        # deserializer.
+        plain_option = ty.strip().startswith("Option<") and not any(
+            key in ("with", "deserialize_with") for key, _ in serde_parts(entry)
+        )
+        if container_default or has_serde_default(entry) or plain_option:
             names.append(name.strip())
     return names
 
@@ -935,6 +980,14 @@ def optional_fields(entries: list[str], container_default: bool) -> list[str]:
 def normalize_member(entry: str) -> str:
     """A member as the wire sees it: name, type, and the serde keys that move
     bytes."""
+    attrs, after = collect_attribute_run(entry, 0)
+    if variant := VARIANT_BODY_RE.match(entry[after:].strip()):
+        # A struct variant: each field keeps its own serde keys, so the
+        # variant's body can still be split into fields.
+        fields = [normalize_member(f) for f in split_top_level(variant.group(2)) if f.strip()]
+        kept = serde_wire_attrs(" ".join(attrs))
+        suffix = f" [serde: {', '.join(kept)}]" if kept else ""
+        return f"{variant.group(1)} {{ {', '.join(fields)} }}{suffix}"
     kept = serde_wire_attrs(entry)
     entry = collapse_ws(re.sub(r"#\[[^\]]*\]", " ", entry))
     entry = re.sub(r"^pub(\([^)]*\))?\s+", "", entry)
@@ -1066,35 +1119,24 @@ def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]
     """Findings between two `parse_wire_types` results."""
     findings: list[Finding] = []
     # A replacement type the baseline doesn't have yet is checked in full
-    # against the type it replaces, which older peers still send and read.
-    # Inside such a type, other replacement types are spelled by their
-    # predecessors' names, so `node: NodeConfigV2` matches `node: NodeConfig`.
+    # against the type it replaces (see WIRE_PREDECESSORS).
     substituted = {
         name: predecessor
         for name, predecessor in WIRE_PREDECESSORS.items()
         if name in new and name not in old and predecessor in old
     }
-    if substituted:
-        renames = {
-            name.split("::")[-1]: predecessor.split("::")[-1]
-            for name, predecessor in WIRE_PREDECESSORS.items()
-        }
 
-        def respell(member: str) -> str:
-            return re.sub(
-                r"\b(" + "|".join(map(re.escape, renames)) + r")\b",
-                lambda m: renames[m.group(1)],
-                member,
-            )
+    def respell(member: str) -> str:
+        return PREDECESSOR_NAME_RE.sub(lambda m: PREDECESSOR_NAMES[m.group(1)], member)
 
-        old = {**old, **{name: old[pred] for name, pred in substituted.items()}}
-        new = {
-            **new,
-            **{
-                name: {**new[name], "members": [respell(m) for m in new[name]["members"]]}
-                for name in substituted
-            },
-        }
+    old = {**old, **{name: old[pred] for name, pred in substituted.items()}}
+    new = {
+        **new,
+        **{
+            name: {**new[name], "members": [respell(m) for m in new[name]["members"]]}
+            for name in substituted
+        },
+    }
     for name, old_type in old.items():
         if name not in new:
             findings.append(Finding(BREAK, f"`{name}` removed from the wire protocol"))
@@ -1161,10 +1203,7 @@ def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]
             )
         )
         if requires_defaults(name):
-            if old_type["kind"] == "struct":
-                findings.extend(diff_named_fields(f"`{name}`", old_type, new_type))
-            else:
-                findings.extend(diff_variant_defaults(f"`{name}`", old_type, new_type))
+            findings.extend(diff_required_defaults(name, old_type, new_type))
     return findings
 
 

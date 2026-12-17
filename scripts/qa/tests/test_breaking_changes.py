@@ -398,6 +398,60 @@ class JsonVariantBodyTest(unittest.TestCase):
             )
             self.assertEqual(any(f.level == BREAK for f in findings), breaks, (extra, findings))
 
+    def test_node_config_decode_rules(self):
+        # Edits to a node_config struct that a separately built peer cannot
+        # decode, and compatible ones.
+        base = "#[derive(Deserialize)]{container} pub struct NodeConfigV2 {{ {fields} }}"
+        old_fields = "a: u8, #[serde(default)] b: u8"
+        for container, fields, breaks in [
+            ("", old_fields, False),
+            (" #[serde(deny_unknown_fields)]", old_fields, True),
+            ("", '#[serde(skip_serializing_if = "is_zero")] a: u8, #[serde(default)] b: u8', True),
+            ("", "#[serde(skip_serializing)] a: u8, #[serde(default)] b: u8", True),
+            ("", '#[serde(deserialize_with = "de")] a: u8, #[serde(default)] b: u8', True),
+            # `default` removed from an existing field
+            ("", "a: u8, b: u8", True),
+            ("", old_fields + ", c: Option<u8>", False),
+            ("", old_fields + ', #[serde(deserialize_with = "de")] c: Option<u8>', True),
+            ("", old_fields + ', #[serde(default, with = "w")] c: Option<u8>', False),
+        ]:
+            findings = diff_wire_types(
+                parse_wire_types({"node_config.rs": base.format(container="", fields=old_fields)}),
+                parse_wire_types(
+                    {"node_config.rs": base.format(container=container, fields=fields)}
+                ),
+            )
+            self.assertEqual(
+                any(f.level == BREAK for f in findings), breaks, (container, fields, findings)
+            )
+
+    def test_v2_reply_decode_rules(self):
+        reply = (
+            "#[derive(Serialize)] #[non_exhaustive] pub enum DynamicNodeConfigReplyV2"
+            " {{ #[non_exhaustive] NodeConfig {{ result: u8, #[serde(default)] z: u8{extra} }}{more} }}"
+        )
+        for extra, more, breaks in [
+            (', #[serde(default, with = "w")] d: u8', "", False),
+            (', #[serde(rename = "e")] d: Option<u8>', "", False),
+            ("", ", Other { x: u8 }", True),
+            ("", ", Unit", True),
+        ]:
+            findings = diff_wire_types(
+                parse_wire_types({"dynamic_node.rs": reply.format(extra="", more="")}),
+                parse_wire_types({"dynamic_node.rs": reply.format(extra=extra, more=more)}),
+            )
+            self.assertEqual(
+                any(f.level == BREAK for f in findings), breaks, (extra, more, findings)
+            )
+        # `default` removed from an existing variant field
+        findings = diff_wire_types(
+            parse_wire_types({"dynamic_node.rs": reply.format(extra="", more="")}),
+            parse_wire_types(
+                {"dynamic_node.rs": reply.format(extra="", more="").replace("#[serde(default)] z", "z")}
+            ),
+        )
+        self.assertTrue(any(f.level == BREAK for f in findings), findings)
+
     def test_dispatch_is_keyed_on_the_module(self):
         # Through the real differ: the same struct-variant field addition is
         # a WARN in a JSON-framed module and a BREAK in a postcard one.

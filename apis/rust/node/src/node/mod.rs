@@ -2849,9 +2849,12 @@ impl DoraNodeBuilder {
                     "failed to get node config from daemon: {capped}"
                 )))
             }
-            other => Err(NodeError::Init(format!(
-                "unexpected node config reply from daemon: {other:?}"
-            ))),
+            other => {
+                let capped: String = format!("{other:?}").chars().take(512).collect();
+                Err(NodeError::Init(format!(
+                    "unexpected node config reply from daemon: {capped}"
+                )))
+            }
         }
     }
 }

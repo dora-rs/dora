@@ -22,9 +22,10 @@ pub enum DynamicNodeConfigReply {
 /// The daemon's reply to a dynamic node's config request.
 ///
 /// Same JSON shape as [`DynamicNodeConfigReply`], but carries a
-/// [`NodeConfigV2`], which can gain fields in a minor release. Build it with
-/// [`DynamicNodeConfigReplyV2::node_config`]; match it with
-/// `DynamicNodeConfigReplyV2::NodeConfig { result, zenoh, .. }`.
+/// [`NodeConfigV2`], which can gain fields in a minor release. The enum and
+/// its variant are `#[non_exhaustive]`: outside this crate, match it with
+/// `DynamicNodeConfigReplyV2::NodeConfig { result, zenoh, .. }` plus a `_`
+/// arm.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum DynamicNodeConfigReplyV2 {
@@ -96,46 +97,56 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_client_accepts_v2_reply() {
-        let config = NodeConfigV2::new(
-            uuid::Uuid::nil(),
-            "dynamic".to_owned().into(),
-            Default::default(),
-            None,
-            serde_yaml::Value::Null,
-            true,
-        );
-        let reply = DynamicNodeConfigReplyV2::node_config(Ok(config), Some(peering()));
-        let encoded = serde_json::to_vec(&reply).unwrap();
-        let DynamicNodeConfigReply::NodeConfig { result, zenoh } =
-            serde_json::from_slice(&encoded).unwrap();
-        assert!(result.unwrap().dynamic);
-        assert_eq!(zenoh, Some(peering()));
-        let old: DaemonReply = serde_json::from_slice(&encoded).unwrap();
-        assert!(matches!(old, DaemonReply::NodeConfig { result: Ok(c) } if c.dynamic));
+    fn replies() -> Vec<(Result<NodeConfig, String>, Option<DynamicNodePeering>)> {
+        let mut out = Vec::new();
+        for zenoh in [None, Some(peering())] {
+            out.push((Ok(config()), zenoh.clone()));
+            out.push((Err("no node with ID `dynamic`".into()), zenoh));
+        }
+        out
+    }
+
+    fn to_v2(config: NodeConfig) -> NodeConfigV2 {
+        serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap()
     }
 
     #[test]
-    fn v2_client_accepts_legacy_replies() {
-        for zenoh in [None, Some(peering())] {
-            for result in [Ok(config()), Err("no node with ID `dynamic`".into())] {
-                let success = result.is_ok();
-                let encoded = serde_json::to_vec(&DynamicNodeConfigReply::NodeConfig {
-                    result,
-                    zenoh: zenoh.clone(),
-                })
-                .unwrap();
-                let DynamicNodeConfigReplyV2::NodeConfig {
-                    result,
-                    zenoh: decoded,
-                } = serde_json::from_slice(&encoded).unwrap();
-                assert_eq!(result.is_ok(), success);
-                if let Ok(config) = result {
-                    assert!(config.dynamic);
-                }
-                assert_eq!(decoded, zenoh);
-            }
+    fn v2_reply_has_the_legacy_json() {
+        // Byte-identical JSON, so each side decodes the other's replies.
+        for (result, zenoh) in replies() {
+            let legacy = serde_json::to_string(&DynamicNodeConfigReply::NodeConfig {
+                result: result.clone(),
+                zenoh: zenoh.clone(),
+            })
+            .unwrap();
+            let v2 = serde_json::to_string(&DynamicNodeConfigReplyV2::node_config(
+                result.map(to_v2),
+                zenoh,
+            ))
+            .unwrap();
+            assert_eq!(v2, legacy);
+            let decoded: DynamicNodeConfigReplyV2 = serde_json::from_str(&legacy).unwrap();
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), legacy);
+        }
+    }
+
+    #[test]
+    fn legacy_daemon_reply_and_v2_reply_decode_each_other() {
+        for (result, zenoh) in replies() {
+            let success = result.is_ok();
+            let v2 = serde_json::to_vec(&DynamicNodeConfigReplyV2::node_config(
+                result.clone().map(to_v2),
+                zenoh,
+            ))
+            .unwrap();
+            let old: DaemonReply = serde_json::from_slice(&v2).unwrap();
+            assert!(matches!(old, DaemonReply::NodeConfig { result } if result.is_ok() == success));
+
+            let old = serde_json::to_vec(&DaemonReply::NodeConfig { result }).unwrap();
+            let DynamicNodeConfigReplyV2::NodeConfig { result, zenoh } =
+                serde_json::from_slice(&old).unwrap();
+            assert_eq!(result.is_ok(), success);
+            assert!(zenoh.is_none());
         }
     }
 
