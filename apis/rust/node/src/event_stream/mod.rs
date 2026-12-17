@@ -2239,11 +2239,22 @@ pub enum TryRecvError {
 struct ZBytesAllocation(zenoh::bytes::ZBytes);
 impl std::panic::RefUnwindSafe for ZBytesAllocation {}
 
-/// Wrap a zenoh payload as an Arrow `Buffer` — aliasing the zenoh SHM mapping
-/// for borrowed payloads (zero-copy), owning the materialized `Vec` otherwise.
+/// Wrap a zenoh payload as an Arrow `Buffer` — aliasing a zenoh SHM mapping
+/// (zero-copy), owning the materialized `Vec` for a multi-slice payload, and
+/// copying any other borrowed payload.
+///
+/// A borrowed non-SHM payload is a heap `put` decoded from a single receive
+/// batch, so it points into one of zenoh's pooled batch buffers, shared with
+/// other messages; aliasing it would keep that whole buffer out of the pool
+/// for as long as the decoded input is retained. The copy is bounded by the
+/// batch size (a larger payload is fragmented, reassembled from several
+/// slices and so arrives as `Cow::Owned`), and `Buffer::from` aligns it so
+/// `align_for_decode` does not copy again.
 fn zenoh_payload_to_buffer(payload: zenoh::bytes::ZBytes) -> arrow::buffer::Buffer {
     use std::ptr::NonNull;
+    let copy = payload.as_shm().is_none();
     match payload.to_bytes() {
+        std::borrow::Cow::Borrowed(slice) if copy => arrow::buffer::Buffer::from(slice),
         std::borrow::Cow::Borrowed(slice) => {
             let ptr =
                 NonNull::new(slice.as_ptr() as *mut u8).expect("zenoh SHM payload ptr is null");
@@ -2265,12 +2276,11 @@ fn zenoh_payload_to_buffer(payload: zenoh::bytes::ZBytes) -> arrow::buffer::Buff
 
 /// Copy an `@schema` sample's payload into a buffer the decoder can retain.
 ///
-/// Unlike [`zenoh_payload_to_buffer`], this never borrows: the decoder keeps
-/// schemas for as long as the input lives (up to its retained-set size), and
-/// a view of a heap-`put` sample points into one of zenoh's receive batch
-/// buffers. Retaining that view would keep the whole batch buffer (up to the
-/// link MTU) out of zenoh's pool per schema, for a payload of a few hundred
-/// bytes. `prime_in_band` copies for the same reason.
+/// Unlike [`zenoh_payload_to_buffer`], this never borrows, not even an SHM
+/// payload: the decoder keeps schemas for as long as the input lives (up to
+/// its retained-set size), so a view would pin the sample's backing memory
+/// for that long, for a payload of a few hundred bytes. `prime_in_band`
+/// copies for the same reason.
 fn schema_sample_to_buffer(payload: &zenoh::bytes::ZBytes) -> arrow::buffer::Buffer {
     arrow::buffer::Buffer::from_vec(payload.to_bytes().into_owned())
 }
@@ -2804,9 +2814,6 @@ mod tests {
 
         let payload = zenoh::bytes::ZBytes::from(schema.to_vec());
         let backing = payload.to_bytes().as_ptr();
-        // The data path's conversion borrows; that is what makes the copy
-        // necessary here.
-        assert_eq!(zenoh_payload_to_buffer(payload.clone()).as_ptr(), backing);
 
         let mut decoder = InputDecoder::new();
         prime_from_schema_sample(&mut decoder, &payload).unwrap();
@@ -2818,6 +2825,30 @@ mod tests {
             retained.as_ptr(),
             backing,
             "the decoder must not retain a view of the zenoh payload"
+        );
+    }
+
+    /// A heap (non-SHM) zenoh payload points into one of zenoh's receive
+    /// batch buffers; the data path must copy it rather than alias it, or a
+    /// retained input keeps the whole batch buffer out of zenoh's pool.
+    #[test]
+    fn a_heap_zenoh_payload_is_copied_not_aliased() {
+        let payload = zenoh::bytes::ZBytes::from(vec![7u8; 200]);
+        let backing = match payload.to_bytes() {
+            std::borrow::Cow::Borrowed(slice) => slice.as_ptr(),
+            std::borrow::Cow::Owned(_) => panic!("a single-slice payload must borrow"),
+        };
+        let buffer = zenoh_payload_to_buffer(payload.clone());
+        assert_eq!(buffer.as_slice(), &[7u8; 200][..]);
+        assert_ne!(
+            buffer.as_ptr(),
+            backing,
+            "a heap zenoh payload must not be aliased by the decoded buffer"
+        );
+        assert_eq!(
+            buffer.as_ptr().align_offset(8),
+            0,
+            "the copy must already satisfy align_for_decode"
         );
     }
 
