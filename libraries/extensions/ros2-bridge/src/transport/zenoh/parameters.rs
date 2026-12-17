@@ -35,7 +35,7 @@ use super::{
 };
 use crate::transport::parameters::{
     PARAMETER_QOS_DEPTH, ParameterEvents, ParameterService as Service, check_target,
-    parameters_qos, spawn_event_pump,
+    deadline_after, parameters_qos, spawn_event_pump,
 };
 
 /// The built-in parameter every node has, as ros2-client declares it.
@@ -550,7 +550,7 @@ impl ParameterClient {
         node: &Node,
         timeout: Duration,
     ) -> Result<(), ParameterError> {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         for (_, _, token) in &self.services {
             wait_for_service(
                 node.graph(),

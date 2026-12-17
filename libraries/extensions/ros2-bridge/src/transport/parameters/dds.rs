@@ -118,7 +118,7 @@ impl DdsParameterClient {
         node: &ros2_client::Node,
         timeout: Duration,
     ) -> Result<(), String> {
-        let deadline = Instant::now() + timeout;
+        let deadline = super::deadline_after(timeout);
         self.wait_for_matches(node, timeout).await?;
         // The services are independent, so they warm up together.
         futures::try_join!(
