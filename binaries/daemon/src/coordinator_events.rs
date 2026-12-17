@@ -157,20 +157,22 @@ impl Daemon {
                 nodes_on_machine,
                 uv,
             }) => {
-                let base_working_dir = self.base_working_dir(local_working_dir, session_id)?;
-
-                let result = self
-                    .build_dataflow(
-                        build_id,
-                        session_id,
-                        base_working_dir,
-                        git_sources,
-                        prev_git_sources,
-                        dataflow_descriptor,
-                        nodes_on_machine,
-                        uv,
-                    )
-                    .await;
+                let result = match self.base_working_dir(local_working_dir, session_id) {
+                    Ok(base_working_dir) => {
+                        self.build_dataflow(
+                            build_id,
+                            session_id,
+                            base_working_dir,
+                            git_sources,
+                            prev_git_sources,
+                            dataflow_descriptor,
+                            nodes_on_machine,
+                            uv,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                };
                 let (trigger_result, result_task) = match result {
                     Ok(result_task) => (Ok(()), Some(result_task)),
                     Err(err) => (Err(format!("{err:?}")), None),
@@ -217,23 +219,25 @@ impl Daemon {
                 write_events_to,
                 artifact_base_url: _,
             }) => {
-                let base_working_dir = self.base_working_dir(local_working_dir, session_id)?;
-
                 // A duplicate spawn bails on the existing entry, which belongs
                 // to the live dataflow and must survive the cleanup below.
                 let already_running = self.running.contains_key(&dataflow_id);
-                let result = self
-                    .spawn_dataflow(
-                        build_id,
-                        dataflow_id,
-                        base_working_dir,
-                        nodes,
-                        dataflow_descriptor,
-                        spawn_nodes,
-                        uv,
-                        write_events_to,
-                    )
-                    .await;
+                let result = match self.base_working_dir(local_working_dir, session_id) {
+                    Ok(base_working_dir) => {
+                        self.spawn_dataflow(
+                            build_id,
+                            dataflow_id,
+                            base_working_dir,
+                            nodes,
+                            dataflow_descriptor,
+                            spawn_nodes,
+                            uv,
+                            write_events_to,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                };
                 let (trigger_result, result_task) = match result {
                     Ok(result_task) => (Ok(()), Some(result_task)),
                     Err(err) => {
