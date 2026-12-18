@@ -334,17 +334,23 @@ impl Daemon {
                 metadata,
                 data,
                 deferred_reply,
-            } => self
-                .send_out(
-                    dataflow_id,
-                    node_id,
-                    output_id,
-                    metadata,
-                    data,
-                    deferred_reply,
-                )
-                .await
-                .context("failed to send out")?,
+            } => {
+                // A failed output forward loses only this message; it must not
+                // propagate out of `handle_node_event` and tear down `run_inner`.
+                if let Err(err) = self
+                    .send_out(
+                        dataflow_id,
+                        node_id.clone(),
+                        output_id.clone(),
+                        metadata,
+                        data,
+                        deferred_reply,
+                    )
+                    .await
+                {
+                    tracing::warn!("failed to send out `{node_id}/{output_id}`: {err:#}");
+                }
+            }
             DaemonNodeEvent::OutputSent {
                 output_id,
                 metadata,
