@@ -239,6 +239,7 @@ pub(crate) fn request_kind(request: &DaemonRequest) -> &'static str {
         DaemonRequest::ExtensionLoad { .. } => "ExtensionLoad",
         DaemonRequest::ExtensionDrop { .. } => "ExtensionDrop",
         DaemonRequest::ExtensionRequest { .. } => "ExtensionRequest",
+        DaemonRequest::ReportHealth(_) => "ReportHealth",
         // `DaemonRequest` is `#[non_exhaustive]`; a variant added later that
         // this map has not been taught still gets a safe generic label.
         _ => "unknown",

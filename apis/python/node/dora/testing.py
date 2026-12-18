@@ -104,6 +104,8 @@ class MockNode:
         self.logs: list[dict[str, Any]] = []
         self.service_requests: list[dict[str, Any]] = []
         self.service_responses_sent: list[dict[str, Any]] = []
+        # One entry per health report: the reason, or None for a clear.
+        self.health_reports: list[str | None] = []
 
     def __iter__(self) -> MockNode:
         return self
@@ -290,6 +292,14 @@ class MockNode:
     def restart_count(self) -> int:
         """Return how many times this node has been restarted."""
         return self._restart_count
+
+    def report_degraded(self, reason: str) -> None:
+        """Record a Degraded report in ``health_reports``."""
+        self.health_reports.append(reason)
+
+    def clear_degraded(self) -> None:
+        """Record a cleared report (``None``) in ``health_reports``."""
+        self.health_reports.append(None)
 
     def timestamp(self) -> datetime.datetime:
         """Return the current UTC time, mirroring the HLC readout."""

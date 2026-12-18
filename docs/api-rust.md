@@ -201,6 +201,33 @@ pub fn restart_count(&self) -> u32
 pub fn dataflow_descriptor(&self) -> NodeResult<&Descriptor>
 ```
 
+#### Health Reporting
+
+A node can mark itself `Degraded` for a fault only it can see, such as a
+bridge whose remote peer went offline. The node keeps running; `dora node
+list`, `dora doctor` and `dora inspect top` show `Degraded` until the node
+clears it or restarts.
+
+```rust
+// Show this node as `Degraded`. The daemon logs `reason`, cut to
+// `NodeHealth::MAX_REASON_BYTES` (256). Reporting only on changes is enough.
+pub fn report_degraded(&mut self, reason: impl Into<String>) -> eyre::Result<()>
+
+// Clear an earlier `report_degraded`.
+pub fn clear_degraded(&mut self) -> eyre::Result<()>
+```
+
+Both fail without contacting the daemon when the daemon predates health
+reports, since such a daemon never answers the request. In
+integration-testing mode they print the report and succeed.
+
+```rust
+match peer.state() {
+    PeerState::Offline => node.report_degraded("CAN bus offline")?,
+    PeerState::Online => node.clear_degraded()?,
+}
+```
+
 #### Logging
 
 Rust nodes have two ways to emit structured logs. Both produce identical structured log entries in the daemon.

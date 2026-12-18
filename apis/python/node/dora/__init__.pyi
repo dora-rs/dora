@@ -316,6 +316,17 @@ class Node:
     def drain_dropped_extension_keys(self, namespace: str) -> list[str]:
         """Take the keys in `namespace` dropped since the last call."""
 
+    def report_degraded(self, reason: str) -> None:
+        """Mark this node `Degraded` in `dora node list`, `dora doctor` and `dora inspect top`.
+
+        The node keeps running and stays `Degraded` until clear_degraded or a
+        restart. The daemon logs `reason`, cut to 256 bytes. Raises without
+        contacting the daemon if the daemon does not support health reports.
+        """
+
+    def clear_degraded(self) -> None:
+        """Clear an earlier report_degraded, so the node shows its normal status again."""
+
     def __iter__(self) -> typing.Any:
         """Implement iter(self)."""
 
