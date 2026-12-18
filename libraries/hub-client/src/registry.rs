@@ -1,10 +1,9 @@
-//! HTTP registry transport (opt-in; there is no built-in registry).
+//! HTTP registry read transport (opt-in; there is no built-in registry).
 //!
-//! The registry base URL comes from `DORA_HUB_REGISTRY_URL` (or a CLI
-//! `--registry` override). Without one, nothing talks to an HTTP registry and
-//! unbound namespaces keep resolving through the git index. The registry speaks
-//! the same sparse-index protocol as the
-//! static catalogs: `<base>/index/<namespace>/<prefix>/<name>` returns JSON
+//! The registry base URL comes from `DORA_HUB_REGISTRY_URL`. Without it,
+//! nothing talks to an HTTP registry and unbound namespaces keep resolving
+//! through the git index. The registry speaks the same sparse-index protocol as
+//! the static catalogs: `<base>/index/<namespace>/<prefix>/<name>` returns JSON
 //! lines, one per version, each embedding the node manifest.
 //!
 //! To keep the existing resolver, lockfile and build pipeline unchanged, the
@@ -21,7 +20,7 @@
 use std::{
     collections::BTreeSet,
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -43,18 +42,12 @@ use crate::{
 pub const REGISTRY_URL_ENV: &str = "DORA_HUB_REGISTRY_URL";
 /// Explicit opt-in for cleartext HTTP to a non-loopback registry (LAN mirror).
 pub const ALLOW_INSECURE_REGISTRY_ENV: &str = "DORA_HUB_ALLOW_INSECURE_REGISTRY";
-/// Token file override (shared with the `dora-hub` client in hub-registry).
-/// Only honored for the registry named by `DORA_HUB_REGISTRY_URL`.
-pub const TOKEN_FILE_ENV: &str = "DORA_HUB_TOKEN_FILE";
-/// One-off token environment variable. Only honored for the registry named by
-/// `DORA_HUB_REGISTRY_URL`; any other `--registry` target must receive a
-/// `--token` or its own saved per-registry token.
-pub const TOKEN_ENV: &str = "DORA_HUB_TOKEN";
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound for a sparse-index response.
 const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
-/// Upper bound for small JSON responses (search, yank/publish replies).
+/// Upper bound for small JSON responses (search replies).
 const MAX_JSON_BYTES: u64 = 1024 * 1024;
 /// Upper bound for the registry's source archive download.
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
@@ -76,53 +69,9 @@ fn registry_url_from(value: Option<&str>) -> Option<String> {
         .map(|value| value.trim_end_matches('/').to_string())
 }
 
-/// The registry to use: a non-blank CLI `--registry` override, else
-/// `DORA_HUB_REGISTRY_URL`. Errors when neither is set.
-pub fn resolve_registry_url(cli_override: Option<&str>) -> eyre::Result<String> {
-    registry_url_from(cli_override)
-        .or_else(configured_registry_url)
-        .ok_or_else(|| {
-            eyre::eyre!(
-                "no Hub registry is configured: set {REGISTRY_URL_ENV}=<url> \
-                 (or pass `--registry <url>`)"
-            )
-        })
-}
-
-/// Canonical form of a registry URL for identity comparisons and token-file
-/// keys (lowercased host, default port dropped, no trailing slash), so
-/// `https://Hub.example.com/` and `https://hub.example.com` are one registry.
-fn registry_identity(url: &str) -> String {
-    let trimmed = url.trim();
-    match Url::parse(trimmed) {
-        Ok(parsed) => parsed.as_str().trim_end_matches('/').to_string(),
-        Err(_) => trimmed.trim_end_matches('/').to_string(),
-    }
-}
-
-/// Whether `registry_url` is the registry named by `DORA_HUB_REGISTRY_URL`.
-///
-/// Process-global credentials (`DORA_HUB_TOKEN`, `DORA_HUB_TOKEN_FILE`) are
-/// paired with the process-global registry URL: they are never sent to a
-/// different `--registry` target.
-pub fn is_env_registry(registry_url: &str) -> bool {
-    configured_registry_url()
-        .is_some_and(|env| registry_identity(&env) == registry_identity(registry_url))
-}
-
-/// Whether `registry_url` points at this machine (local test registries).
-pub fn is_loopback_registry(registry_url: &str) -> bool {
-    Url::parse(registry_url.trim()).is_ok_and(|url| match url.host() {
-        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    })
-}
-
 /// Validate a registry base URL before it is used for network requests.
 /// Cleartext HTTP is accepted only for loopback hosts unless the operator
-/// explicitly opts in; tokens must never travel over plaintext by accident.
+/// explicitly opts in.
 pub fn validate_registry_url(raw: &str) -> eyre::Result<Url> {
     let url = Url::parse(raw).with_context(|| format!("invalid registry URL `{raw}`"))?;
     if url.username() != "" || url.password().is_some() {
@@ -168,25 +117,22 @@ impl RegistryClient {
     /// Client for the registry named by `DORA_HUB_REGISTRY_URL`. Errors when
     /// no registry is configured; there is no built-in default.
     pub fn new(offline: bool) -> eyre::Result<Self> {
-        let base = resolve_registry_url(None)?;
+        let base = configured_registry_url().ok_or_else(|| {
+            eyre::eyre!("no Hub registry is configured: set {REGISTRY_URL_ENV}=<url>")
+        })?;
         let cache_root = default_cache_root(&base)?;
         Self::with_base(&base, cache_root, offline)
     }
 
-    /// Client for an explicit registry URL (CLI `--registry` override).
-    pub fn with_url(base: &str, offline: bool) -> eyre::Result<Self> {
-        let cache_root = default_cache_root(base)?;
-        Self::with_base(base, cache_root, offline)
-    }
-
-    /// Explicit base URL (tests, or a CLI `--registry` override).
+    /// Explicit base URL (used by tests and `RegistryClient::new`).
     pub fn with_base(base: &str, cache_root: PathBuf, offline: bool) -> eyre::Result<Self> {
         let normalized = validate_registry_url(base)?;
         let client = reqwest::blocking::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .user_agent(format!("dora-hub-client/{}", env!("CARGO_PKG_VERSION")))
-            // Never let an https:// registry redirect a token-bearing request
-            // to plaintext. Loopback test servers stay usable over http.
+            // Never let an https:// registry redirect to plaintext.
+            // Loopback test servers stay usable over http.
             .https_only(normalized.scheme() == "https")
             .build()
             .context("failed to build registry HTTP client")?;
@@ -377,54 +323,6 @@ impl RegistryClient {
             .unwrap_or_else(|| Value::Array(Vec::new()));
         serde_json::from_value(packages).context("invalid package search response from registry")
     }
-
-    /// Yank or restore a version through the registry API.
-    pub fn set_yanked(
-        &self,
-        token: &str,
-        namespace: &str,
-        name: &str,
-        version: &str,
-        yanked: bool,
-    ) -> eyre::Result<Value> {
-        let action = if yanked { "yank" } else { "unyank" };
-        let response = self
-            .client
-            .post(format!(
-                "{}/api/v1/packages/{namespace}/{name}/{version}/{action}",
-                self.base
-            ))
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
-            .send()
-            .with_context(|| format!("failed to reach registry {}", self.base))?;
-        json_response(response)
-    }
-
-    /// Upload a package archive (`tar.gz`) with the Cargo-style length-prefixed
-    /// body the registry expects.
-    pub fn publish(
-        &self,
-        token: &str,
-        metadata: &PublishMetadata,
-        archive: &[u8],
-    ) -> eyre::Result<Value> {
-        let metadata =
-            serde_json::to_vec(metadata).context("failed to serialize publish metadata")?;
-        let mut body = Vec::with_capacity(8 + metadata.len() + archive.len());
-        body.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
-        body.extend_from_slice(&metadata);
-        body.extend_from_slice(&(archive.len() as u32).to_le_bytes());
-        body.extend_from_slice(archive);
-        let response = self
-            .client
-            .put(format!("{}/api/v1/packages/new", self.base))
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(body)
-            .send()
-            .with_context(|| format!("failed to reach registry {}", self.base))?;
-        json_response(response)
-    }
 }
 
 /// A package summary returned by the registry's search API.
@@ -438,32 +336,6 @@ pub struct RegistryPackage {
     pub latest_version: Option<String>,
     #[serde(default)]
     pub downloads_total: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PublishMetadata {
-    pub namespace: String,
-    pub name: String,
-    pub version: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub license: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repository: Option<String>,
-    /// Hosting repository + commit for this version. The registry stores this
-    /// so clients can fetch the source from the project's own platform; the
-    /// uploaded archive remains the registry fallback.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<PublishSource>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PublishSource {
-    pub git: String,
-    pub rev: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subdir: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -679,111 +551,6 @@ fn json_response(response: reqwest::blocking::Response) -> eyre::Result<Value> {
             sanitize_registry_text(&body)
         )
     })
-}
-
-/// Path to the token file for `registry_url`.
-///
-/// Every registry gets its own registry-keyed file
-/// (`<config_dir>/dora/hub-token-<hash>`), so a token saved for one registry
-/// is never sent to another. `DORA_HUB_TOKEN_FILE` overrides the location, but
-/// only for the registry named by `DORA_HUB_REGISTRY_URL`: the variable is
-/// process-global, and honoring it for any `--registry` target would hand that
-/// token to whichever registry the command happens to talk to.
-pub fn token_file_for(registry_url: &str) -> PathBuf {
-    if let Ok(path) = std::env::var(TOKEN_FILE_ENV)
-        && !path.trim().is_empty()
-        && is_env_registry(registry_url)
-    {
-        return PathBuf::from(path);
-    }
-    let identity = registry_identity(registry_url);
-    let config_dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    let key = &sha256_hex(identity.as_bytes())[..16];
-    config_dir.join("dora").join(format!("hub-token-{key}"))
-}
-
-pub fn read_saved_token_for(registry_url: &str) -> eyre::Result<Option<String>> {
-    let path = token_file_for(registry_url);
-    match fs::read_to_string(&path) {
-        Ok(token) => {
-            let token = token.trim().to_string();
-            Ok((!token.is_empty()).then_some(token))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("failed to read `{}`", path.display())),
-    }
-}
-
-/// Read `DORA_HUB_TOKEN`, but only for the registry named by
-/// `DORA_HUB_REGISTRY_URL`.
-///
-/// The environment is process-global: honoring the token for an arbitrary
-/// `--registry` target would send it to whatever registry that flag names.
-pub fn read_env_token_for(registry_url: &str) -> Option<String> {
-    if !is_env_registry(registry_url) {
-        return None;
-    }
-    std::env::var(TOKEN_ENV)
-        .ok()
-        .map(|token| token.trim().to_string())
-        .filter(|token| !token.is_empty())
-}
-
-pub fn save_token_for(registry_url: &str, token: &str) -> eyre::Result<PathBuf> {
-    let path = token_file_for(registry_url);
-    write_private_token_file(&path, token)?;
-    Ok(path)
-}
-
-fn write_private_token_file(path: &Path, token: &str) -> eyre::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create `{}`", parent.display()))?;
-    }
-    let contents = format!("{}\n", token.trim());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        // Refuse to clobber a symlink: a token write must not be redirectable
-        // to an arbitrary file that an attacker can pre-create.
-        if let Ok(metadata) = fs::symlink_metadata(path)
-            && metadata.file_type().is_symlink()
-        {
-            eyre::bail!(
-                "refusing to write the token through symlink `{}`",
-                path.display()
-            );
-        }
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true).mode(0o600);
-        // O_NOFOLLOW closes the check-then-open race on Unix.
-        options.custom_flags(libc::O_NOFOLLOW);
-        let mut file = options
-            .open(path)
-            .with_context(|| format!("failed to open `{}`", path.display()))?;
-        file.write_all(contents.as_bytes())
-            .with_context(|| format!("failed to write `{}`", path.display()))?;
-        // The mode above already creates it 0600; this also tightens a
-        // pre-existing file written by an older dora.
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to restrict permissions on `{}`", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, contents)
-            .with_context(|| format!("failed to write `{}`", path.display()))?;
-    }
-    Ok(())
-}
-
-pub fn clear_saved_token_for(registry_url: &str) -> eyre::Result<()> {
-    let path = token_file_for(registry_url);
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("failed to remove `{}`", path.display())),
-    }
 }
 
 /// A source materialized from the registry's fallback archive.
@@ -1179,6 +946,7 @@ fn git_status_with_timeout(mut command: std::process::Command, timeout: Duration
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::Write;
 
     #[test]
     fn there_is_no_default_registry() {
@@ -1189,31 +957,6 @@ mod tests {
             registry_url_from(Some("http://127.0.0.1:8080/")).as_deref(),
             Some("http://127.0.0.1:8080")
         );
-    }
-
-    #[test]
-    fn registry_identity_ignores_host_case_and_trailing_slash() {
-        assert_eq!(
-            registry_identity("https://Hub.Example.com/"),
-            registry_identity("https://hub.example.com")
-        );
-        assert_eq!(
-            registry_identity("https://hub.example.com:443"),
-            registry_identity("https://hub.example.com")
-        );
-        assert_ne!(
-            registry_identity("https://hub.example.com"),
-            registry_identity("https://mirror.example.com")
-        );
-    }
-
-    #[test]
-    fn detects_loopback_registries() {
-        assert!(is_loopback_registry("http://127.0.0.1:8080"));
-        assert!(is_loopback_registry("http://localhost:8080/"));
-        assert!(is_loopback_registry("http://[::1]:8080"));
-        assert!(!is_loopback_registry("https://hub.example.com"));
-        assert!(!is_loopback_registry("not a url"));
     }
 
     #[test]
@@ -1261,11 +1004,7 @@ mod tests {
 
     #[test]
     fn fetches_and_materializes_a_sparse_index() {
-        use std::{
-            io::{Read, Write},
-            net::TcpListener,
-            thread,
-        };
+        use std::{io::Read, net::TcpListener, thread};
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         let address = listener.local_addr().unwrap();
@@ -1369,11 +1108,7 @@ mod tests {
     }
 
     fn serve_archive_once(body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
-        use std::{
-            io::{Read, Write},
-            net::TcpListener,
-            thread,
-        };
+        use std::{io::Read, net::TcpListener, thread};
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         let address = listener.local_addr().unwrap();

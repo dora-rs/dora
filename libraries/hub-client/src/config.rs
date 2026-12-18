@@ -272,8 +272,8 @@ impl ResolvedConfig {
     /// True only when a registry is configured (`registry_configured`, i.e.
     /// `DORA_HUB_REGISTRY_URL` is set), the namespace has no `hub.toml`
     /// binding, and `hub.toml` does not override the official git index.
-    /// This is the single rule behind build resolution, `hub info/fetch/
-    /// outdated`, and the env-only opt-in of `hub publish/yank`.
+    /// This is the single rule behind build resolution and the `dora hub`
+    /// discovery commands (`info`, `fetch`, `outdated`).
     pub fn registry_enabled_for(&self, namespace: &str, registry_configured: bool) -> bool {
         registry_configured && !self.official_explicit && !self.is_bound(namespace)
     }

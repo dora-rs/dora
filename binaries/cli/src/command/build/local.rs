@@ -8,7 +8,9 @@ use dora_core::{
     },
     descriptor::{Descriptor, DescriptorExt},
 };
-use dora_hub_client::registry::{registry_fallback_source, source_available};
+use dora_hub_client::registry::{
+    configured_registry_url, registry_fallback_source, source_available,
+};
 use dora_message::{common::GitSource, id::NodeId};
 use eyre::Context;
 
@@ -61,6 +63,7 @@ async fn build_dataflow(
     node_working_dir_overrides: &BTreeMap<NodeId, PathBuf>,
 ) -> eyre::Result<BuildInfo> {
     let offline = layout.offline;
+    let registry_configured = configured_registry_url().is_some();
     let hub_archive_sha256 = layout.hub_archive_sha256.clone();
     let hub_cache_root = layout
         .hub_cache_dir
@@ -84,12 +87,16 @@ async fn build_dataflow(
         let node_id = node.id.clone();
         let mut git_source = git_sources.get(&node_id).cloned();
         let mut used_registry_fallback = false;
-        // `--offline` promises no network: skip both the hosting-source probe
-        // and the registry fallback. The build then uses an already-cached
-        // clone or fails, instead of silently reaching the internet.
+        // Only probe for a registry fallback when one is actually possible:
+        // online, a registry is configured via `DORA_HUB_REGISTRY_URL`, and
+        // this node has a pinned archive SHA-256. Without a registry or
+        // checksum, probing cannot change the outcome and would only add a
+        // redundant `git fetch` on every cold build.
         if !offline
+            && registry_configured
             && let Some(source) = git_source.as_ref()
             && let Some(hub) = source.hub.as_ref()
+            && let Some(expected_archive_sha256) = hub_archive_sha256.get(&node_id).cloned()
         {
             let repo = source.repo.clone();
             let commit = source.commit_hash.clone();
@@ -102,58 +109,45 @@ async fn build_dataflow(
                     .await
                     .unwrap_or(false);
             if !available {
-                // The archive fallback executes the package's build script, so
-                // only use it when the archive hash was pinned at resolution
-                // time (lockfile). Legacy pins without a checksum fail closed.
-                if let Some(expected_archive_sha256) = hub_archive_sha256.get(&node_id).cloned() {
-                    let hub_name = hub.name.clone();
-                    let hub_version = hub.version.clone();
-                    let fallback = tokio::task::spawn_blocking(move || {
-                        registry_fallback_source(
-                            &hub_name,
-                            &hub_version,
-                            Some(&expected_archive_sha256),
-                            false,
-                        )
-                    })
-                    .await;
-                    match fallback {
-                        Ok(Ok(Some(fallback))) => {
-                            eprintln!(
-                                "  warning: hosting source for `{node_id}` is unavailable; \
-                                 using the checksum-verified registry archive fallback"
-                            );
-                            git_source = Some(GitSource {
-                                repo: fallback.repo,
-                                commit_hash: fallback.commit_hash,
-                                subdir: None,
-                                hub: Some(hub.clone()),
-                            });
-                            used_registry_fallback = true;
-                        }
-                        Ok(Ok(None)) => {
-                            eprintln!(
-                                "  warning: hosting source for `{node_id}` is unavailable and \
-                                 the registry has no fallback archive"
-                            );
-                        }
-                        Ok(Err(error)) => {
-                            eprintln!(
-                                "  warning: registry fallback for `{node_id}` failed: {error:#}"
-                            );
-                        }
-                        Err(error) => {
-                            eprintln!(
-                                "  warning: registry fallback task for `{node_id}` failed: {error}"
-                            );
-                        }
+                let hub_name = hub.name.clone();
+                let hub_version = hub.version.clone();
+                let fallback = tokio::task::spawn_blocking(move || {
+                    registry_fallback_source(
+                        &hub_name,
+                        &hub_version,
+                        Some(&expected_archive_sha256),
+                        false,
+                    )
+                })
+                .await;
+                match fallback {
+                    Ok(Ok(Some(fallback))) => {
+                        eprintln!(
+                            "  warning: hosting source for `{node_id}` is unavailable; \
+                             using the checksum-verified registry archive fallback"
+                        );
+                        git_source = Some(GitSource {
+                            repo: fallback.repo,
+                            commit_hash: fallback.commit_hash,
+                            subdir: None,
+                            hub: Some(hub.clone()),
+                        });
+                        used_registry_fallback = true;
                     }
-                } else {
-                    eprintln!(
-                        "  warning: hosting source for `{node_id}` is unavailable and the \
-                         lockfile has no pinned archive checksum; refusing the unverified \
-                         registry fallback (regenerate the lockfile to enable it)"
-                    );
+                    Ok(Ok(None)) => {
+                        eprintln!(
+                            "  warning: hosting source for `{node_id}` is unavailable and \
+                             the registry has no fallback archive"
+                        );
+                    }
+                    Ok(Err(error)) => {
+                        eprintln!("  warning: registry fallback for `{node_id}` failed: {error:#}");
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "  warning: registry fallback task for `{node_id}` failed: {error}"
+                        );
+                    }
                 }
             }
         }

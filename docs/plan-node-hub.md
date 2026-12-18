@@ -12,23 +12,21 @@
 > the original proposal's author are explicitly invited on the items closest
 > to that design (P2.3 index bootstrap, category curation, P4.1 web).
 >
-> **Update (2026-11):** The client can resolve `hub:` through the HTTP
+> **Update (2026-11):** The client can resolve `hub:` through an HTTP
 > registry, but that path is **opt-in** and there is no built-in registry: set
-> `DORA_HUB_REGISTRY_URL` to a registry's base URL to use it; without it, unbound namespaces keep
-> resolving through the configured/default git index. `dora hub login/token`
-> and registry publishing speak that registry. Git/path catalogs configured
-> through `hub.toml` remain supported for explicit namespace bindings. The
-> guide (`guide/src/hub/`) is the up-to-date user documentation; the
-> git-catalog sections below describe that compatibility path.
+> `DORA_HUB_REGISTRY_URL` to a registry's base URL to use it for resolution and
+> discovery (`dora build/run/validate`, `dora hub search/info/outdated/fetch`);
+> without it, unbound namespaces keep resolving through the configured/default
+> git index. Git/path catalogs configured through `hub.toml` remain supported
+> for explicit namespace bindings. The guide (`guide/src/hub/`) is the
+> up-to-date user documentation; the git-catalog sections below describe that
+> compatibility path.
 >
 > **Security hardening (2026-11):** registry archive fallbacks are accepted only
 > when their SHA-256 matches the checksum pinned in the lockfile; `--offline`
 > skips the hosting-source probe and the fallback; lockfile sources are
-> revalidated before git; publishing to a (non-loopback) registry requires
-> confirmation (`--yes` non-interactively); Hub checkout caches are project-keyed
-> and plain `git:` nodes keep their historical project-local path; token
-> variables are scrubbed from spawned nodes/build scripts. See
-> `guide/src/hub/`.
+> revalidated before git; Hub checkout caches are project-keyed and plain `git:`
+> nodes keep their historical project-local path. See `guide/src/hub/`.
 >
 > **Known limitation (2026-11):** the archive fallback is package-subtree based;
 > monorepo packages that depend on their parent Cargo workspace may build from

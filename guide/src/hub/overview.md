@@ -35,9 +35,8 @@ The Hub is a **package manager for dora nodes**, deliberately cargo-style:
   makes unbound
   namespaces resolve through the registry's sparse index; `hub.toml` can still
   bind a namespace to a git/path catalog for enterprise and hermetic setups.
-  Publishing uploads the committed source archive and metadata; the registry
-  pins the version to an immutable source commit. The archive SHA-256 is pinned
-  in the lockfile; the registry archive fallback is used only after that
+  Each resolved version pins an immutable source commit and records its archive
+  SHA-256 in the lockfile; the registry archive fallback is used only after that
   checksum verifies.
 - **Source-distributed by default.** A resolved node is cloned at its pinned
   commit and built on the machine that runs it. A node may *optionally* ship a
@@ -67,15 +66,11 @@ DORA_HUB_REGISTRY_URL=https://hub.example.com dora build dataflow.yml
 DORA_HUB_REGISTRY_URL=http://127.0.0.1:8080 dora build dataflow.yml
 ```
 
-`DORA_HUB_REGISTRY_URL` is honored by `dora build/run/validate`, `dora hub
-search/info`, `dora hub publish`, `dora hub login/token/logout` and `dora hub
-yank`; the account and publish commands also accept `--registry <url>`, and
-fail with an error when neither is set. Explicit `[[index]]` bindings in
-`hub.toml` still win for their namespaces. Plain HTTP is accepted for loopback
-hosts (local tests); for a trusted LAN registry, set
-`DORA_HUB_ALLOW_INSECURE_REGISTRY=1`. `DORA_HUB_TOKEN` and
-`DORA_HUB_TOKEN_FILE` apply only to the registry named by
-`DORA_HUB_REGISTRY_URL`; pass `--token` when `--registry` targets another one.
+`DORA_HUB_REGISTRY_URL` is honored by `dora build/run/validate` and the `dora hub`
+discovery commands (`search`, `info`, `outdated`, `fetch`). Explicit `[[index]]`
+bindings in `hub.toml` still win for their namespaces. Plain HTTP is accepted
+for loopback hosts (local tests); for a trusted LAN registry, set
+`DORA_HUB_ALLOW_INSECURE_REGISTRY=1`.
 
 ## Hub source cache
 

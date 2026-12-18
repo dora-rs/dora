@@ -10,14 +10,13 @@ guide, and PR description stay aligned.
   `DORA_HUB_REGISTRY_URL` (unset or blank), unbound namespaces keep using the
   configured/default git index, and nothing talks to an HTTP registry —
   including the archive fallback. Setting the variable to a registry's base URL
-  opts into registry resolution. The build resolver, the discovery commands and
-  publish/yank use the same predicate (`ResolvedConfig::registry_enabled_for`).
-  Shipping a project-wide default registry is a separate maintainer decision.
-- **Registry publishing is opt-in.** `dora hub publish` keeps the legacy
-  index-entry path unless `--registry` or `DORA_HUB_REGISTRY_URL` is used.
-  A namespace explicitly bound in `hub.toml`, or an explicit `official` index,
-  keeps the git/path path even when the env var is set; `--registry` is the
-  deliberate per-invocation override.
+  opts into registry resolution for `dora build/run/validate` and the `dora hub`
+  discovery commands (`search`, `info`, `outdated`, `fetch`), using the single
+  predicate `ResolvedConfig::registry_enabled_for`. Shipping a project-wide
+  default registry is a separate maintainer decision.
+- **Read path only.** Registry account (`login`/`logout`/`token`) and write
+  (`publish`/`yank`) commands are deferred to a follow-up PR; `dora hub
+  publish` and `dora hub yank` keep their existing git/local index behavior.
 - **Hub checkout caches are project-keyed.** Hub sources live under
   `<cache>/sources/<project-key>/...`, outside the dataflow directory to avoid
   Cargo workspace inference. Plain `git:` nodes keep their historical
@@ -25,19 +24,6 @@ guide, and PR description stay aligned.
 - **The frozen wire `HubProvenance` is unchanged.** The registry archive
   checksum is stored in a separate top-level `hub_archive_sha256` lockfile map,
   not in the dora-message wire type.
-- **Account commands need an explicit registry.** `dora hub login/token/
-  logout` use `--registry` or `DORA_HUB_REGISTRY_URL` and fail when neither is
-  set.
-- **Environment credentials are paired with the environment registry.**
-  `DORA_HUB_TOKEN` and `DORA_HUB_TOKEN_FILE` are honored only when the target
-  registry is the one named by `DORA_HUB_REGISTRY_URL` (compared after URL
-  normalization). A `--registry` pointing elsewhere must receive `--token` or
-  its own saved per-registry token. The variables are not attached to clap
-  help, and they are removed from spawned nodes/build scripts.
-- **Publishing asks for confirmation.** Every upload to a non-loopback registry
-  shows the registry URL, source repository and commit and asks for
-  confirmation. Non-interactive runs must pass `--yes`; `--dry-run` remains the
-  way to inspect the payload.
 
 ## Security and reliability behavior
 
@@ -48,8 +34,6 @@ guide, and PR description stay aligned.
 - `--offline` skips the hosting-source probe and archive fallback.
 - Registry responses have size limits and HTTPS registries reject downgrade
   redirects.
-- Token files are created with private permissions, refuse symlink writes, and
-  are keyed per registry.
 - Archive extraction accepts only normal/current-dir paths and regular
   files/directories, rejects unsafe entry types, limits entry count, and caps
   expanded size.
@@ -57,7 +41,8 @@ guide, and PR description stay aligned.
   staging directory, so readers see a complete old or new view.
 - `source_available` verifies the pinned commit with a temporary shallow fetch,
   not `ls-remote` ref tips; quiet/null stdio avoids the pipe-buffer deadlock,
-  and warm project-keyed checkouts skip the network probe entirely.
+  warm project-keyed checkouts skip the network probe entirely, and builds
+  without a configured registry or pinned archive checksum skip the probe.
 - Artifact entries without a `platforms` list are rejected instead of matching
   every host.
 
