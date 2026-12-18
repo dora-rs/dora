@@ -250,7 +250,9 @@ impl Daemon {
                         if !already_running {
                             #[cfg(feature = "tensor-pool")]
                             self.pool.abort_subscriber(&dataflow_id);
-                            self.running.remove(&dataflow_id);
+                            if self.running.remove(&dataflow_id).is_some() {
+                                self.health_check_dirty = true;
+                            }
                             self.working_dir.remove(&dataflow_id);
                             self.node_log_dirs.remove(&dataflow_id);
                         }

@@ -132,11 +132,11 @@ The `health_check_interval` is a **dataflow-level** setting that controls how of
 
 ### How It Works Internally
 
-The daemon runs a health check sweep at the configured `health_check_interval` (via a tokio interval stream emitting `Event::NodeHealthCheckInterval`).
+Both `dora run` and `dora start` use the dataflow's `health_check_interval`. When a daemon hosts multiple dataflows, it waits for the earliest deadline and checks only the dataflows that are due. A shorter interval on one dataflow leaves the others' schedules unchanged.
 
 Each `RunningNode` has a `last_activity: Arc<AtomicU64>` field storing the timestamp (milliseconds since epoch) of the last communication. This is updated atomically by the node's communication handler (`node_communication/mod.rs`) every time the node sends any request to the daemon (event subscriptions, output sends, etc.).
 
-The health check function (`check_node_health`) iterates all running nodes:
+For each dataflow due for a check, `check_node_health` evaluates post-connection liveness as follows.
 
 1. Skip nodes without `health_check_timeout` set
 2. Skip nodes that have not connected yet (not in `connected_nodes`)
@@ -233,7 +233,7 @@ These are stored in `RunningDataflow.input_deadlines` keyed by `(NodeId, DataId)
 
 **Deadline arming**: `last_received` starts as `None` at dataflow start. The circuit-breaker clock does not count against the input until the first message actually arrives (see `InputDeadline::is_timed_out`). This prevents false positives on inputs that are idle at startup — dora-rs/adora#149.
 
-**Timeout detection** runs during the same 5-second health check interval. The `check_input_timeouts` function:
+**Timeout detection** runs at the dataflow's `health_check_interval` (5 seconds by default). On each check, `check_input_timeouts` performs these steps.
 
 1. Scans all `input_deadlines` entries
 2. For armed entries only (`last_received = Some(_)`), if `last_received.elapsed() > timeout`, the input is "broken"
@@ -347,7 +347,7 @@ Note: `DoraArray` wraps an `Arc`-backed Arrow array, so the cache clone is refer
 
 ## Observability
 
-The daemon tracks fault tolerance events with atomic counters (`FaultToleranceStats`) and logs a summary every 5 seconds during the health check interval.
+The daemon tracks fault tolerance events with atomic counters (`FaultToleranceStats`). It logs a daemon-wide summary every 5 seconds when any counter is nonzero, independent of dataflow health check intervals.
 
 ### Counters
 
