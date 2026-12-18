@@ -471,6 +471,9 @@ pub struct Daemon {
     /// inject `DORA_MACHINE_ID` into spawned nodes.
     pub(crate) machine_id: Option<String>,
     pub(crate) running: HashMap<DataflowId, RunningDataflow>,
+    /// Set when a dataflow is inserted, removed or rescheduled.
+    /// Ordinary node traffic leaves the pinned timer and other flows alone.
+    health_check_dirty: bool,
     pub(crate) working_dir: HashMap<DataflowId, PathBuf>,
     /// Nodes whose working directory differs from the dataflow's base
     /// `working_dir` (a `deploy.working_dir`, or a git/hub clone dir). A
@@ -967,7 +970,7 @@ impl Daemon {
                     // outer loop so Ctrl+C works across reconnect cycles.
                     // (ctrlc::set_handler can only be called once per process)
                     let result = tokio::select! {
-                        r = d.run_inner(incoming_events, rx, None) => r,
+                        r = d.run_inner(incoming_events, rx) => r,
                         _ = ctrlc_events.recv() => {
                             tracing::info!("received ctrl-c signal -> stopping daemon");
                             return Ok(());
@@ -1118,9 +1121,6 @@ impl Daemon {
 
         validate::check_dataflow(&descriptor, &working_dir)
             .wrap_err("Dataflow could not be validated.")?;
-        let health_check_interval = descriptor
-            .health_check_interval
-            .map(Duration::from_secs_f64);
         let nodes = descriptor.resolve_aliases_and_set_defaults()?;
 
         let (events_tx, events_rx) = flume::bounded(10);
@@ -1226,7 +1226,6 @@ impl Daemon {
                 Default::default()
             },
             log_destination,
-            health_check_interval,
             // Local dataflow runs (one daemon, no cluster) never need
             // cross-daemon Zenoh discovery; the rendezvous is irrelevant.
             None,
@@ -1305,7 +1304,6 @@ impl Daemon {
         remote_daemon_events_tx: Option<flume::Sender<eyre::Result<Timestamped<InterDaemonEvent>>>>,
         builds: BTreeMap<BuildId, BuildInfo>,
         log_destination: LogDestination,
-        health_check_interval_duration: Option<Duration>,
         inter_daemon_peer: Option<String>,
         disable_multicast: bool,
         env_options: EnvOptions,
@@ -1345,11 +1343,7 @@ impl Daemon {
         .await?;
         let ft_stats = daemon.ft_stats.clone();
         let results = daemon
-            .run_inner(
-                external_events,
-                &mut dora_events_rx,
-                health_check_interval_duration,
-            )
+            .run_inner(external_events, &mut dora_events_rx)
             .await?;
         Ok((results, ft_stats))
     }
@@ -1496,6 +1490,7 @@ impl Daemon {
             }
             .for_daemon(daemon_id.clone()),
             running: HashMap::new(),
+            health_check_dirty: false,
             working_dir: HashMap::new(),
             node_log_dirs: HashMap::new(),
             events_tx: dora_events_tx,
@@ -1617,7 +1612,6 @@ impl Daemon {
         &mut self,
         external_events: impl Stream<Item = Timestamped<Event>> + Unpin,
         dora_events_rx: &mut mpsc::Receiver<Timestamped<Event>>,
-        health_check_interval_duration: Option<Duration>,
     ) -> eyre::Result<DaemonRunResult> {
         // Borrow the persistent node-event receiver as a stream for this
         // connection. The borrow ends when this function returns, so the
@@ -1660,27 +1654,11 @@ impl Daemon {
             timestamp: metrics_clock.new_timestamp(),
         });
 
-        let health_check_clock = self.clock.clone();
-        // `tokio::time::interval` panics on a zero period. Descriptor validation
-        // already rejects a zero `health_check_interval` (see `check_dataflow`),
-        // but guard here as well so a stray `Duration::ZERO` falls back to the
-        // default rather than crashing the daemon (defense-in-depth for #2752).
-        let health_check_period = health_check_interval_duration
-            .filter(|d| !d.is_zero())
-            .unwrap_or(Duration::from_secs(5));
-        let health_check_interval =
-            tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(health_check_period))
-                .map(move |_| Timestamped {
-                    inner: Event::NodeHealthCheckInterval,
-                    timestamp: health_check_clock.new_timestamp(),
-                });
-
         let mut events = (
             external_events,
             dora_events,
             watchdog_interval,
             metrics_interval,
-            health_check_interval,
         )
             .merge();
 
@@ -1741,7 +1719,18 @@ impl Daemon {
             }
         }
 
-        while let Some(event) = events.next().await {
+        let mut health_check = pin!(self.health_check_timer());
+        loop {
+            let event = tokio::select! {
+                event = events.next() => match event {
+                    Some(event) => event,
+                    None => break,
+                },
+                () = &mut health_check => Timestamped {
+                    inner: Event::NodeHealthCheckInterval,
+                    timestamp: self.clock.new_timestamp(),
+                },
+            };
             let Timestamped { inner, timestamp } = event;
             if let Err(err) = self.clock.update_with_timestamp(&timestamp) {
                 tracing::warn!("failed to update HLC with incoming event timestamp: {err}");
@@ -1863,14 +1852,8 @@ impl Daemon {
                         // Only on a connection still known to be alive.
                         self.confirm_finished_dataflow_reports();
                     }
-                }
-                Event::MetricsInterval => {
-                    self.spawn_metrics_collection();
-                }
-                Event::NodeHealthCheckInterval => {
-                    self.check_node_health();
-                    self.check_input_timeouts();
-                    self.check_finish_stragglers();
+                    // These counters are daemon-wide. Report them on the 5s
+                    // heartbeat, independent of any dataflow's check interval.
                     if self.ft_stats.any_nonzero() {
                         tracing::info!(
                             restarts = self.ft_stats.restarts.load(atomic::Ordering::Relaxed),
@@ -1899,6 +1882,12 @@ impl Daemon {
                             "fault tolerance stats",
                         );
                     }
+                }
+                Event::MetricsInterval => {
+                    self.spawn_metrics_collection();
+                }
+                Event::NodeHealthCheckInterval => {
+                    self.check_due_dataflows(tokio::time::Instant::now());
                 }
                 Event::CtrlC => {
                     tracing::info!("received ctrlc signal -> stopping all dataflows");
@@ -2021,6 +2010,10 @@ impl Daemon {
                 }
             }
 
+            if self.health_check_dirty {
+                health_check.set(self.health_check_timer());
+            }
+
             // warn if event handling took too long -> the main loop should never be blocked for too long
             let elapsed = start.elapsed();
             if elapsed > Duration::from_millis(100) {
@@ -2057,6 +2050,14 @@ impl Daemon {
         // `run_inner` borrows `&mut self`, so move the accumulated results out
         // (the daemon may be reused for a reconnect, where these are ignored).
         Ok(std::mem::take(&mut self.dataflow_node_results))
+    }
+
+    fn health_check_timer(&mut self) -> impl Future<Output = ()> + use<> {
+        self.health_check_dirty = false;
+        match self.next_health_check() {
+            Some(deadline) => future::Either::Left(tokio::time::sleep_until(deadline)),
+            None => future::Either::Right(future::pending()),
+        }
     }
 
     /// Hold a destroy until this daemon's nodes are gone, or hand the reply

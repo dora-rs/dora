@@ -280,9 +280,7 @@ async fn failed_pending_finish_retry_does_not_abort_reconnect_cycle() {
     }]);
     let (_dora_events_tx, mut dora_events_rx) = mpsc::channel(1);
 
-    let result = daemon
-        .run_inner(external_events, &mut dora_events_rx, None)
-        .await;
+    let result = daemon.run_inner(external_events, &mut dora_events_rx).await;
 
     assert!(
         result.is_ok(),
@@ -291,6 +289,207 @@ async fn failed_pending_finish_retry_does_not_abort_reconnect_cycle() {
     assert!(
         daemon.pending_finished_dataflows.contains_key(&dataflow_id),
         "failed retry must keep the finish report pending for the next reconnect"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn health_checks_only_run_for_due_dataflows() {
+    let (sender, _rx) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = daemon_reporting_to(sender, Arc::new(HLC::default())).await;
+    assert_eq!(daemon.next_health_check(), None);
+
+    let slow = Uuid::new_v4();
+    let fast = Uuid::new_v4();
+    let mut descriptor = Descriptor::new(vec![]);
+    daemon
+        .running
+        .insert(slow, RunningDataflow::new(slow, descriptor.clone()));
+    let slow_deadline = daemon.next_health_check().unwrap();
+    descriptor.health_check_interval = Some(0.1);
+    daemon
+        .running
+        .insert(fast, RunningDataflow::new(fast, descriptor));
+    let fast_deadline = daemon.next_health_check().unwrap();
+    assert!(fast_deadline < slow_deadline);
+
+    // An expired input on each flow makes an accidental global sweep visible.
+    for df in daemon.running.values_mut() {
+        df.input_deadlines.insert(
+            (
+                NodeId::from("sink".to_string()),
+                DataId::from("value".to_string()),
+            ),
+            InputDeadline {
+                timeout: Duration::from_millis(1),
+                last_received: Some(Instant::now() - Duration::from_secs(1)),
+            },
+        );
+    }
+    // Simulate a late wake (e.g. after reconnect). Skip missed checks.
+    let now = fast_deadline + Duration::from_secs(1);
+    daemon.check_due_dataflows(now);
+    assert!(daemon.health_check_dirty);
+    assert_eq!(daemon.running[&fast].broken_inputs.len(), 1);
+    assert!(daemon.running[&slow].broken_inputs.is_empty());
+    assert_eq!(
+        daemon.next_health_check(),
+        Some(now + Duration::from_millis(100))
+    );
+    // A stopped dataflow keeps its deadline until removal so nodes that finish
+    // spawning concurrently with stop remain covered by timeouts.
+    daemon.running.get_mut(&fast).unwrap().stop_sent = true;
+    assert_eq!(
+        daemon.next_health_check(),
+        Some(now + Duration::from_millis(100))
+    );
+    daemon.running.remove(&fast);
+    assert_eq!(daemon.next_health_check(), Some(slow_deadline));
+    daemon.check_due_dataflows(slow_deadline);
+    assert_eq!(daemon.running[&slow].broken_inputs.len(), 1);
+    daemon.running.remove(&slow);
+    assert_eq!(daemon.next_health_check(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn health_check_timer_keeps_monitoring_stopped_dataflows_until_finish() {
+    let (sender, _rx) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = daemon_reporting_to(sender, Arc::new(HLC::default())).await;
+    let node_id = NodeId::from("test".to_string());
+    let mut df = test_dataflow();
+    df.running_nodes
+        .insert(node_id.clone(), test_running_node());
+    let id = df.id;
+    let initial_deadline = df.health_check_deadline();
+    daemon.running.insert(id, df);
+
+    let _timer = daemon.health_check_timer();
+    let (reply_sender, _reply) = oneshot::channel();
+    daemon
+        .handle_node_event(
+            DaemonNodeEvent::EventStreamDropped { reply_sender },
+            id,
+            node_id,
+        )
+        .await
+        .unwrap();
+    assert!(!daemon.health_check_dirty);
+
+    // Stopping a dataflow whose nodes haven't exited yet keeps its health-check
+    // deadline armed until `finish_dataflow` removes it (late spawns remain
+    // protected by startup/health-check timeouts).
+    let (reply_tx, _reply) = oneshot::channel();
+    let _status = daemon
+        .handle_coordinator_event(
+            DaemonCoordinatorEvent::StopDataflow {
+                dataflow_id: id,
+                grace_duration: None,
+                force: false,
+            },
+            reply_tx,
+        )
+        .await
+        .unwrap();
+    assert!(daemon.running[&id].stop_sent);
+    assert!(!daemon.health_check_dirty);
+    assert_eq!(daemon.next_health_check(), Some(initial_deadline));
+
+    daemon.finish_dataflow(id).await.unwrap();
+    assert!(daemon.health_check_dirty);
+    assert_eq!(daemon.next_health_check(), None);
+
+    // Ctrl+C and --stop-after share the same rule while processes are exiting.
+    let mut df = test_dataflow();
+    df.running_nodes
+        .insert(NodeId::from("test".to_string()), test_running_node());
+    let second_deadline = df.health_check_deadline();
+    daemon.running.insert(id, df);
+    let _timer = daemon.health_check_timer();
+    daemon.trigger_manual_stop().await.unwrap();
+    assert!(daemon.running[&id].stop_sent);
+    assert!(!daemon.health_check_dirty);
+    assert_eq!(daemon.next_health_check(), Some(second_deadline));
+}
+
+/// A coordinator can start a fast dataflow after the daemon is already
+/// waiting for a slower one. Exercise the real loop without launching a child.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn coordinator_spawn_preempts_slow_health_check() {
+    let (sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let clock = Arc::new(HLC::default());
+    let (mut daemon, mut rx) = daemon_and_events_rx(sender, clock.clone()).await;
+    daemon.running.insert(Uuid::nil(), test_dataflow());
+
+    let dataflow_id = Uuid::new_v4();
+    let mut descriptor = Descriptor::new(vec![]);
+    descriptor.health_check_interval = Some(0.05);
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let spawn = DaemonCoordinatorEvent::Spawn(SpawnDataflowNodes {
+        build_id: None,
+        session_id: SessionId::generate(),
+        dataflow_id,
+        local_working_dir: Some(std::env::temp_dir()),
+        nodes: BTreeMap::new(),
+        dataflow_descriptor: descriptor,
+        spawn_nodes: BTreeSet::new(),
+        uv: false,
+        write_events_to: None,
+        artifact_base_url: None,
+    });
+    let external_events = stream::once(async {
+        // Let the daemon consume any immediate interval ticks first.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        Timestamped {
+            inner: Event::Coordinator(CoordinatorEvent {
+                event: spawn,
+                reply_tx,
+            }),
+            timestamp: clock.new_timestamp(),
+        }
+    });
+    let (op_tx, op_rx) = flume::unbounded();
+    let tx = daemon.events_tx.clone();
+    let drive = async {
+        assert!(matches!(
+            reply_rx.await.unwrap(),
+            Some(DaemonCoordinatorReply::TriggerSpawnResult(Ok(())))
+        ));
+
+        let mut node = test_running_node();
+        node.process = Some(ProcessHandle::new(op_tx));
+        node.startup_timeout = Some(Duration::from_millis(10));
+        node.spawned_at.store(
+            node_communication::current_millis(),
+            atomic::Ordering::Release,
+        );
+        tx.send(Timestamped {
+            inner: Event::SpawnNodeResult {
+                dataflow_id,
+                node_id: NodeId::from("test".to_string()),
+                dynamic_node: false,
+                result: Ok(node),
+            },
+            timestamp: clock.new_timestamp(),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            op_rx.recv_async().await,
+            Ok(ProcessOperation::Kill)
+        ));
+    };
+    let external_events = pin!(external_events);
+    tokio::select! {
+        result = daemon.run_inner(external_events, &mut rx) => panic!("daemon exited: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(2), drive) => {
+            result.expect("50ms dataflow still waiting for the daemon's 5s health check");
+        }
+    }
+    assert_eq!(
+        daemon
+            .ft_stats
+            .startup_timeout_kills
+            .load(atomic::Ordering::Relaxed),
+        1
     );
 }
 
@@ -1025,7 +1224,7 @@ async fn finish_report_queued_on_a_lost_connection_is_resent_before_the_status_r
     }]);
     let (_dora_events_tx, mut dora_events_rx) = mpsc::channel(1);
     daemon
-        .run_inner(external_events, &mut dora_events_rx, None)
+        .run_inner(external_events, &mut dora_events_rx)
         .await
         .expect("run the new connection");
 
