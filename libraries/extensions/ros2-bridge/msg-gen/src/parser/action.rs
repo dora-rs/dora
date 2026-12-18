@@ -30,7 +30,7 @@ fn parse_action_string(pkg_name: &str, action_name: &str, action_string: &str) -
     if action_blocks.len() != 3 {
         return Err(RclMsgError::InvalidActionSpecification(format!(
             "Number of '---' separators nonconformant with action definition (is {}):\n{action_blocks:?}",
-            action_blocks.len(),
+            action_blocks.len() - 1,
         ))
         .into());
     }
@@ -104,5 +104,33 @@ mod test {
         assert_eq!(action.feedback.constants.len(), 0);
 
         Ok(())
+    }
+
+    #[test]
+    fn invalid_separator_count_reports_actual_separator_count() {
+        let cases = [
+            ("", 0),
+            ("int32 order\n", 0),
+            ("int32 order\n---\nint32 result\n", 1),
+            ("int32 a\n---\nint32 b\n---\nint32 c\n---\nint32 d\n", 3),
+        ];
+
+        for (input, expected_separators) in cases {
+            let err = parse_action_string("test_msgs", "InvalidAction", input)
+                .expect_err("non-conforming action definition should fail");
+            let Some(RclMsgError::InvalidActionSpecification(msg)) =
+                err.downcast_ref::<RclMsgError>()
+            else {
+                panic!("expected InvalidActionSpecification, got: {err:?}");
+            };
+
+            let expected_prefix = format!(
+                "Number of '---' separators nonconformant with action definition (is {expected_separators}):\n"
+            );
+            assert!(
+                msg.starts_with(&expected_prefix),
+                "expected error message starting with {expected_prefix:?}, got: {msg}"
+            );
+        }
     }
 }
