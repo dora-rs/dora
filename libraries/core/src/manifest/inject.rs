@@ -264,6 +264,27 @@ pub fn apply_manifest_contracts(
     let (schema_issues, other_issues): (Vec<_>, Vec<_>) = issues
         .into_iter()
         .partition(|issue| issue.field == "config_schema");
+
+    // Always validate `config_schema` and the node's `config:` block as hard
+    // errors even if unrelated manifest problems (`other_issues`, e.g. an
+    // unknown port type URN) prevent port-contract injection.
+    for schema_issue in &schema_issues {
+        result.errors.push(sanitize(&format!(
+            "node \"{}\": invalid `config_schema` in {}: {}",
+            node.id, source_label, schema_issue.message
+        )));
+    }
+    if schema_issues.is_empty()
+        && let Some(schema) = &manifest.config_schema
+    {
+        for err in super::config_schema::validate_user_config(schema, node.config.as_ref()) {
+            result.errors.push(sanitize(&format!(
+                "node \"{}\": config violates schema from {}: {err}",
+                node.id, source_label
+            )));
+        }
+    }
+
     if !other_issues.is_empty() {
         result.warnings.push(sanitize(&format!(
             "node \"{}\": {} has {} problem(s) — contracts not injected (first: {})",
@@ -273,15 +294,6 @@ pub fn apply_manifest_contracts(
             other_issues[0]
         )));
         return;
-    }
-
-    // If `config_schema` itself failed to compile/validate, report it as an
-    // error but DO NOT short-circuit port wiring and type-contract injection.
-    for schema_issue in &schema_issues {
-        result.errors.push(sanitize(&format!(
-            "node \"{}\": invalid `config_schema` in {}: {}",
-            node.id, source_label, schema_issue.message
-        )));
     }
 
     // the dataflow's wiring must stay within the declared ports (spec §10.1).
@@ -313,17 +325,6 @@ pub fn apply_manifest_contracts(
             result.warnings.push(sanitize(&format!(
                 "node \"{}\": required input `{name}` is not wired",
                 node.id
-            )));
-        }
-    }
-
-    if schema_issues.is_empty()
-        && let Some(schema) = &manifest.config_schema
-    {
-        for err in super::config_schema::validate_user_config(schema, node.config.as_ref()) {
-            result.errors.push(sanitize(&format!(
-                "node \"{}\": config violates schema from {}: {err}",
-                node.id, source_label
             )));
         }
     }
@@ -1593,6 +1594,85 @@ nodes:
         assert!(
             git_err.contains("requires apiVersion 2"),
             "git manifest must produce hard error: {git_err}"
+        );
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn unrelated_manifest_warning_does_not_skip_config_schema_enforcement() {
+        // Manifest has an unknown output type URN (normally a warning that
+        // skips port-contract injection) AND a `config_schema` requiring
+        // `device`. The missing `device` must still be a hard error.
+        let manifest_yaml = r#"
+apiVersion: 2
+namespace: dora-rs
+name: dora-warn-node
+runtime: rust
+entrypoint: target/release/dora-warn-node
+outputs:
+  status:
+    type: custom/unknown/v1/Foo
+config_schema:
+  type: object
+  required: [device]
+  properties:
+    device:
+      type: string
+"#;
+        let tmp = tempfile::tempdir().unwrap();
+        write_manifest(tmp.path(), manifest_yaml);
+        let mut registry = TypeRegistry::new();
+
+        // 1. Adjacent local manifest.
+        let mut local_df = dataflow(
+            r#"
+nodes:
+  - id: local_n
+    path: target/release/dora-warn-node
+    outputs: [status]
+"#,
+        );
+        let local_res = inject_adjacent_manifests(&mut local_df, tmp.path(), &mut registry);
+        assert!(
+            local_res
+                .warnings
+                .iter()
+                .any(|w| w.contains("contracts not injected")),
+            "expected warning for unknown output type: {local_res:?}"
+        );
+        assert!(
+            local_res.errors.iter().any(|e| e.contains("device")),
+            "missing required config key must still fail hard: {local_res:?}"
+        );
+
+        // 2. Hub manifest via `apply_manifest_contracts`.
+        let manifest = NodeManifest::parse(manifest_yaml).unwrap();
+        let mut hub_df = dataflow(
+            r#"
+nodes:
+  - id: hub_n
+    path: target/release/dora-warn-node
+    outputs: [status]
+"#,
+        );
+        let mut hub_res = InjectionResult::default();
+        apply_manifest_contracts(
+            &mut hub_df.nodes[0],
+            &manifest,
+            "dora-rs/dora-warn-node@0.1.0",
+            &registry,
+            &mut hub_res,
+        );
+        assert!(
+            hub_res
+                .warnings
+                .iter()
+                .any(|w| w.contains("contracts not injected")),
+            "expected warning for unknown output type: {hub_res:?}"
+        );
+        assert!(
+            hub_res.errors.iter().any(|e| e.contains("device")),
+            "hub manifest must still enforce config_schema hard error: {hub_res:?}"
         );
     }
 }

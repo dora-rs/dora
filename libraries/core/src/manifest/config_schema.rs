@@ -17,7 +17,7 @@
 //!   JSON Pointer path — never from `ValidationError::to_string()` or the
 //!   config instance value — so secrets in `config:` never leak into logs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use dora_message::descriptor::NodeUserConfig;
 use serde_json::Value;
@@ -28,6 +28,10 @@ use super::validate::sanitize;
 const MAX_SCHEMA_NODES: usize = 4096;
 /// Maximum nesting depth allowed in a `config_schema` document.
 const MAX_SCHEMA_DEPTH: usize = 64;
+/// Maximum chained `$ref` / `$dynamicRef` / `$recursiveRef` resolution hops
+/// allowed from any subschema, preventing deep `$ref` chains from overflowing
+/// small worker thread stacks during compilation.
+const MAX_REF_CHAIN_DEPTH: usize = 64;
 /// Maximum number of validation errors reported for a single node config.
 #[cfg(feature = "config-schema")]
 const MAX_VALIDATION_ERRORS: usize = 32;
@@ -144,11 +148,16 @@ fn compile_schema(
 
 /// Fast O(N) structural guards run before compiling with `boon`:
 /// - root must be an object or boolean;
-/// - bounded node count and nesting depth;
-/// - only local `#/...` `$ref` pointers allowed (no external URIs);
-/// - no unguarded `$ref` cycles (such as `{"$ref": "#"}` or a self-referencing
-///   `oneOf`/`anyOf`/`allOf` that never descends into an object property or
-///   array item).
+/// - bounded node count and nesting depth across the whole JSON document;
+/// - schema-position-aware local-fragment `$ref` / `$dynamicRef` /
+///   `$recursiveRef` check (non-schema positions such as `properties` keys,
+///   `const`, `enum`, `default`, and `examples` are never mistaken for refs);
+/// - no unguarded same-instance `$ref` cycles (such as `{"$ref": "#"}` or a
+///   self-referencing `oneOf`/`anyOf`/`allOf` that never descends into an
+///   object property or array item);
+/// - bounded acyclic `$ref` chain depth (`MAX_REF_CHAIN_DEPTH`) so an
+///   adversarial chain like `a0 -> a1 -> ... -> a2000` cannot overflow a small
+///   tokio worker thread stack during `boon` compilation.
 fn precheck_schema(schema: &Value) -> Vec<String> {
     let mut errors = Vec::new();
     if !schema.is_object() && !schema.is_boolean() {
@@ -157,36 +166,62 @@ fn precheck_schema(schema: &Value) -> Vec<String> {
     }
 
     let mut nodes = 0usize;
-    let mut all_subschemas = Vec::new();
-    walk_schema_limits(schema, 0, &mut nodes, &mut all_subschemas, &mut errors);
+    let mut subschemas = Vec::new();
+    let mut anchors: HashMap<&str, &Value> = HashMap::new();
+    walk_subschema(
+        schema,
+        0,
+        &mut nodes,
+        &mut subschemas,
+        &mut anchors,
+        &mut errors,
+    );
     if !errors.is_empty() {
         return errors;
     }
 
-    // Reject unguarded `$ref` cycles in linear O(V + E) time.
+    // Reject unguarded same-instance `$ref` cycles in linear O(V + E) time.
     let mut safe: HashSet<*const Value> = HashSet::new();
     let mut visiting: HashSet<*const Value> = HashSet::new();
-    for node in all_subschemas {
-        if has_unguarded_cycle(schema, node, &mut visiting, &mut safe) {
+    for node in &subschemas {
+        if has_unguarded_cycle(schema, node, &anchors, &mut visiting, &mut safe) {
             errors.push(
                 "config_schema contains an unguarded recursive `$ref` cycle \
                  (a `$ref` cycle must pass through a property or array item)"
                     .into(),
             );
-            break;
+            return errors;
+        }
+    }
+
+    // Reject deep `$ref` chains (direct or across subschemas) before `boon`
+    // recurses on them during compilation. Valid recursive schemas pass
+    // through `visiting` and terminate at hop depth 1.
+    let mut depth_memo: HashMap<*const Value, usize> = HashMap::new();
+    let mut chain_visiting: HashSet<*const Value> = HashSet::new();
+    for node in &subschemas {
+        if ref_chain_exceeds_limit(
+            schema,
+            node,
+            &anchors,
+            0,
+            &mut chain_visiting,
+            &mut depth_memo,
+        ) {
+            errors.push(format!(
+                "config_schema exceeds maximum `$ref` chain depth ({MAX_REF_CHAIN_DEPTH})"
+            ));
+            return errors;
         }
     }
 
     errors
 }
 
-fn walk_schema_limits<'a>(
-    value: &'a Value,
-    depth: usize,
-    nodes: &mut usize,
-    subschemas: &mut Vec<&'a Value>,
-    errors: &mut Vec<String>,
-) {
+/// Walk opaque JSON data (such as `const`, `enum`, `default`, `examples`, or
+/// unknown annotations) to enforce size and nesting limits without treating
+/// arbitrary object keys like `"$ref"` as schema keywords.
+fn walk_data_limits(value: &Value, depth: usize, nodes: &mut usize, errors: &mut Vec<String>) {
     if !errors.is_empty() {
         return;
     }
@@ -206,33 +241,8 @@ fn walk_schema_limits<'a>(
 
     match value {
         Value::Object(map) => {
-            subschemas.push(value);
-            if let Some(ref_val) = map.get("$ref") {
-                match ref_val.as_str() {
-                    Some(target) if target == "#" || target.starts_with("#/") => {}
-                    Some(_) => {
-                        errors.push(
-                            "config_schema `$ref` must be a local JSON Pointer (`#` or `#/...`); \
-                             external references are not allowed"
-                                .into(),
-                        );
-                        return;
-                    }
-                    None => {
-                        errors.push("config_schema `$ref` must be a string".into());
-                        return;
-                    }
-                }
-            }
-            if map.contains_key("$dynamicRef") || map.contains_key("$recursiveRef") {
-                errors.push(
-                    "config_schema `$dynamicRef`/`$recursiveRef` are not allowed; use local `$ref`"
-                        .into(),
-                );
-                return;
-            }
             for child in map.values() {
-                walk_schema_limits(child, depth + 1, nodes, subschemas, errors);
+                walk_data_limits(child, depth + 1, nodes, errors);
                 if !errors.is_empty() {
                     return;
                 }
@@ -240,7 +250,7 @@ fn walk_schema_limits<'a>(
         }
         Value::Array(items) => {
             for item in items {
-                walk_schema_limits(item, depth + 1, nodes, subschemas, errors);
+                walk_data_limits(item, depth + 1, nodes, errors);
                 if !errors.is_empty() {
                     return;
                 }
@@ -250,13 +260,200 @@ fn walk_schema_limits<'a>(
     }
 }
 
-/// Returns `true` if `node` can reach itself via `$ref` and same-instance
-/// combinators (`allOf`, `anyOf`, `oneOf`, `not`, `if`, `then`, `else`,
-/// `dependentSchemas`) without ever descending into a child property or array
-/// element.
+/// Walk a value that is in a JSON Schema subschema position.
+fn walk_subschema<'a>(
+    value: &'a Value,
+    depth: usize,
+    nodes: &mut usize,
+    subschemas: &mut Vec<&'a Value>,
+    anchors: &mut HashMap<&'a str, &'a Value>,
+    errors: &mut Vec<String>,
+) {
+    if !errors.is_empty() {
+        return;
+    }
+    if depth > MAX_SCHEMA_DEPTH {
+        errors.push(format!(
+            "config_schema exceeds maximum nesting depth ({MAX_SCHEMA_DEPTH})"
+        ));
+        return;
+    }
+    *nodes += 1;
+    if *nodes > MAX_SCHEMA_NODES {
+        errors.push(format!(
+            "config_schema exceeds maximum size ({MAX_SCHEMA_NODES} JSON values)"
+        ));
+        return;
+    }
+
+    let Some(map) = value.as_object() else {
+        // Boolean schemas and malformed non-object subschemas (which `boon`
+        // will reject during compilation) still have their subtree bounded.
+        if let Value::Array(items) = value {
+            for item in items {
+                walk_data_limits(item, depth + 1, nodes, errors);
+                if !errors.is_empty() {
+                    return;
+                }
+            }
+        }
+        return;
+    };
+
+    subschemas.push(value);
+
+    for anchor_kw in ["$anchor", "$dynamicAnchor"] {
+        if let Some(name) = map.get(anchor_kw).and_then(Value::as_str) {
+            anchors.entry(name).or_insert(value);
+        }
+    }
+
+    for ref_kw in ["$ref", "$dynamicRef", "$recursiveRef"] {
+        if let Some(ref_val) = map.get(ref_kw) {
+            match ref_val.as_str() {
+                Some(target) if target.starts_with('#') => {}
+                Some(_) => {
+                    errors.push(format!(
+                        "config_schema `{ref_kw}` must be a local fragment (`#`, `#/...`, or `#anchor`); \
+                         external references are not allowed"
+                    ));
+                    return;
+                }
+                None => {
+                    errors.push(format!("config_schema `{ref_kw}` must be a string"));
+                    return;
+                }
+            }
+        }
+    }
+
+    for (key, child) in map {
+        match key.as_str() {
+            // Single-subschema keywords.
+            "additionalProperties"
+            | "additionalItems"
+            | "contains"
+            | "propertyNames"
+            | "unevaluatedItems"
+            | "unevaluatedProperties"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "contentSchema" => {
+                walk_subschema(child, depth + 1, nodes, subschemas, anchors, errors);
+            }
+            // `items` is a single subschema in Draft 2020-12 or an array of
+            // subschemas in Draft-07.
+            "items" => match child {
+                Value::Array(items) => {
+                    walk_subschema_array(items, depth + 1, nodes, subschemas, anchors, errors);
+                }
+                _ => {
+                    walk_subschema(child, depth + 1, nodes, subschemas, anchors, errors);
+                }
+            },
+            // Array-of-subschemas keywords.
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => match child {
+                Value::Array(items) => {
+                    walk_subschema_array(items, depth + 1, nodes, subschemas, anchors, errors);
+                }
+                _ => walk_data_limits(child, depth + 1, nodes, errors),
+            },
+            // Map of arbitrary names (which may include `"$ref"`) -> subschema.
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                walk_subschema_map(child, depth + 1, nodes, subschemas, anchors, false, errors);
+            }
+            // Draft-07 `dependencies` maps property names to either a subschema
+            // (object/boolean) or a property-name list (array of strings).
+            "dependencies" => {
+                walk_subschema_map(child, depth + 1, nodes, subschemas, anchors, true, errors);
+            }
+            // Non-schema keywords (`const`, `enum`, `default`, `examples`,
+            // annotations, etc.): enforce size/depth limits only.
+            _ => walk_data_limits(child, depth + 1, nodes, errors),
+        }
+        if !errors.is_empty() {
+            return;
+        }
+    }
+}
+
+fn walk_subschema_array<'a>(
+    items: &'a [Value],
+    depth: usize,
+    nodes: &mut usize,
+    subschemas: &mut Vec<&'a Value>,
+    anchors: &mut HashMap<&'a str, &'a Value>,
+    errors: &mut Vec<String>,
+) {
+    if depth > MAX_SCHEMA_DEPTH {
+        errors.push(format!(
+            "config_schema exceeds maximum nesting depth ({MAX_SCHEMA_DEPTH})"
+        ));
+        return;
+    }
+    *nodes += 1;
+    if *nodes > MAX_SCHEMA_NODES {
+        errors.push(format!(
+            "config_schema exceeds maximum size ({MAX_SCHEMA_NODES} JSON values)"
+        ));
+        return;
+    }
+    for item in items {
+        walk_subschema(item, depth + 1, nodes, subschemas, anchors, errors);
+        if !errors.is_empty() {
+            return;
+        }
+    }
+}
+
+fn walk_subschema_map<'a>(
+    value: &'a Value,
+    depth: usize,
+    nodes: &mut usize,
+    subschemas: &mut Vec<&'a Value>,
+    anchors: &mut HashMap<&'a str, &'a Value>,
+    allow_array_values: bool,
+    errors: &mut Vec<String>,
+) {
+    if depth > MAX_SCHEMA_DEPTH {
+        errors.push(format!(
+            "config_schema exceeds maximum nesting depth ({MAX_SCHEMA_DEPTH})"
+        ));
+        return;
+    }
+    let Some(map) = value.as_object() else {
+        walk_data_limits(value, depth, nodes, errors);
+        return;
+    };
+    *nodes += 1;
+    if *nodes > MAX_SCHEMA_NODES {
+        errors.push(format!(
+            "config_schema exceeds maximum size ({MAX_SCHEMA_NODES} JSON values)"
+        ));
+        return;
+    }
+    for child in map.values() {
+        if allow_array_values && child.is_array() {
+            walk_data_limits(child, depth + 1, nodes, errors);
+        } else {
+            walk_subschema(child, depth + 1, nodes, subschemas, anchors, errors);
+        }
+        if !errors.is_empty() {
+            return;
+        }
+    }
+}
+
+/// Returns `true` if `node` can reach itself via `$ref`/`$dynamicRef`/
+/// `$recursiveRef` and same-instance combinators (`allOf`, `anyOf`, `oneOf`,
+/// `not`, `if`, `then`, `else`, `dependentSchemas`) without ever descending
+/// into a child property or array element.
 fn has_unguarded_cycle(
     root: &Value,
     node: &Value,
+    anchors: &HashMap<&str, &Value>,
     visiting: &mut HashSet<*const Value>,
     safe: &mut HashSet<*const Value>,
 ) -> bool {
@@ -270,18 +467,21 @@ fn has_unguarded_cycle(
 
     let mut cyclic = false;
     if let Some(map) = node.as_object() {
-        if let Some(target_str) = map.get("$ref").and_then(Value::as_str)
-            && let Some(target) = resolve_local_pointer(root, target_str)
-            && has_unguarded_cycle(root, target, visiting, safe)
-        {
-            cyclic = true;
+        for ref_kw in ["$ref", "$dynamicRef", "$recursiveRef"] {
+            if let Some(target_str) = map.get(ref_kw).and_then(Value::as_str)
+                && let Some(target) = resolve_local_ref(root, anchors, target_str)
+                && has_unguarded_cycle(root, target, anchors, visiting, safe)
+            {
+                cyclic = true;
+                break;
+            }
         }
 
         if !cyclic {
             for kw in ["allOf", "anyOf", "oneOf"] {
                 if let Some(branches) = map.get(kw).and_then(Value::as_array) {
                     for branch in branches {
-                        if has_unguarded_cycle(root, branch, visiting, safe) {
+                        if has_unguarded_cycle(root, branch, anchors, visiting, safe) {
                             cyclic = true;
                             break;
                         }
@@ -296,7 +496,7 @@ fn has_unguarded_cycle(
         if !cyclic {
             for kw in ["not", "if", "then", "else"] {
                 if let Some(sub) = map.get(kw)
-                    && has_unguarded_cycle(root, sub, visiting, safe)
+                    && has_unguarded_cycle(root, sub, anchors, visiting, safe)
                 {
                     cyclic = true;
                     break;
@@ -307,7 +507,7 @@ fn has_unguarded_cycle(
         if !cyclic && let Some(dep_schemas) = map.get("dependentSchemas").and_then(Value::as_object)
         {
             for sub in dep_schemas.values() {
-                if has_unguarded_cycle(root, sub, visiting, safe) {
+                if has_unguarded_cycle(root, sub, anchors, visiting, safe) {
                     cyclic = true;
                     break;
                 }
@@ -322,12 +522,143 @@ fn has_unguarded_cycle(
     cyclic
 }
 
-fn resolve_local_pointer<'a>(root: &'a Value, ref_str: &str) -> Option<&'a Value> {
+/// Returns `true` if `node` can reach an acyclic `$ref` chain deeper than
+/// [`MAX_REF_CHAIN_DEPTH`] (either directly or across nested subschemas).
+fn ref_chain_exceeds_limit(
+    root: &Value,
+    node: &Value,
+    anchors: &HashMap<&str, &Value>,
+    current_hops: usize,
+    visiting: &mut HashSet<*const Value>,
+    memo: &mut HashMap<*const Value, usize>,
+) -> bool {
+    if current_hops > MAX_REF_CHAIN_DEPTH {
+        return true;
+    }
+    let ptr = std::ptr::from_ref(node);
+    if let Some(&tail_hops) = memo.get(&ptr) {
+        return current_hops.saturating_add(tail_hops) > MAX_REF_CHAIN_DEPTH;
+    }
+    if !visiting.insert(ptr) {
+        // Guarded recursive cycle (e.g. tree node referencing itself through
+        // `properties`/`items`): does not add unbounded acyclic chain depth.
+        return false;
+    }
+
+    let mut max_tail = 0usize;
+    let mut exceeded = false;
+    if let Some(map) = node.as_object() {
+        for ref_kw in ["$ref", "$dynamicRef", "$recursiveRef"] {
+            if let Some(target_str) = map.get(ref_kw).and_then(Value::as_str)
+                && let Some(target) = resolve_local_ref(root, anchors, target_str)
+            {
+                if ref_chain_exceeds_limit(root, target, anchors, current_hops + 1, visiting, memo)
+                {
+                    exceeded = true;
+                    break;
+                }
+                let child_tail = memo.get(&std::ptr::from_ref(target)).copied().unwrap_or(0);
+                max_tail = max_tail.max(child_tail.saturating_add(1));
+            }
+        }
+
+        if !exceeded {
+            for (key, child) in map {
+                let mut check_child = |sub: &Value| -> bool {
+                    if ref_chain_exceeds_limit(root, sub, anchors, current_hops, visiting, memo) {
+                        return true;
+                    }
+                    let child_tail = memo.get(&std::ptr::from_ref(sub)).copied().unwrap_or(0);
+                    max_tail = max_tail.max(child_tail);
+                    false
+                };
+                match key.as_str() {
+                    "additionalProperties"
+                    | "additionalItems"
+                    | "contains"
+                    | "propertyNames"
+                    | "unevaluatedItems"
+                    | "unevaluatedProperties"
+                    | "not"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "contentSchema" => {
+                        if check_child(child) {
+                            exceeded = true;
+                            break;
+                        }
+                    }
+                    "items" => match child {
+                        Value::Array(items) => {
+                            if items.iter().any(&mut check_child) {
+                                exceeded = true;
+                                break;
+                            }
+                        }
+                        _ => {
+                            if check_child(child) {
+                                exceeded = true;
+                                break;
+                            }
+                        }
+                    },
+                    "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                        if let Some(items) = child.as_array()
+                            && items.iter().any(&mut check_child)
+                        {
+                            exceeded = true;
+                            break;
+                        }
+                    }
+                    "properties" | "patternProperties" | "$defs" | "definitions"
+                    | "dependentSchemas" => {
+                        if let Some(submap) = child.as_object()
+                            && submap.values().any(&mut check_child)
+                        {
+                            exceeded = true;
+                            break;
+                        }
+                    }
+                    "dependencies" => {
+                        if let Some(submap) = child.as_object()
+                            && submap
+                                .values()
+                                .filter(|v| !v.is_array())
+                                .any(&mut check_child)
+                        {
+                            exceeded = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    visiting.remove(&ptr);
+    if !exceeded {
+        memo.insert(ptr, max_tail);
+    }
+    exceeded
+}
+
+fn resolve_local_ref<'a>(
+    root: &'a Value,
+    anchors: &HashMap<&str, &'a Value>,
+    ref_str: &str,
+) -> Option<&'a Value> {
     if ref_str == "#" {
         return Some(root);
     }
-    let pointer = ref_str.strip_prefix('#')?;
-    root.pointer(pointer)
+    if let Some(pointer) = ref_str.strip_prefix('#') {
+        if pointer.starts_with('/') {
+            return root.pointer(pointer);
+        }
+        return anchors.get(pointer).copied();
+    }
+    None
 }
 
 #[cfg(feature = "config-schema")]
@@ -489,12 +820,12 @@ mod tests {
         let external = json!({"$ref": "https://example.com/schema.json"});
         let errs = validate_schema_definition(&external);
         assert!(!errs.is_empty(), "external $ref must be rejected");
-        assert!(errs[0].contains("local JSON Pointer"), "{errs:?}");
+        assert!(errs[0].contains("local fragment"), "{errs:?}");
 
         let file_ref = json!({"$ref": "file:///etc/passwd"});
         let errs = validate_schema_definition(&file_ref);
         assert!(!errs.is_empty(), "file:/// $ref must be rejected");
-        assert!(errs[0].contains("local JSON Pointer"), "{errs:?}");
+        assert!(errs[0].contains("local fragment"), "{errs:?}");
 
         let self_ref = json!({"$ref": "#"});
         let errs = validate_schema_definition(&self_ref);
@@ -663,6 +994,88 @@ mod tests {
         assert!(
             !errs.is_empty(),
             "malformed minimum keyword must be rejected"
+        );
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn allows_ref_property_name_const_data_and_local_anchor() {
+        // `"$ref"` as a property name in `properties` and inside `const` data
+        // is ordinary data, not a JSON Schema `$ref` keyword.
+        let prop_named_ref = json!({
+            "type": "object",
+            "required": ["$ref"],
+            "properties": {
+                "$ref": { "type": "string" },
+                "example": { "const": { "$ref": "https://example.com/not-a-schema" } }
+            }
+        });
+        assert!(
+            validate_schema_definition(&prop_named_ref).is_empty(),
+            "property named `$ref` and `const` data with `$ref` must be allowed"
+        );
+        assert!(
+            validate_value(
+                &prop_named_ref,
+                &json!({
+                    "$ref": "hello",
+                    "example": { "$ref": "https://example.com/not-a-schema" }
+                })
+            )
+            .is_empty()
+        );
+        let errs = validate_value(&prop_named_ref, &json!({"$ref": 123}));
+        assert!(!errs.is_empty(), "type check on property `$ref` must run");
+
+        // Local `$anchor` referenced via `#my_anchor`.
+        let anchored = json!({
+            "$defs": {
+                "pos_int": {
+                    "$anchor": "pos_int",
+                    "type": "integer",
+                    "minimum": 1
+                }
+            },
+            "type": "object",
+            "properties": {
+                "rate_hz": { "$ref": "#pos_int" }
+            }
+        });
+        assert!(
+            validate_schema_definition(&anchored).is_empty(),
+            "local `$anchor` must be allowed"
+        );
+        assert!(validate_value(&anchored, &json!({"rate_hz": 50})).is_empty());
+        assert!(!validate_value(&anchored, &json!({"rate_hz": 0})).is_empty());
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn deep_ref_chain_is_rejected_without_stack_overflow_on_2mb_thread() {
+        // Build a 1500-hop `$ref` chain inside `$defs` (fits under
+        // MAX_SCHEMA_NODES=4096) and verify it fails cleanly on a 2 MiB
+        // tokio-sized worker stack without overflowing.
+        let mut defs = serde_json::Map::new();
+        let hops = 1500usize;
+        for i in 0..hops {
+            let next = format!("#/$defs/a{}", i + 1);
+            defs.insert(format!("a{i}"), json!({"$ref": next}));
+        }
+        defs.insert(format!("a{hops}"), json!({"type": "string"}));
+        let chain_schema = json!({
+            "$defs": defs,
+            "$ref": "#/$defs/a0"
+        });
+
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || validate_schema_definition(&chain_schema))
+            .expect("spawn 2 MiB stack thread");
+        let errs = handle.join().expect("must not panic or overflow stack");
+        assert!(!errs.is_empty(), "deep $ref chain must be rejected");
+        assert!(
+            errs[0].contains("chain depth"),
+            "unexpected error for deep $ref chain: {errs:?}"
         );
     }
 }
