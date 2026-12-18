@@ -76,6 +76,7 @@ EXEMPT_MODULE_NAMES = frozenset(
 FROZEN_CLASS_MEMBERS = {
     "Node": frozenset(
         {
+            "clear_degraded",
             "dataflow_descriptor",
             "dataflow_id",
             "drain",
@@ -91,6 +92,7 @@ FROZEN_CLASS_MEMBERS = {
             "next",
             "node_config",
             "recv_async",
+            "report_degraded",
             "restart_count",
             "send_output",
             "send_output_raw",

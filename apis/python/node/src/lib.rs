@@ -876,6 +876,34 @@ impl Node {
         dora_node_api::event_stream::extensions::drain_dropped_keys(namespace)
     }
 
+    /// Mark this node ``Degraded`` in ``dora node list``, ``dora doctor`` and
+    /// ``dora inspect top``, e.g. a bridge whose remote peer went offline.
+    ///
+    /// The node keeps running and stays ``Degraded`` until
+    /// :meth:`clear_degraded` or a restart. The daemon logs ``reason``, cut to
+    /// 256 bytes. Reporting only on changes is enough.
+    ///
+    /// Raises without contacting the daemon if the daemon does not support
+    /// health reports.
+    ///
+    /// ```python
+    /// node.report_degraded("CAN bus offline")
+    /// ```
+    ///
+    /// :type reason: str
+    /// :rtype: None
+    pub fn report_degraded(&self, reason: String, py: Python<'_>) -> eyre::Result<()> {
+        self.node.run(py, |node| node.report_degraded(reason))
+    }
+
+    /// Clear an earlier :meth:`report_degraded`, so the node shows its normal
+    /// status again.
+    ///
+    /// :rtype: None
+    pub fn clear_degraded(&self, py: Python<'_>) -> eyre::Result<()> {
+        self.node.run(py, |node| node.clear_degraded())
+    }
+
     /// Returns True if this node was restarted after a previous exit or failure.
     ///
     /// Nodes can use this to decide whether to restore saved state or start fresh.
@@ -2201,6 +2229,19 @@ mod tests {
                     );
                     assert!(err.starts_with(&reached), "{err}");
                 }
+            });
+        }
+
+        /// The testing connection answers health reports itself. Like the
+        /// extension calls, they must not need an exclusive borrow of the node.
+        #[test]
+        fn health_reports_work_while_the_node_is_borrowed() {
+            Python::attach(|py| {
+                let node = Py::new(py, testing_node()).unwrap();
+                let _sending = node.borrow(py);
+                node.call_method1(py, "report_degraded", ("peer offline",))
+                    .unwrap();
+                node.call_method0(py, "clear_degraded").unwrap();
             });
         }
 

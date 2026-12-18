@@ -25,6 +25,18 @@ pub(crate) const METRICS_INTERVAL: Duration = Duration::from_secs(2);
 /// no rate for that sample instead.
 pub(crate) const MIN_METRICS_WINDOW_SECS: f64 = 0.1;
 
+/// Snapshot of a node's self-reported health for background metrics collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportedHealthSnapshot {
+    Healthy,
+    Degraded,
+    /// Dynamic node exited cleanly (`OutputsDone`) -> `NodeStatus::Stopped`.
+    Exited,
+    /// Dynamic node's subscribed event stream closed unexpectedly (process
+    /// crash/disconnect without `OutputsDone`) -> `NodeStatus::Failed`.
+    Failed,
+}
+
 /// Snapshot of a single node for background metrics collection.
 pub(crate) struct NodeSnapshot {
     node_id: NodeId,
@@ -37,8 +49,24 @@ pub(crate) struct NodeSnapshot {
     spawned_at: Arc<AtomicU64>,
     restart_count: Arc<AtomicU32>,
     restarts_disabled: bool,
+    /// `None` until the node reports its health, then its reported state.
+    self_reported_health: Option<ReportedHealthSnapshot>,
     broken_inputs: Vec<String>,
     pending_messages: u64,
+}
+
+impl NodeSnapshot {
+    /// The status of a node that is up: `Degraded` while one of its inputs has
+    /// timed out or it reports itself degraded.
+    fn live_status(&self) -> dora_message::daemon_to_coordinator::NodeStatus {
+        if !self.broken_inputs.is_empty()
+            || self.self_reported_health == Some(ReportedHealthSnapshot::Degraded)
+        {
+            dora_message::daemon_to_coordinator::NodeStatus::Degraded
+        } else {
+            dora_message::daemon_to_coordinator::NodeStatus::Running
+        }
+    }
 }
 
 /// Snapshot of a running dataflow for background metrics collection.
@@ -437,11 +465,7 @@ pub(crate) async fn collect_and_send_metrics_bg(
                         let disk_window = disk.window(refresh_window);
 
                         let restart_count = node.restart_count.load(atomic::Ordering::Acquire);
-                        let status = if !node.broken_inputs.is_empty() {
-                            dora_message::daemon_to_coordinator::NodeStatus::Degraded
-                        } else {
-                            dora_message::daemon_to_coordinator::NodeStatus::Running
-                        };
+                        let status = node.live_status();
 
                         metrics.insert(
                             node.node_id.clone(),
@@ -469,12 +493,41 @@ pub(crate) async fn collect_and_send_metrics_bg(
         for node in &df.nodes {
             if !metrics.contains_key(&node.node_id) {
                 let restart_count = node.restart_count.load(atomic::Ordering::Acquire);
-                let status = if node.restarts_disabled {
-                    dora_message::daemon_to_coordinator::NodeStatus::Failed
-                } else if restart_count > 0
-                    || (node.pid.is_some() && node.spawned_at.load(atomic::Ordering::Acquire) == 0)
+                let (status, broken_inputs) = if node.pid.is_none() {
+                    // A dynamic node: no process for the first pass to sample,
+                    // and not daemon-restarted (`restarts_disabled` is set at
+                    // subscribe time on every inputless source node, so it must
+                    // not short-circuit dynamic nodes to `Failed`). Once it has
+                    // reported it gets a row; clean `OutputsDone` moves it to
+                    // `Stopped` and an abrupt disconnect moves it to `Failed`
+                    // so `dora doctor` catches crashes.
+                    let Some(health) = node.self_reported_health else {
+                        continue;
+                    };
+                    match health {
+                        ReportedHealthSnapshot::Exited => (
+                            dora_message::daemon_to_coordinator::NodeStatus::Stopped,
+                            Vec::new(),
+                        ),
+                        ReportedHealthSnapshot::Failed => (
+                            dora_message::daemon_to_coordinator::NodeStatus::Failed,
+                            Vec::new(),
+                        ),
+                        ReportedHealthSnapshot::Healthy | ReportedHealthSnapshot::Degraded => {
+                            (node.live_status(), node.broken_inputs.clone())
+                        }
+                    }
+                } else if node.restarts_disabled {
+                    (
+                        dora_message::daemon_to_coordinator::NodeStatus::Failed,
+                        Vec::new(),
+                    )
+                } else if restart_count > 0 || node.spawned_at.load(atomic::Ordering::Acquire) == 0
                 {
-                    dora_message::daemon_to_coordinator::NodeStatus::Restarting
+                    (
+                        dora_message::daemon_to_coordinator::NodeStatus::Restarting,
+                        Vec::new(),
+                    )
                 } else {
                     continue;
                 };
@@ -487,7 +540,7 @@ pub(crate) async fn collect_and_send_metrics_bg(
                         disk_read_bytes: None,
                         disk_write_bytes: None,
                         restart_count,
-                        broken_inputs: Vec::new(),
+                        broken_inputs,
                         status,
                         pending_messages: node.pending_messages,
                     },
@@ -579,6 +632,32 @@ impl Daemon {
                         spawned_at: rn.spawned_at.clone(),
                         restart_count: rn.restart_count.clone(),
                         restarts_disabled: rn.restarts_disabled(),
+                        self_reported_health: df.self_reported_health.get(nid).map(|report| {
+                            let dynamic_exit = if rn.pid.is_none() {
+                                report.exit_state.or_else(|| {
+                                    df.subscribe_channels
+                                        .get(nid)
+                                        .is_some_and(|ch| ch.is_closed())
+                                        .then_some(
+                                            crate::running_dataflow::DynamicExitKind::Disconnected,
+                                        )
+                                })
+                            } else {
+                                None
+                            };
+                            match dynamic_exit {
+                                Some(crate::running_dataflow::DynamicExitKind::Clean) => {
+                                    ReportedHealthSnapshot::Exited
+                                }
+                                Some(crate::running_dataflow::DynamicExitKind::Disconnected) => {
+                                    ReportedHealthSnapshot::Failed
+                                }
+                                None if report.degraded_reason.is_some() => {
+                                    ReportedHealthSnapshot::Degraded
+                                }
+                                None => ReportedHealthSnapshot::Healthy,
+                            }
+                        }),
                         broken_inputs: df
                             .broken_inputs
                             .keys()
@@ -709,6 +788,7 @@ mod disk_rate_tests {
                     spawned_at: Arc::new(AtomicU64::new(1)),
                     restart_count: Arc::default(),
                     restarts_disabled: false,
+                    self_reported_health: None,
                     broken_inputs: Vec::new(),
                     pending_messages: 0,
                 }],
@@ -1095,49 +1175,13 @@ mod stale_pid_tests {
     /// Run one metrics collection for a single node whose `pid` is the test
     /// process itself and return what it reported for that node.
     async fn sample_own_process(spawned_at: u64, restart_count: u32) -> NodeMetrics {
-        let state = Arc::new(tokio::sync::Mutex::new(MetricsState::default()));
-        let (sender, mut sent) = coordinator::CoordinatorSender::for_test();
-        let node_id = NodeId::from("node".to_string());
-        let snapshot = vec![DataflowMetricsSnapshot {
-            dataflow_id: DataflowId::new_v4(),
-            nodes: vec![NodeSnapshot {
-                node_id: node_id.clone(),
-                pid: Some(Arc::new(AtomicU32::new(std::process::id()))),
-                spawned_at: Arc::new(AtomicU64::new(spawned_at)),
-                restart_count: Arc::new(AtomicU32::new(restart_count)),
-                restarts_disabled: false,
-                broken_inputs: Vec::new(),
-                pending_messages: 0,
-            }],
-            net_bytes_sent: Arc::default(),
-            net_bytes_received: Arc::default(),
-            net_messages_sent: Arc::default(),
-            net_messages_received: Arc::default(),
-            net_publish_failures: Arc::default(),
-        }];
-
-        collect_and_send_metrics_bg(
-            snapshot,
-            state,
-            sender,
-            DaemonId::new(None),
-            Arc::new(uhlc::HLC::default()),
-        )
+        collect_once(NodeSnapshot {
+            spawned_at: Arc::new(AtomicU64::new(spawned_at)),
+            restart_count: Arc::new(AtomicU32::new(restart_count)),
+            ..node_snapshot(Some(std::process::id()), None)
+        })
         .await
-        .unwrap();
-
-        let msg = sent.recv().await.expect("metrics for the dataflow");
-        let envelope: serde_json::Value = serde_json::from_str(&msg).unwrap();
-        let msg: Timestamped<CoordinatorRequest> =
-            serde_json::from_value(envelope["params"].clone()).unwrap();
-        let CoordinatorRequest::Event {
-            event: DaemonEvent::NodeMetrics { mut metrics, .. },
-            ..
-        } = msg.inner
-        else {
-            panic!("expected a NodeMetrics event");
-        };
-        metrics.remove(&node_id).expect("metrics for the node")
+        .expect("metrics for the node")
     }
 
     /// dora-rs/dora#4196: a node in restart backoff whose stale PID now names
@@ -1189,6 +1233,7 @@ mod stale_pid_tests {
                 spawned_at: Arc::new(AtomicU64::new(0)),
                 restart_count: Arc::new(AtomicU32::new(0)),
                 restarts_disabled: false,
+                self_reported_health: None,
                 broken_inputs: Vec::new(),
                 pending_messages: 0,
             }],
@@ -1233,6 +1278,7 @@ mod stale_pid_tests {
                 spawned_at: Arc::new(AtomicU64::new(1)),
                 restart_count: Arc::new(AtomicU32::new(0)),
                 restarts_disabled: false,
+                self_reported_health: None,
                 broken_inputs: Vec::new(),
                 pending_messages: 0,
             }],
@@ -1258,5 +1304,152 @@ mod stale_pid_tests {
             None,
             "a spawned node with spawned_at > 0 must not be reported as Restarting in the second pass"
         );
+    }
+
+    fn node_snapshot(
+        pid: Option<u32>,
+        self_reported_health: Option<ReportedHealthSnapshot>,
+    ) -> NodeSnapshot {
+        NodeSnapshot {
+            node_id: NodeId::from("node".to_string()),
+            pid: pid.map(|pid| Arc::new(AtomicU32::new(pid))),
+            spawned_at: Arc::new(AtomicU64::new(u64::from(pid.is_some()))),
+            restart_count: Arc::new(AtomicU32::new(0)),
+            restarts_disabled: false,
+            self_reported_health,
+            broken_inputs: Vec::new(),
+            pending_messages: 0,
+        }
+    }
+
+    /// Run one metrics collection for `node` and return what it reported for
+    /// it, or `None` if no metrics were sent for the dataflow.
+    async fn collect_once(node: NodeSnapshot) -> Option<NodeMetrics> {
+        let state = Arc::new(tokio::sync::Mutex::new(MetricsState::default()));
+        let (sender, mut sent) = coordinator::CoordinatorSender::for_test();
+        let node_id = node.node_id.clone();
+        let snapshot = vec![DataflowMetricsSnapshot {
+            dataflow_id: DataflowId::new_v4(),
+            nodes: vec![node],
+            net_bytes_sent: Arc::default(),
+            net_bytes_received: Arc::default(),
+            net_messages_sent: Arc::default(),
+            net_messages_received: Arc::default(),
+            net_publish_failures: Arc::default(),
+        }];
+        collect_and_send_metrics_bg(
+            snapshot,
+            state,
+            sender,
+            DaemonId::new(None),
+            Arc::new(uhlc::HLC::default()),
+        )
+        .await
+        .unwrap();
+
+        let msg = sent.recv().await?;
+        let envelope: serde_json::Value = serde_json::from_str(&msg).unwrap();
+        let msg: Timestamped<CoordinatorRequest> =
+            serde_json::from_value(envelope["params"].clone()).unwrap();
+        let CoordinatorRequest::Event {
+            event: DaemonEvent::NodeMetrics { mut metrics, .. },
+            ..
+        } = msg.inner
+        else {
+            panic!("expected a NodeMetrics event");
+        };
+        metrics.remove(&node_id)
+    }
+
+    #[tokio::test]
+    async fn self_reported_degraded_surfaces_as_node_status_degraded() {
+        let nm = collect_once(node_snapshot(
+            Some(std::process::id()),
+            Some(ReportedHealthSnapshot::Degraded),
+        ))
+        .await
+        .expect("metrics for the node");
+        assert_eq!(nm.status, NodeStatus::Degraded);
+    }
+
+    /// A dynamic node has no pid, so the process pass never sees it. Its own
+    /// `Degraded` report must still reach `dora node list`: bridge nodes, the
+    /// reason the request exists, often run as dynamic nodes.
+    #[tokio::test]
+    async fn a_dynamic_node_that_reports_degraded_gets_a_degraded_row() {
+        let nm = collect_once(node_snapshot(None, Some(ReportedHealthSnapshot::Degraded)))
+            .await
+            .expect("a Degraded row for the dynamic node");
+        assert_eq!(nm.status, NodeStatus::Degraded);
+        assert_eq!(nm.pid, 0);
+    }
+
+    /// The coordinator keeps a node's last row until a newer one replaces it,
+    /// so a dynamic node that cleared its report must still get a row, or its
+    /// old `Degraded` row stays in `dora node list`.
+    #[tokio::test]
+    async fn a_dynamic_node_that_cleared_its_report_gets_a_running_row() {
+        let nm = collect_once(node_snapshot(None, Some(ReportedHealthSnapshot::Healthy)))
+            .await
+            .expect("a row replacing the old Degraded one");
+        assert_eq!(nm.status, NodeStatus::Running);
+    }
+
+    /// Once a dynamic node exits cleanly (`OutputsDone`) or disconnects, its
+    /// row must switch to `Stopped` rather than staying `Running` (pid 0)
+    /// until the dataflow ends.
+    #[tokio::test]
+    async fn a_dynamic_node_that_exited_gets_a_stopped_row() {
+        let nm = collect_once(node_snapshot(None, Some(ReportedHealthSnapshot::Exited)))
+            .await
+            .expect("a Stopped row replacing the previous Running/Degraded row");
+        assert_eq!(nm.status, NodeStatus::Stopped);
+        assert_eq!(nm.pid, 0);
+        assert!(nm.broken_inputs.is_empty());
+    }
+
+    /// A dynamic node that disconnects or crashes without `OutputsDone` must
+    /// surface as `Failed` (matching crashed static nodes), so `dora doctor`
+    /// fails instead of reporting PASS after a degraded bridge crashes.
+    #[tokio::test]
+    async fn a_dynamic_node_that_disconnected_gets_a_failed_row() {
+        let nm = collect_once(node_snapshot(None, Some(ReportedHealthSnapshot::Failed)))
+            .await
+            .expect("a Failed row replacing the previous Running/Degraded row");
+        assert_eq!(nm.status, NodeStatus::Failed);
+        assert_eq!(nm.pid, 0);
+        assert!(nm.broken_inputs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dynamic_node_with_a_timed_out_input_is_degraded_though_it_reports_healthy() {
+        let nm = collect_once(NodeSnapshot {
+            broken_inputs: vec!["camera/image".to_string()],
+            ..node_snapshot(None, Some(ReportedHealthSnapshot::Healthy))
+        })
+        .await
+        .expect("a row for the dynamic node");
+        assert_eq!(nm.status, NodeStatus::Degraded);
+        assert_eq!(nm.broken_inputs, ["camera/image"]);
+    }
+
+    #[tokio::test]
+    async fn a_dynamic_node_that_never_reported_still_gets_no_row() {
+        assert!(collect_once(node_snapshot(None, None)).await.is_none());
+    }
+
+    /// Inputless source nodes (including dynamic sensor/bridge nodes) have
+    /// `restarts_disabled = true` set at subscribe time. Because dynamic nodes
+    /// are never daemon-restarted (`pid: None`), that flag must not override
+    /// their self-reported health with `Failed`.
+    #[tokio::test]
+    async fn a_source_dynamic_node_with_restarts_disabled_still_reports_degraded() {
+        let nm = collect_once(NodeSnapshot {
+            restarts_disabled: true,
+            ..node_snapshot(None, Some(ReportedHealthSnapshot::Degraded))
+        })
+        .await
+        .expect("a Degraded row for an inputless dynamic node");
+        assert_eq!(nm.status, NodeStatus::Degraded);
     }
 }

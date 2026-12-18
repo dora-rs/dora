@@ -22,13 +22,15 @@ use dora_core::{
 use dora_message::{
     DataflowId,
     daemon_to_node::{DaemonCommunication, DaemonReply, OutputRouting},
-    dynamic_node::{DynamicNodeConfigReplyV2 as DynamicNodeConfigReply, DynamicNodePeering},
+    dynamic_node::{
+        DaemonCapabilities, DynamicNodeConfigReplyV2 as DynamicNodeConfigReply, DynamicNodePeering,
+    },
     metadata::{
         FIN, FLUSH, FRAMING, FRAMING_ARROW_IPC, Metadata, MetadataParameters, Parameter,
         SCHEMA_HASH, SEGMENT_ID, SEQ, SESSION_ID,
     },
     node_config::{NodeConfigV2 as NodeConfig, NodeConfigV2Parts as NodeConfigParts},
-    node_to_daemon::{DaemonRequest, DataMessage},
+    node_to_daemon::{DaemonRequest, DataMessage, NodeHealth},
 };
 use eyre::WrapErr;
 use is_terminal::IsTerminal;
@@ -1220,7 +1222,12 @@ impl DoraNode {
             options,
             user_config,
         };
-        let (mut node, events) = Self::init_with_options(node_config, Some(testing_comm), None)?;
+        let (mut node, events) = Self::init_with_options(
+            node_config,
+            Some(testing_comm),
+            None,
+            DaemonCapabilities::current(),
+        )?;
         node.interactive = true;
         Ok((node, events))
     }
@@ -1232,7 +1239,7 @@ impl DoraNode {
         fields(dataflow_id = %node_config.dataflow_id, node_id = %node_config.node_id)
     )]
     pub fn init(node_config: NodeConfig) -> NodeResult<(Self, EventStream)> {
-        Self::init_with_options(node_config, None, None)
+        Self::init_with_options(node_config, None, None, DaemonCapabilities::from_env())
     }
 
     #[tracing::instrument(
@@ -1243,6 +1250,7 @@ impl DoraNode {
         node_config: NodeConfig,
         testing_communication: Option<TestingCommunication>,
         dynamic_peering: Option<DynamicNodePeering>,
+        capabilities: DaemonCapabilities,
     ) -> NodeResult<(Self, EventStream)> {
         // Before anything that can fail or block: a node spawned by `dora run`
         // must not outlive the CLI even if the rest of this initialization
@@ -1476,9 +1484,14 @@ impl DoraNode {
         if let Some(handshake) = &startup_handshake {
             handshake.settle(ZENOH_STARTUP_GRACE);
         }
-        let control_channel =
-            ControlChannel::init(dataflow_id, &node_id, &daemon_communication, clock.clone())
-                .wrap_err("failed to init control channel")?;
+        let control_channel = ControlChannel::init(
+            dataflow_id,
+            &node_id,
+            &daemon_communication,
+            clock.clone(),
+            &capabilities,
+        )
+        .wrap_err("failed to init control channel")?;
         let runtime_type_checks = match RuntimeTypeCheck::from_env() {
             RuntimeTypeCheck::Off => None,
             mode => {
@@ -2760,6 +2773,29 @@ impl DoraNode {
             .map_err(|err| NodeError::Data(err.to_string()))
     }
 
+    /// Marks this node `Degraded` in `dora node list`, `dora doctor` and
+    /// `dora inspect top`, e.g. a bridge whose remote peer went offline.
+    ///
+    /// The node keeps running and stays `Degraded` until [`Self::clear_degraded`]
+    /// or a restart. `reason` is logged by the daemon and cut to
+    /// [`NodeHealth::MAX_REASON_BYTES`]. Reporting only on changes is enough.
+    ///
+    /// Fails without contacting the daemon if the daemon does not support
+    /// health reports (one built before this method existed).
+    pub fn report_degraded(&mut self, reason: impl Into<String>) -> Result<(), eyre::Error> {
+        self.control_channel
+            .report_health(NodeHealth::degraded(reason))
+    }
+
+    /// Clears an earlier [`Self::report_degraded`], so the node shows its
+    /// normal status again.
+    ///
+    /// Fails without contacting the daemon if the daemon does not support
+    /// health reports.
+    pub fn clear_degraded(&mut self) -> Result<(), eyre::Error> {
+        self.control_channel.report_health(NodeHealth::Healthy)
+    }
+
     /// Store an opaque value in the daemon's dataflow-scoped extension table.
     ///
     /// This is the seam for transports that live outside the dora tree: dora
@@ -2920,8 +2956,9 @@ impl DoraNodeBuilder {
             DynamicNodeConfigReply::NodeConfig {
                 result: Ok(node_config),
                 zenoh,
+                capabilities,
                 ..
-            } => DoraNode::init_with_options(node_config, None, zenoh),
+            } => DoraNode::init_with_options(node_config, None, zenoh, capabilities),
             DynamicNodeConfigReply::NodeConfig {
                 result: Err(error), ..
             } => {
@@ -4354,6 +4391,15 @@ mod tests {
                 rate_hz: f64::INFINITY,
             })
         );
+    }
+
+    /// The testing connection answers health reports itself, so a node under
+    /// test can call them without a daemon.
+    #[test]
+    fn health_reports_work_in_testing_mode() {
+        let (mut node, _events, _outputs) = test_node();
+        node.report_degraded("peer offline").unwrap();
+        node.clear_degraded().unwrap();
     }
 
     /// Comfortably below any multi-second join/sleep budget so node-first Drop

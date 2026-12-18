@@ -695,6 +695,12 @@ pub(crate) async fn send_output_to_local_receivers(
     }
     for id in closed {
         dataflow.subscribe_channels.remove(id);
+        crate::running_dataflow::mark_dynamic_node_exited_fields(
+            &dataflow.running_nodes,
+            &mut dataflow.self_reported_health,
+            id,
+            crate::running_dataflow::DynamicExitKind::Disconnected,
+        );
     }
     let data_bytes = if need_data_bytes {
         // If no local receiver kept a reference (pure remote topology), the

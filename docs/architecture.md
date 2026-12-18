@@ -607,6 +607,12 @@ Per-input timeout detection with automatic recovery:
 4. When upstream recovers → `InputRecovered` event, circuit breaker re-opens
 5. Node status transitions: `Running` → `Degraded` → `Running`
 
+A node can also mark itself `Degraded` for a fault the daemon cannot see,
+such as a bridge whose remote peer went offline: `report_degraded(reason)`
+sets it and `clear_degraded()` or a restart clears it (see the
+[Rust](api-rust.md#health-reporting) and [Python](api-python.md#report_degradedreason)
+API references).
+
 ### Cascading Error Tracking
 
 ```rust
@@ -831,7 +837,7 @@ pub struct AuthToken(String);  // 64 hex chars (32 bytes)
 pub enum NodeStatus {
     Running,     // healthy
     Restarting,  // restart in progress
-    Degraded,    // circuit breaker open (input timeout)
+    Degraded,    // circuit breaker open (input timeout), or self-reported
     Failed,      // terminal failure
 }
 ```
