@@ -2,13 +2,13 @@
 //! log fan-out) and the periodic watchdogs that decide when a node is stuck.
 
 use crate::{
-    Daemon, DoraEvent, ProcessOperation, break_input,
+    Daemon, DoraEvent, FaultToleranceStats, ProcessOperation, RunningDataflow, break_input,
     extract_err_from_stderr::extract_err_from_stderr, extract_node_results, finish_drain_grace,
     health_check_should_kill, health_check_silence_since, is_sigkill_like_exit,
     is_sigterm_like_exit, node_communication, reclaim_extensions_of_exited_node, running_dataflow,
     send_with_timestamp, spawn_stack_sample_capture, startup_timeout_should_kill,
 };
-use dora_core::config::NodeId;
+use dora_core::{config::NodeId, uhlc::HLC};
 use dora_message::{
     common::{DataMessage, LogLevel, NodeError, NodeErrorCause, NodeExitStatus},
     daemon_to_coordinator::DataflowDaemonResult,
@@ -23,7 +23,7 @@ use std::{
 };
 use uuid::Uuid;
 
-impl Daemon {
+impl RunningDataflow {
     /// Watchdog for nodes that block an otherwise-finished dataflow
     /// (dora-rs/dora#2152).
     ///
@@ -34,129 +34,138 @@ impl Daemon {
     /// the grace period, escalate through the same Stop → SIGTERM → SIGKILL
     /// ladder used by explicit stops — after capturing a stack sample of
     /// the stuck process so the hang itself stays diagnosable.
-    pub(crate) fn check_finish_stragglers(&mut self) {
+    fn check_finish_stragglers(&mut self, clock: &HLC) {
         // On by default; only DORA_FINISH_DRAIN_GRACE_SECS=off/disabled turns
         // escalation off entirely (see `finish_drain_grace`).
         let Some(grace) = finish_drain_grace() else {
             return;
         };
         let now_millis = node_communication::current_millis();
-        for (dataflow_id, dataflow) in self.running.iter_mut() {
-            for node_id in dataflow.finish_stragglers(grace, now_millis) {
-                let drained_for_secs = dataflow
-                    .drained_for(&node_id)
-                    .map(|since| since.as_secs())
-                    .unwrap_or_default();
-                let pid = dataflow
-                    .running_nodes
-                    .get(&node_id)
-                    .and_then(|node| node.pid.as_ref())
-                    .map(|pid| pid.load(atomic::Ordering::Relaxed));
-                // Escalate first: if the node exited naturally between
-                // selection and now, this fails benignly and nothing
-                // should be logged or sampled.
-                if dataflow
-                    .stop_single_node(&node_id, &self.clock, None)
-                    .is_err()
-                {
-                    tracing::debug!(
-                        "finish straggler `{node_id}` exited before escalation; skipping"
-                    );
-                    continue;
-                }
-                dataflow.finish_escalated.insert(node_id.clone());
-                tracing::warn!(
-                    "dataflow {dataflow_id} is finished except node `{node_id}` \
-                     (AllInputsClosed sent {drained_for_secs}s ago) — escalating stop \
-                     (set DORA_FINISH_DRAIN_GRACE_SECS to adjust the grace period)"
-                );
-                spawn_stack_sample_capture(node_id, pid);
+        let dataflow_id = self.id;
+        for node_id in self.finish_stragglers(grace, now_millis) {
+            let drained_for_secs = self
+                .drained_for(&node_id)
+                .map(|since| since.as_secs())
+                .unwrap_or_default();
+            let pid = self
+                .running_nodes
+                .get(&node_id)
+                .and_then(|node| node.pid.as_ref())
+                .map(|pid| pid.load(atomic::Ordering::Relaxed));
+            // Escalate first: if the node exited naturally between
+            // selection and now, this fails benignly and nothing
+            // should be logged or sampled.
+            if self.stop_single_node(&node_id, clock, None).is_err() {
+                tracing::debug!("finish straggler `{node_id}` exited before escalation; skipping");
+                continue;
             }
+            self.finish_escalated.insert(node_id.clone());
+            tracing::warn!(
+                "dataflow {dataflow_id} is finished except node `{node_id}` \
+                 (AllInputsClosed sent {drained_for_secs}s ago) — escalating stop \
+                 (set DORA_FINISH_DRAIN_GRACE_SECS to adjust the grace period)"
+            );
+            spawn_stack_sample_capture(node_id, pid);
         }
     }
 
-    pub(crate) fn check_node_health(&self) {
+    fn check_node_health(&self, ft_stats: &FaultToleranceStats) {
         let now_millis = node_communication::current_millis();
-        for dataflow in self.running.values() {
-            for (node_id, node) in &dataflow.running_nodes {
-                let Some(process) = &node.process else {
-                    continue;
-                };
-                let connected = dataflow.connected_nodes.contains(node_id);
-                if !connected {
-                    if let Some(startup_timeout) = node.startup_timeout {
-                        let spawned_at = node.spawned_at.load(atomic::Ordering::Acquire);
-                        if startup_timeout_should_kill(
-                            connected,
-                            spawned_at,
-                            now_millis,
-                            startup_timeout,
-                        ) && !node.startup_kill_sent.swap(true, atomic::Ordering::AcqRel)
-                        {
-                            let elapsed_ms = now_millis.saturating_sub(spawned_at);
-                            tracing::warn!(
-                                "node `{node_id}` failed to connect within {startup_timeout:?} (elapsed: {}ms), killing",
-                                elapsed_ms,
-                            );
-                            self.ft_stats
-                                .startup_timeout_kills
-                                .fetch_add(1, atomic::Ordering::Relaxed);
-                            dataflow
-                                .startup_timeout_kills
-                                .insert((node_id.clone(), node.generation));
-                            process.submit(ProcessOperation::Kill);
-                        }
+        for (node_id, node) in &self.running_nodes {
+            let Some(process) = &node.process else {
+                continue;
+            };
+            let connected = self.connected_nodes.contains(node_id);
+            if !connected {
+                if let Some(startup_timeout) = node.startup_timeout {
+                    let spawned_at = node.spawned_at.load(atomic::Ordering::Acquire);
+                    if startup_timeout_should_kill(
+                        connected,
+                        spawned_at,
+                        now_millis,
+                        startup_timeout,
+                    ) && !node.startup_kill_sent.swap(true, atomic::Ordering::AcqRel)
+                    {
+                        let elapsed_ms = now_millis.saturating_sub(spawned_at);
+                        tracing::warn!(
+                            "node `{node_id}` failed to connect within {startup_timeout:?} (elapsed: {}ms), killing",
+                            elapsed_ms,
+                        );
+                        ft_stats
+                            .startup_timeout_kills
+                            .fetch_add(1, atomic::Ordering::Relaxed);
+                        self.startup_timeout_kills
+                            .insert((node_id.clone(), node.generation));
+                        process.submit(ProcessOperation::Kill);
                     }
-                    continue;
                 }
-                // The health-check watchdog only monitors *post-connection*
-                // liveness (#2937). Nodes that have not yet connected are
-                // bounded by `startup_timeout` above.
-                let Some(timeout) = node.health_check_timeout else {
-                    continue;
-                };
-                let Some(last) = health_check_silence_since(
-                    dataflow.dataflow_started,
-                    node.last_activity.load(atomic::Ordering::Acquire),
-                    dataflow.started_at_millis,
-                ) else {
-                    continue;
-                };
-                if !health_check_should_kill(connected, last, now_millis, timeout) {
-                    continue;
-                }
-                let elapsed_ms = now_millis.saturating_sub(last);
-                tracing::warn!(
-                    "node `{node_id}` unresponsive for {}ms (timeout: {timeout:?}), killing",
-                    elapsed_ms,
-                );
-                self.ft_stats
-                    .health_check_kills
-                    .fetch_add(1, atomic::Ordering::Relaxed);
-                process.submit(ProcessOperation::Kill);
+                continue;
             }
+            // The health-check watchdog only monitors *post-connection*
+            // liveness (#2937). Nodes that have not yet connected are
+            // bounded by `startup_timeout` above.
+            let Some(timeout) = node.health_check_timeout else {
+                continue;
+            };
+            let Some(last) = health_check_silence_since(
+                self.dataflow_started,
+                node.last_activity.load(atomic::Ordering::Acquire),
+                self.started_at_millis,
+            ) else {
+                continue;
+            };
+            if !health_check_should_kill(connected, last, now_millis, timeout) {
+                continue;
+            }
+            let elapsed_ms = now_millis.saturating_sub(last);
+            tracing::warn!(
+                "node `{node_id}` unresponsive for {}ms (timeout: {timeout:?}), killing",
+                elapsed_ms,
+            );
+            ft_stats
+                .health_check_kills
+                .fetch_add(1, atomic::Ordering::Relaxed);
+            process.submit(ProcessOperation::Kill);
         }
     }
 
-    pub(crate) fn check_input_timeouts(&mut self) {
-        let clock = self.clock.clone();
+    fn check_input_timeouts(&mut self, clock: &HLC, ft_stats: &FaultToleranceStats) {
+        let timed_out = self.timed_out_inputs();
+        for (node_id, input_id, timeout) in &timed_out {
+            tracing::warn!(
+                "input `{node_id}/{input_id}` timed out after {timeout:?}, \
+                 closing (circuit breaker armed)",
+            );
+            ft_stats
+                .input_timeouts
+                .fetch_add(1, atomic::Ordering::Relaxed);
+            self.broken_inputs
+                .insert((node_id.clone(), input_id.clone()), *timeout);
+            break_input(self, node_id, input_id, clock);
+        }
+        for (node_id, input_id, _) in timed_out {
+            self.input_deadlines.remove(&(node_id, input_id));
+        }
+    }
+}
+
+impl Daemon {
+    pub(crate) fn next_health_check(&self) -> Option<tokio::time::Instant> {
+        self.running
+            .values()
+            .map(RunningDataflow::health_check_deadline)
+            .min()
+    }
+
+    pub(crate) fn check_due_dataflows(&mut self, now: tokio::time::Instant) {
+        // The timer has fired and must be replaced even if nothing is due.
+        self.health_check_dirty = true;
         for dataflow in self.running.values_mut() {
-            let timed_out = dataflow.timed_out_inputs();
-            for (node_id, input_id, timeout) in &timed_out {
-                tracing::warn!(
-                    "input `{node_id}/{input_id}` timed out after {timeout:?}, \
-                     closing (circuit breaker armed)",
-                );
-                self.ft_stats
-                    .input_timeouts
-                    .fetch_add(1, atomic::Ordering::Relaxed);
-                dataflow
-                    .broken_inputs
-                    .insert((node_id.clone(), input_id.clone()), *timeout);
-                break_input(dataflow, node_id, input_id, &clock);
-            }
-            for (node_id, input_id, _) in timed_out {
-                dataflow.input_deadlines.remove(&(node_id, input_id));
+            if dataflow.health_check_deadline() <= now {
+                dataflow.check_node_health(&self.ft_stats);
+                dataflow.check_input_timeouts(&self.clock, &self.ft_stats);
+                dataflow.check_finish_stragglers(&self.clock);
+                dataflow.reschedule_health_check(now);
             }
         }
     }
@@ -210,15 +219,12 @@ impl Daemon {
             .await;
 
         // Signal all listener loops for this dataflow to shut down
-        if let Some(df) = self.running.get(&dataflow_id) {
+        if let Some(df) = self.running.remove(&dataflow_id) {
+            self.health_check_dirty = true;
             let _ = df.listener_shutdown_tx.send(true);
-        }
-        if let Some(exchange) = self
-            .running
-            .remove(&dataflow_id)
-            .and_then(|df| df.endpoint_exchange)
-        {
-            exchange.linger();
+            if let Some(exchange) = df.endpoint_exchange {
+                exchange.linger();
+            }
         }
 
         // The memory-pool subscriber task has no shutdown branch of its
