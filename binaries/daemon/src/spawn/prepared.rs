@@ -895,177 +895,288 @@ impl PreparedNode {
             }
         };
 
-        let pid = child.id().context(
+        let node_stderr_most_recent = self.node_stderr_most_recent;
+        let post_spawn: eyre::Result<_> = async {
+            let pid = child.id().context(
             "Could not get the pid for the just spawned node and indicate that there is an error",
         )?;
-        let now = crate::node_communication::current_millis();
-        self.spawned_at.store(now, atomic::Ordering::Release);
-        self.startup_kill_sent
-            .store(false, atomic::Ordering::Release);
-        self.last_activity.store(now, atomic::Ordering::Release);
-        logger
-            .log(
-                LogLevel::Debug,
-                Some("spawner".into()),
-                format!("spawned node with pid {pid}"),
+            let now = crate::node_communication::current_millis();
+            self.spawned_at.store(now, atomic::Ordering::Release);
+            self.startup_kill_sent
+                .store(false, atomic::Ordering::Release);
+            self.last_activity.store(now, atomic::Ordering::Release);
+            logger
+                .log(
+                    LogLevel::Debug,
+                    Some("spawner".into()),
+                    format!("spawned node with pid {pid}"),
+                )
+                .await;
+
+            let dataflow_dir: PathBuf = self
+                .node_working_dir
+                .join("out")
+                .join(self.dataflow_id.to_string());
+            if !dataflow_dir.exists() {
+                std::fs::create_dir_all(&dataflow_dir).context("could not create dataflow_dir")?;
+            }
+            let (tx, mut rx) = mpsc::channel::<LogLine>(100);
+            // Append rather than truncate: on a restart this path holds the
+            // previous incarnation's output, including why it crashed.
+            let (mut file, mut bytes_written) = log::open_log_file_for_append(&log::log_path(
+                &self.node_working_dir,
+                &self.dataflow_id,
+                &self.node.id,
+            ))
+            .await
+            .context("failed to open log file")?;
+            let mut child_stdout = tokio::io::BufReader::new(
+                child
+                    .stdout()
+                    .take()
+                    .ok_or_else(|| eyre::eyre!("failed to take stdout"))?,
             )
-            .await;
+            .take(MAX_LOG_LINE_BYTES as u64);
+            let stdout_tx = tx.clone();
+            let node_id = self.node.id.clone();
+            let mut logger_c = logger.try_clone().await?;
+            // Stdout listener stream
+            tokio::spawn(async move {
+                let mut finished = false;
+                while !finished {
+                    let mut raw = Vec::new();
+                    finished = match read_capped_line(&mut child_stdout, &mut raw)
+                        .await
+                        .wrap_err_with(|| {
+                            format!("failed to read stdout line from spawned node {node_id}")
+                        }) {
+                        Ok(eof) => eof,
+                        Err(err) => {
+                            logger_c
+                                .log(LogLevel::Warn, Some("daemon".into()), format!("{err:?}"))
+                                .await;
+                            // Stop on a persistent read error instead of looping
+                            // (which would busy-spin and flood the log channel).
+                            true
+                        }
+                    };
 
-        let dataflow_dir: PathBuf = self
-            .node_working_dir
-            .join("out")
-            .join(self.dataflow_id.to_string());
-        if !dataflow_dir.exists() {
-            std::fs::create_dir_all(&dataflow_dir).context("could not create dataflow_dir")?;
+                    // Drop the empty final EOF read rather than forwarding a
+                    // spurious empty log line — see `line_to_forward`.
+                    let Some(raw) = line_to_forward(raw) else {
+                        continue;
+                    };
+
+                    let mut content = match String::from_utf8(raw) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let lossy = String::from_utf8_lossy(err.as_bytes());
+                            logger_c
+                                .log(
+                                    LogLevel::Warn,
+                                    Some("daemon".into()),
+                                    format!(
+                                        "stdout not valid UTF-8 string ({}: {lossy}",
+                                        err.utf8_error()
+                                    ),
+                                )
+                                .await;
+                            lossy.into_owned()
+                        }
+                    };
+                    truncate_log_line(&mut content);
+                    // Move `content` into the `LogLine`; on the rare closed-channel
+                    // error, recover it from the returned `SendError` for the
+                    // warning instead of cloning on every line.
+                    if let Err(mpsc::error::SendError(unsent)) = stdout_tx
+                        .send(LogLine {
+                            content,
+                            stream: LogStream::Stdout,
+                        })
+                        .await
+                    {
+                        tracing::warn!("Could not log: {}", unsent.content);
+                    }
+                }
+            });
+
+            let mut child_stderr = tokio::io::BufReader::new(
+                child
+                    .stderr()
+                    .take()
+                    .ok_or_else(|| eyre::eyre!("failed to take stderr"))?,
+            )
+            .take(MAX_LOG_LINE_BYTES as u64);
+
+            // Stderr listener stream
+            let stderr_tx = tx.clone();
+            let node_id = self.node.id.clone();
+            let daemon_tx_log = self.daemon_tx.clone();
+            tokio::spawn(async move {
+                let mut finished = false;
+                while !finished {
+                    let mut raw = Vec::new();
+                    finished = match read_capped_line(&mut child_stderr, &mut raw)
+                        .await
+                        .wrap_err_with(|| {
+                            format!("failed to read stderr line from spawned node {node_id}")
+                        }) {
+                        Ok(eof) => eof,
+                        Err(err) => {
+                            tracing::warn!("{err:?}");
+                            true
+                        }
+                    };
+
+                    // Drop the empty final EOF read rather than forwarding a
+                    // spurious empty log line — see `line_to_forward`.
+                    let Some(raw) = line_to_forward(raw) else {
+                        continue;
+                    };
+
+                    let mut content = match String::from_utf8(raw) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let lossy = String::from_utf8_lossy(err.as_bytes());
+                            tracing::warn!(
+                                "stderr not valid UTF-8 string (node {node_id}): {}: {lossy}",
+                                err.utf8_error()
+                            );
+                            lossy.into_owned()
+                        }
+                    };
+
+                    truncate_log_line(&mut content);
+
+                    // Store the truncated line in the crash-diagnostics ring buffer
+                    // so a single over-long line cannot be retained in full here.
+                    node_stderr_most_recent.force_push(content.clone());
+                    // Move `content` into the `LogLine` (the ring-buffer clone above
+                    // is the only copy kept); recover it from `SendError` on the rare
+                    // closed-channel error rather than cloning again per line.
+                    if let Err(mpsc::error::SendError(unsent)) = stderr_tx
+                        .send(LogLine {
+                            content,
+                            stream: LogStream::Stderr,
+                        })
+                        .await
+                    {
+                        tracing::warn!("Could not log: {}", unsent.content);
+                    }
+                }
+            });
+
+            let (log_finish_tx, log_finish_rx) = oneshot::channel();
+            let dataflow_id = self.dataflow_id;
+
+            let node_id = self.node.id.clone();
+            let daemon_id = logger.inner().inner().daemon_id().clone();
+            let cloned_logger = logger
+                .inner()
+                .inner()
+                .inner()
+                .try_clone()
+                .await
+                .context("failed to clone logger")?;
+
+            let send_stdout_to = self
+                .node
+                .send_stdout_as()
+                .context("Could not resolve `send_stdout_as` configuration")?;
+            let send_logs_to = self
+                .node
+                .send_logs_as()
+                .context("Could not resolve `send_logs_as` configuration")?;
+            let min_log_level = self
+                .node
+                .min_log_level()
+                .context("Could not resolve `min_log_level` configuration")?;
+            let max_log_size = self
+                .node
+                .max_log_size()
+                .context("Could not resolve `max_log_size` configuration")?;
+            let max_rotated_files = self
+                .node
+                .max_rotated_files()
+                .context("Could not resolve `max_rotated_files` configuration")?
+                .unwrap_or(log::DEFAULT_MAX_ROTATED_FILES);
+            let daemon_tx_logs_as = if send_logs_to.is_some() {
+                Some(self.daemon_tx.clone())
+            } else {
+                None
+            };
+            let daemon_tx_log_broadcast = self.daemon_tx.clone();
+            let working_dir_c = self.node_working_dir.clone();
+            let uhlc = self.clock.clone();
+            let logger_c = logger.try_clone().await?;
+            // Read `DORA_QUIET` once instead of on every log line: the env var
+            // cannot change during this task's lifetime, and `std::env::var` takes
+            // the process-global environment lock (and allocates) on each call.
+            let quiet = std::env::var_os("DORA_QUIET").is_some();
+            Ok((
+                pid,
+                rx,
+                file,
+                bytes_written,
+                daemon_tx_log,
+                log_finish_tx,
+                log_finish_rx,
+                dataflow_id,
+                node_id,
+                daemon_id,
+                cloned_logger,
+                send_stdout_to,
+                send_logs_to,
+                min_log_level,
+                max_log_size,
+                max_rotated_files,
+                daemon_tx_logs_as,
+                daemon_tx_log_broadcast,
+                working_dir_c,
+                uhlc,
+                logger_c,
+                quiet,
+            ))
         }
-        let (tx, mut rx) = mpsc::channel::<LogLine>(100);
-        // Append rather than truncate: on a restart this path holds the
-        // previous incarnation's output, including why it crashed.
-        let (mut file, mut bytes_written) = log::open_log_file_for_append(&log::log_path(
-            &self.node_working_dir,
-            &self.dataflow_id,
-            &self.node.id,
-        ))
-        .await
-        .context("failed to open log file")?;
-        let mut child_stdout = tokio::io::BufReader::new(
-            child
-                .stdout()
-                .take()
-                .ok_or_else(|| eyre::eyre!("failed to take stdout"))?,
-        )
-        .take(MAX_LOG_LINE_BYTES as u64);
-        let stdout_tx = tx.clone();
-        let node_id = self.node.id.clone();
-        let mut logger_c = logger.try_clone().await?;
-        // Stdout listener stream
-        tokio::spawn(async move {
-            let mut finished = false;
-            while !finished {
-                let mut raw = Vec::new();
-                finished = match read_capped_line(&mut child_stdout, &mut raw)
-                    .await
-                    .wrap_err_with(|| {
-                        format!("failed to read stdout line from spawned node {node_id}")
-                    }) {
-                    Ok(eof) => eof,
-                    Err(err) => {
-                        logger_c
-                            .log(LogLevel::Warn, Some("daemon".into()), format!("{err:?}"))
-                            .await;
-                        // Stop on a persistent read error instead of looping
-                        // (which would busy-spin and flood the log channel).
-                        true
-                    }
-                };
+        .await;
 
-                // Drop the empty final EOF read rather than forwarding a
-                // spurious empty log line — see `line_to_forward`.
-                let Some(raw) = line_to_forward(raw) else {
-                    continue;
-                };
-
-                let mut content = match String::from_utf8(raw) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        let lossy = String::from_utf8_lossy(err.as_bytes());
-                        logger_c
-                            .log(
-                                LogLevel::Warn,
-                                Some("daemon".into()),
-                                format!(
-                                    "stdout not valid UTF-8 string ({}: {lossy}",
-                                    err.utf8_error()
-                                ),
-                            )
-                            .await;
-                        lossy.into_owned()
-                    }
-                };
-                truncate_log_line(&mut content);
-                // Move `content` into the `LogLine`; on the rare closed-channel
-                // error, recover it from the returned `SendError` for the
-                // warning instead of cloning on every line.
-                if let Err(mpsc::error::SendError(unsent)) = stdout_tx
-                    .send(LogLine {
-                        content,
-                        stream: LogStream::Stdout,
-                    })
-                    .await
-                {
-                    tracing::warn!("Could not log: {}", unsent.content);
+        let (
+            pid,
+            mut rx,
+            mut file,
+            mut bytes_written,
+            daemon_tx_log,
+            log_finish_tx,
+            log_finish_rx,
+            dataflow_id,
+            node_id,
+            daemon_id,
+            mut cloned_logger,
+            send_stdout_to,
+            send_logs_to,
+            min_log_level,
+            max_log_size,
+            max_rotated_files,
+            daemon_tx_logs_as,
+            daemon_tx_log_broadcast,
+            working_dir_c,
+            uhlc,
+            mut logger_c,
+            quiet,
+        ) = match post_spawn {
+            Ok(parts) => parts,
+            Err(err) => {
+                // Kill and reap the just-spawned child so a post-spawn setup
+                // error never leaks an orphaned OS process (dora-rs/dora#4606).
+                if let Err(kill_err) = child.start_kill() {
+                    tracing::warn!(
+                        "failed to kill child process after spawn setup error: {kill_err}"
+                    );
                 }
+                let _ = child.wait().await;
+                return Err(err);
             }
-        });
-
-        let mut child_stderr = tokio::io::BufReader::new(
-            child
-                .stderr()
-                .take()
-                .ok_or_else(|| eyre::eyre!("failed to take stderr"))?,
-        )
-        .take(MAX_LOG_LINE_BYTES as u64);
-
-        // Stderr listener stream
-        let stderr_tx = tx.clone();
-        let node_id = self.node.id.clone();
-        let daemon_tx_log = self.daemon_tx.clone();
-        tokio::spawn(async move {
-            let mut finished = false;
-            while !finished {
-                let mut raw = Vec::new();
-                finished = match read_capped_line(&mut child_stderr, &mut raw)
-                    .await
-                    .wrap_err_with(|| {
-                        format!("failed to read stderr line from spawned node {node_id}")
-                    }) {
-                    Ok(eof) => eof,
-                    Err(err) => {
-                        tracing::warn!("{err:?}");
-                        true
-                    }
-                };
-
-                // Drop the empty final EOF read rather than forwarding a
-                // spurious empty log line — see `line_to_forward`.
-                let Some(raw) = line_to_forward(raw) else {
-                    continue;
-                };
-
-                let mut content = match String::from_utf8(raw) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        let lossy = String::from_utf8_lossy(err.as_bytes());
-                        tracing::warn!(
-                            "stderr not valid UTF-8 string (node {node_id}): {}: {lossy}",
-                            err.utf8_error()
-                        );
-                        lossy.into_owned()
-                    }
-                };
-
-                truncate_log_line(&mut content);
-
-                // Store the truncated line in the crash-diagnostics ring buffer
-                // so a single over-long line cannot be retained in full here.
-                self.node_stderr_most_recent.force_push(content.clone());
-                // Move `content` into the `LogLine` (the ring-buffer clone above
-                // is the only copy kept); recover it from `SendError` on the rare
-                // closed-channel error rather than cloning again per line.
-                if let Err(mpsc::error::SendError(unsent)) = stderr_tx
-                    .send(LogLine {
-                        content,
-                        stream: LogStream::Stderr,
-                    })
-                    .await
-                {
-                    tracing::warn!("Could not log: {}", unsent.content);
-                }
-            }
-        });
-
-        let (log_finish_tx, log_finish_rx) = oneshot::channel();
-        let dataflow_id = self.dataflow_id;
+        };
 
         tokio::spawn(async move {
             let exit_status: NodeExitStatus = loop {
@@ -1093,51 +1204,6 @@ impl PreparedNode {
             drop(op_rx);
             let _ = finished_tx.send(NodeProcessFinished { exit_status, pid });
         });
-
-        let node_id = self.node.id.clone();
-        let daemon_id = logger.inner().inner().daemon_id().clone();
-        let mut cloned_logger = logger
-            .inner()
-            .inner()
-            .inner()
-            .try_clone()
-            .await
-            .context("failed to clone logger")?;
-
-        let send_stdout_to = self
-            .node
-            .send_stdout_as()
-            .context("Could not resolve `send_stdout_as` configuration")?;
-        let send_logs_to = self
-            .node
-            .send_logs_as()
-            .context("Could not resolve `send_logs_as` configuration")?;
-        let min_log_level = self
-            .node
-            .min_log_level()
-            .context("Could not resolve `min_log_level` configuration")?;
-        let max_log_size = self
-            .node
-            .max_log_size()
-            .context("Could not resolve `max_log_size` configuration")?;
-        let max_rotated_files = self
-            .node
-            .max_rotated_files()
-            .context("Could not resolve `max_rotated_files` configuration")?
-            .unwrap_or(log::DEFAULT_MAX_ROTATED_FILES);
-        let daemon_tx_logs_as = if send_logs_to.is_some() {
-            Some(self.daemon_tx.clone())
-        } else {
-            None
-        };
-        let daemon_tx_log_broadcast = self.daemon_tx.clone();
-        let working_dir_c = self.node_working_dir.clone();
-        let uhlc = self.clock.clone();
-        let mut logger_c = logger.try_clone().await?;
-        // Read `DORA_QUIET` once instead of on every log line: the env var
-        // cannot change during this task's lifetime, and `std::env::var` takes
-        // the process-global environment lock (and allocates) on each call.
-        let quiet = std::env::var_os("DORA_QUIET").is_some();
         // Log to file stream.
         tokio::spawn(async move {
             while let Some(log_line) = rx.recv().await {
