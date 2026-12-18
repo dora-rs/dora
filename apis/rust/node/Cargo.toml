@@ -56,6 +56,7 @@ futures-concurrency = "7.7.1"
 futures-timer = "3.0.4"
 dora-arrow-convert = { workspace = true }
 aligned-vec = "0.6.4"
+serde = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros", "sync"] }
 inquire = { workspace = true, features = ["console"] }

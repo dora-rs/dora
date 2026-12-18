@@ -1,34 +1,72 @@
-use std::sync::Arc;
+use std::{
+    io::{BufRead, Read},
+    sync::Arc,
+};
 
 use arrow::array::{Array, ArrayData};
 use eyre::{Context, ContextCompat};
-use serde_json::Value;
 
-/// Convert user-supplied bytes (e.g. typed at an interactive node's `Data`
-/// prompt) to arrow.
-///
-/// Input that is exactly one JSON value is converted natively; anything else
-/// becomes a plain string. The value is wrapped as `{"inner": value}` so that
-/// bare scalars and arrays also go through the record-batch reader. The
-/// wrapper is built as a `serde_json::Value` rather than by splicing bytes,
-/// so input such as `1, "x": 2` can't turn into a different valid object and
-/// be silently truncated or overridden (#4603).
 pub fn read_json_bytes_as_arrow(data: &[u8]) -> eyre::Result<ArrayData> {
-    let as_string = || Value::String(String::from_utf8_lossy(data).into_owned());
-    match serde_json::from_slice::<Value>(data) {
-        // Fall back to a string if no arrow schema fits the value.
-        Ok(value) => read_wrapped(value).or_else(|_| read_wrapped(as_string())),
-        Err(_) => read_wrapped(as_string()),
+    // Splice the raw bytes into `{ "inner":<data>}` only when they are exactly
+    // one JSON value (`from_slice` rejects trailing characters). Otherwise
+    // input like `1, "x": 2` or `"a", "inner": "b"` becomes a valid object once
+    // wrapped and is silently truncated or overridden (#4603). The bytes, not
+    // a parsed `serde_json::Value`, are still what arrow-json decodes, because
+    // arrow-json parses floats exactly and serde_json (without
+    // `float_roundtrip`) can be off by one ULP.
+    let single_value = serde_json::from_slice::<serde::de::IgnoredAny>(data).is_ok();
+    let inferred = single_value
+        .then(|| arrow_json::reader::infer_json_schema(wrapped(data), None).ok())
+        .flatten();
+    match inferred {
+        Some((schema, _)) => read_from_json_with_schema(wrapped(data), schema),
+        None => {
+            // Try again by treating the input as a plain string. The bytes may
+            // contain characters that are not valid on their own inside a JSON
+            // string literal (`"`, `\`, raw control characters), so JSON-escape
+            // them first instead of wrapping the raw bytes in quotes — otherwise
+            // any such input produces invalid JSON and is rejected.
+            let quoted = json_quote(data);
+            match arrow_json::reader::infer_json_schema(wrapped(quoted.as_bytes()), None) {
+                Ok((schema, _)) => read_from_json_with_schema(wrapped(quoted.as_bytes()), schema),
+                Err(err) => eyre::bail!("failed to infer JSON schema: {err}"),
+            }
+        }
     }
 }
 
-fn read_wrapped(value: Value) -> eyre::Result<ArrayData> {
-    let wrapper = [serde_json::json!({ "inner": value })];
-    let schema = arrow_json::reader::infer_json_schema_from_iterator(wrapper.iter().map(Ok))
-        .context("failed to infer JSON schema")?;
-    // Inference widens conflicting scalar types (e.g. `[1, "a"]`) to `Utf8`,
-    // so the non-string values have to be coerced to match.
-    read_json_value_as_arrow(&wrapper, Arc::new(schema), true)
+fn read_from_json_with_schema(
+    data: impl BufRead,
+    schema: arrow_schema::Schema,
+) -> eyre::Result<ArrayData> {
+    // `infer_json_schema` widens conflicting scalar types (e.g. `[1, "a"]`)
+    // to `Utf8`, so the reader has to coerce the non-string values to match.
+    let mut reader = arrow_json::reader::ReaderBuilder::new(Arc::new(schema))
+        .with_coerce_primitive(true)
+        .build(data)
+        .context("failed to build JSON reader")?;
+    let batch = reader
+        .next()
+        .context("no record batch in JSON")?
+        .context("failed to read record batch")?;
+
+    if batch.num_columns() == 0 {
+        eyre::bail!("JSON record batch has no columns");
+    }
+    Ok(batch.column(0).to_data())
+}
+
+// wrap data into JSON object to also allow bare JSON values
+fn wrapped(data: impl BufRead) -> impl BufRead {
+    "{ \"inner\":".as_bytes().chain(data).chain("}".as_bytes())
+}
+
+/// JSON-encode the given bytes as a quoted string literal, escaping any
+/// characters that are not valid inside a JSON string (`"`, `\`, control
+/// characters). Non-UTF-8 bytes are replaced lossily.
+fn json_quote(data: &[u8]) -> String {
+    // Serializing a `String` into JSON never fails.
+    serde_json::Value::String(String::from_utf8_lossy(data).into_owned()).to_string()
 }
 
 /// convert the given JSON object to the closed arrow representation
@@ -116,6 +154,27 @@ mod tests {
         ] {
             let data = read_json_bytes_as_arrow(input.as_bytes()).unwrap();
             assert_eq!(as_single_string(data), input);
+        }
+    }
+
+    #[test]
+    fn floats_are_parsed_exactly() {
+        use arrow::array::Float64Array;
+
+        // serde_json's default float parser can be off by one ULP for these.
+        for literal in [
+            "7.038531e-26",
+            "1e-45",
+            "9007199254740993.0",
+            "2.2250738585072011e-308",
+        ] {
+            let array = make_array(read_json_bytes_as_arrow(literal.as_bytes()).unwrap());
+            let floats = array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("expected a float array");
+            let expected: f64 = literal.parse().unwrap();
+            assert_eq!(floats.value(0).to_bits(), expected.to_bits(), "{literal}");
         }
     }
 
