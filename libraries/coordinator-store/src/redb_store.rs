@@ -26,6 +26,14 @@ const NODE_PARAMS: TableDefinition<&str, &[u8]> = TableDefinition::new("node_par
 /// dataflow are never read again.
 const NODE_PARAM_TOMBSTONES: TableDefinition<&str, u128> =
     TableDefinition::new("node_param_tombstones");
+/// Optional per-node `config:` YAML blocks for each dataflow, keyed by the
+/// dataflow UUID bytes (`BTreeMap<String, String>` encoded with postcard).
+///
+/// Stored outside [`DATAFLOWS`] so `DATAFLOWS` rows keep the exact v5
+/// positional postcard layout and existing 1.x databases open without a
+/// [`SCHEMA_VERSION`] bump (same pattern as [`NODE_PARAM_TOMBSTONES`]).
+const DATAFLOW_USER_CONFIGS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("dataflow_user_configs");
 
 /// Bump this when the serialization format of any stored record changes.
 ///
@@ -38,8 +46,65 @@ const NODE_PARAM_TOMBSTONES: TableDefinition<&str, u128> =
 /// this constant, so `open()` rejects old-format databases up front instead
 /// of decoding old rows into errors that get silently dropped by the
 /// `list_*` methods below.
-const SCHEMA_VERSION: u32 = 5; // v5: record encoding moved from bincode to postcard
+const SCHEMA_VERSION: u32 = 5;
 const SCHEMA_VERSION_KEY: &str = "schema_version";
+
+/// Exact v5 wire layout stored in [`DATAFLOWS`], omitting `user_configs_yaml`
+/// (which lives in [`DATAFLOW_USER_CONFIGS`]).
+#[derive(serde::Serialize)]
+struct StoredDataflowRecordV5Ref<'a> {
+    uuid: Uuid,
+    name: &'a Option<String>,
+    descriptor_json: &'a str,
+    status: &'a crate::DataflowStatus,
+    daemon_ids: &'a [DaemonId],
+    node_to_daemon: &'a std::collections::BTreeMap<String, String>,
+    uv: bool,
+    ready_barrier_released: bool,
+    barrier_exited_before_subscribe: &'a [String],
+    generation: u64,
+    created_at: u64,
+    updated_at: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct StoredDataflowRecordV5 {
+    uuid: Uuid,
+    name: Option<String>,
+    descriptor_json: String,
+    status: crate::DataflowStatus,
+    daemon_ids: Vec<DaemonId>,
+    node_to_daemon: std::collections::BTreeMap<String, String>,
+    uv: bool,
+    ready_barrier_released: bool,
+    barrier_exited_before_subscribe: Vec<String>,
+    generation: u64,
+    created_at: u64,
+    updated_at: u64,
+}
+
+impl StoredDataflowRecordV5 {
+    fn into_record(
+        self,
+        user_configs_yaml: std::collections::BTreeMap<String, String>,
+    ) -> DataflowRecord {
+        DataflowRecord {
+            uuid: self.uuid,
+            name: self.name,
+            descriptor_json: self.descriptor_json,
+            user_configs_yaml,
+            status: self.status,
+            daemon_ids: self.daemon_ids,
+            node_to_daemon: self.node_to_daemon,
+            uv: self.uv,
+            ready_barrier_released: self.ready_barrier_released,
+            barrier_exited_before_subscribe: self.barrier_exited_before_subscribe,
+            generation: self.generation,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
 
 /// Create `path` with owner-only permissions (`0o600`) on Unix if it does not
 /// exist yet, so that the following [`Database::create`] opens an existing
@@ -143,6 +208,8 @@ impl RedbStore {
             .wrap_err("failed to create node_params table")?;
         txn.open_table(NODE_PARAM_TOMBSTONES)
             .wrap_err("failed to create node_param_tombstones table")?;
+        txn.open_table(DATAFLOW_USER_CONFIGS)
+            .wrap_err("failed to create dataflow_user_configs table")?;
         txn.commit().wrap_err("failed to commit table creation")?;
 
         Ok(Self { db })
@@ -340,11 +407,39 @@ impl CoordinatorStore for RedbStore {
 
     fn put_dataflow(&self, record: &DataflowRecord) -> Result<()> {
         let key: &[u8] = record.uuid.as_bytes();
-        let value = encode(record)?;
+        let v5_row = StoredDataflowRecordV5Ref {
+            uuid: record.uuid,
+            name: &record.name,
+            descriptor_json: &record.descriptor_json,
+            status: &record.status,
+            daemon_ids: &record.daemon_ids,
+            node_to_daemon: &record.node_to_daemon,
+            uv: record.uv,
+            ready_barrier_released: record.ready_barrier_released,
+            barrier_exited_before_subscribe: &record.barrier_exited_before_subscribe,
+            generation: record.generation,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+        };
+        let value = encode(&v5_row)?;
+        let configs_bytes = if record.user_configs_yaml.is_empty() {
+            None
+        } else {
+            Some(encode(&record.user_configs_yaml)?)
+        };
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(DATAFLOWS)?;
             table.insert(key, value.as_slice())?;
+            let mut configs = txn.open_table(DATAFLOW_USER_CONFIGS)?;
+            match &configs_bytes {
+                Some(bytes) => {
+                    configs.insert(key, bytes.as_slice())?;
+                }
+                None => {
+                    configs.remove(key)?;
+                }
+            }
         }
         txn.commit()?;
         Ok(())
@@ -355,7 +450,15 @@ impl CoordinatorStore for RedbStore {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(DATAFLOWS)?;
         match table.get(key)? {
-            Some(value) => Ok(Some(decode(value.value())?)),
+            Some(value) => {
+                let row: StoredDataflowRecordV5 = decode(value.value())?;
+                let configs_table = txn.open_table(DATAFLOW_USER_CONFIGS)?;
+                let user_configs_yaml = match configs_table.get(key)? {
+                    Some(bytes) => decode(bytes.value())?,
+                    None => Default::default(),
+                };
+                Ok(Some(row.into_record(user_configs_yaml)))
+            }
             None => Ok(None),
         }
     }
@@ -363,14 +466,29 @@ impl CoordinatorStore for RedbStore {
     fn list_dataflows(&self) -> Result<Vec<DataflowRecord>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(DATAFLOWS)?;
+        let configs_table = txn.open_table(DATAFLOW_USER_CONFIGS)?;
         let mut result = Vec::new();
         for entry in table.iter()? {
-            let (_, value) = entry?;
+            let (key, value) = entry?;
             // Skip a single undeserializable row rather than failing the whole
             // listing — one corrupt record must not disable startup recovery /
             // `dora list` / `clean` (dora-rs/dora#2027).
-            match decode(value.value()) {
-                Ok(record) => result.push(record),
+            match decode::<StoredDataflowRecordV5>(value.value()) {
+                Ok(row) => {
+                    let user_configs_yaml = match configs_table.get(key.value())? {
+                        Some(bytes) => match decode(bytes.value()) {
+                            Ok(map) => map,
+                            Err(e) => {
+                                tracing::warn!(
+                                    "skipping corrupt dataflow user_configs_yaml record: {e}"
+                                );
+                                continue;
+                            }
+                        },
+                        None => Default::default(),
+                    };
+                    result.push(row.into_record(user_configs_yaml));
+                }
                 Err(e) => tracing::warn!("skipping corrupt dataflow record: {e}"),
             }
         }
@@ -389,6 +507,8 @@ impl CoordinatorStore for RedbStore {
         {
             let mut table = txn.open_table(DATAFLOWS)?;
             table.remove(key)?;
+            let mut configs = txn.open_table(DATAFLOW_USER_CONFIGS)?;
+            configs.remove(key)?;
         }
         {
             let mut params = txn.open_table(NODE_PARAMS)?;
@@ -696,6 +816,7 @@ mod tests {
             uuid,
             name: Some("test-flow".into()),
             descriptor_json: "nodes: []".into(),
+            user_configs_yaml: Default::default(),
             status: crate::DataflowStatus::Pending,
             daemon_ids: vec![],
             generation: 0,
@@ -753,6 +874,7 @@ mod tests {
                 uuid,
                 name: Some("healthy".into()),
                 descriptor_json: "nodes: []".into(),
+                user_configs_yaml: Default::default(),
                 status: crate::DataflowStatus::Pending,
                 daemon_ids: vec![],
                 generation: 0,
@@ -889,6 +1011,7 @@ mod tests {
             uuid,
             name: None,
             descriptor_json: "nodes: []".into(),
+            user_configs_yaml: Default::default(),
             status: crate::DataflowStatus::Pending,
             daemon_ids: vec![],
             generation: 0,
@@ -924,6 +1047,7 @@ mod tests {
                 uuid,
                 name: Some("persistent".into()),
                 descriptor_json: "nodes: []".into(),
+                user_configs_yaml: Default::default(),
                 status: crate::DataflowStatus::Running,
                 daemon_ids: vec![],
                 generation: 1,
@@ -943,7 +1067,132 @@ mod tests {
             let loaded = store.get_dataflow(&uuid).unwrap().unwrap();
             assert_eq!(loaded.name.as_deref(), Some("persistent"));
             assert_eq!(loaded.status, crate::DataflowStatus::Running);
+            assert!(loaded.user_configs_yaml.is_empty());
         }
+    }
+
+    #[test]
+    fn dataflow_user_configs_yaml_roundtrips_in_redb() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("user-configs.redb");
+        let uuid_empty = Uuid::new_v4();
+        let uuid_rich = Uuid::new_v4();
+        let rich_yaml = "limit: .inf\ntagged: !secret abc\n[1, 2]: x\n".to_string();
+
+        {
+            let store = RedbStore::open(&db_path).unwrap();
+            let empty_record = DataflowRecord {
+                uuid: uuid_empty,
+                name: Some("no-config".into()),
+                descriptor_json: r#"{"nodes":[]}"#.into(),
+                user_configs_yaml: Default::default(),
+                status: crate::DataflowStatus::Running,
+                daemon_ids: vec![],
+                generation: 1,
+                created_at: 1000,
+                updated_at: 2000,
+                node_to_daemon: Default::default(),
+                uv: false,
+                ready_barrier_released: false,
+                barrier_exited_before_subscribe: Vec::new(),
+            };
+            let rich_record = DataflowRecord {
+                uuid: uuid_rich,
+                name: Some("with-config".into()),
+                descriptor_json: r#"{"nodes":[]}"#.into(),
+                user_configs_yaml: std::collections::BTreeMap::from([(
+                    "worker".to_string(),
+                    rich_yaml.clone(),
+                )]),
+                status: crate::DataflowStatus::Running,
+                daemon_ids: vec![],
+                generation: 1,
+                created_at: 1000,
+                updated_at: 2000,
+                node_to_daemon: Default::default(),
+                uv: false,
+                ready_barrier_released: false,
+                barrier_exited_before_subscribe: Vec::new(),
+            };
+            store.put_dataflow(&empty_record).unwrap();
+            store.put_dataflow(&rich_record).unwrap();
+        }
+
+        {
+            let store = RedbStore::open(&db_path).unwrap();
+            let loaded_empty = store.get_dataflow(&uuid_empty).unwrap().unwrap();
+            assert!(loaded_empty.user_configs_yaml.is_empty());
+            let loaded_rich = store.get_dataflow(&uuid_rich).unwrap().unwrap();
+            assert_eq!(
+                loaded_rich.user_configs_yaml.get("worker"),
+                Some(&rich_yaml)
+            );
+            assert_eq!(store.list_dataflows().unwrap().len(), 2);
+
+            // Deleting a dataflow cascades to DATAFLOW_USER_CONFIGS too.
+            store.delete_dataflow(&uuid_rich).unwrap();
+            assert!(store.get_dataflow(&uuid_rich).unwrap().is_none());
+            let read_txn = store.db.begin_read().unwrap();
+            let configs_table = read_txn.open_table(DATAFLOW_USER_CONFIGS).unwrap();
+            assert!(
+                configs_table
+                    .get(uuid_rich.as_bytes().as_slice())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn existing_v5_database_without_user_configs_table_opens_seamlessly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-v5.redb");
+        let uuid = Uuid::new_v4();
+
+        // Create a raw v5 redb database with ONLY the pre-existing v5 tables
+        // and a v5 DataflowRecord row (no DATAFLOW_USER_CONFIGS table).
+        {
+            let db = Database::create(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut meta = txn.open_table(META).unwrap();
+                meta.insert(SCHEMA_VERSION_KEY, 5u32).unwrap();
+                txn.open_table(DAEMONS).unwrap();
+                txn.open_table(BUILDS).unwrap();
+                txn.open_table(NODE_PARAMS).unwrap();
+                txn.open_table(NODE_PARAM_TOMBSTONES).unwrap();
+                let mut dataflows = txn.open_table(DATAFLOWS).unwrap();
+                let v5_row = StoredDataflowRecordV5Ref {
+                    uuid,
+                    name: &Some("legacy-v5-df".to_string()),
+                    descriptor_json: r#"{"nodes":[]}"#,
+                    status: &crate::DataflowStatus::Running,
+                    daemon_ids: &[],
+                    node_to_daemon: &std::collections::BTreeMap::new(),
+                    uv: false,
+                    ready_barrier_released: true,
+                    barrier_exited_before_subscribe: &[],
+                    generation: 3,
+                    created_at: 100,
+                    updated_at: 200,
+                };
+                let bytes = encode(&v5_row).unwrap();
+                dataflows
+                    .insert(uuid.as_bytes().as_slice(), bytes.as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        // Opening with the new binary must succeed without --recreate-store,
+        // load the legacy row with empty user_configs_yaml, and persist new
+        // user_configs_yaml rows cleanly.
+        let store = RedbStore::open(&db_path).unwrap();
+        let loaded = store.get_dataflow(&uuid).unwrap().unwrap();
+        assert_eq!(loaded.name.as_deref(), Some("legacy-v5-df"));
+        assert_eq!(loaded.generation, 3);
+        assert!(loaded.user_configs_yaml.is_empty());
+        assert_eq!(store.list_dataflows().unwrap().len(), 1);
     }
 
     #[test]
@@ -1168,6 +1417,7 @@ mod tests {
                     uuid: Uuid::from_u128(i),
                     name: Some(format!("flow-{i}")),
                     descriptor_json: format!("nodes: [{}]", "{id: n, path: /bin/n},".repeat(40)),
+                    user_configs_yaml: Default::default(),
                     status: crate::DataflowStatus::Running,
                     daemon_ids: vec![],
                     generation: i as u64,
@@ -1842,6 +2092,7 @@ mod tests {
             uuid,
             name: None,
             descriptor_json: "nodes: []".into(),
+            user_configs_yaml: Default::default(),
             status: crate::DataflowStatus::Failed {
                 error: "boom".into(),
                 terminal: true,

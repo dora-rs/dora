@@ -109,6 +109,10 @@ struct IncomingFrame {
 pub struct WsSession {
     rt: tokio::runtime::Runtime,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+    /// Whether the connected coordinator advertised `supports_node_config` in
+    /// its `HelloOk` reply (false when talking to an older 1.0-1.2 coordinator
+    /// that would silently ignore `user_configs` / `user_config` wire fields).
+    supports_node_config: bool,
 }
 
 enum SessionCommand {
@@ -175,21 +179,32 @@ impl WsSession {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         rt.spawn(session_loop(ws_stream, cmd_rx));
 
-        let session = Self { rt, cmd_tx };
+        let mut session = Self {
+            rt,
+            cmd_tx,
+            supports_node_config: false,
+        };
 
         // Protocol version handshake — sent before any other request.
         // Fails fast on version mismatch so the CLI never silently
         // exchanges incompatible messages with the coordinator
         // (dora-rs/adora#151).
-        session.handshake_hello()?;
+        session.supports_node_config = session.handshake_hello()?;
 
         Ok(session)
     }
 
+    /// Whether the connected coordinator supports out-of-band per-node
+    /// `config:` delivery (`user_configs` / `user_config` wire fields).
+    pub(crate) fn supports_node_config(&self) -> bool {
+        self.supports_node_config
+    }
+
     /// Send a `ControlRequest::Hello` stamped with the CLI's dora
     /// crate version and verify the coordinator accepts it. Fails with
-    /// a clear error on version mismatch.
-    fn handshake_hello(&self) -> eyre::Result<()> {
+    /// a clear error on version mismatch. Returns whether the coordinator
+    /// advertised `supports_node_config`.
+    fn handshake_hello(&self) -> eyre::Result<bool> {
         use dora_message::{
             cli_to_coordinator::ControlRequest, coordinator_to_cli::ControlRequestReply,
         };
@@ -199,15 +214,23 @@ impl WsSession {
             "protocol version handshake with coordinator failed \
              (could not send or receive Hello)",
         )?;
-        let reply: ControlRequestReply = serde_json::from_slice(&raw_reply)
+        let raw_json: serde_json::Value = serde_json::from_slice(&raw_reply)
+            .map_err(|e| eyre!("failed to parse Hello reply JSON: {e}"))?;
+        let supports_node_config = raw_json
+            .get("HelloOk")
+            .and_then(|v| v.get("supports_node_config"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let reply: ControlRequestReply = serde_json::from_value(raw_json)
             .map_err(|e| eyre!("failed to parse Hello reply: {e}"))?;
         match reply {
             ControlRequestReply::HelloOk { dora_version } => {
                 tracing::debug!(
                     coordinator_version = %dora_version,
+                    supports_node_config,
                     "protocol version handshake OK"
                 );
-                Ok(())
+                Ok(supports_node_config)
             }
             ControlRequestReply::Error(msg) => {
                 Err(eyre::Report::new(CoordinatorRejected(format!(

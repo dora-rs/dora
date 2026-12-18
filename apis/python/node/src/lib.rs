@@ -690,6 +690,23 @@ impl Node {
         Ok(pythonize::pythonize(py, &config).map(|x| x.unbind())?)
     }
 
+    /// Returns the arbitrary `config:` block declared on this node in the
+    /// dataflow YAML, or `None` if the node has no `config:` key.
+    ///
+    /// :rtype: Any
+    pub fn user_config(&self, py: Python) -> eyre::Result<Py<PyAny>> {
+        let config = self
+            .node
+            .run(py, |node| node.user_config().map(|cfg| cfg.cloned()))?;
+        match config {
+            Some(config) => {
+                config.check_python_compatible()?;
+                Ok(pythonize::pythonize(py, &config).map(|x| x.unbind())?)
+            }
+            None => Ok(py.None()),
+        }
+    }
+
     /// Returns the dataflow id.
     ///
     /// :rtype: str
@@ -1531,6 +1548,92 @@ mod tests {
             // The node is still usable after the rejected sends.
             drop(node.node.get_mut());
         });
+    }
+
+    #[test]
+    fn user_config_returns_none_by_default_and_pythonizes_when_set() {
+        use dora_node_api::integration_testing::{
+            IntegrationTestInput, TestingInput, TestingOptions,
+            integration_testing_format::{IncomingEvent, TimedIncomingEvent},
+        };
+
+        let plain = testing_node();
+        Python::attach(|py| {
+            let val = plain.user_config(py).expect("user_config should succeed");
+            assert!(val.is_none(py), "unset user_config should return None");
+        });
+
+        let cfg: dora_node_api::NodeUserConfig =
+            serde_yaml::from_str("{ rate_hz: .inf, ports: [16, 17], nested: { ok: true } }")
+                .unwrap();
+        let (tx, _rx) = dora_node_api::integration_testing::output_channel();
+        let inputs = TestingInput::Input(IntegrationTestInput::new(
+            "cfg-node".parse().unwrap(),
+            vec![TimedIncomingEvent {
+                time_offset_secs: 0.0,
+                event: IncomingEvent::Stop,
+            }],
+        ));
+        let (dora_node, events) = DoraNode::init_testing_with_config(
+            inputs,
+            TestingOutput::ToChannel(tx),
+            TestingOptions::default(),
+            Some(cfg),
+        )
+        .expect("init_testing_with_config");
+        let configured = Node::from_parts(dora_node, events);
+
+        Python::attach(|py| {
+            let val = configured
+                .user_config(py)
+                .expect("user_config should pythonize");
+            let dict = val.bind(py);
+            let rate: f64 = dict.get_item("rate_hz").unwrap().extract().unwrap();
+            assert!(rate.is_infinite() && rate.is_sign_positive());
+            let ports: Vec<i64> = dict.get_item("ports").unwrap().extract().unwrap();
+            assert_eq!(ports, vec![16, 17]);
+            let ok: bool = dict
+                .get_item("nested")
+                .unwrap()
+                .get_item("ok")
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(ok);
+        });
+
+        // YAML tags and unhashable sequence keys must raise with the path and
+        // without leaking the tagged secret value.
+        for (yaml, expected_path) in [
+            ("{ token: !secret hunter2 }", "/token"),
+            ("{ outer: { [1, 2]: x } }", "/outer"),
+        ] {
+            let bad_cfg: dora_node_api::NodeUserConfig = serde_yaml::from_str(yaml).unwrap();
+            let (tx, _rx) = dora_node_api::integration_testing::output_channel();
+            let inputs = TestingInput::Input(IntegrationTestInput::new(
+                "bad-cfg-node".parse().unwrap(),
+                vec![TimedIncomingEvent {
+                    time_offset_secs: 0.0,
+                    event: IncomingEvent::Stop,
+                }],
+            ));
+            let (dora_node, events) = DoraNode::init_testing_with_config(
+                inputs,
+                TestingOutput::ToChannel(tx),
+                TestingOptions::default(),
+                Some(bad_cfg),
+            )
+            .expect("init_testing_with_config");
+            let bad = Node::from_parts(dora_node, events);
+            Python::attach(|py| {
+                let err = bad
+                    .user_config(py)
+                    .expect_err("tags and unhashable keys must fail")
+                    .to_string();
+                assert!(err.contains(expected_path), "{yaml}: {err}");
+                assert!(!err.contains("hunter2"), "{err}");
+            });
+        }
     }
 
     // A large custom level (> 255) must be accepted, not rejected with

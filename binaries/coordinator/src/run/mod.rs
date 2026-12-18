@@ -43,6 +43,14 @@ pub(super) async fn spawn_dataflow(
     let mut nodes_by_daemon: BTreeMap<DaemonId, Vec<&ResolvedNode>> = BTreeMap::new();
     for node in nodes.values() {
         let daemon_id = resolve_daemon(daemon_connections, node.deploy.as_ref())?;
+        if node.config.is_some() && !daemon_connections.supports_node_config(&daemon_id) {
+            bail!(
+                "node `{}` sets `config:`, but daemon `{daemon_id}` is too old to deliver \
+                 per-node `config:` blocks. Upgrade that daemon to a dora build with \
+                 `node.config` support.",
+                node.id
+            );
+        }
         nodes_by_daemon.entry(daemon_id).or_default().push(node);
     }
 
@@ -50,17 +58,28 @@ pub(super) async fn spawn_dataflow(
     let mut node_to_daemon = BTreeMap::new();
 
     for (daemon_id, nodes_on_daemon) in &nodes_by_daemon {
-        let spawn_nodes = nodes_on_daemon.iter().map(|n| n.id.clone()).collect();
+        let spawn_nodes: BTreeSet<NodeId> = nodes_on_daemon.iter().map(|n| n.id.clone()).collect();
         tracing::debug!(
             "Spawning dataflow `{uuid}` on daemon `{daemon_id}` (nodes: {spawn_nodes:?})"
         );
+
+        // Only send `config` for nodes this daemon actually spawns: other
+        // daemons never need another machine's node configs (which may be
+        // large or hold credentials), and older daemons running unconfigured
+        // nodes in a mixed cluster stay unaffected.
+        let mut nodes_for_daemon = nodes.clone();
+        for (id, resolved) in &mut nodes_for_daemon {
+            if !spawn_nodes.contains(id) {
+                resolved.config = None;
+            }
+        }
 
         let spawn_command = SpawnDataflowNodes {
             build_id,
             session_id,
             dataflow_id: uuid,
             local_working_dir: local_working_dir.clone(),
-            nodes: nodes.clone(),
+            nodes: nodes_for_daemon,
             dataflow_descriptor: dataflow.clone(),
             spawn_nodes,
             uv,
@@ -634,5 +653,90 @@ mod tests {
             spawn_received.load(std::sync::atomic::Ordering::SeqCst),
             "daemon should have been contacted with Spawn"
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_rejects_node_config_on_legacy_daemon_before_contacting_daemons() {
+        let clock = HLC::default();
+        let conn = mock_daemon(|variant| panic!("daemon must not be contacted: {variant}"));
+        let mut connections = DaemonConnections::default();
+        // `DaemonConnection::new` defaults `supports_node_config` to `false`.
+        connections.add(DaemonId::new(Some("legacy".into())), conn);
+
+        let dataflow: Descriptor = serde_json::from_str(
+            r#"{
+                "nodes": [
+                    {
+                        "id": "configured",
+                        "path": "/tmp/dummy",
+                        "deploy": { "machine": "legacy" },
+                        "config": { "rate_hz": 100 }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let err = spawn_dataflow(
+            None,
+            SessionId::generate(),
+            dataflow,
+            None,
+            &mut connections,
+            &clock,
+            false,
+            None,
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("spawn must refuse configured node on legacy daemon"));
+        let msg = format!("{err:#}");
+        assert!(msg.contains("configured"), "must name node: {msg}");
+        assert!(msg.contains("legacy"), "must name daemon: {msg}");
+    }
+
+    #[tokio::test]
+    async fn spawn_allows_node_config_when_daemon_supports_it() {
+        let clock = HLC::default();
+        let spawn_received = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawn_flag = spawn_received.clone();
+        let mut conn = mock_daemon(move |variant| match variant {
+            "Spawn" => {
+                spawn_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                DaemonCoordinatorReply::TriggerSpawnResult(Ok(()))
+            }
+            other => panic!("unexpected variant: {other}"),
+        });
+        conn.supports_node_config = true;
+        let mut connections = DaemonConnections::default();
+        connections.add(DaemonId::new(Some("modern".into())), conn);
+
+        let dataflow: Descriptor = serde_json::from_str(
+            r#"{
+                "nodes": [
+                    {
+                        "id": "configured",
+                        "path": "/tmp/dummy",
+                        "deploy": { "machine": "modern" },
+                        "config": { "rate_hz": 100 }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let result = spawn_dataflow(
+            None,
+            SessionId::generate(),
+            dataflow,
+            None,
+            &mut connections,
+            &clock,
+            false,
+            None,
+        )
+        .await;
+        assert!(result.is_ok(), "unexpected error: {:?}", result.err());
+        assert!(spawn_received.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

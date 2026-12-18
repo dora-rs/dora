@@ -557,7 +557,24 @@ async fn run_coordinator_ws_reader<Rx, E>(
 
         let request_id = raw.id;
         let needs_reply = raw.method == "daemon_command";
-        let event = raw.params;
+        let mut event = raw.params;
+        if let DaemonCoordinatorEvent::Build(ref mut build) = event.inner
+            && let Err(err) = build.restore_user_configs_from_ws_json(&text)
+        {
+            tracing::warn!("failed to restore build user_configs: {err}");
+            if needs_reply {
+                let reply = DaemonCoordinatorReply::TriggerBuildResult(Err(err));
+                if let Some(json) = encode_reply(request_id, &reply)
+                    && internal_tx
+                        .send(OutboundFrame::Ws(Message::Text(json.into())))
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+            }
+            continue;
+        }
 
         if let Err(err) = clock.update_with_timestamp(&event.timestamp) {
             tracing::warn!("failed to update daemon clock: {err}");

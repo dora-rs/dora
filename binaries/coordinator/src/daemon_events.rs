@@ -756,6 +756,23 @@ impl Coordinator {
                 "auto-recovery: re-spawning {} node(s) for dataflow {uuid} on daemon {daemon_id}",
                 spawn_nodes.len()
             );
+            if !self.daemon_connections.supports_node_config(&daemon_id)
+                && spawn_nodes
+                    .iter()
+                    .any(|nid| df.nodes.get(nid).is_some_and(|n| n.config.is_some()))
+            {
+                tracing::warn!(
+                    "auto-recovery: skipping re-spawn for dataflow {uuid} on daemon {daemon_id}: \
+                     daemon does not support per-node `config:` blocks"
+                );
+                continue;
+            }
+            let mut nodes_for_daemon = df.nodes.clone();
+            for (id, resolved) in &mut nodes_for_daemon {
+                if !spawn_nodes.contains(id) {
+                    resolved.config = None;
+                }
+            }
             // Same launch context as the original spawn, so the daemon runs
             // the nodes in the same working dir with the same build.
             let spawn_command = dora_message::coordinator_to_daemon::SpawnDataflowNodes {
@@ -763,7 +780,7 @@ impl Coordinator {
                 session_id: df.launch.session_id,
                 dataflow_id: *uuid,
                 local_working_dir: df.launch.local_working_dir.clone(),
-                nodes: df.nodes.clone(),
+                nodes: nodes_for_daemon,
                 dataflow_descriptor: df.descriptor.clone(),
                 spawn_nodes,
                 uv: df.uv,
