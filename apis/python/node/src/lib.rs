@@ -102,6 +102,8 @@ pub fn setup_logging(py: Python) -> PyResult<()> {
     if logging.hasattr("oldBasicConfig")? {
         return Ok(());
     }
+    let atexit = py.import("atexit")?;
+    atexit.call_method1("register", (wrap_pyfunction!(_shutdown_tracing, py)?,))?;
     logging.setattr("host_log", wrap_pyfunction!(host_log, &logging)?)?;
     py.run(
         cr#"
@@ -149,6 +151,36 @@ fn timeout_to_duration(timeout: Option<f32>) -> PyResult<Option<Duration>> {
         .transpose()
 }
 
+type TracingGuardRef = Arc<dyn std::any::Any + Send + Sync>;
+
+static TRACING_GUARD: std::sync::Mutex<Option<TracingGuardRef>> = std::sync::Mutex::new(None);
+
+fn ensure_process_tracing_with<F, T>(
+    guard_slot: &std::sync::Mutex<Option<TracingGuardRef>>,
+    init_fn: F,
+) -> eyre::Result<TracingGuardRef>
+where
+    F: FnOnce() -> eyre::Result<T>,
+    T: Send + Sync + 'static,
+{
+    let mut slot = guard_slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = slot.as_ref() {
+        return Ok(Arc::clone(existing));
+    }
+    let guard: TracingGuardRef = Arc::new(init_fn()?);
+    *slot = Some(Arc::clone(&guard));
+    Ok(guard)
+}
+
+#[pyfunction]
+fn _shutdown_tracing() {
+    let guard = TRACING_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    drop(guard);
+}
+
 /// The custom node API lets you integrate `dora` into your application.
 /// It allows you to retrieve input and send output in any fashion you want.
 ///
@@ -165,7 +197,7 @@ fn timeout_to_duration(timeout: Option<f32>) -> PyResult<Option<Duration>> {
 pub struct Node {
     events: Events,
     node: DelayedCleanup<DoraNode>,
-    _tracing_guard: Option<Box<dyn std::any::Any + Send + Sync>>,
+    _tracing_guard: Option<TracingGuardRef>,
 
     dataflow_id: DataflowId,
     node_id: NodeId,
@@ -195,13 +227,13 @@ impl Node {
         };
         let id = node.id().clone();
         let dataflow_id = *node.dataflow_id();
-        let tracing_guard = {
+        let tracing_guard = ensure_process_tracing_with(&TRACING_GUARD, || {
             let _rt = runtime()?.enter();
-            init_tracing(&id, &dataflow_id).context("failed to initialize tracing")?
-        };
+            init_tracing(&id, &dataflow_id).context("failed to initialize tracing")
+        })?;
 
         let mut node = Node::from_parts(node, events);
-        node._tracing_guard = Some(Box::new(tracing_guard));
+        node._tracing_guard = Some(tracing_guard);
 
         Python::attach(|py| {
             // Extend the `logging` module to interact with tracing
@@ -2229,29 +2261,44 @@ mod tests {
         }
 
         #[test]
-        fn node_drops_tracing_guard_on_drop_and_init_tracing_enters_runtime() {
-            struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        fn process_tracing_guard_is_shared_across_nodes_and_dropped_on_shutdown() {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            struct DropFlag(Arc<AtomicBool>);
             impl Drop for DropFlag {
                 fn drop(&mut self) {
-                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.0.store(true, Ordering::SeqCst);
                 }
             }
 
-            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let mut node = testing_node();
-            let rt_guard = runtime().unwrap().enter();
-            let tracing_guard = init_tracing(&node.node_id, &node.dataflow_id)
-                .expect("init_tracing should succeed inside runtime().enter()");
-            drop(tracing_guard);
-            drop(rt_guard);
+            let slot: std::sync::Mutex<Option<TracingGuardRef>> = std::sync::Mutex::new(None);
+            let init_calls = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
 
-            node._tracing_guard = Some(Box::new(DropFlag(dropped.clone())));
-            assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
-            drop(node);
-            assert!(
-                dropped.load(std::sync::atomic::Ordering::SeqCst),
-                "Node::drop must drop _tracing_guard"
-            );
+            let first = ensure_process_tracing_with(&slot, || {
+                init_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(DropFlag(dropped.clone()))
+            })
+            .unwrap();
+            let second = ensure_process_tracing_with(&slot, || {
+                init_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(DropFlag(dropped.clone()))
+            })
+            .unwrap();
+
+            assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+
+            // Dropping individual node references must not shut down the global
+            // provider while the process slot still holds it.
+            drop(first);
+            assert!(!dropped.load(Ordering::SeqCst));
+            drop(second);
+            assert!(!dropped.load(Ordering::SeqCst));
+
+            // Clearing the process slot (mirrors atexit `_shutdown_tracing`) drops it.
+            let taken = slot.lock().unwrap().take();
+            drop(taken);
+            assert!(dropped.load(Ordering::SeqCst));
         }
     }
 }
