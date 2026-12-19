@@ -542,9 +542,11 @@ impl Scheduler {
         event_queues: HashMap<DataId, (usize, VecDeque<EventItem>)>,
         queue_policies: HashMap<DataId, QueuePolicy>,
     ) -> Self {
-        let topic = VecDeque::from_iter(event_queues.keys().cloned());
+        // No configured input has been served yet, so break the initial tie by ID.
+        let mut last_used = event_queues.keys().cloned().collect::<Vec<_>>();
+        last_used.sort_unstable();
         Self {
-            last_used: topic,
+            last_used: last_used.into(),
             event_queues,
             queue_policies,
             dropped: HashMap::new(),
