@@ -231,12 +231,16 @@ pub const DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS: u64 = 1000;
 /// leaves a link that sends but never receives, which nothing repairs: the
 /// timeout can drop `init_new_transport_unicast` between its `start_tx()` and
 /// `start_rx()`. At 1 s that happened between two daemons on a loaded CI host
-/// (dora-rs/dora#4610), so daemons get more headroom. Nodes keep
+/// (dora-rs/dora#4610), so daemons get more headroom: about three times the
+/// 1.1 s that dial took. Not more, because zenoh's multicast autoconnect dials
+/// a peer's advertised locators one after another, each bounded by this
+/// deadline, so every locator that silently drops packets delays linking that
+/// peer by this much. Nodes keep
 /// [`DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS`] for their 3 s teardown deadline.
 /// An explicit [`DORA_ZENOH_OPEN_TIMEOUT_MS_ENV`] or overlay value still wins.
 /// Revisit once zenoh makes that step cancellation-safe.
 #[cfg(feature = "zenoh")]
-pub const DAEMON_ZENOH_UNICAST_OPEN_TIMEOUT_MS: u64 = 5000;
+pub const DAEMON_ZENOH_UNICAST_OPEN_TIMEOUT_MS: u64 = 3000;
 
 /// Parse the unicast open timeout in milliseconds, falling back to `default`
 /// if absent or invalid.
@@ -527,7 +531,7 @@ pub(crate) fn build_zenoh_config(
     //   but can override it because `overlay.apply()` runs last.
     // - Operators on high-latency WAN links (~200 ms RTT) can raise this via `DORA_ZENOH_OPEN_TIMEOUT_MS`
     //   without needing a custom JSON5 overlay file.
-    // - A daemon's session defaults to `DAEMON_ZENOH_UNICAST_OPEN_TIMEOUT_MS` (5 s) instead,
+    // - A daemon's session defaults to `DAEMON_ZENOH_UNICAST_OPEN_TIMEOUT_MS` (3 s) instead,
     //   through `default_open_timeout_ms`; see that constant for why (#4610).
     let open_timeout_ms = zenoh_unicast_open_timeout_ms(
         default_open_timeout_ms.unwrap_or(DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS),
