@@ -271,6 +271,9 @@ pub(crate) fn take_testing_communication() -> Option<Box<TestingCommunication>> 
 /// [`DoraNode::init_from_env`](crate::DoraNode::init_from_env) to initialize
 /// a testing node with the given input, output, and options.
 ///
+/// To also supply a per-node [`crate::NodeUserConfig`] for `DoraNode::user_config()`,
+/// use [`setup_integration_testing_with_config`].
+///
 /// ## Implementation Details
 ///
 /// This function sets up thread-local state that is read by the `DoraNode::init_from_env` function.
@@ -284,11 +287,24 @@ pub fn setup_integration_testing(
     output: TestingOutput,
     options: TestingOptions,
 ) {
+    setup_integration_testing_with_config(input, output, options, None);
+}
+
+/// Like [`setup_integration_testing`], but also supplies a per-node
+/// [`crate::NodeUserConfig`] returned by [`crate::DoraNode::user_config`] and
+/// [`crate::DoraNode::user_config_as`].
+pub fn setup_integration_testing_with_config(
+    input: TestingInput,
+    output: TestingOutput,
+    options: TestingOptions,
+    user_config: Option<crate::NodeUserConfig>,
+) {
     TESTING_ENV.with(|env| {
         env.set(Some(Box::new(TestingCommunication {
             input,
             output,
             options,
+            user_config,
         })))
     });
 }
@@ -297,6 +313,7 @@ pub(crate) struct TestingCommunication {
     pub input: TestingInput,
     pub output: TestingOutput,
     pub options: TestingOptions,
+    pub user_config: Option<crate::NodeUserConfig>,
 }
 
 /// Provides input data for integration testing.
@@ -370,6 +387,10 @@ pub enum TestingOutput {
 }
 
 /// Options for integration testing.
+///
+/// To supply a per-node [`crate::NodeUserConfig`] in tests, use
+/// [`crate::DoraNode::init_testing_with_config`] or
+/// [`setup_integration_testing_with_config`].
 #[derive(Debug, Clone, Default)]
 pub struct TestingOptions {
     /// Whether to skip including time offsets in the output.

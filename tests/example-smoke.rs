@@ -2604,3 +2604,63 @@ fn contract_backpressure_commit_survives_timer_pressure() {
         "backpressure commit was lost under timer pressure"
     );
 }
+
+/// Per-node `config:` declared in dataflow YAML must survive daemon spawning
+/// (`DORA_NODE_CONFIG` YAML encoding alongside `DaemonCommunication::Tcp`) and
+/// be readable via `DoraNode::user_config_as::<T>()` with full YAML fidelity.
+#[test]
+fn contract_node_user_config_delivered_to_spawned_node() {
+    ensure_cli_built();
+    let status = Command::new("cargo")
+        .args([
+            "test",
+            "--locked",
+            "-p",
+            "dora-node-api",
+            "--test",
+            "user_config_smoke",
+            "spawned_node_receives_user_config",
+            "--",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("DORA_USER_CONFIG_TEST_CLI", dora_bin())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .expect("run user_config_smoke regression");
+    assert!(
+        status.success(),
+        "spawned node failed to receive YAML `config:` block"
+    );
+}
+
+/// Networked-mode (`dora up` + `dora start --detach`) end-to-end delivery of
+/// per-node `config:` through CLI `ControlRequest::to_wire_value`, coordinator
+/// store persistence, daemon `ResolvedNode::config`, and `NodeConfigV2`.
+#[test]
+fn contract_node_user_config_delivered_in_networked_mode() {
+    ensure_cli_built();
+    let status = Command::new("cargo")
+        .args([
+            "test",
+            "--locked",
+            "-p",
+            "dora-node-api",
+            "--test",
+            "user_config_smoke",
+            "networked_spawned_node_receives_user_config",
+            "--",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("DORA_USER_CONFIG_TEST_CLI", dora_bin())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .expect("run networked user_config_smoke regression");
+    assert!(
+        status.success(),
+        "networked spawned node failed to receive YAML `config:` block"
+    );
+}

@@ -364,6 +364,7 @@ async fn handle_daemon_request(
             let version_check_result = register_request.check_version();
             // capture before the partial moves below consume `register_request`
             let supports_hub_sources = register_request.supports_hub_sources();
+            let supports_node_config = register_request.supports_node_config();
             let zenoh_listen_endpoint = accept_reported_zenoh_endpoint(
                 register_request.zenoh_listen_endpoint,
                 register_request.zenoh_loopback_listen_endpoint,
@@ -374,6 +375,7 @@ async fn handle_daemon_request(
             let mut connection =
                 DaemonConnection::new(cmd_tx.clone(), pending_replies.clone(), labels.clone());
             connection.supports_hub_sources = supports_hub_sources;
+            connection.supports_node_config = supports_node_config;
             connection.peer_addr = Some(peer.remote);
             connection.coordinator_local_addr = peer.local;
             // Recorded here, so it is on the connection before it is added to

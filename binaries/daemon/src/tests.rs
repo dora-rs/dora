@@ -4911,3 +4911,58 @@ async fn output_closed_waits_for_a_full_publish_queue() {
         "unexpected event"
     );
 }
+
+/// Dynamic nodes receive only their own `config:` block as YAML text in
+/// `DynamicNodeConfigReplyV2` (`NodeConfigV2::user_config`), so YAML-native
+/// constructs (`.inf`, `.nan`, tags, numeric keys) survive the JSON handshake
+/// untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn dynamic_node_handshake_delivers_per_node_user_config_yaml() {
+    use crate::local_listener::DynamicNodeEventWrapper;
+    use dora_message::descriptor::NodeUserConfig;
+    use dora_message::dynamic_node::DynamicNodeConfigReplyV2;
+    use dora_message::node_to_daemon::DynamicNodeEvent;
+
+    let (sender, _sent) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = daemon_reporting_to(sender, Arc::new(HLC::default())).await;
+    let df_id = Uuid::new_v4();
+    let node_id = NodeId::from("dyn_bridge".to_string());
+    let rich =
+        NodeUserConfig::from_yaml_text("{ gain: .nan, limit: -.inf, tagged: !secret abc, 1: k }")
+            .unwrap();
+    let yaml_text = rich.to_yaml_text().unwrap();
+
+    let mut running = test_running_node();
+    running.node_config.node_id = node_id.clone();
+    running.node_config.dynamic = true;
+    running.node_config.user_config = Some(yaml_text);
+
+    let mut dataflow = test_dataflow();
+    dataflow.running_nodes.insert(node_id.clone(), running);
+    daemon.running.insert(df_id, dataflow);
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    daemon
+        .handle_dynamic_node_event(DynamicNodeEventWrapper {
+            event: DynamicNodeEvent::NodeConfig {
+                node_id: node_id.clone(),
+            },
+            reply_tx,
+        })
+        .await
+        .unwrap();
+
+    let reply = reply_rx.await.unwrap().expect("reply");
+    let raw = serde_json::to_vec(&reply).unwrap();
+    let decoded: DynamicNodeConfigReplyV2 = serde_json::from_slice(&raw).unwrap();
+    let DynamicNodeConfigReplyV2::NodeConfig {
+        result: Ok(node_config),
+        ..
+    } = decoded
+    else {
+        panic!("expected Ok v2 reply, got {decoded:?}");
+    };
+    let parsed =
+        NodeUserConfig::from_yaml_text(node_config.user_config.as_deref().unwrap()).unwrap();
+    assert_eq!(parsed, rich);
+}
