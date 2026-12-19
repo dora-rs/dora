@@ -2043,6 +2043,11 @@ fn run_action_client(
                     continue;
                 }
 
+                // Signaled when the result reader finishes (or drops) so the
+                // feedback thread exits instead of blocking forever on the DDS
+                // subscription stream after goal completion (dora-rs/dora#4623).
+                let (goal_done_tx, mut goal_done_rx) = futures::channel::oneshot::channel::<()>();
+
                 // Spawn feedback reader thread
                 let feedback_tx = tx.clone();
                 let fb_type_info = feedback_type_info.clone();
@@ -2052,20 +2057,29 @@ fn run_action_client(
                     let stream = client_ref.feedback_stream(goal_id);
                     futures::pin_mut!(stream);
                     futures::executor::block_on(async {
-                        while let Some(item) = stream.next().await {
-                            match item {
-                                Ok(msg) => {
-                                    if let Some(data) = msg.0 {
-                                        if feedback_tx.send(ActionEvent::Feedback(data)).is_err() {
-                                            break;
+                        loop {
+                            let next_item = stream.next();
+                            futures::pin_mut!(next_item);
+                            match futures::future::select(next_item, &mut goal_done_rx).await {
+                                futures::future::Either::Left((Some(item), _)) => match item {
+                                    Ok(msg) => {
+                                        if let Some(data) = msg.0 {
+                                            if feedback_tx
+                                                .send(ActionEvent::Feedback(data))
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        } else {
+                                            tracing::warn!("action feedback contained no data");
                                         }
-                                    } else {
-                                        tracing::warn!("action feedback contained no data");
                                     }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("action feedback error: {e:?}");
-                                }
+                                    Err(e) => {
+                                        tracing::warn!("action feedback error: {e:?}");
+                                    }
+                                },
+                                futures::future::Either::Left((None, _))
+                                | futures::future::Either::Right((_, _)) => break,
                             }
                         }
                     });
@@ -2077,6 +2091,7 @@ fn run_action_client(
                 let client_ref = client.clone();
                 std::thread::spawn(move || {
                     let _permit = permit;
+                    let _goal_done = goal_done_tx;
                     let _guard = TypeInfoGuard::deserialize(res_type_info);
                     let result = futures::executor::block_on(async {
                         let recv = client_ref.async_request_result(goal_id);
