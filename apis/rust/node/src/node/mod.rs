@@ -1931,7 +1931,9 @@ impl DoraNode {
                             "zenoh publish failed ({e}); message dropped \
                              (SHM payload consumed, no daemon fallback)"
                         );
-                        Delivery::Zenoh
+                        return Err(e
+                            .wrap_err(format!("failed to publish output `{output_id}` via zenoh"))
+                            .into());
                     }
                 }
             }
