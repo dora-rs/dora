@@ -2270,8 +2270,8 @@ mod tests {
             }
 
             let _serial = one_at_a_time();
-            // Clear any prior state and restore cleanly if the test panics.
-            let _prev = TRACING_GUARD.lock().unwrap().take();
+            // Clear any prior state before running the test.
+            drop(TRACING_GUARD.lock().unwrap().take());
 
             let init_calls = Arc::new(AtomicUsize::new(0));
             let dropped = Arc::new(AtomicBool::new(false));
@@ -2292,7 +2292,39 @@ mod tests {
             // Simulate a module-level `node = Node()` still alive when CPython
             // runs `atexit` callbacks before tearing down `__main__`.
             let _live_node = Python::attach(|py| {
+                let atexit = py.import("atexit").unwrap();
+                let logging = py.import("logging").unwrap();
+                let already_installed = logging.hasattr("oldBasicConfig").unwrap();
+                let before: usize = atexit
+                    .call_method0("_ncallbacks")
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                let atexit = py.import("atexit").unwrap();
+                let logging = py.import("logging").unwrap();
+                let already_installed = logging.hasattr("oldBasicConfig").unwrap();
+                let before: usize = atexit.call_method0("_ncallbacks").unwrap().extract().unwrap();
                 setup_logging(py).unwrap();
+                let after: usize = atexit
+                    .call_method0("_ncallbacks")
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                if !already_installed {
+                    assert_eq!(
+                        after,
+                        before + 1,
+                        "setup_logging must register _shutdown_tracing with atexit"
+                    );
+                }
+                let after: usize = atexit.call_method0("_ncallbacks").unwrap().extract().unwrap();
+                if !already_installed {
+                    assert_eq!(
+                        after,
+                        before + 1,
+                        "setup_logging must register _shutdown_tracing with atexit"
+                    );
+                }
                 Py::new(py, testing_node()).unwrap()
             });
 
