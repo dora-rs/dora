@@ -353,17 +353,21 @@ dora daemon --machine-id edge-01 --coordinator-addr 10.0.0.1   --zenoh-config-ov
 
 ### Zenoh Transport Timeouts
 
-By default, dora bounds the Zenoh unicast transport open timeout (`transport/unicast/open_timeout`) to **1000 ms** (1 s) to prevent slow teardown hangs when peers are unreachable. On high-latency WAN links (for example, behind ~200 ms RTT where TCP handshake and Zenoh session initiation require roughly 3 round-trips), 1 s leaves little headroom under packet loss.
+By default, dora bounds the Zenoh unicast transport open timeout (`transport/unicast/open_timeout`) of nodes to **1000 ms** (1 s) to prevent slow teardown hangs when peers are unreachable. On high-latency WAN links (for example, behind ~200 ms RTT where TCP handshake and Zenoh session initiation require roughly 3 round-trips), 1 s leaves little headroom under packet loss.
+
+Daemons use **5000 ms** (5 s). In zenoh 1.10, a dial whose deadline fires just as its handshake completes leaves a link that sends but never receives. Nothing repairs it, so traffic from the other daemon is lost for good ([#4610](https://github.com/dora-rs/dora/issues/4610)). The longer deadline keeps that far from how long a handshake takes, even on a loaded host. Nodes can hit the same zenoh behavior, but they keep 1 s because their teardown has a 3 s deadline and a node that misses it is force-killed.
 
 Operators can raise this timeout without writing a JSON5 overlay file by setting:
 
 ```bash
-DORA_ZENOH_OPEN_TIMEOUT_MS=3000
+DORA_ZENOH_OPEN_TIMEOUT_MS=5000
 ```
 
-The value must be a positive whole number of milliseconds. `0` or a value that does not parse is ignored with a warning, and the 1000 ms default applies.
+The value must be a positive whole number of milliseconds. `0` or a value that does not parse is ignored with a warning, and the default applies.
 
 Or by specifying `transport.unicast.open_timeout` in a `--zenoh-config-overlay` JSON5 file.
+
+Either setting replaces **both** defaults: it applies to daemons and nodes alike, and a daemon passes both the variable and its overlay on to the nodes it spawns. A value below 5000 therefore shortens the daemons' deadline too, and brings back the risk above. Pick at least 5000 unless you have a reason to go lower.
 
 ## Cluster Commands Reference
 

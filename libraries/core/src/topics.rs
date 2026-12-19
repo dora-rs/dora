@@ -224,34 +224,48 @@ pub const DORA_ZENOH_OPEN_TIMEOUT_MS_ENV: &str = "DORA_ZENOH_OPEN_TIMEOUT_MS";
 #[cfg(feature = "zenoh")]
 pub const DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS: u64 = 1000;
 
-/// Parse the unicast open timeout in milliseconds, falling back to [`DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS`]
+/// Default unicast open timeout (in milliseconds) for a daemon's session, used
+/// through [`ZenohSessionParams::default_open_timeout_ms`].
+///
+/// In zenoh 1.10 a dial whose deadline fires just as its handshake completes
+/// leaves a link that sends but never receives, which nothing repairs: the
+/// timeout can drop `init_new_transport_unicast` between its `start_tx()` and
+/// `start_rx()`. At 1 s that happened between two daemons on a loaded CI host
+/// (dora-rs/dora#4610), so daemons get more headroom. Nodes keep
+/// [`DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS`] for their 3 s teardown deadline.
+/// An explicit [`DORA_ZENOH_OPEN_TIMEOUT_MS_ENV`] or overlay value still wins.
+/// Revisit once zenoh makes that step cancellation-safe.
+#[cfg(feature = "zenoh")]
+pub const DAEMON_ZENOH_UNICAST_OPEN_TIMEOUT_MS: u64 = 5000;
+
+/// Parse the unicast open timeout in milliseconds, falling back to `default`
 /// if absent or invalid.
 ///
 /// Zero counts as invalid: zenoh wraps every dial in `tokio::time::timeout`, so a
 /// zero deadline fails any connection that is not established on its first poll.
 #[cfg(feature = "zenoh")]
-pub(crate) fn parse_zenoh_open_timeout(raw: Option<&str>) -> u64 {
+pub(crate) fn parse_zenoh_open_timeout(raw: Option<&str>, default: u64) -> u64 {
     match raw {
         Some(val) => match val.trim().parse::<std::num::NonZeroU64>() {
             Ok(parsed) => parsed.get(),
             Err(err) => {
                 warn!(
                     "invalid {DORA_ZENOH_OPEN_TIMEOUT_MS_ENV}={val:?} ({err}); \
-                     falling back to default {DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS} ms"
+                     falling back to default {default} ms"
                 );
-                DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS
+                default
             }
         },
-        None => DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS,
+        None => default,
     }
 }
 
 /// Retrieve the unicast open timeout in milliseconds from [`DORA_ZENOH_OPEN_TIMEOUT_MS_ENV`],
-/// or [`DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS`] if not set.
+/// or `default` if not set.
 #[cfg(feature = "zenoh")]
-pub(crate) fn zenoh_unicast_open_timeout_ms() -> u64 {
+pub(crate) fn zenoh_unicast_open_timeout_ms(default: u64) -> u64 {
     let raw = std::env::var(DORA_ZENOH_OPEN_TIMEOUT_MS_ENV).ok();
-    parse_zenoh_open_timeout(raw.as_deref())
+    parse_zenoh_open_timeout(raw.as_deref(), default)
 }
 
 /// Operator-supplied zenoh settings to layer onto dora's computed config.
@@ -457,6 +471,10 @@ pub struct ZenohSessionParams<'a> {
     /// [`DORA_ZENOH_CONFIG_OVERLAY_ENV`]; `None` reads that variable. Lets a
     /// caller configure the overlay without mutating the process environment.
     pub config_overlay: Option<&'a std::path::Path>,
+    /// Unicast open timeout to use when [`DORA_ZENOH_OPEN_TIMEOUT_MS_ENV`] is
+    /// unset; `None` means [`DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS`]. The
+    /// daemon passes [`DAEMON_ZENOH_UNICAST_OPEN_TIMEOUT_MS`].
+    pub default_open_timeout_ms: Option<u64>,
 }
 
 /// Computed Zenoh configuration and endpoint metadata built from session parameters and environment.
@@ -486,6 +504,7 @@ pub(crate) fn build_zenoh_config(
         discovered_connect_endpoints,
         multicast,
         config_overlay: _,
+        default_open_timeout_ms,
     } = *params;
 
     let mut zenoh_config = zenoh::Config::default();
@@ -508,7 +527,11 @@ pub(crate) fn build_zenoh_config(
     //   but can override it because `overlay.apply()` runs last.
     // - Operators on high-latency WAN links (~200 ms RTT) can raise this via `DORA_ZENOH_OPEN_TIMEOUT_MS`
     //   without needing a custom JSON5 overlay file.
-    let open_timeout_ms = zenoh_unicast_open_timeout_ms();
+    // - A daemon's session defaults to `DAEMON_ZENOH_UNICAST_OPEN_TIMEOUT_MS` (5 s) instead,
+    //   through `default_open_timeout_ms`; see that constant for why (#4610).
+    let open_timeout_ms = zenoh_unicast_open_timeout_ms(
+        default_open_timeout_ms.unwrap_or(DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS),
+    );
     if let Err(err) = zenoh_config.insert_json5(
         "transport/unicast/open_timeout",
         &open_timeout_ms.to_string(),
@@ -1839,21 +1862,50 @@ mod tests {
     #[test]
     fn test_parse_zenoh_open_timeout() {
         assert_eq!(
-            parse_zenoh_open_timeout(None),
+            parse_zenoh_open_timeout(None, DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS),
             DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS
         );
-        assert_eq!(parse_zenoh_open_timeout(Some(" 2500 ")), 2500);
         assert_eq!(
-            parse_zenoh_open_timeout(Some("not-a-number")),
+            parse_zenoh_open_timeout(Some(" 2500 "), DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS),
+            2500
+        );
+        assert_eq!(
+            parse_zenoh_open_timeout(Some("not-a-number"), DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS),
             DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS
         );
         // A zero deadline would fail every dial that is not ready on its
         // first poll, so it is rejected like an unparseable value.
         assert_eq!(
-            parse_zenoh_open_timeout(Some("0")),
+            parse_zenoh_open_timeout(Some("0"), DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS),
             DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS
         );
-        assert_eq!(parse_zenoh_open_timeout(Some("1")), 1);
+        assert_eq!(
+            parse_zenoh_open_timeout(Some("1"), DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS),
+            1
+        );
+    }
+
+    /// A session that asks for a longer default gets it when the operator
+    /// set nothing, and the operator's value still wins when they did
+    /// (dora-rs/dora#4610).
+    #[cfg(feature = "zenoh")]
+    #[test]
+    fn a_caller_default_replaces_the_open_timeout_default_only() {
+        let daemon = DAEMON_ZENOH_UNICAST_OPEN_TIMEOUT_MS;
+        const _: () =
+            assert!(DAEMON_ZENOH_UNICAST_OPEN_TIMEOUT_MS > DEFAULT_ZENOH_UNICAST_OPEN_TIMEOUT_MS);
+        assert_eq!(parse_zenoh_open_timeout(None, daemon), daemon);
+        assert_eq!(parse_zenoh_open_timeout(Some("2500"), daemon), 2500);
+        assert_eq!(parse_zenoh_open_timeout(Some("0"), daemon), daemon);
+
+        let params = ZenohSessionParams {
+            default_open_timeout_ms: Some(daemon),
+            ..Default::default()
+        };
+        let built = build_zenoh_config(&params, None).expect("builds config");
+        if std::env::var_os(DORA_ZENOH_OPEN_TIMEOUT_MS_ENV).is_none() {
+            assert_eq!(*built.config.transport().unicast().open_timeout(), daemon);
+        }
     }
 
     #[cfg(feature = "zenoh")]

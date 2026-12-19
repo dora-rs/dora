@@ -1437,6 +1437,10 @@ impl Daemon {
                     MulticastScouting::Allowed
                 },
                 config_overlay: env_options.zenoh_config_overlay.as_deref(),
+                // Longer than a node's; see the constant (#4610).
+                default_open_timeout_ms: Some(
+                    dora_core::topics::DAEMON_ZENOH_UNICAST_OPEN_TIMEOUT_MS,
+                ),
             })
             .await
             .wrap_err("failed to open zenoh session")?;
