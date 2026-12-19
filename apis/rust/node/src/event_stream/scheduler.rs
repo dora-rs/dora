@@ -805,6 +805,28 @@ mod tests {
     }
 
     #[test]
+    fn startup_breaks_input_ties_by_id_then_rotates() {
+        // Exercise independently seeded maps so the test detects reliance on
+        // HashMap iteration order rather than passing on one lucky ordering.
+        for _ in 0..32 {
+            let queues = ["zulu", "middle", "alpha"]
+                .into_iter()
+                .map(|id| (DataId::from(id.to_string()), (2, VecDeque::new())))
+                .collect();
+            let mut sched = Scheduler::with_policies(queues, HashMap::new());
+            for id in ["zulu", "middle", "alpha", "alpha"] {
+                sched.add_event(make_input(id, MetadataParameters::new()));
+            }
+
+            for expected in ["alpha", "middle", "zulu", "alpha"] {
+                let event = sched.next().expect("queued input");
+                assert_eq!(input_id(&event), Some(&DataId::from(expected.to_string())));
+            }
+            assert!(sched.next().is_none());
+        }
+    }
+
+    #[test]
     fn flush_clears_older_queued_events() {
         let (mut sched, id) = make_scheduler(10);
 
