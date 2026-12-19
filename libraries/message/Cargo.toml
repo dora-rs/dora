@@ -45,6 +45,7 @@ serde_yaml = { workspace = true }
 shellexpand = "2.1.2"
 postcard = { workspace = true }
 serde_json = { workspace = true }
+serde_path_to_error = "0.1.20"
 chrono = { version = "0.4", features = ["serde"] }
 getrandom = "0.4"
 dirs = "6"

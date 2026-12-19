@@ -1149,16 +1149,21 @@ impl NodeUserConfig {
     pub fn deserialize_into<T: serde::de::DeserializeOwned>(
         &self,
     ) -> Result<T, NodeUserConfigError> {
-        let mut path = Vec::new();
-        let deserializer = PathTrackingDeserializer {
-            value: self.0.clone(),
-            path: &mut path,
-        };
-        T::deserialize(deserializer).map_err(|err| {
-            let pointer = format_json_pointer(&path);
+        serde_path_to_error::deserialize(self.0.clone()).map_err(|err| {
+            let path: Vec<String> = err
+                .path()
+                .iter()
+                .map(|segment| match segment {
+                    serde_path_to_error::Segment::Seq { index } => index.to_string(),
+                    serde_path_to_error::Segment::Map { key } => key.clone(),
+                    serde_path_to_error::Segment::Enum { variant } => variant.clone(),
+                    serde_path_to_error::Segment::Unknown => "?".to_owned(),
+                })
+                .collect();
             NodeUserConfigError(format!(
-                "failed to deserialize node config at {pointer}: {}",
-                redact_serde_yaml_error(&err.to_string())
+                "failed to deserialize node config at {}: {}",
+                format_json_pointer(&path),
+                redact_serde_yaml_error(&err.inner().to_string())
             ))
         })
     }
@@ -1213,471 +1218,6 @@ impl JsonSchema for NodeUserConfig {
         schemars::json_schema!({
             "description": "Arbitrary node-specific YAML configuration passed through to the node without interpretation by Dora."
         })
-    }
-}
-
-fn yaml_key_segment(key: &serde_yaml::Value) -> String {
-    match key {
-        serde_yaml::Value::String(s) => s.clone(),
-        serde_yaml::Value::Bool(b) => b.to_string(),
-        serde_yaml::Value::Number(n) => n.to_string(),
-        serde_yaml::Value::Null => "null".to_owned(),
-        _ => "<key>".to_owned(),
-    }
-}
-
-/// Thin `serde::Deserializer` wrapper around `serde_yaml::Value` that records
-/// the active JSON Pointer path on `path` so deserialization failures report
-/// the exact offending field without adding external dependencies.
-struct PathTrackingDeserializer<'p> {
-    value: serde_yaml::Value,
-    path: &'p mut Vec<String>,
-}
-
-impl<'de> serde::Deserializer<'de> for PathTrackingDeserializer<'_> {
-    type Error = serde_yaml::Error;
-
-    fn deserialize_any<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        match self.value {
-            serde_yaml::Value::Sequence(seq) => visitor.visit_seq(PathSeqAccess {
-                iter: seq.into_iter().enumerate(),
-                path: self.path,
-            }),
-            serde_yaml::Value::Mapping(map) => visitor.visit_map(PathMapAccess {
-                iter: map.into_iter(),
-                pending_value: None,
-                path: self.path,
-            }),
-            other => other.deserialize_any(visitor),
-        }
-    }
-
-    fn deserialize_bool<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_bool(visitor)
-    }
-
-    fn deserialize_i8<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_i8(visitor)
-    }
-
-    fn deserialize_i16<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_i16(visitor)
-    }
-
-    fn deserialize_i32<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_i32(visitor)
-    }
-
-    fn deserialize_i64<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_i64(visitor)
-    }
-
-    fn deserialize_i128<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_i128(visitor)
-    }
-
-    fn deserialize_u8<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_u8(visitor)
-    }
-
-    fn deserialize_u16<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_u16(visitor)
-    }
-
-    fn deserialize_u32<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_u32(visitor)
-    }
-
-    fn deserialize_u64<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_u64(visitor)
-    }
-
-    fn deserialize_u128<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_u128(visitor)
-    }
-
-    fn deserialize_f32<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_f32(visitor)
-    }
-
-    fn deserialize_f64<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_f64(visitor)
-    }
-
-    fn deserialize_char<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_char(visitor)
-    }
-
-    fn deserialize_str<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_str(visitor)
-    }
-
-    fn deserialize_string<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_string(visitor)
-    }
-
-    fn deserialize_bytes<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_bytes(visitor)
-    }
-
-    fn deserialize_byte_buf<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_byte_buf(visitor)
-    }
-
-    fn deserialize_option<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        match self.value {
-            serde_yaml::Value::Null => visitor.visit_none(),
-            other => visitor.visit_some(PathTrackingDeserializer {
-                value: other,
-                path: self.path,
-            }),
-        }
-    }
-
-    fn deserialize_unit<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_unit(visitor)
-    }
-
-    fn deserialize_unit_struct<V: serde::de::Visitor<'de>>(
-        self,
-        name: &'static str,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_unit_struct(name, visitor)
-    }
-
-    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
-        self,
-        _name: &'static str,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        visitor.visit_newtype_struct(self)
-    }
-
-    fn deserialize_seq<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        match self.value {
-            serde_yaml::Value::Sequence(seq) => visitor.visit_seq(PathSeqAccess {
-                iter: seq.into_iter().enumerate(),
-                path: self.path,
-            }),
-            other => other.deserialize_seq(visitor),
-        }
-    }
-
-    fn deserialize_tuple<V: serde::de::Visitor<'de>>(
-        self,
-        len: usize,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        match self.value {
-            serde_yaml::Value::Sequence(seq) => visitor.visit_seq(PathSeqAccess {
-                iter: seq.into_iter().enumerate(),
-                path: self.path,
-            }),
-            other => other.deserialize_tuple(len, visitor),
-        }
-    }
-
-    fn deserialize_tuple_struct<V: serde::de::Visitor<'de>>(
-        self,
-        name: &'static str,
-        len: usize,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        match self.value {
-            serde_yaml::Value::Sequence(seq) => visitor.visit_seq(PathSeqAccess {
-                iter: seq.into_iter().enumerate(),
-                path: self.path,
-            }),
-            other => other.deserialize_tuple_struct(name, len, visitor),
-        }
-    }
-
-    fn deserialize_map<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        match self.value {
-            serde_yaml::Value::Mapping(map) => visitor.visit_map(PathMapAccess {
-                iter: map.into_iter(),
-                pending_value: None,
-                path: self.path,
-            }),
-            other => other.deserialize_map(visitor),
-        }
-    }
-
-    fn deserialize_struct<V: serde::de::Visitor<'de>>(
-        self,
-        name: &'static str,
-        fields: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        match self.value {
-            serde_yaml::Value::Mapping(map) => visitor.visit_map(PathMapAccess {
-                iter: map.into_iter(),
-                pending_value: None,
-                path: self.path,
-            }),
-            serde_yaml::Value::Sequence(seq) => visitor.visit_seq(PathSeqAccess {
-                iter: seq.into_iter().enumerate(),
-                path: self.path,
-            }),
-            other => other.deserialize_struct(name, fields, visitor),
-        }
-    }
-
-    fn deserialize_enum<V: serde::de::Visitor<'de>>(
-        self,
-        name: &'static str,
-        variants: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        match self.value {
-            serde_yaml::Value::Mapping(map) if map.len() == 1 => {
-                let (variant_key, variant_val) = map.into_iter().next().unwrap();
-                visitor.visit_enum(PathEnumAccess {
-                    variant_key,
-                    variant_val,
-                    path: self.path,
-                })
-            }
-            other => other.deserialize_enum(name, variants, visitor),
-        }
-    }
-
-    fn deserialize_identifier<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_identifier(visitor)
-    }
-
-    fn deserialize_ignored_any<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.value.deserialize_ignored_any(visitor)
-    }
-}
-
-struct PathSeqAccess<'p> {
-    iter: std::iter::Enumerate<std::vec::IntoIter<serde_yaml::Value>>,
-    path: &'p mut Vec<String>,
-}
-
-impl<'de> serde::de::SeqAccess<'de> for PathSeqAccess<'_> {
-    type Error = serde_yaml::Error;
-
-    fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(
-        &mut self,
-        seed: T,
-    ) -> Result<Option<T::Value>, Self::Error> {
-        let Some((idx, elem)) = self.iter.next() else {
-            return Ok(None);
-        };
-        self.path.push(idx.to_string());
-        let val = seed.deserialize(PathTrackingDeserializer {
-            value: elem,
-            path: self.path,
-        })?;
-        self.path.pop();
-        Ok(Some(val))
-    }
-
-    fn size_hint(&self) -> Option<usize> {
-        Some(self.iter.len())
-    }
-}
-
-struct PathMapAccess<'p> {
-    iter: serde_yaml::mapping::IntoIter,
-    pending_value: Option<serde_yaml::Value>,
-    path: &'p mut Vec<String>,
-}
-
-impl<'de> serde::de::MapAccess<'de> for PathMapAccess<'_> {
-    type Error = serde_yaml::Error;
-
-    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, Self::Error> {
-        let Some((key, val)) = self.iter.next() else {
-            return Ok(None);
-        };
-        self.path.push(yaml_key_segment(&key));
-        self.pending_value = Some(val);
-        seed.deserialize(key).map(Some)
-    }
-
-    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
-        &mut self,
-        seed: V,
-    ) -> Result<V::Value, Self::Error> {
-        let value = self
-            .pending_value
-            .take()
-            .expect("next_value_seed called before next_key_seed");
-        let out = seed.deserialize(PathTrackingDeserializer {
-            value,
-            path: self.path,
-        })?;
-        self.path.pop();
-        Ok(out)
-    }
-
-    fn size_hint(&self) -> Option<usize> {
-        Some(self.iter.len())
-    }
-}
-
-struct PathEnumAccess<'p> {
-    variant_key: serde_yaml::Value,
-    variant_val: serde_yaml::Value,
-    path: &'p mut Vec<String>,
-}
-
-impl<'de, 'p> serde::de::EnumAccess<'de> for PathEnumAccess<'p> {
-    type Error = serde_yaml::Error;
-    type Variant = PathVariantAccess<'p>;
-
-    fn variant_seed<V: serde::de::DeserializeSeed<'de>>(
-        self,
-        seed: V,
-    ) -> Result<(V::Value, Self::Variant), Self::Error> {
-        self.path.push(yaml_key_segment(&self.variant_key));
-        let variant = seed.deserialize(self.variant_key)?;
-        Ok((
-            variant,
-            PathVariantAccess {
-                value: self.variant_val,
-                path: self.path,
-            },
-        ))
-    }
-}
-
-struct PathVariantAccess<'p> {
-    value: serde_yaml::Value,
-    path: &'p mut Vec<String>,
-}
-
-impl<'de> serde::de::VariantAccess<'de> for PathVariantAccess<'_> {
-    type Error = serde_yaml::Error;
-
-    fn unit_variant(self) -> Result<(), Self::Error> {
-        let (): () = serde::Deserialize::deserialize(self.value)?;
-        self.path.pop();
-        Ok(())
-    }
-
-    fn newtype_variant_seed<T: serde::de::DeserializeSeed<'de>>(
-        self,
-        seed: T,
-    ) -> Result<T::Value, Self::Error> {
-        let val = seed.deserialize(PathTrackingDeserializer {
-            value: self.value,
-            path: self.path,
-        })?;
-        self.path.pop();
-        Ok(val)
-    }
-
-    fn tuple_variant<V: serde::de::Visitor<'de>>(
-        self,
-        len: usize,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        use serde::Deserializer;
-        let val = PathTrackingDeserializer {
-            value: self.value,
-            path: self.path,
-        }
-        .deserialize_tuple(len, visitor)?;
-        self.path.pop();
-        Ok(val)
-    }
-
-    fn struct_variant<V: serde::de::Visitor<'de>>(
-        self,
-        fields: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        use serde::Deserializer;
-        let val = PathTrackingDeserializer {
-            value: self.value,
-            path: self.path,
-        }
-        .deserialize_struct("", fields, visitor)?;
-        self.path.pop();
-        Ok(val)
     }
 }
 
@@ -3810,6 +3350,64 @@ debug:
                     "{definition}.{key}: {property}"
                 );
             }
+        }
+    }
+
+    /// `deserialize_into` must accept and reject exactly what
+    /// `serde_yaml::from_value` does, so a node's `config:` is read the same
+    /// way as every other YAML in dora.
+    #[test]
+    fn deserialize_into_matches_serde_yaml() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Lim {
+            min: f64,
+            max: f64,
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        enum Mode {
+            Off,
+            Rate(u32),
+            Window { len: u32 },
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Cfg {
+            #[serde(default)]
+            limits: Option<Lim>,
+            #[serde(default)]
+            pair: Option<(u8, u8)>,
+            #[serde(default)]
+            mode: Option<Mode>,
+        }
+
+        fn check(yaml: &str) {
+            let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let expected = serde_yaml::from_value::<Cfg>(value.clone());
+            let actual = NodeUserConfig(value).deserialize_into::<Cfg>();
+            match (&expected, &actual) {
+                (Ok(e), Ok(a)) => assert_eq!(e, a, "{yaml}"),
+                (Err(_), Err(_)) => {}
+                _ => {
+                    panic!("{yaml}: serde_yaml gave {expected:?}, deserialize_into gave {actual:?}")
+                }
+            }
+        }
+
+        for yaml in [
+            "limits: { min: 1, max: 2 }",
+            "limits: [10, 20]",
+            "limits: [10, 20, 30]",
+            "pair: [1, 2]",
+            "pair: [1, 2, 3]",
+            "mode: Off",
+            "mode: { Off: null }",
+            "mode: { Rate: 5 }",
+            "mode: !Rate 5",
+            "mode: { Window: { len: 3 } }",
+            "mode: !Window { len: 3 }",
+            "mode: [Rate, 5]",
+            "{}",
+        ] {
+            check(yaml);
         }
     }
 
