@@ -364,11 +364,14 @@ pub(crate) fn create_cross_pool_shmem(
 /// A 61.44MB mirror write is a 10-30ms synchronous memcpy, so callers
 /// must not run it on the event loop — spawn it (see the `PeerMessage::Write`
 /// handler). Not async: there is nothing to await, the work is the copy.
+/// `shmem_name` is the mirror segment recorded for the pool
+/// ([`TensorPoolManager::cross_mirror`]), never a name derived from the
+/// pool id: on the origin that would be the sender node's own segment.
 /// Returns whether the mirror write completed (the caller publishes the
 /// commit ack with this outcome).
 pub(crate) fn write_cross_pool_data(
     dataflow_id: &Uuid,
-    machine_id: &str,
+    shmem_name: &str,
     shared_memory_id: &str,
     tensor_data: &[u8],
     size: usize,
@@ -398,16 +401,7 @@ pub(crate) fn write_cross_pool_data(
         }
     };
     let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-    // Must match the machine-qualified id used by `create_cross_pool_shmem`.
-    let Some(shmem_name) = TensorPoolManager::cross_pool_shmem_name(
-        machine_id,
-        &dataflow_id.to_string(),
-        shared_memory_id,
-    ) else {
-        tracing::warn!("memory pool: invalid pool id {shared_memory_id}, dropping frame");
-        return false;
-    };
-    let Ok(shmem) = ShmemConf::new().os_id(&shmem_name).open() else {
+    let Ok(shmem) = ShmemConf::new().os_id(shmem_name).open() else {
         tracing::warn!(
             "memory pool: pool {shared_memory_id} missing at write \
              (sync register should have prevented this), dropping frame"

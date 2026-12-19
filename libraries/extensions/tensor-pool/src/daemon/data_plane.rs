@@ -460,7 +460,6 @@ pub(crate) async fn await_next_frame(
 /// next frame, `Ok(false)` on clean EOF.
 pub(crate) async fn serve_cross_data_frame(
     tensor_pool: &TensorPoolManager,
-    machine_id: &str,
     session: &zenoh::Session,
     clock: &Arc<HLC>,
     shm_provider: Option<&ShmProvider<PosixShmProviderBackend>>,
@@ -477,7 +476,7 @@ pub(crate) async fn serve_cross_data_frame(
     // frame torn (next write self-heals).
     let frame = match tokio::time::timeout(
         CROSS_DATA_READ_TIMEOUT,
-        handle_cross_data_frame(stream, tensor_pool, machine_id),
+        handle_cross_data_frame(stream, tensor_pool),
     )
     .await
     {
@@ -580,7 +579,6 @@ impl CrossFrameError {
 pub(crate) async fn handle_cross_data_frame(
     stream: &mut tokio::net::TcpStream,
     tensor_pool: &TensorPoolManager,
-    machine_id: &str,
 ) -> Result<Option<(Uuid, String, u64)>, CrossFrameError> {
     use tokio::io::AsyncReadExt;
 
@@ -632,20 +630,14 @@ pub(crate) async fn handle_cross_data_frame(
         .map_err(|e| CrossFrameError::new(format!("read size: {e}")))?;
     let size = u64::from_be_bytes(size_bytes) as usize;
 
-    let dataflow_str = dataflow_id.to_string();
-    if !tensor_pool.is_cross(&dataflow_str, &shared_memory_id) {
-        return Err(CrossFrameError::with_ack(
-            format!("write for a pool without a cross-machine entry: {shared_memory_id}"),
-            dataflow_id,
-            shared_memory_id.clone(),
-            seq,
-        ));
-    }
-    let Some(shmem_name) =
-        TensorPoolManager::cross_pool_shmem_name(machine_id, &dataflow_str, &shared_memory_id)
+    // Write only into a mirror segment this daemon created. The origin
+    // side's entry has none, and the name derived from the pool id there
+    // is the sender node's own live segment.
+    let Some((_, shmem_name)) =
+        tensor_pool.cross_mirror(&dataflow_id.to_string(), &shared_memory_id)
     else {
         return Err(CrossFrameError::with_ack(
-            format!("invalid pool id {shared_memory_id}"),
+            format!("write for a pool this daemon does not mirror: {shared_memory_id}"),
             dataflow_id,
             shared_memory_id.clone(),
             seq,
