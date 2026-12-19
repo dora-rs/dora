@@ -629,11 +629,13 @@ pub fn resolve_hub_nodes(
             )?;
             let mut contracts = InjectionResult::default();
             apply_manifest_contracts(node, &manifest, &label, registry, &mut contracts);
-            if !contracts.warnings.is_empty() {
+            let mut problems = contracts.errors;
+            problems.extend(contracts.warnings);
+            if !problems.is_empty() {
                 eyre::bail!(
                     "node `{}`: does not match the `{label}` package contract:\n  - {}",
                     node.id,
-                    contracts.warnings.join("\n  - ")
+                    problems.join("\n  - ")
                 );
             }
             resolution.notes.extend(contracts.notes);
@@ -786,13 +788,15 @@ pub fn resolve_hub_nodes(
         )?;
         let mut contracts = InjectionResult::default();
         apply_manifest_contracts(node, manifest, &label, registry, &mut contracts);
-        if !contracts.warnings.is_empty() {
+        let mut problems = contracts.errors;
+        problems.extend(contracts.warnings);
+        if !problems.is_empty() {
             // for hub packages the manifest is the contract — violations are
             // errors, not warnings (spec §10.1)
             eyre::bail!(
                 "node `{}`: does not match the `{label}` package contract:\n  - {}",
                 node.id,
-                contracts.warnings.join("\n  - ")
+                problems.join("\n  - ")
             );
         }
         resolution.notes.extend(contracts.notes);

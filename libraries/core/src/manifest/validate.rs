@@ -71,13 +71,24 @@ impl NodeManifest {
             });
         };
 
-        if self.api_version != super::MANIFEST_API_VERSION {
+        if self.api_version < super::MIN_MANIFEST_API_VERSION
+            || self.api_version > super::MANIFEST_API_VERSION
+        {
             issue(
                 "apiVersion",
                 format!(
-                    "unsupported manifest version {} (this dora supports {})",
+                    "unsupported manifest version {} (this dora supports {}..={})",
                     self.api_version,
+                    super::MIN_MANIFEST_API_VERSION,
                     super::MANIFEST_API_VERSION
+                ),
+            );
+        } else if self.config_schema.is_some() && self.api_version < 2 {
+            issue(
+                "config_schema",
+                format!(
+                    "`config_schema` requires apiVersion 2 (got {})",
+                    self.api_version
                 ),
             );
         }
@@ -150,6 +161,12 @@ impl NodeManifest {
                         declared.as_str()
                     ),
                 );
+            }
+        }
+
+        if let Some(schema) = &self.config_schema {
+            for problem in super::config_schema::validate_schema_definition(schema) {
+                issue("config_schema", problem);
             }
         }
 
@@ -501,6 +518,32 @@ outputs:
         let issues = m.validate(&TypeRegistry::new());
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].field, "apiVersion");
+    }
+
+    #[test]
+    fn config_schema_requires_api_version_2_and_validates_schema() {
+        let mut m = minimal("");
+        m.config_schema = Some(serde_json::json!({
+            "type": "object",
+            "properties": { "rate_hz": { "type": "integer", "minimum": 1 } }
+        }));
+        let issues = m.validate(&TypeRegistry::new());
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.field == "config_schema" && i.message.contains("apiVersion 2")),
+            "apiVersion 1 with config_schema must fail: {issues:?}"
+        );
+
+        m.api_version = 2;
+        assert_eq!(m.validate(&TypeRegistry::new()), vec![]);
+
+        m.config_schema = Some(serde_json::json!({"$ref": "#"}));
+        let issues = m.validate(&TypeRegistry::new());
+        assert!(
+            issues.iter().any(|i| i.field == "config_schema"),
+            "invalid config_schema must be reported: {issues:?}"
+        );
     }
 
     #[test]
@@ -908,7 +951,7 @@ types:
     #[test]
     fn validate_strict_lists_all_problems() {
         let mut m = minimal("");
-        m.api_version = 2;
+        m.api_version = 99;
         m.entrypoint = "../evil".into();
         let err = m.validate_strict(&TypeRegistry::new()).unwrap_err();
         let msg = format!("{err:#}");

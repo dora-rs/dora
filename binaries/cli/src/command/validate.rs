@@ -155,7 +155,20 @@ fn validate_dataflow(dataflow: &Path, strict_types: bool, offline: bool) -> eyre
         println!("  {note}");
     }
 
-    // Run type annotation checks
+    // Plain `git:` nodes are not cloned during `dora validate`, so any
+    // `dora-node.yml` `config_schema` inside the repo cannot be checked yet.
+    for node in &descriptor.nodes {
+        if node.git.is_some() && !hub_resolution.sources.contains_key(&node.id) {
+            println!(
+                "  note: node \"{}\": git source is not cloned during `dora validate` — \
+                 config was not checked against any manifest schema (run `dora build` to validate)",
+                node.id
+            );
+        }
+    }
+
+    // Run type annotation checks before bailing on config-schema errors so a
+    // broken `config_schema` never hides port/type contract diagnostics.
     let result = check_type_annotations_full(&descriptor, &registry, strict);
 
     // Print inferences
@@ -178,9 +191,18 @@ fn validate_dataflow(dataflow: &Path, strict_types: bool, offline: bool) -> eyre
             println!("  - {w}");
         }
         println!("{count} type warning(s) found.");
-        if strict {
-            bail!("{count} type warning(s) found (--strict mode)");
+    }
+
+    if !injection.errors.is_empty() {
+        eprintln!("Config schema errors:");
+        for err in &injection.errors {
+            eprintln!("  - {err}");
         }
+        bail!("{} config schema error(s) found", injection.errors.len());
+    }
+
+    if count > 0 && strict {
+        bail!("{count} type warning(s) found (--strict mode)");
     }
 
     Ok(())
