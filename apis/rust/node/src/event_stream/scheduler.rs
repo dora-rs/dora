@@ -542,9 +542,11 @@ impl Scheduler {
         event_queues: HashMap<DataId, (usize, VecDeque<EventItem>)>,
         queue_policies: HashMap<DataId, QueuePolicy>,
     ) -> Self {
-        let topic = VecDeque::from_iter(event_queues.keys().cloned());
+        // No configured input has been served yet, so break the initial tie by ID.
+        let mut last_used = event_queues.keys().cloned().collect::<Vec<_>>();
+        last_used.sort_unstable();
         Self {
-            last_used: topic,
+            last_used: last_used.into(),
             event_queues,
             queue_policies,
             dropped: HashMap::new(),
@@ -800,6 +802,28 @@ mod tests {
         let mut queues = HashMap::new();
         queues.insert(id.clone(), (audio_capacity, VecDeque::new()));
         (Scheduler::with_policies(queues, HashMap::new()), id)
+    }
+
+    #[test]
+    fn startup_breaks_input_ties_by_id_then_rotates() {
+        // Exercise independently seeded maps so the test detects reliance on
+        // HashMap iteration order rather than passing on one lucky ordering.
+        for _ in 0..32 {
+            let queues = ["zulu", "middle", "alpha"]
+                .into_iter()
+                .map(|id| (DataId::from(id.to_string()), (2, VecDeque::new())))
+                .collect();
+            let mut sched = Scheduler::with_policies(queues, HashMap::new());
+            for id in ["zulu", "middle", "alpha", "alpha"] {
+                sched.add_event(make_input(id, MetadataParameters::new()));
+            }
+
+            for expected in ["alpha", "middle", "zulu", "alpha"] {
+                let event = sched.next().expect("queued input");
+                assert_eq!(input_id(&event), Some(&DataId::from(expected.to_string())));
+            }
+            assert!(sched.next().is_none());
+        }
     }
 
     #[test]
