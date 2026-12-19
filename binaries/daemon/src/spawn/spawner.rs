@@ -91,6 +91,9 @@ const CONTROL_PLANE_ENV: &[&str] = &[
     // or a shell that happened to export it) would arm the guard against the
     // wrong process — so it is refused from both and set only here.
     DORA_RUN_PARENT_PID_ENV,
+    // Tells the node which requests this daemon answers. A forged value could
+    // make a node send a request an older daemon never answers.
+    dora_message::dynamic_node::DaemonCapabilities::ENV,
 ];
 
 /// Whether `key` names the reserved variable `reserved`.
@@ -770,6 +773,11 @@ impl Spawner {
             command = apply_descriptor_env(command, *envs);
         }
         command = command.env(config_key, config_yaml);
+        let capabilities = dora_message::dynamic_node::DaemonCapabilities::current();
+        command = command.env(
+            dora_message::dynamic_node::DaemonCapabilities::ENV,
+            capabilities.to_env_value(),
+        );
         if self.bind_nodes_to_parent {
             command = command.env(DORA_RUN_PARENT_PID_ENV, std::process::id().to_string());
         }
@@ -1417,6 +1425,12 @@ mod tests {
                 "a descriptor must not hand the node its own zenoh config via `{key}`"
             );
         }
+        let capabilities = dora_message::dynamic_node::DaemonCapabilities::current();
+        assert_eq!(
+            env(dora_message::dynamic_node::DaemonCapabilities::ENV),
+            Some(capabilities.to_env_value().into()),
+            "a descriptor must not claim capabilities the daemon lacks"
+        );
         assert_eq!(
             env("MY_APP_SETTING").as_deref(),
             Some(OsStr::new("kept")),

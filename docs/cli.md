@@ -817,7 +817,7 @@ dora top [OPTIONS]
 
 **Columns:** NODE, STATUS, DATAFLOW, PID, CPU%, MEMORY (MB), RESTARTS, QUEUE, NET TX, NET RX, I/O READ (MB/s), I/O WRITE (MB/s)
 
-- **STATUS**: Running, Restarting, Degraded (broken inputs), or Failed
+- **STATUS**: Running, Restarting, Degraded (broken inputs, or the node reported itself degraded via `report_degraded`), or Failed
 - **RESTARTS**: Current restart count per node
 - **QUEUE**: Pending messages in the node's input queue
 - **NET TX/RX**: Cumulative cross-daemon network bytes sent/received via Zenoh

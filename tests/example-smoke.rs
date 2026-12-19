@@ -2604,3 +2604,32 @@ fn contract_backpressure_commit_survives_timer_pressure() {
         "backpressure commit was lost under timer pressure"
     );
 }
+
+/// Self-reported health (`report_degraded` / `clear_degraded`) must work
+/// end-to-end for both spawned (`DORA_DAEMON_CAPABILITIES`) and dynamic
+/// (`DynamicNodeConfigWireReply`) nodes and surface in `dora node list`.
+#[test]
+fn contract_report_degraded_and_clear_end_to_end() {
+    ensure_cli_built();
+    let status = Command::new("cargo")
+        .args([
+            "test",
+            "--locked",
+            "-p",
+            "dora-node-api",
+            "--test",
+            "report_health_smoke",
+            "report_degraded_and_clear_end_to_end",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("DORA_REPORT_HEALTH_TEST_CLI", dora_bin())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .expect("run report_health_smoke regression");
+    assert!(
+        status.success(),
+        "report_degraded/clear_degraded end-to-end health reporting failed"
+    );
+}

@@ -192,6 +192,16 @@ impl Connection for TcpConnection {
             .wrap_err("failed to send DaemonReply")?;
         Ok(())
     }
+
+    async fn wait_closed(&self) {
+        let mut buf = [0u8; 1];
+        match self.0.peek(&mut buf).await {
+            Ok(0) | Err(_) => {}
+            // Unexpected pipelined bytes while awaiting a reply: do not busy-spin
+            // or drop them; let the active wait finish normally.
+            Ok(_) => std::future::pending().await,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -318,6 +328,225 @@ mod tests {
         assert!(
             read.is_err(),
             "the daemon must not reply to an undecodable SendMessage, got {read:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_while_waiting_in_next_event_closes_subscribed_channel() {
+        use dora_message::{DataflowId, node_to_daemon::NodeRegisterRequest};
+        use tokio::io::AsyncReadExt;
+
+        let (conn, mut client) = connected_pair().await;
+        let clock = Arc::new(HLC::default());
+        let (daemon_tx, mut daemon_rx) = mpsc::channel(8);
+        let generation = Arc::new(AtomicU64::new(1));
+        let last_activity = Arc::new(AtomicU64::new(0));
+        let backpressure = Arc::new(BackpressureConfig {
+            outputs: Default::default(),
+            ft_stats: Default::default(),
+        });
+
+        let listener_task = tokio::spawn(Listener::run(
+            conn,
+            generation,
+            daemon_tx,
+            clock.clone(),
+            last_activity,
+            backpressure,
+        ));
+
+        async fn send_req(client: &mut TcpStream, clock: &HLC, req: DaemonRequest) {
+            let body = dora_message::encode(&Timestamped {
+                inner: req,
+                timestamp: clock.new_timestamp(),
+            })
+            .unwrap();
+            client
+                .write_all(&(body.len() as u64).to_le_bytes())
+                .await
+                .unwrap();
+            client.write_all(&body).await.unwrap();
+        }
+        async fn read_reply(client: &mut TcpStream) -> DaemonReply {
+            let mut len = [0u8; 8];
+            client.read_exact(&mut len).await.unwrap();
+            let mut buf = vec![0u8; u64::from_le_bytes(len) as usize];
+            client.read_exact(&mut buf).await.unwrap();
+            dora_message::decode::<DaemonReply>(&buf).unwrap()
+        }
+
+        let df = DataflowId::new_v4();
+        let node: dora_core::config::NodeId = "inputless_dyn".to_string().into();
+
+        // 1. Register.
+        send_req(
+            &mut client,
+            &clock,
+            DaemonRequest::Register(NodeRegisterRequest::new(df, node.clone())),
+        )
+        .await;
+        assert!(matches!(
+            read_reply(&mut client).await,
+            DaemonReply::Result(Ok(()))
+        ));
+
+        // 2. Subscribe -> capture the daemon-side `event_sender`.
+        send_req(&mut client, &clock, DaemonRequest::Subscribe).await;
+        let subscribe_event = daemon_rx.recv().await.expect("daemon receives Subscribe");
+        let event_sender = match subscribe_event.inner {
+            Event::Node {
+                event:
+                    crate::DaemonNodeEvent::Subscribe {
+                        event_sender,
+                        param_replay,
+                        reply_sender,
+                        ..
+                    },
+                ..
+            } => {
+                let _ = param_replay.send(Default::default());
+                let _ = reply_sender.send(DaemonReply::Result(Ok(())));
+                event_sender
+            }
+            other => panic!("expected Subscribe event, got {other:?}"),
+        };
+        assert!(matches!(
+            read_reply(&mut client).await,
+            DaemonReply::Result(Ok(()))
+        ));
+        assert!(!event_sender.is_closed());
+
+        // 3. Park the listener inside `NextEvent` with zero incoming events,
+        //    then abruptly drop the client TCP stream (simulating SIGKILL).
+        send_req(&mut client, &clock, DaemonRequest::NextEvent).await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(!event_sender.is_closed());
+        drop(client);
+
+        // 4. Listener must detect EOF promptly and close `event_sender`.
+        tokio::time::timeout(std::time::Duration::from_secs(2), listener_task)
+            .await
+            .expect("listener must exit promptly on peer EOF while parked in NextEvent")
+            .unwrap();
+        assert!(
+            event_sender.is_closed(),
+            "subscribe channel must close as soon as the peer disconnects"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_channel_eof_after_report_health_emits_control_connection_closed() {
+        use dora_message::{
+            DataflowId,
+            node_to_daemon::{NodeHealth, NodeRegisterRequest},
+        };
+        use tokio::io::AsyncReadExt;
+
+        let (conn, mut client) = connected_pair().await;
+        let clock = Arc::new(HLC::default());
+        let (daemon_tx, mut daemon_rx) = mpsc::channel(8);
+        let generation = Arc::new(AtomicU64::new(1));
+        let last_activity = Arc::new(AtomicU64::new(0));
+        let backpressure = Arc::new(BackpressureConfig {
+            outputs: Default::default(),
+            ft_stats: Default::default(),
+        });
+
+        let listener_task = tokio::spawn(Listener::run(
+            conn,
+            generation,
+            daemon_tx,
+            clock.clone(),
+            last_activity,
+            backpressure,
+        ));
+
+        async fn send_req(client: &mut TcpStream, clock: &HLC, req: DaemonRequest) {
+            let body = dora_message::encode(&Timestamped {
+                inner: req,
+                timestamp: clock.new_timestamp(),
+            })
+            .unwrap();
+            client
+                .write_all(&(body.len() as u64).to_le_bytes())
+                .await
+                .unwrap();
+            client.write_all(&body).await.unwrap();
+        }
+        async fn read_reply(client: &mut TcpStream) -> DaemonReply {
+            let mut len = [0u8; 8];
+            client.read_exact(&mut len).await.unwrap();
+            let mut buf = vec![0u8; u64::from_le_bytes(len) as usize];
+            client.read_exact(&mut buf).await.unwrap();
+            dora_message::decode::<DaemonReply>(&buf).unwrap()
+        }
+
+        let df = DataflowId::new_v4();
+        let node: dora_core::config::NodeId = "output_only_dyn".to_string().into();
+
+        // 1. Register + ReportHealth (without Subscribe/OutputsDone).
+        send_req(
+            &mut client,
+            &clock,
+            DaemonRequest::Register(NodeRegisterRequest::new(df, node.clone())),
+        )
+        .await;
+        assert!(matches!(
+            read_reply(&mut client).await,
+            DaemonReply::Result(Ok(()))
+        ));
+
+        send_req(
+            &mut client,
+            &clock,
+            DaemonRequest::ReportHealth(NodeHealth::degraded("link down")),
+        )
+        .await;
+        let health_ev = daemon_rx
+            .recv()
+            .await
+            .expect("daemon receives ReportHealth");
+        let reported_id = match health_ev.inner {
+            Event::Node {
+                event:
+                    crate::DaemonNodeEvent::ReportHealth {
+                        reporter_id,
+                        reply_sender,
+                        ..
+                    },
+                ..
+            } => {
+                let _ = reply_sender.send(DaemonReply::Result(Ok(())));
+                reporter_id
+            }
+            other => panic!("expected ReportHealth, got {other:?}"),
+        };
+        assert!(matches!(
+            read_reply(&mut client).await,
+            DaemonReply::Result(Ok(()))
+        ));
+
+        // 2. Abruptly drop TCP stream (SIGKILL) -> listener must emit ControlConnectionClosed
+        //    carrying the matching `reporter_id`.
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), listener_task)
+            .await
+            .expect("listener must exit on EOF")
+            .unwrap();
+        let closed_ev = tokio::time::timeout(std::time::Duration::from_secs(2), daemon_rx.recv())
+            .await
+            .expect("must receive ControlConnectionClosed")
+            .expect("channel open");
+        assert!(
+            matches!(
+                closed_ev.inner,
+                Event::Node {
+                    event: crate::DaemonNodeEvent::ControlConnectionClosed { reporter_id },
+                    ..
+                } if reporter_id == reported_id
+            ),
+            "expected ControlConnectionClosed({reported_id}), got {:?}",
+            closed_ev.inner
         );
     }
 }

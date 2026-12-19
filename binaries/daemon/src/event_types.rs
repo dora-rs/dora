@@ -185,6 +185,22 @@ pub enum DaemonNodeEvent {
         payload: Vec<u8>,
         reply_sender: oneshot::Sender<DaemonReply>,
     },
+    /// The node's own health report (`DaemonRequest::ReportHealth`).
+    ReportHealth {
+        health: dora_message::node_to_daemon::NodeHealth,
+        /// The reporting connection's incarnation, so a respawn clears only
+        /// reports from earlier incarnations (see `SelfReportedHealth`).
+        generation: u64,
+        /// Monotonic identifier of the control-channel listener that sent the
+        /// report, matched against [`Self::ControlConnectionClosed`] so a late
+        /// EOF from a superseded connection cannot mark a live successor failed.
+        reporter_id: u64,
+        reply_sender: oneshot::Sender<DaemonReply>,
+    },
+    /// The control-channel listener that reported health reached EOF without
+    /// receiving `OutputsDone`, indicating an abrupt crash even if the node
+    /// previously dropped its `EventStream` (`EventStreamDropped`).
+    ControlConnectionClosed { reporter_id: u64 },
 }
 
 #[derive(Debug)]

@@ -199,6 +199,70 @@ impl RunningNode {
     }
 }
 
+/// How a dynamic node left the dataflow, for metrics reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DynamicExitKind {
+    /// Clean exit via `OutputsDone` (`DoraNode::drop`) -> `NodeStatus::Stopped`.
+    Clean,
+    /// Abrupt disconnect / closed event channel (crash) -> `NodeStatus::Failed`.
+    Disconnected,
+}
+
+/// Disjoint-field helper for [`RunningDataflow::mark_dynamic_node_exited`] so
+/// delivery loops holding an immutable borrow on `mappings` or `timers` can
+/// mark a pruned dynamic receiver exited without cloning its `NodeId`.
+///
+/// Does not overwrite an existing `exit_state`: if a dynamic node already
+/// exited cleanly via `OutputsDone`, a subsequent delivery pruning its closed
+/// event channel must not downgrade `Clean` (`Stopped`) to `Disconnected`
+/// (`Failed`).
+pub(crate) fn mark_dynamic_node_exited_fields(
+    running_nodes: &BTreeMap<NodeId, RunningNode>,
+    self_reported_health: &mut BTreeMap<NodeId, SelfReportedHealth>,
+    node_id: &NodeId,
+    kind: DynamicExitKind,
+) {
+    if running_nodes
+        .get(node_id)
+        .is_some_and(|node| node.node_config.dynamic)
+        && let Some(report) = self_reported_health.get_mut(node_id)
+        && report.exit_state.is_none()
+    {
+        report.degraded_reason = None;
+        report.exit_state = Some(kind);
+    }
+}
+
+/// A node's own health report (`DaemonRequest::ReportHealth`), see
+/// [`RunningDataflow::self_reported_health`].
+///
+/// Kept after the node clears it: a dynamic node has no process for metrics
+/// to sample, so only a report gets it a row, and the coordinator keeps its
+/// last row until a newer one replaces it. When a dynamic node exits cleanly
+/// (`OutputsDone`), `exit_state` is set to `Some(DynamicExitKind::Clean)` so
+/// metrics replace that row with `NodeStatus::Stopped`; when its channel is
+/// pruned or closes unexpectedly (crash), `exit_state` becomes
+/// `Some(DynamicExitKind::Disconnected)` -> `NodeStatus::Failed` so
+/// `dora doctor` fails instead of silently going WARN -> PASS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelfReportedHealth {
+    /// The incarnation that sent it. A respawn clears only reports from
+    /// earlier incarnations: the successor can connect and report before the
+    /// respawn's `ProcessHandleReplaced` is processed.
+    pub(crate) generation: u64,
+    /// Monotonic listener id of the control connection that sent this report.
+    /// Cleared when a fresh dynamic instance subscribes so a late EOF from a
+    /// dead predecessor cannot mark the live successor `Disconnected`.
+    pub(crate) reporter_id: Option<u64>,
+    /// `Some` while the node reports itself degraded; already cut to
+    /// `NodeHealth::MAX_REASON_BYTES`.
+    pub(crate) degraded_reason: Option<String>,
+    /// Set for dynamic nodes once they exit (`OutputsDone`) or disconnect
+    /// abruptly (closed/pruned channel or control-connection EOF). Cleared when
+    /// it subscribes or sends a fresh health report.
+    pub(crate) exit_state: Option<DynamicExitKind>,
+}
+
 /// Outcome of [`RunningNode::replace_process_handle`].
 #[derive(Debug)]
 pub(crate) enum HandleReplacement {
@@ -388,6 +452,9 @@ pub struct RunningDataflow {
     pub(crate) input_deadlines: HashMap<(NodeId, DataId), InputDeadline>,
     pub(crate) broken_inputs: HashMap<(NodeId, DataId), Duration>,
     pub(crate) running_nodes: BTreeMap<NodeId, RunningNode>,
+    /// Each node's last health report, by node rather than on its
+    /// `RunningNode`: a node can report before that entry is inserted.
+    pub(crate) self_reported_health: BTreeMap<NodeId, SelfReportedHealth>,
     pub(crate) dynamic_nodes: BTreeSet<NodeId>,
     pub(crate) open_external_mappings: BTreeSet<OutputId>,
     pub(crate) _timer_handles: BTreeMap<Duration, futures::future::RemoteHandle<()>>,
@@ -545,6 +612,7 @@ impl RunningDataflow {
             input_deadlines: HashMap::new(),
             broken_inputs: HashMap::new(),
             running_nodes: BTreeMap::new(),
+            self_reported_health: BTreeMap::new(),
             dynamic_nodes: BTreeSet::new(),
             open_external_mappings: Default::default(),
             _timer_handles: BTreeMap::new(),
@@ -574,6 +642,94 @@ impl RunningDataflow {
             net_messages_sent: Default::default(),
             net_messages_received: Default::default(),
             net_publish_failures: Default::default(),
+        }
+    }
+
+    /// Applies a node's `DaemonRequest::ReportHealth`.
+    pub(crate) fn record_health_report(
+        &mut self,
+        node_id: &NodeId,
+        generation: u64,
+        reporter_id: u64,
+        health: dora_message::node_to_daemon::NodeHealth,
+    ) -> Result<(), String> {
+        use dora_message::node_to_daemon::NodeHealth;
+        // During startup a node can subscribe, return from `init` and report
+        // before its `SpawnNodeResult` inserts it into `running_nodes`.
+        if !self.running_nodes.contains_key(node_id)
+            && !self.subscribe_channels.contains_key(node_id)
+        {
+            return Err(format!(
+                "node `{node_id}` not found in running dataflow `{}`",
+                self.id
+            ));
+        }
+        // Cut again here: any local process can connect, not only the node
+        // API, which cuts before sending.
+        let degraded_reason = match health.truncated() {
+            NodeHealth::Degraded { reason } => Some(reason),
+            NodeHealth::Healthy => None,
+            other => return Err(format!("unsupported node health report: {other:?}")),
+        };
+        let dataflow_id = self.id;
+        let previous = self
+            .self_reported_health
+            .get(node_id)
+            .and_then(|report| report.degraded_reason.as_deref());
+        // Warn on the change into `Degraded` only: a reason that embeds a
+        // counter would otherwise warn on every report.
+        match (previous, degraded_reason.as_deref()) {
+            (None, Some(reason)) => {
+                tracing::warn!(%dataflow_id, %node_id, reason, "node reported degraded health")
+            }
+            (Some(previous), Some(reason)) if previous != reason => {
+                tracing::debug!(%dataflow_id, %node_id, reason, "node updated its degraded reason")
+            }
+            (Some(_), None) => {
+                tracing::info!(%dataflow_id, %node_id, "node cleared degraded health")
+            }
+            _ => {}
+        }
+        self.self_reported_health.insert(
+            node_id.clone(),
+            SelfReportedHealth {
+                generation,
+                reporter_id: Some(reporter_id),
+                degraded_reason,
+                exit_state: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Mark a dynamic node's health report as exited on `OutputsDone` (`Clean`
+    /// -> `NodeStatus::Stopped`) or when a closed subscribe channel is pruned
+    /// (`Disconnected` -> `NodeStatus::Failed`).
+    pub(crate) fn mark_dynamic_node_exited(&mut self, node_id: &NodeId, kind: DynamicExitKind) {
+        mark_dynamic_node_exited_fields(
+            &self.running_nodes,
+            &mut self.self_reported_health,
+            node_id,
+            kind,
+        );
+    }
+
+    /// Mark a dynamic node `Disconnected` when the control connection that
+    /// reported its health hits EOF without `OutputsDone`. Covers output-only
+    /// dynamic nodes that dropped their `EventStream` before crashing; matching
+    /// `reporter_id` prevents a late EOF from a dead predecessor from clobbering
+    /// a newly subscribed successor.
+    pub(crate) fn mark_dynamic_node_control_closed(&mut self, node_id: &NodeId, reporter_id: u64) {
+        if self
+            .running_nodes
+            .get(node_id)
+            .is_some_and(|node| node.node_config.dynamic)
+            && let Some(report) = self.self_reported_health.get_mut(node_id)
+            && report.exit_state.is_none()
+            && report.reporter_id == Some(reporter_id)
+        {
+            report.degraded_reason = None;
+            report.exit_state = Some(DynamicExitKind::Disconnected);
         }
     }
 
@@ -634,6 +790,7 @@ impl RunningDataflow {
         retain_other_nodes(&mut self.publishers, node_id);
         self.missing_channel_warned.retain(|(n, _)| n != node_id);
         self.dropped_event_streams.remove(node_id);
+        self.self_reported_health.remove(node_id);
     }
 
     /// Record that a node deliberately dropped its daemon event stream on

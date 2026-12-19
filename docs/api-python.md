@@ -359,6 +359,32 @@ print(f"Restart #{node.restart_count()}")
 
 ---
 
+#### `report_degraded(reason)`
+
+Mark this node `Degraded` in `dora node list`, `dora doctor` and `dora inspect top`, for a fault only the node can see, such as a bridge whose remote peer went offline. The node keeps running and stays `Degraded` until `clear_degraded()` or a restart. The daemon logs `reason`, cut to 256 bytes. Reporting only on changes is enough.
+
+Raises without contacting the daemon if the daemon predates health reports.
+
+```python
+node.report_degraded("CAN bus offline")
+```
+
+**Returns:** `None`
+
+---
+
+#### `clear_degraded()`
+
+Clear an earlier `report_degraded()`, so the node shows its normal status again.
+
+```python
+node.clear_degraded()
+```
+
+**Returns:** `None`
+
+---
+
 #### `merge_external_events(subscription, id=None)`
 
 Merge a ROS2 subscription stream into the node's main event loop. After calling this method, ROS2 messages arrive as events with `kind` set to `"external"` and `id` set to the subscription's `id` (by default its ROS2 topic name). Call it once per subscription to handle several topics in one node.
