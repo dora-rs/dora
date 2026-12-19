@@ -28,10 +28,15 @@ use super::validate::sanitize;
 const MAX_SCHEMA_NODES: usize = 4096;
 /// Maximum nesting depth allowed in a `config_schema` document.
 const MAX_SCHEMA_DEPTH: usize = 64;
-/// Maximum chained `$ref` / `$dynamicRef` / `$recursiveRef` resolution hops
-/// allowed from any subschema, preventing deep `$ref` chains from overflowing
-/// small worker thread stacks during compilation.
-const MAX_REF_CHAIN_DEPTH: usize = 64;
+/// Maximum combined `$ref` + subschema evaluation nesting depth allowed from
+/// any subschema, preventing both long `$ref` chains (`a0 -> a1 -> ... -> a1900`)
+/// and nested combinators (`not`/`allOf` inside each `$defs` hop) from
+/// overflowing worker thread stacks during compilation.
+const MAX_REF_CHAIN_DEPTH: usize = 128;
+/// Stack size for the dedicated thread that runs `boon` schema compilation and
+/// validation, isolating callers on small (e.g. 2 MiB tokio worker) stacks.
+#[cfg(feature = "config-schema")]
+const VALIDATION_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum number of validation errors reported for a single node config.
 #[cfg(feature = "config-schema")]
 const MAX_VALIDATION_ERRORS: usize = 32;
@@ -53,8 +58,15 @@ pub fn validate_schema_definition(schema: &Value) -> Vec<String> {
 
     #[cfg(feature = "config-schema")]
     {
-        if let Err(err) = compile_schema(schema) {
-            errors.push(format_compile_error(&err));
+        let schema_owned = schema.clone();
+        match run_on_validation_thread(move || {
+            compile_schema(&schema_owned)
+                .map(|_| ())
+                .map_err(|e| format_compile_error(&e))
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => errors.push(msg),
+            Err(msg) => errors.push(msg),
         }
     }
 
@@ -92,16 +104,23 @@ pub fn validate_value(schema: &Value, instance: &Value) -> Vec<String> {
 
     #[cfg(feature = "config-schema")]
     {
-        let (schemas, sch_index) = match compile_schema(schema) {
-            Ok(compiled) => compiled,
-            Err(err) => return vec![format_compile_error(&err)],
-        };
-        let Err(err) = schemas.validate(instance, sch_index) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        collect_validation_errors(&err, &mut out);
-        out
+        let schema_owned = schema.clone();
+        let instance_owned = instance.clone();
+        match run_on_validation_thread(move || {
+            let (schemas, sch_index) = match compile_schema(&schema_owned) {
+                Ok(compiled) => compiled,
+                Err(err) => return vec![format_compile_error(&err)],
+            };
+            let Err(err) = schemas.validate(&instance_owned, sch_index) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            collect_validation_errors(&err, &mut out);
+            out
+        }) {
+            Ok(errs) => errs,
+            Err(msg) => vec![msg],
+        }
     }
 
     #[cfg(not(feature = "config-schema"))]
@@ -127,6 +146,20 @@ impl boon::UrlLoader for NoExternalRefs {
         )
         .into())
     }
+}
+
+#[cfg(feature = "config-schema")]
+fn run_on_validation_thread<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let handle = std::thread::Builder::new()
+        .name("dora-config-schema".into())
+        .stack_size(VALIDATION_THREAD_STACK_BYTES)
+        .spawn(f)
+        .map_err(|err| format!("failed to spawn config_schema validation thread: {err}"))?;
+    handle
+        .join()
+        .map_err(|_| "config_schema validation aborted unexpectedly".to_owned())
 }
 
 #[cfg(feature = "config-schema")]
@@ -180,23 +213,36 @@ fn precheck_schema(schema: &Value) -> Vec<String> {
         return errors;
     }
 
-    // Reject unguarded same-instance `$ref` cycles in linear O(V + E) time.
-    let mut safe: HashSet<*const Value> = HashSet::new();
-    let mut visiting: HashSet<*const Value> = HashSet::new();
-    for node in &subschemas {
-        if has_unguarded_cycle(schema, node, &anchors, &mut visiting, &mut safe) {
-            errors.push(
-                "config_schema contains an unguarded recursive `$ref` cycle \
-                 (a `$ref` cycle must pass through a property or array item)"
-                    .into(),
-            );
-            return errors;
+    // Reject unresolvable local `#/...` JSON pointers (unless the schema
+    // defines a nested `$id` sub-resource) so unusual encodings cannot bypass
+    // the cycle and depth checks below.
+    let has_nested_id = subschemas.iter().skip(1).any(|sub| {
+        sub.as_object()
+            .is_some_and(|map| map.contains_key("$id") || map.contains_key("id"))
+    });
+    if !has_nested_id {
+        for node in &subschemas {
+            if let Some(map) = node.as_object() {
+                for ref_kw in ["$ref", "$dynamicRef", "$recursiveRef"] {
+                    if let Some(target_str) = map.get(ref_kw).and_then(Value::as_str)
+                        && target_str.starts_with("#/")
+                        && resolve_local_ref(schema, &anchors, target_str).is_none()
+                    {
+                        errors.push(format!(
+                            "config_schema `{ref_kw}` target `{}` could not be resolved",
+                            sanitize(target_str)
+                        ));
+                        return errors;
+                    }
+                }
+            }
         }
     }
 
-    // Reject deep `$ref` chains (direct or across subschemas) before `boon`
-    // recurses on them during compilation. Valid recursive schemas pass
-    // through `visiting` and terminate at hop depth 1.
+    // Reject deep `$ref` + combinator nesting chains FIRST so neither
+    // `has_unguarded_cycle` nor `boon` can recurse thousands of frames deep on
+    // a 2 MiB tokio worker stack. Valid recursive schemas pass through
+    // `visiting` and terminate without adding unbounded acyclic chain depth.
     let mut depth_memo: HashMap<*const Value, usize> = HashMap::new();
     let mut chain_visiting: HashSet<*const Value> = HashSet::new();
     for node in &subschemas {
@@ -211,6 +257,22 @@ fn precheck_schema(schema: &Value) -> Vec<String> {
             errors.push(format!(
                 "config_schema exceeds maximum `$ref` chain depth ({MAX_REF_CHAIN_DEPTH})"
             ));
+            return errors;
+        }
+    }
+
+    // Reject unguarded same-instance `$ref` cycles in linear O(V + E) time
+    // (safe to recurse now that max ref+combinator depth is bounded to
+    // `MAX_REF_CHAIN_DEPTH`).
+    let mut safe: HashSet<*const Value> = HashSet::new();
+    let mut visiting: HashSet<*const Value> = HashSet::new();
+    for node in &subschemas {
+        if has_unguarded_cycle(schema, node, &anchors, &mut visiting, &mut safe) {
+            errors.push(
+                "config_schema contains an unguarded recursive `$ref` cycle \
+                 (a `$ref` cycle must pass through a property or array item)"
+                    .into(),
+            );
             return errors;
         }
     }
@@ -522,22 +584,24 @@ fn has_unguarded_cycle(
     cyclic
 }
 
-/// Returns `true` if `node` can reach an acyclic `$ref` chain deeper than
-/// [`MAX_REF_CHAIN_DEPTH`] (either directly or across nested subschemas).
+/// Returns `true` if `node` can reach an acyclic `$ref` + subschema nesting
+/// depth exceeding [`MAX_REF_CHAIN_DEPTH`] (counting both `$ref` hops and
+/// nested combinator/property/item descents so nesting between hops cannot
+/// multiply past the bound).
 fn ref_chain_exceeds_limit(
     root: &Value,
     node: &Value,
     anchors: &HashMap<&str, &Value>,
-    current_hops: usize,
+    current_depth: usize,
     visiting: &mut HashSet<*const Value>,
     memo: &mut HashMap<*const Value, usize>,
 ) -> bool {
-    if current_hops > MAX_REF_CHAIN_DEPTH {
+    if current_depth > MAX_REF_CHAIN_DEPTH {
         return true;
     }
     let ptr = std::ptr::from_ref(node);
-    if let Some(&tail_hops) = memo.get(&ptr) {
-        return current_hops.saturating_add(tail_hops) > MAX_REF_CHAIN_DEPTH;
+    if let Some(&tail_depth) = memo.get(&ptr) {
+        return current_depth.saturating_add(tail_depth) > MAX_REF_CHAIN_DEPTH;
     }
     if !visiting.insert(ptr) {
         // Guarded recursive cycle (e.g. tree node referencing itself through
@@ -552,7 +616,7 @@ fn ref_chain_exceeds_limit(
             if let Some(target_str) = map.get(ref_kw).and_then(Value::as_str)
                 && let Some(target) = resolve_local_ref(root, anchors, target_str)
             {
-                if ref_chain_exceeds_limit(root, target, anchors, current_hops + 1, visiting, memo)
+                if ref_chain_exceeds_limit(root, target, anchors, current_depth + 1, visiting, memo)
                 {
                     exceeded = true;
                     break;
@@ -565,11 +629,18 @@ fn ref_chain_exceeds_limit(
         if !exceeded {
             for (key, child) in map {
                 let mut check_child = |sub: &Value| -> bool {
-                    if ref_chain_exceeds_limit(root, sub, anchors, current_hops, visiting, memo) {
+                    if ref_chain_exceeds_limit(
+                        root,
+                        sub,
+                        anchors,
+                        current_depth + 1,
+                        visiting,
+                        memo,
+                    ) {
                         return true;
                     }
                     let child_tail = memo.get(&std::ptr::from_ref(sub)).copied().unwrap_or(0);
-                    max_tail = max_tail.max(child_tail);
+                    max_tail = max_tail.max(child_tail.saturating_add(1));
                     false
                 };
                 match key.as_str() {
@@ -611,8 +682,10 @@ fn ref_chain_exceeds_limit(
                             break;
                         }
                     }
-                    "properties" | "patternProperties" | "$defs" | "definitions"
-                    | "dependentSchemas" => {
+                    // Note: `$defs` and `definitions` are not evaluated in-place
+                    // (only when reached via `$ref`); each definition is still
+                    // checked independently as a root in `precheck_schema`.
+                    "properties" | "patternProperties" | "dependentSchemas" => {
                         if let Some(submap) = child.as_object()
                             && submap.values().any(&mut check_child)
                         {
@@ -644,6 +717,29 @@ fn ref_chain_exceeds_limit(
     exceeded
 }
 
+/// Percent-decode an RFC 3986 URI fragment (e.g. `#/%24defs/a1` -> `/$defs/a1`)
+/// so `resolve_local_ref` matches `boon`'s fragment resolution.
+fn percent_decode_fragment(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 fn resolve_local_ref<'a>(
     root: &'a Value,
     anchors: &HashMap<&str, &'a Value>,
@@ -652,11 +748,12 @@ fn resolve_local_ref<'a>(
     if ref_str == "#" {
         return Some(root);
     }
-    if let Some(pointer) = ref_str.strip_prefix('#') {
-        if pointer.starts_with('/') {
-            return root.pointer(pointer);
+    if let Some(raw_fragment) = ref_str.strip_prefix('#') {
+        let decoded = percent_decode_fragment(raw_fragment)?;
+        if decoded.starts_with('/') {
+            return root.pointer(&decoded);
         }
-        return anchors.get(pointer).copied();
+        return anchors.get(decoded.as_str()).copied();
     }
     None
 }
@@ -1077,5 +1174,54 @@ mod tests {
             errs[0].contains("chain depth"),
             "unexpected error for deep $ref chain: {errs:?}"
         );
+
+        // Percent-encoded variant (`#/%24defs/a{i}`) must ALSO be caught and
+        // never overflow a 2 MiB tokio-sized worker stack.
+        let mut pct_defs = serde_json::Map::new();
+        let pct_hops = 1900usize;
+        for i in 0..pct_hops {
+            let next = format!("#/%24defs/a{}", i + 1);
+            pct_defs.insert(format!("a{i}"), json!({"$ref": next}));
+        }
+        pct_defs.insert(format!("a{pct_hops}"), json!({"type": "string"}));
+        let pct_schema = json!({
+            "$defs": pct_defs,
+            "$ref": "#/%24defs/a0"
+        });
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || validate_value(&pct_schema, &json!({})))
+            .expect("spawn 2 MiB stack thread");
+        let errs = handle.join().expect("percent-encoded chain must not abort");
+        assert!(
+            !errs.is_empty(),
+            "percent-encoded deep $ref chain must be rejected"
+        );
+        assert!(errs[0].contains("chain depth"), "{errs:?}");
+
+        // Nested combinators between `$ref` hops (`not` x 10 inside each of 30
+        // hops = 300 evaluation levels) must also be caught.
+        let mut nested_defs = serde_json::Map::new();
+        for i in 0..30usize {
+            let mut inner = json!({"$ref": format!("#/$defs/n{}", i + 1)});
+            for _ in 0..10 {
+                inner = json!({"not": inner});
+            }
+            nested_defs.insert(format!("n{i}"), inner);
+        }
+        nested_defs.insert("n30".into(), json!({"type": "string"}));
+        let nested_schema = json!({
+            "$defs": nested_defs,
+            "$ref": "#/$defs/n0"
+        });
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || validate_value(&nested_schema, &json!({})))
+            .expect("spawn 2 MiB stack thread");
+        let errs = handle
+            .join()
+            .expect("nested combinator chain must not abort");
+        assert!(!errs.is_empty(), "nested combinator chain must be rejected");
+        assert!(errs[0].contains("chain depth"), "{errs:?}");
     }
 }

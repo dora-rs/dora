@@ -1675,4 +1675,112 @@ nodes:
             "hub manifest must still enforce config_schema hard error: {hub_res:?}"
         );
     }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn git_node_config_schema_survives_build_dataflow_nodes_wire_roundtrip() {
+        use crate::descriptor::DescriptorExt;
+        use dora_message::{
+            BuildId, SessionId,
+            coordinator_to_daemon::{BuildDataflowNodes, DaemonCoordinatorEvent},
+            id::NodeId,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let manifest_yaml = r#"
+apiVersion: 2
+namespace: dora-rs
+name: dora-git-probe
+runtime: rust
+entrypoint: target/release/dora-git-probe
+config_schema:
+  type: object
+  required: [rate_hz]
+  properties:
+    rate_hz:
+      type: integer
+"#;
+        let tmp = tempfile::tempdir().unwrap();
+        write_manifest(tmp.path(), manifest_yaml);
+        let probe_id: NodeId = "probe".to_string().into();
+        let ts = crate::uhlc::HLC::default().new_timestamp();
+
+        // 1. Valid config must PASS post-clone validation after going through
+        //    BuildDataflowNodes coordinator->daemon wire serialization (NOT
+        //    falsely fail against `{}`).
+        let valid_df = dataflow(
+            r#"
+nodes:
+  - id: probe
+    git: https://example.com/repo.git
+    path: target/release/dora-git-probe
+    config:
+      rate_hz: 10
+"#,
+        );
+        let valid_build = BuildDataflowNodes {
+            build_id: BuildId::generate(),
+            session_id: SessionId::generate(),
+            local_working_dir: None,
+            git_sources: BTreeMap::new(),
+            prev_git_sources: BTreeMap::new(),
+            dataflow_descriptor: valid_df,
+            nodes_on_machine: BTreeSet::from([probe_id.clone()]),
+            uv: false,
+        };
+        let bytes = valid_build.encode_timestamped_event(ts, true).unwrap();
+        let decoded = BuildDataflowNodes::decode_timestamped_event(&bytes).unwrap();
+        let DaemonCoordinatorEvent::Build(decoded_build) = decoded.inner else {
+            panic!("expected Build event");
+        };
+        let resolved = decoded_build
+            .dataflow_descriptor
+            .resolve_aliases_and_set_defaults()
+            .unwrap()
+            .remove(&probe_id)
+            .unwrap();
+        validate_cloned_git_node_config(&resolved, tmp.path())
+            .expect("valid git node config must pass after BuildDataflowNodes roundtrip");
+
+        // 2. Invalid config must FAIL post-clone validation after the same
+        //    coordinator->daemon wire roundtrip.
+        let invalid_df = dataflow(
+            r#"
+nodes:
+  - id: probe
+    git: https://example.com/repo.git
+    path: target/release/dora-git-probe
+    config:
+      rate_hz: "not-an-integer"
+"#,
+        );
+        let invalid_build = BuildDataflowNodes {
+            build_id: BuildId::generate(),
+            session_id: SessionId::generate(),
+            local_working_dir: None,
+            git_sources: BTreeMap::new(),
+            prev_git_sources: BTreeMap::new(),
+            dataflow_descriptor: invalid_df,
+            nodes_on_machine: BTreeSet::from([probe_id.clone()]),
+            uv: false,
+        };
+        let bytes = invalid_build.encode_timestamped_event(ts, true).unwrap();
+        let decoded = BuildDataflowNodes::decode_timestamped_event(&bytes).unwrap();
+        let DaemonCoordinatorEvent::Build(decoded_build) = decoded.inner else {
+            panic!("expected Build event");
+        };
+        let resolved = decoded_build
+            .dataflow_descriptor
+            .resolve_aliases_and_set_defaults()
+            .unwrap()
+            .remove(&probe_id)
+            .unwrap();
+        let err = validate_cloned_git_node_config(&resolved, tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("/rate_hz"),
+            "invalid git node config must fail schema check after roundtrip: {err}"
+        );
+    }
 }
