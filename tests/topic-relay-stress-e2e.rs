@@ -14,10 +14,17 @@
 //!    once the direct zenoh path (dora-rs/dora#4295) lands, that variable keeps
 //!    them on the relay instead of reading zenoh themselves.
 //!
-//! In each phase it times `ConnectedMachines` and `List` round trips, the
-//! oldest heartbeat the coordinator reports for any daemon, and the `dora
-//! stop` that ends the phase, and prints both phases side by side. It
-//! asserts only that the load happened (every subscriber received frames)
+//! In each phase it times `ConnectedMachines` and `List` round trips, how late
+//! each daemon heartbeat reaches the coordinator, and the `dora stop` that
+//! ends the phase, and prints both phases side by side. For the loaded phase
+//! it also reports where frames were lost on the way to the subscribers: the
+//! relay drops what it cannot keep up with, so the load it actually carried
+//! is set by its own throughput, and a change that lets more frames through
+//! also puts more load on the coordinator. Runs without drops carried all of
+//! the load they were given, and compare directly; the test notes any run
+//! that dropped frames.
+//!
+//! It asserts only that the load happened (every subscriber received frames)
 //! and that the control plane answered, not a latency bound: the numbers are
 //! for comparing a change against `main` on the same machine, and a fixed
 //! bound would be flaky on shared runners.
@@ -35,11 +42,17 @@
 //! `DORA_STRESS_PHASE_SECS` [15]. With `DORA_STRESS_REPORT=<path>` the report
 //! is also written there as tab-separated values.
 //!
+//! The deployment runs a release build unless `DORA_STRESS_PROFILE=debug`.
+//! The relay is mostly JSON encoding and decoding, which an unoptimized build
+//! runs many times slower, so a debug run mostly measures that. The report
+//! names the profile, and only runs of the same profile compare.
+//!
 //! The default payload stays under what the relay forwards today. A daemon
 //! drops a debug frame whose JSON encoding exceeds the 1 MiB control message
 //! limit (dora-rs/dora#3535), and these payloads take about 3.6 characters a
 //! byte in it.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -47,7 +60,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dora_cli::WsSession;
 use dora_message::{cli_to_coordinator::ControlRequest, coordinator_to_cli::ControlRequestReply};
@@ -64,13 +77,28 @@ const WARMUP: Duration = Duration::from_secs(3);
 /// How long the subscribers keep reading after the sampling, so the loaded
 /// phase's `dora stop` is timed under load. A slower stop is reported.
 const STOP_MARGIN: Duration = Duration::from_secs(10);
+/// How often a daemon sends the coordinator a heartbeat (the watchdog interval
+/// in `binaries/daemon/src/lib.rs`). Only a heartbeat resets the age the
+/// coordinator reports, so an age past this is how late the next one is.
+const DAEMON_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The cargo profile to build and run: see the module docs.
+fn profile() -> &'static str {
+    match std::env::var("DORA_STRESS_PROFILE").as_deref() {
+        Err(_) | Ok("release") => "release",
+        Ok("debug") => "debug",
+        Ok(other) => panic!("DORA_STRESS_PROFILE={other} is neither release nor debug"),
+    }
+}
 
 fn ensure_built() {
     BUILD.call_once(|| {
-        let status = Command::new("cargo")
-            .args(["build", "-p", "dora-cli", "-p", "payload-source-node"])
-            .status()
-            .expect("failed to run cargo build");
+        let mut cargo = Command::new("cargo");
+        cargo.args(["build", "-p", "dora-cli", "-p", "payload-source-node"]);
+        if profile() == "release" {
+            cargo.arg("--release");
+        }
+        let status = cargo.status().expect("failed to run cargo build");
         assert!(status.success(), "failed to build test prerequisites");
     });
 }
@@ -84,7 +112,7 @@ fn target_dir() -> PathBuf {
 
 fn bin(name: &str) -> PathBuf {
     let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    let path = target_dir().join("debug").join(exe);
+    let path = target_dir().join(profile()).join(exe);
     assert!(
         path.exists(),
         "binary not found: {} (did ensure_built run?)",
@@ -162,6 +190,73 @@ impl Deployment {
     fn coordinator_addr(&self) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], self.coordinator_port))
     }
+
+    /// Count the frames the coordinator and daemons dropped, from their logs:
+    /// `logs[0]` is the coordinator's, the rest the daemons'.
+    fn drops(&self) -> Drops {
+        let read = |path: &PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+        let coordinator = read(&self.logs[0]);
+        Drops {
+            daemon: self.logs[1..]
+                .iter()
+                .map(|path| daemon_drops(&read(path)))
+                .sum(),
+            coordinator_queue: coordinator_drops(&coordinator, COORDINATOR_QUEUE_DROP),
+            coordinator_fanout: coordinator_drops(&coordinator, COORDINATOR_FANOUT_DROP),
+        }
+    }
+}
+
+/// Frames the relay dropped on the way to the subscribers, by where.
+struct Drops {
+    /// At a daemon, whose topic debug queue was full or the frame too big for
+    /// a control message. One frame serves every subscription, so each of
+    /// these is lost to every subscriber.
+    daemon: u64,
+    /// At the coordinator's topic debug queue, also before the fan-out.
+    coordinator_queue: u64,
+    /// At the coordinator's queue to a subscriber, all subscribers together.
+    coordinator_fanout: u64,
+}
+
+/// The daemon warns once for each frame it drops (`binaries/daemon/src/node_events.rs`).
+const DAEMON_DROP: &str = "dropping topic debug frame";
+/// The coordinator warns at most every 5 s, with the count since its last
+/// warning (`ws_daemon.rs` and `topic_subscriber.rs`). Drops after the last
+/// warning are never logged, so its counts are lower bounds.
+const COORDINATOR_QUEUE_DROP: &str =
+    "topic debug frame(s): the coordinator's topic debug queue is full";
+const COORDINATOR_FANOUT_DROP: &str = "topic debug frame(s): the CLI subscriber is not keeping up";
+/// `dora topic hz` tells how many frames its own backlog dropped
+/// (`DroppedFrames::report` in `binaries/cli/src/ws_client.rs`).
+const CLIENT_DROP: &str = "messages were dropped because they arrived faster";
+
+fn daemon_drops(log: &str) -> u64 {
+    log.lines()
+        .filter(|line| line.contains(DAEMON_DROP))
+        .count() as u64
+}
+
+/// The sum of `N` over the coordinator's `dropped N <what>` warnings.
+fn coordinator_drops(log: &str, what: &str) -> u64 {
+    log.lines()
+        .filter(|line| line.contains(what))
+        .filter_map(|line| count_before(line, "dropped ", what))
+        .sum()
+}
+
+/// What `dora topic hz` says its backlog dropped, from its stderr.
+fn client_drops(log: &str) -> u64 {
+    log.lines()
+        .filter_map(|line| count_before(line, "note: ", CLIENT_DROP))
+        .sum()
+}
+
+/// The number between `prefix` and ` suffix` in `line`, as in
+/// `prefix 12 suffix`.
+fn count_before(line: &str, prefix: &str, suffix: &str) -> Option<u64> {
+    let (head, _) = line.split_once(&format!(" {suffix}"))?;
+    head.rsplit_once(prefix)?.1.trim().parse().ok()
 }
 
 /// `destroy` first, so the daemons stop their own nodes; killing the daemons
@@ -260,8 +355,29 @@ fn deploy(tmp: &Path, daemons: usize) -> Deployment {
     deployment
 }
 
+/// Where source `i` logs the time of each frame it sends.
+fn sent_log(tmp: &Path, i: usize) -> PathBuf {
+    tmp.join(format!("sent-source-{i}.log"))
+}
+
+/// How many frames the sources logged as sent between `from` and `to`.
+fn sent_between(tmp: &Path, daemons: usize, from: SystemTime, to: SystemTime) -> u64 {
+    let micros = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_micros();
+    let (from, to) = (micros(from), micros(to));
+    (0..daemons)
+        .map(|i| {
+            std::fs::read_to_string(sent_log(tmp, i))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.parse::<u128>().ok())
+                .filter(|sent| (from..to).contains(sent))
+                .count() as u64
+        })
+        .sum()
+}
+
 /// One payload source per daemon, all ticking at `tick_ms`.
-fn dataflow_yaml(daemons: usize, payload_bytes: usize, tick_ms: u64) -> String {
+fn dataflow_yaml(tmp: &Path, daemons: usize, payload_bytes: usize, tick_ms: u64) -> String {
     let source = bin("payload-source-node");
     let mut yaml = String::from("debug:\n  enable_debug_inspection: true\nnodes:\n");
     for i in 0..daemons {
@@ -272,8 +388,10 @@ fn dataflow_yaml(daemons: usize, payload_bytes: usize, tick_ms: u64) -> String {
              path: {path}\n    \
              inputs:\n      tick: dora/timer/millis/{tick_ms}\n    \
              outputs:\n      - payload\n    \
-             env:\n      DORA_TEST_PAYLOAD_BYTES: \"{payload_bytes}\"\n",
+             env:\n      DORA_TEST_PAYLOAD_BYTES: \"{payload_bytes}\"\n      \
+             DORA_TEST_SENT_LOG: \"{sent_log}\"\n",
             path = source.display(),
+            sent_log = sent_log(tmp, i).display(),
         )
         .unwrap();
     }
@@ -285,25 +403,51 @@ fn dataflow_yaml(daemons: usize, payload_bytes: usize, tick_ms: u64) -> String {
 struct Samples {
     machines_rtt: Vec<f64>,
     list_rtt: Vec<f64>,
-    heartbeat_age: Vec<f64>,
+    /// How late each heartbeat seen in the phase reached the coordinator.
+    heartbeat_lateness: Vec<f64>,
+    /// Each daemon's heartbeat age in the last sample.
+    heartbeat_ages: BTreeMap<String, u64>,
 }
 
-/// One sample of the control plane, in milliseconds.
+impl Samples {
+    fn push(&mut self, sample: Sample) {
+        self.machines_rtt.push(sample.machines_rtt);
+        self.list_rtt.push(sample.list_rtt);
+        for (daemon, age) in sample.heartbeat_ages {
+            if let Some(last) = self.heartbeat_ages.insert(daemon, age)
+                && age < last
+            {
+                self.heartbeat_lateness.push(heartbeat_lateness(last));
+            }
+        }
+    }
+}
+
+/// How late a heartbeat came, from the last age sampled before it reset it.
+/// The raw age is a sawtooth from 0 to the heartbeat interval even on an idle
+/// coordinator, so only the overshoot past the interval says anything.
+/// Samples are about 100 ms apart, so this can be up to that much low.
+fn heartbeat_lateness(last_age_ms: u64) -> f64 {
+    last_age_ms.saturating_sub(DAEMON_HEARTBEAT_INTERVAL.as_millis() as u64) as f64
+}
+
+/// One sample of the control plane: round trips in milliseconds, and each
+/// daemon's heartbeat age as the coordinator reports it.
 struct Sample {
     machines_rtt: f64,
     list_rtt: f64,
-    heartbeat_age: f64,
+    heartbeat_ages: Vec<(String, u64)>,
 }
 
 fn millis(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-/// Time one `ConnectedMachines` and one `List` round trip, and read the oldest
-/// heartbeat the coordinator reports.
+/// Time one `ConnectedMachines` and one `List` round trip, and read each
+/// daemon's heartbeat age.
 fn take_sample(session: &WsSession, daemons: usize) -> eyre::Result<Sample> {
     let started = Instant::now();
-    let heartbeat_age = match request(session, &ControlRequest::ConnectedMachines)? {
+    let heartbeat_ages = match request(session, &ControlRequest::ConnectedMachines)? {
         // A daemon dropped for missed heartbeats would otherwise make the
         // heartbeat numbers look better, not worse.
         ControlRequestReply::ConnectedDaemons(connected) if connected.len() != daemons => {
@@ -311,9 +455,8 @@ fn take_sample(session: &WsSession, daemons: usize) -> eyre::Result<Sample> {
         }
         ControlRequestReply::ConnectedDaemons(connected) => connected
             .iter()
-            .map(|d| d.last_heartbeat_ago_ms)
-            .max()
-            .unwrap_or(0) as f64,
+            .map(|d| (d.daemon_id.to_string(), d.last_heartbeat_ago_ms))
+            .collect(),
         other => eyre::bail!("unexpected reply to ConnectedMachines: {other:?}"),
     };
     let machines_rtt = millis(started.elapsed());
@@ -325,7 +468,7 @@ fn take_sample(session: &WsSession, daemons: usize) -> eyre::Result<Sample> {
     Ok(Sample {
         machines_rtt,
         list_rtt: millis(started.elapsed()),
-        heartbeat_age,
+        heartbeat_ages,
     })
 }
 
@@ -379,11 +522,7 @@ fn collect_samples(deployment: &Deployment, duration: Duration) -> Samples {
         // Read until the sampler exits, rather than joining it: it may be
         // inside a request that never returns, and that must fail the test.
         match rx.recv_timeout(MAX_CONTROL_REPLY) {
-            Ok(Ok(sample)) => {
-                samples.machines_rtt.push(sample.machines_rtt);
-                samples.list_rtt.push(sample.list_rtt);
-                samples.heartbeat_age.push(sample.heartbeat_age);
-            }
+            Ok(Ok(sample)) => samples.push(sample),
             Ok(Err(e)) => deployment.fail(format!("control request failed: {e:?}")),
             Err(mpsc::RecvTimeoutError::Timeout) => deployment.fail(format!(
                 "the coordinator left a control request unanswered for {}s",
@@ -418,6 +557,10 @@ struct Phase {
     stop: Duration,
     /// Frames each `dora topic hz` subscriber counted, if any subscribed.
     received: Vec<u64>,
+    /// Frames each subscriber's own backlog dropped.
+    client_dropped: Vec<u64>,
+    /// Frames the sources sent from the subscribers' start to the stop.
+    sent: u64,
 }
 
 /// Run the dataflow once: start it, optionally subscribe to it, sample the
@@ -452,6 +595,7 @@ fn run_phase(
 
     // Long enough to cover its own warm-up, the sampling, and the stop.
     let hz_secs = (WARMUP + phase + STOP_MARGIN).as_secs();
+    let subscribed = SystemTime::now();
     let mut hz = Subscribers(
         (0..subscribers)
             .map(|i| {
@@ -496,6 +640,7 @@ fn run_phase(
         .output()
         .expect("failed to run dora stop");
     let stop_time = started.elapsed();
+    let sent = sent_between(tmp, deployment.daemons, subscribed, SystemTime::now());
     if !stop.status.success() {
         deployment.fail(format!(
             "dora stop failed: {}",
@@ -512,19 +657,19 @@ fn run_phase(
     }
 
     let mut received = Vec::with_capacity(subscribers);
+    let mut client_dropped = Vec::with_capacity(subscribers);
     while !hz.0.is_empty() {
         // Out of the guard one at a time, so a failure still reaps the rest.
         let (child, log) = hz.0.remove(0);
         let output = child
             .wait_with_output()
             .expect("failed to wait for dora topic hz");
+        let stderr = std::fs::read_to_string(log).unwrap_or_default();
         if !output.status.success() {
-            deployment.fail(format!(
-                "dora topic hz failed: {}",
-                std::fs::read_to_string(log).unwrap_or_default()
-            ));
+            deployment.fail(format!("dora topic hz failed: {stderr}"));
         }
         received.push(hz_frames(&String::from_utf8_lossy(&output.stdout)));
+        client_dropped.push(client_drops(&stderr));
     }
 
     Phase {
@@ -532,6 +677,8 @@ fn run_phase(
         samples,
         stop: stop_time,
         received,
+        client_dropped,
+        sent,
     }
 }
 
@@ -557,13 +704,15 @@ fn percentile(values: &[f64], p: f64) -> f64 {
     sorted[rank]
 }
 
-fn report(phases: &[&Phase]) -> String {
-    let mut out = String::from("phase\tmetric\tn\tp50_ms\tp95_ms\tmax_ms\n");
+/// The report: a `#` line naming the configuration, the control plane's
+/// numbers for each phase, then the loaded phase's frames by where they went.
+fn report(config: &str, phases: &[&Phase], frames: &[(String, u64)]) -> String {
+    let mut out = format!("# {config}\nphase\tmetric\tn\tp50_ms\tp95_ms\tmax_ms\n");
     for phase in phases {
         for (metric, values) in [
             ("connected_machines_rtt", &phase.samples.machines_rtt),
             ("list_rtt", &phase.samples.list_rtt),
-            ("heartbeat_age", &phase.samples.heartbeat_age),
+            ("heartbeat_lateness", &phase.samples.heartbeat_lateness),
         ] {
             writeln!(
                 out,
@@ -584,7 +733,39 @@ fn report(phases: &[&Phase]) -> String {
         )
         .unwrap();
     }
+    out.push_str("\nframes\tcount\n");
+    for (what, count) in frames {
+        writeln!(out, "{what}\t{count}").unwrap();
+    }
     out
+}
+
+/// The loaded phase's frames: how many the sources sent from the subscribers'
+/// start to the stop (a little more than they were subscribed for), where the
+/// relay dropped them, and what each subscriber got.
+fn frame_counts(drops: &Drops, loaded: &Phase) -> Vec<(String, u64)> {
+    let mut frames = vec![
+        ("sent".to_owned(), loaded.sent),
+        ("dropped_daemon".to_owned(), drops.daemon),
+        (
+            "dropped_coordinator_queue_at_least".to_owned(),
+            drops.coordinator_queue,
+        ),
+        (
+            "dropped_coordinator_fanout_at_least_all_subscribers".to_owned(),
+            drops.coordinator_fanout,
+        ),
+    ];
+    for (i, (received, dropped)) in loaded
+        .received
+        .iter()
+        .zip(&loaded.client_dropped)
+        .enumerate()
+    {
+        frames.push((format!("received_subscriber_{i}"), *received));
+        frames.push((format!("dropped_client_subscriber_{i}"), *dropped));
+    }
+    frames
 }
 
 /// Measure the control plane with and without a heavy relay load. See the
@@ -608,7 +789,7 @@ fn control_plane_under_topic_relay_load() {
     let tmp = tempfile::tempdir().expect("create tempdir");
     std::fs::write(
         tmp.path().join("dataflow.yml"),
-        dataflow_yaml(daemons, payload_bytes, tick_ms),
+        dataflow_yaml(tmp.path(), daemons, payload_bytes, tick_ms),
     )
     .expect("write dataflow yml");
     let deployment = deploy(tmp.path(), daemons);
@@ -625,20 +806,26 @@ fn control_plane_under_topic_relay_load() {
         ));
     }
 
-    let received = &loaded.received;
-    let report = report(&[&idle, &loaded]);
-    println!(
-        "topic relay stress: {daemons} daemons, {subscribers} subscribers, \
+    let config = format!(
+        "{} build, {daemons} daemons, {subscribers} subscribers, \
          {payload_bytes} B every {tick_ms} ms per daemon, {}s a phase",
+        profile(),
         phase.as_secs()
     );
-    // What each subscriber got against roughly what the sources sent between
-    // its subscribe and the stop, which shows how much the relay carried.
-    println!(
-        "frames received per subscriber: {received:?}, of about {} sent",
-        daemons as u64 * (WARMUP + phase).as_millis() as u64 / tick_ms
-    );
+    // What the sources sent against where it went: what was dropped sets how
+    // much load the relay actually carried.
+    let drops = deployment.drops();
+    let frames = frame_counts(&drops, &loaded);
+    let report = report(&config, &[&idle, &loaded], &frames);
     println!("{report}");
+    if drops.daemon + drops.coordinator_queue + drops.coordinator_fanout > 0
+        || loaded.client_dropped.iter().any(|&n| n > 0)
+    {
+        println!(
+            "note: the relay dropped frames, so it carried less than the sources sent; \
+             a change that drops fewer also loads the coordinator more"
+        );
+    }
     if let Ok(path) = std::env::var("DORA_STRESS_REPORT") {
         std::fs::write(&path, &report).expect("write DORA_STRESS_REPORT");
     }
@@ -653,6 +840,46 @@ fn hz_frames_reads_the_all_row() {
                   source-1/payload\t-\t-\t-\t-\t-\t0\n";
     assert_eq!(hz_frames(stdout), 2214);
     assert_eq!(hz_frames("dora topic hz failed\n"), 0);
+}
+
+#[test]
+fn drops_are_read_from_the_logs() {
+    let daemon = "2026-12-19T10:00:00Z WARN dora_daemon: dropping topic debug frame because \
+                  the topic debug queue is full dataflow_id=x output=source-0/payload\n\
+                  INFO dora_daemon: something else\n\
+                  WARN dora_daemon: dropping topic debug frame: too large\n";
+    assert_eq!(daemon_drops(daemon), 2);
+
+    let coordinator = "WARN dora_coordinator: dropped 12 topic debug frame(s): the \
+                       coordinator's topic debug queue is full\n\
+                       WARN dora_coordinator: dropped 3 topic debug frame(s): the CLI \
+                       subscriber is not keeping up subscription_id=1\n\
+                       WARN dora_coordinator: dropped 5 topic debug frame(s): the \
+                       coordinator's topic debug queue is full\n";
+    assert_eq!(coordinator_drops(coordinator, COORDINATOR_QUEUE_DROP), 17);
+    assert_eq!(coordinator_drops(coordinator, COORDINATOR_FANOUT_DROP), 3);
+
+    let hz = "note: 41 messages were dropped because they arrived faster than they \
+              could be processed, and are not included above.\n";
+    assert_eq!(client_drops(hz), 41);
+    assert_eq!(client_drops(""), 0);
+}
+
+#[test]
+fn heartbeat_lateness_counts_only_the_overshoot() {
+    let sample = |ages: &[(&str, u64)]| Sample {
+        machines_rtt: 1.0,
+        list_rtt: 1.0,
+        heartbeat_ages: ages.iter().map(|(d, a)| (d.to_string(), *a)).collect(),
+    };
+    let mut samples = Samples::default();
+    samples.push(sample(&[("M0", 5300), ("M1", 1000)]));
+    // M0's next heartbeat came 300 ms late; M1's age only grows.
+    samples.push(sample(&[("M0", 100), ("M1", 5200)]));
+    samples.push(sample(&[("M0", 200), ("M1", 5400)]));
+    // M1's came 400 ms late.
+    samples.push(sample(&[("M0", 300), ("M1", 50)]));
+    assert_eq!(samples.heartbeat_lateness, [300.0, 400.0]);
 }
 
 #[test]
