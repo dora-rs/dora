@@ -303,8 +303,8 @@ pub fn transient_local_for_unsupported_durability() -> ros2_client::qos::Durabil
     static WARN: std::sync::Once = std::sync::Once::new();
     WARN.call_once(|| {
         tracing::warn!(
-            "QoS durability `transient`/`persistent` is not supported on the DDS transport \
-             (ROS 2 has no such kind); using `transient_local`"
+            "QoS durability `transient`/`persistent` is not supported (ROS 2 has no such \
+             kind); using `transient_local`"
         );
     });
     ros2_client::qos::Durability::TransientLocal

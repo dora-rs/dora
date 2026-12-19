@@ -1,5 +1,5 @@
 use ::dora_ros2_bridge::ros2_client;
-use ::dora_ros2_bridge::transport::{Durability, History, Liveliness, Reliability, Ros2Qos};
+use ::dora_ros2_bridge::transport::{Durability, History, Liveliness, Reliability, Ros2Qos, dds};
 use pyo3::prelude::{pyclass, pymethods};
 /// ROS2 QoS Policy
 ///
@@ -52,14 +52,7 @@ impl Ros2QosPolicies {
 
 impl From<Ros2QosPolicies> for ros2_client::QosProfile {
     fn from(value: Ros2QosPolicies) -> Self {
-        // The backend-neutral `Ros2Qos` collapses `Transient`/`Persistent` to
-        // `Volatile`, so build reliability/history/liveliness through it and
-        // then set the durability from the Python value directly.
-        let durability = value.durability.into();
-        ros2_client::QosProfile {
-            durability,
-            ..::dora_ros2_bridge::transport::dds::to_qos_profile(&value.into())
-        }
+        dds::to_qos_profile(&value.into())
     }
 }
 
@@ -72,8 +65,15 @@ impl From<Ros2QosPolicies> for Ros2Qos {
             (!value.lease_duration.is_infinite()).then(|| to_duration(value.lease_duration));
         Self {
             durability: match value.durability {
+                Ros2Durability::Volatile => Durability::Volatile,
                 Ros2Durability::TransientLocal => Durability::TransientLocal,
-                _ => Durability::Volatile,
+                // ROS 2 has no TRANSIENT/PERSISTENT. Every topic, service and
+                // action goes through this conversion, so map them here to the
+                // closest kind that still serves late joiners, on both transports.
+                Ros2Durability::Transient | Ros2Durability::Persistent => {
+                    dds::transient_local_for_unsupported_durability();
+                    Durability::TransientLocal
+                }
             },
             liveliness: match value.liveliness {
                 Ros2Liveliness::Automatic => Liveliness::Automatic { lease_duration },
@@ -112,18 +112,6 @@ pub enum Ros2Durability {
     Persistent,
 }
 
-impl From<Ros2Durability> for ros2_client::qos::Durability {
-    fn from(value: Ros2Durability) -> Self {
-        match value {
-            Ros2Durability::Volatile => Self::Volatile,
-            Ros2Durability::TransientLocal => Self::TransientLocal,
-            Ros2Durability::Transient | Ros2Durability::Persistent => {
-                ::dora_ros2_bridge::transport::dds::transient_local_for_unsupported_durability()
-            }
-        }
-    }
-}
-
 /// DDS 2.2.3.11 LIVELINESS
 /// :rtype: dora.Ros2Liveliness
 #[derive(Copy, Clone, PartialEq)]
@@ -155,22 +143,39 @@ mod tests {
         }
     }
 
-    /// The DDS profile carries VOLATILE and TRANSIENT_LOCAL as-is. ROS 2 (and
+    /// VOLATILE and TRANSIENT_LOCAL are carried as-is. ROS 2 (and
     /// `ros2-client` >= 0.11) has no TRANSIENT/PERSISTENT, so those are sent as
-    /// TRANSIENT_LOCAL, the closest kind that still serves late joiners. They
-    /// must not fall back to VOLATILE, as the backend-neutral `Ros2Qos` does.
+    /// TRANSIENT_LOCAL, the closest kind that still serves late joiners. This
+    /// must hold for the backend-neutral `Ros2Qos` too, since `create_topic`,
+    /// services, actions and the Zenoh transport all build their QoS from it.
     #[test]
-    fn dds_durability_maps_to_ros2_kinds() {
+    fn durability_maps_to_ros2_kinds() {
         use ::dora_ros2_bridge::ros2_client::qos::Durability as D;
-        for (variant, expected) in [
-            (Ros2Durability::Volatile, D::Volatile),
-            (Ros2Durability::TransientLocal, D::TransientLocal),
-            (Ros2Durability::Transient, D::TransientLocal),
-            (Ros2Durability::Persistent, D::TransientLocal),
+        for (variant, expected_neutral, expected_dds) in [
+            (Ros2Durability::Volatile, Durability::Volatile, D::Volatile),
+            (
+                Ros2Durability::TransientLocal,
+                Durability::TransientLocal,
+                D::TransientLocal,
+            ),
+            (
+                Ros2Durability::Transient,
+                Durability::TransientLocal,
+                D::TransientLocal,
+            ),
+            (
+                Ros2Durability::Persistent,
+                Durability::TransientLocal,
+                D::TransientLocal,
+            ),
         ] {
-            let qos: ::dora_ros2_bridge::ros2_client::QosProfile =
-                policies(variant, f64::INFINITY, false, 0.0).into();
-            assert_eq!(qos.durability, expected);
+            let policies = policies(variant, f64::INFINITY, false, 0.0);
+            let neutral_qos: Ros2Qos = policies.clone().into();
+            assert_eq!(neutral_qos.durability, expected_neutral);
+            let profile = dds::to_qos_profile(&neutral_qos);
+            assert_eq!(profile.durability, expected_dds);
+            let qos: ::dora_ros2_bridge::ros2_client::QosProfile = policies.into();
+            assert_eq!(qos.durability, expected_dds);
         }
     }
 
