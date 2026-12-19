@@ -165,6 +165,7 @@ fn timeout_to_duration(timeout: Option<f32>) -> PyResult<Option<Duration>> {
 pub struct Node {
     events: Events,
     node: DelayedCleanup<DoraNode>,
+    _tracing_guard: Option<Box<dyn std::any::Any + Send + Sync>>,
 
     dataflow_id: DataflowId,
     node_id: NodeId,
@@ -194,14 +195,13 @@ impl Node {
         };
         let id = node.id().clone();
         let dataflow_id = *node.dataflow_id();
-        runtime()?.spawn(async move {
-            let _guard = init_tracing(&id, &dataflow_id).unwrap();
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-        });
+        let tracing_guard = {
+            let _rt = runtime()?.enter();
+            init_tracing(&id, &dataflow_id).context("failed to initialize tracing")?
+        };
 
-        let node = Node::from_parts(node, events);
+        let mut node = Node::from_parts(node, events);
+        node._tracing_guard = Some(Box::new(tracing_guard));
 
         Python::attach(|py| {
             // Extend the `logging` module to interact with tracing
@@ -1204,6 +1204,7 @@ impl Node {
                 inner: Arc::new(Mutex::new(EventsInner::Dora(events))),
                 _cleanup_handle: cleanup_handle,
             },
+            _tracing_guard: None,
             dataflow_id,
             node_id,
             node,
@@ -2224,6 +2225,32 @@ mod tests {
             assert_eq!(
                 result,
                 Err(r#"failed to lock DelayedCleanup: "WouldBlock""#.to_owned())
+            );
+        }
+
+        #[test]
+        fn node_drops_tracing_guard_on_drop_and_init_tracing_enters_runtime() {
+            struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut node = testing_node();
+            let rt_guard = runtime().unwrap().enter();
+            let tracing_guard = init_tracing(&node.node_id, &node.dataflow_id)
+                .expect("init_tracing should succeed inside runtime().enter()");
+            drop(tracing_guard);
+            drop(rt_guard);
+
+            node._tracing_guard = Some(Box::new(DropFlag(dropped.clone())));
+            assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+            drop(node);
+            assert!(
+                dropped.load(std::sync::atomic::Ordering::SeqCst),
+                "Node::drop must drop _tracing_guard"
             );
         }
     }
