@@ -1927,6 +1927,14 @@ impl DoraNode {
                         Delivery::Daemon(Some(sample.into_data_message()))
                     }
                     Err(e) => {
+                        // Take this output off the direct path so subsequent sends
+                        // allocate heap storage and fall back to the daemon path
+                        // instead of repeatedly failing on a closed zenoh session.
+                        if let Some(output) = self.zenoh_publishers.get(&output_id) {
+                            output
+                                .ready
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
                         return Err(e
                             .wrap_err(format!("failed to publish output `{output_id}` via zenoh"))
                             .into());
