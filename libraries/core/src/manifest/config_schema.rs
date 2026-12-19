@@ -33,6 +33,10 @@ const MAX_SCHEMA_DEPTH: usize = 64;
 /// and nested combinators (`not`/`allOf` inside each `$defs` hop) from
 /// overflowing worker thread stacks during compilation.
 const MAX_REF_CHAIN_DEPTH: usize = 128;
+/// Maximum upper-bound evaluation work (`1 + sum(child/ref costs)`) allowed for
+/// any subschema, preventing compact acyclic `$ref` diamond DAGs (`allOf` /
+/// `anyOf` / `oneOf` branching) from causing exponential validation hangs.
+const MAX_EVAL_COST: usize = 100_000;
 /// Stack size for the dedicated thread that runs `boon` schema compilation and
 /// validation, isolating callers on small (e.g. 2 MiB tokio worker) stacks.
 #[cfg(feature = "config-schema")]
@@ -213,51 +217,67 @@ fn precheck_schema(schema: &Value) -> Vec<String> {
         return errors;
     }
 
-    // Reject unresolvable local `#/...` JSON pointers (unless the schema
-    // defines a nested `$id` sub-resource) so unusual encodings cannot bypass
-    // the cycle and depth checks below.
-    let has_nested_id = subschemas.iter().skip(1).any(|sub| {
+    // Reject `$id`/`id` on non-root subschemas (covers both nested sub-resources
+    // and draft-04/06/07 fragment-only `$id: "#anchor"` declarations) so every
+    // local `$ref` resolves against the root document and root `$anchor` map.
+    if subschemas.iter().skip(1).any(|sub| {
         sub.as_object()
             .is_some_and(|map| map.contains_key("$id") || map.contains_key("id"))
-    });
-    if !has_nested_id {
-        for node in &subschemas {
-            if let Some(map) = node.as_object() {
-                for ref_kw in ["$ref", "$dynamicRef", "$recursiveRef"] {
-                    if let Some(target_str) = map.get(ref_kw).and_then(Value::as_str)
-                        && target_str.starts_with("#/")
-                        && resolve_local_ref(schema, &anchors, target_str).is_none()
-                    {
-                        errors.push(format!(
-                            "config_schema `{ref_kw}` target `{}` could not be resolved",
-                            sanitize(target_str)
-                        ));
-                        return errors;
-                    }
+    }) {
+        errors.push(
+            "config_schema nested `$id`/`id` on non-root subschemas is not allowed; \
+             use `$defs` and `$anchor` on the root schema"
+                .into(),
+        );
+        return errors;
+    }
+
+    // Reject any local `#...` reference (`#/...` pointer or `#anchor`) that
+    // cannot be resolved against the root schema or collected `$anchor`s so
+    // unusual encodings or unknown anchors cannot bypass the checks below.
+    for node in &subschemas {
+        if let Some(map) = node.as_object() {
+            for ref_kw in ["$ref", "$dynamicRef", "$recursiveRef"] {
+                if let Some(target_str) = map.get(ref_kw).and_then(Value::as_str)
+                    && resolve_local_ref(schema, &anchors, target_str).is_none()
+                {
+                    errors.push(format!(
+                        "config_schema `{ref_kw}` target `{}` could not be resolved",
+                        sanitize(target_str)
+                    ));
+                    return errors;
                 }
             }
         }
     }
 
-    // Reject deep `$ref` + combinator nesting chains FIRST so neither
-    // `has_unguarded_cycle` nor `boon` can recurse thousands of frames deep on
-    // a 2 MiB tokio worker stack. Valid recursive schemas pass through
-    // `visiting` and terminate without adding unbounded acyclic chain depth.
-    let mut depth_memo: HashMap<*const Value, usize> = HashMap::new();
+    // Reject deep `$ref` + combinator nesting chains AND exponential `$ref`
+    // diamond DAGs FIRST so neither `has_unguarded_cycle` nor `boon` can
+    // recurse deeply or spend exponential time on a 2 MiB tokio worker stack.
+    let mut budget_memo: HashMap<*const Value, (usize, usize)> = HashMap::new();
     let mut chain_visiting: HashSet<*const Value> = HashSet::new();
     for node in &subschemas {
-        if ref_chain_exceeds_limit(
+        match check_eval_budget(
             schema,
             node,
             &anchors,
             0,
             &mut chain_visiting,
-            &mut depth_memo,
+            &mut budget_memo,
         ) {
-            errors.push(format!(
-                "config_schema exceeds maximum `$ref` chain depth ({MAX_REF_CHAIN_DEPTH})"
-            ));
-            return errors;
+            Ok(_) => {}
+            Err(EvalBudgetExceeded::Depth) => {
+                errors.push(format!(
+                    "config_schema exceeds maximum `$ref` chain depth ({MAX_REF_CHAIN_DEPTH})"
+                ));
+                return errors;
+            }
+            Err(EvalBudgetExceeded::Cost) => {
+                errors.push(format!(
+                    "config_schema exceeds maximum evaluation complexity budget ({MAX_EVAL_COST})"
+                ));
+                return errors;
+            }
         }
     }
 
@@ -584,137 +604,128 @@ fn has_unguarded_cycle(
     cyclic
 }
 
-/// Returns `true` if `node` can reach an acyclic `$ref` + subschema nesting
-/// depth exceeding [`MAX_REF_CHAIN_DEPTH`] (counting both `$ref` hops and
-/// nested combinator/property/item descents so nesting between hops cannot
-/// multiply past the bound).
-fn ref_chain_exceeds_limit(
+enum EvalBudgetExceeded {
+    Depth,
+    Cost,
+}
+
+/// Computes `(max_tail_depth, eval_cost)` for `node` in O(V + E) memoized time,
+/// rejecting schemas whose acyclic `$ref` + subschema nesting exceeds
+/// [`MAX_REF_CHAIN_DEPTH`] OR whose expanded evaluation work exceeds
+/// [`MAX_EVAL_COST`] (e.g. a compact exponential `$ref` diamond DAG).
+fn check_eval_budget(
     root: &Value,
     node: &Value,
     anchors: &HashMap<&str, &Value>,
     current_depth: usize,
     visiting: &mut HashSet<*const Value>,
-    memo: &mut HashMap<*const Value, usize>,
-) -> bool {
+    memo: &mut HashMap<*const Value, (usize, usize)>,
+) -> Result<(usize, usize), EvalBudgetExceeded> {
     if current_depth > MAX_REF_CHAIN_DEPTH {
-        return true;
+        return Err(EvalBudgetExceeded::Depth);
     }
     let ptr = std::ptr::from_ref(node);
-    if let Some(&tail_depth) = memo.get(&ptr) {
-        return current_depth.saturating_add(tail_depth) > MAX_REF_CHAIN_DEPTH;
+    if let Some(&(tail_depth, cost)) = memo.get(&ptr) {
+        if current_depth.saturating_add(tail_depth) > MAX_REF_CHAIN_DEPTH {
+            return Err(EvalBudgetExceeded::Depth);
+        }
+        return Ok((tail_depth, cost));
     }
     if !visiting.insert(ptr) {
         // Guarded recursive cycle (e.g. tree node referencing itself through
-        // `properties`/`items`): does not add unbounded acyclic chain depth.
-        return false;
+        // `properties`/`items`): terminates without adding unbounded acyclic
+        // depth or DAG blow-up.
+        return Ok((0, 1));
     }
 
     let mut max_tail = 0usize;
-    let mut exceeded = false;
-    if let Some(map) = node.as_object() {
+    let mut total_cost = 1usize;
+    let result = (|| -> Result<(), EvalBudgetExceeded> {
+        let Some(map) = node.as_object() else {
+            return Ok(());
+        };
         for ref_kw in ["$ref", "$dynamicRef", "$recursiveRef"] {
             if let Some(target_str) = map.get(ref_kw).and_then(Value::as_str)
                 && let Some(target) = resolve_local_ref(root, anchors, target_str)
             {
-                if ref_chain_exceeds_limit(root, target, anchors, current_depth + 1, visiting, memo)
-                {
-                    exceeded = true;
-                    break;
+                let (child_depth, child_cost) =
+                    check_eval_budget(root, target, anchors, current_depth + 1, visiting, memo)?;
+                max_tail = max_tail.max(child_depth.saturating_add(1));
+                total_cost = total_cost.saturating_add(child_cost);
+                if total_cost > MAX_EVAL_COST {
+                    return Err(EvalBudgetExceeded::Cost);
                 }
-                let child_tail = memo.get(&std::ptr::from_ref(target)).copied().unwrap_or(0);
-                max_tail = max_tail.max(child_tail.saturating_add(1));
             }
         }
 
-        if !exceeded {
-            for (key, child) in map {
-                let mut check_child = |sub: &Value| -> bool {
-                    if ref_chain_exceeds_limit(
-                        root,
-                        sub,
-                        anchors,
-                        current_depth + 1,
-                        visiting,
-                        memo,
-                    ) {
-                        return true;
-                    }
-                    let child_tail = memo.get(&std::ptr::from_ref(sub)).copied().unwrap_or(0);
-                    max_tail = max_tail.max(child_tail.saturating_add(1));
-                    false
-                };
-                match key.as_str() {
-                    "additionalProperties"
-                    | "additionalItems"
-                    | "contains"
-                    | "propertyNames"
-                    | "unevaluatedItems"
-                    | "unevaluatedProperties"
-                    | "not"
-                    | "if"
-                    | "then"
-                    | "else"
-                    | "contentSchema" => {
-                        if check_child(child) {
-                            exceeded = true;
-                            break;
-                        }
-                    }
-                    "items" => match child {
-                        Value::Array(items) => {
-                            if items.iter().any(&mut check_child) {
-                                exceeded = true;
-                                break;
-                            }
-                        }
-                        _ => {
-                            if check_child(child) {
-                                exceeded = true;
-                                break;
-                            }
-                        }
-                    },
-                    "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
-                        if let Some(items) = child.as_array()
-                            && items.iter().any(&mut check_child)
-                        {
-                            exceeded = true;
-                            break;
-                        }
-                    }
-                    // Note: `$defs` and `definitions` are not evaluated in-place
-                    // (only when reached via `$ref`); each definition is still
-                    // checked independently as a root in `precheck_schema`.
-                    "properties" | "patternProperties" | "dependentSchemas" => {
-                        if let Some(submap) = child.as_object()
-                            && submap.values().any(&mut check_child)
-                        {
-                            exceeded = true;
-                            break;
-                        }
-                    }
-                    "dependencies" => {
-                        if let Some(submap) = child.as_object()
-                            && submap
-                                .values()
-                                .filter(|v| !v.is_array())
-                                .any(&mut check_child)
-                        {
-                            exceeded = true;
-                            break;
-                        }
-                    }
-                    _ => {}
+        let mut visit_child = |sub: &Value| -> Result<(), EvalBudgetExceeded> {
+            let (child_depth, child_cost) =
+                check_eval_budget(root, sub, anchors, current_depth + 1, visiting, memo)?;
+            max_tail = max_tail.max(child_depth.saturating_add(1));
+            total_cost = total_cost.saturating_add(child_cost);
+            if total_cost > MAX_EVAL_COST {
+                return Err(EvalBudgetExceeded::Cost);
+            }
+            Ok(())
+        };
+
+        for (key, child) in map {
+            match key.as_str() {
+                "additionalProperties"
+                | "additionalItems"
+                | "contains"
+                | "propertyNames"
+                | "unevaluatedItems"
+                | "unevaluatedProperties"
+                | "not"
+                | "if"
+                | "then"
+                | "else"
+                | "contentSchema" => {
+                    visit_child(child)?;
                 }
+                "items" => match child {
+                    Value::Array(items) => {
+                        for item in items {
+                            visit_child(item)?;
+                        }
+                    }
+                    _ => visit_child(child)?,
+                },
+                "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                    if let Some(items) = child.as_array() {
+                        for item in items {
+                            visit_child(item)?;
+                        }
+                    }
+                }
+                // Note: `$defs` and `definitions` are not evaluated in-place
+                // (only when reached via `$ref`); each definition is still
+                // checked independently as a root in `precheck_schema`.
+                "properties" | "patternProperties" | "dependentSchemas" => {
+                    if let Some(submap) = child.as_object() {
+                        for sub in submap.values() {
+                            visit_child(sub)?;
+                        }
+                    }
+                }
+                "dependencies" => {
+                    if let Some(submap) = child.as_object() {
+                        for sub in submap.values().filter(|v| !v.is_array()) {
+                            visit_child(sub)?;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-    }
+        Ok(())
+    })();
 
     visiting.remove(&ptr);
-    if !exceeded {
-        memo.insert(ptr, max_tail);
-    }
-    exceeded
+    result?;
+    memo.insert(ptr, (max_tail, total_cost));
+    Ok((max_tail, total_cost))
 }
 
 /// Percent-decode an RFC 3986 URI fragment (e.g. `#/%24defs/a1` -> `/$defs/a1`)
@@ -1223,5 +1234,87 @@ mod tests {
             .expect("nested combinator chain must not abort");
         assert!(!errs.is_empty(), "nested combinator chain must be rejected");
         assert!(errs[0].contains("chain depth"), "{errs:?}");
+
+        // Acyclic `$ref` diamond DAG (`allOf` 2-way branching x 25 levels =
+        // 2^25 > 33M evaluations) must be rejected instantaneously via the
+        // evaluation complexity budget instead of hanging validation.
+        let mut dag_defs = serde_json::Map::new();
+        for i in 0..25usize {
+            let next = format!("#/$defs/d{}", i + 1);
+            dag_defs.insert(
+                format!("d{i}"),
+                json!({"allOf": [{"$ref": next}, {"$ref": next}]}),
+            );
+        }
+        dag_defs.insert("d25".into(), json!({"type": "object"}));
+        let dag_schema = json!({
+            "$defs": dag_defs,
+            "$ref": "#/$defs/d0"
+        });
+        let start = std::time::Instant::now();
+        let errs = validate_value(&dag_schema, &json!({}));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "exponential $ref DAG must be rejected instantaneously"
+        );
+        assert!(!errs.is_empty(), "exponential $ref DAG must be rejected");
+        assert!(errs[0].contains("complexity budget"), "{errs:?}");
+
+        // Nested `$id` sub-resource and draft-07 fragment-only `$id: "#a0"`
+        // anchor chains must both be rejected cleanly.
+        let nested_id_schema = json!({
+            "$defs": {
+                "sub": {
+                    "$id": "https://example.com/sub.json",
+                    "type": "string"
+                }
+            },
+            "$ref": "#/$defs/sub"
+        });
+        let errs = validate_schema_definition(&nested_id_schema);
+        assert!(!errs.is_empty(), "nested $id must be rejected");
+        assert!(errs[0].contains("nested `$id`/`id`"), "{errs:?}");
+
+        let mut draft07_defs = serde_json::Map::new();
+        for i in 0..800usize {
+            draft07_defs.insert(
+                format!("a{i}"),
+                json!({"$id": format!("#a{i}"), "allOf": [{"$ref": format!("#a{}", i + 1)}]}),
+            );
+        }
+        draft07_defs.insert("a800".into(), json!({"$id": "#a800", "type": "object"}));
+        let draft07_anchor_chain = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": draft07_defs,
+            "allOf": [{"$ref": "#a0"}]
+        });
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || validate_value(&draft07_anchor_chain, &json!({})))
+            .expect("spawn 2 MiB stack thread");
+        let errs = handle
+            .join()
+            .expect("draft-07 $id anchor chain must not abort");
+        assert!(
+            !errs.is_empty(),
+            "draft-07 $id anchor chain must be rejected"
+        );
+        assert!(errs[0].contains("nested `$id`/`id`"), "{errs:?}");
+
+        // Unresolvable `#missing_anchor` must be rejected cleanly, while a
+        // normal property named `"$id"` inside `properties` remains allowed.
+        let bad_anchor = json!({"$ref": "#does_not_exist"});
+        let errs = validate_schema_definition(&bad_anchor);
+        assert!(!errs.is_empty(), "unknown #anchor must be rejected");
+        assert!(errs[0].contains("could not be resolved"), "{errs:?}");
+
+        let prop_named_id = json!({
+            "type": "object",
+            "properties": { "$id": { "type": "string" } }
+        });
+        assert!(
+            validate_schema_definition(&prop_named_id).is_empty(),
+            "property named `$id` is data, not a nested subschema `$id`"
+        );
     }
 }
