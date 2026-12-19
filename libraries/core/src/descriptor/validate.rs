@@ -932,7 +932,7 @@ fn validate_ros2_config(
     Ok(())
 }
 
-fn validate_ros2_qos(
+pub(crate) fn validate_ros2_qos(
     node_id: &NodeId,
     qos: &dora_message::descriptor::Ros2QosConfig,
 ) -> eyre::Result<()> {
