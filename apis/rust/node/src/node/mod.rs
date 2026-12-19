@@ -1893,8 +1893,8 @@ impl DoraNode {
 
         // How a data-plane message should be delivered.
         enum Delivery {
-            /// zenoh delivered the payload (or it was consumed by a failed SHM
-            /// put); only the daemon's control-plane state needs syncing.
+            /// zenoh delivered the payload; only the daemon's control-plane
+            /// state needs syncing.
             Zenoh,
             /// Deliver via the daemon control channel. `None` is a metadata-only
             /// message with no payload.
@@ -1933,11 +1933,17 @@ impl DoraNode {
                         Delivery::Daemon(Some(sample.into_data_message()))
                     }
                     Err(e) => {
-                        tracing::warn!(
-                            "zenoh publish failed ({e}); message dropped \
-                             (SHM payload consumed, no daemon fallback)"
-                        );
-                        Delivery::Zenoh
+                        // Take this output off the direct path so subsequent sends
+                        // allocate heap storage and fall back to the daemon path
+                        // instead of repeatedly failing on a closed zenoh session.
+                        if let Some(output) = self.zenoh_publishers.get(&output_id) {
+                            output
+                                .ready
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        return Err(e
+                            .wrap_err(format!("failed to publish output `{output_id}` via zenoh"))
+                            .into());
                     }
                 }
             }
@@ -2079,7 +2085,8 @@ impl DoraNode {
         // Every failure *before* the payload is moved into `put` returns the
         // sample as `NotPublished` so the caller can still deliver it via the
         // daemon. Only a failed `put` of an SHM buffer (which consumes it)
-        // returns `Err` — that is the single non-recoverable case.
+        // returns `Err` so the caller surfaces the failure instead of
+        // reporting a delivery that never happened.
         //
         // No publisher means there is no zenoh session, its declaration failed
         // at init, or the output is pinned to the daemon path: fall back to the
@@ -2117,16 +2124,11 @@ impl DoraNode {
             // buffer straight into `put` — no realloc, no copy. This is the
             // path that eliminates the former heap-to-SHM second copy.
             //
-            // On a put error the buffer has been consumed and cannot be
-            // recovered for the daemon fallback, so this returns an error
-            // (the caller logs and drops the message). This is a deliberate
-            // trade-off for zero-copy on the common matched-subscriber path.
-            // Producer-constructed SHM sample: `put` *moves* (consumes) the SHM
-            // buffer, so — unlike the borrowed-heap `Vec` arm below — there is no
-            // intact payload left to retry on error. A put failure is therefore
-            // best-effort: the message is dropped (the caller logs it). This is
-            // the deliberate, accepted trade-off for the zero-copy large-output
-            // path, not an oversight.
+            // `put` *moves* (consumes) the SHM buffer, so — unlike the
+            // borrowed-heap `Vec` arm below — there is no intact payload left
+            // to retry via the daemon fallback on error. A failed `put`
+            // therefore returns `Err` so the caller propagates the failure
+            // instead of reporting delivery.
             FinalizedSample::Shm(sbuf) => {
                 let Some(metadata_bytes) = encode_metadata(metadata) else {
                     return Ok(PublishOutcome::NotPublished(FinalizedSample::Shm(sbuf)));
