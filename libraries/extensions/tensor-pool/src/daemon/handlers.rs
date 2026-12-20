@@ -177,10 +177,15 @@ impl PoolState {
                 // Checked before anything touches the extension table or
                 // /dev/shm: on the origin, the derived mirror name is the
                 // sender node's live segment.
+                let register_pending = CROSS_REGISTER_PENDING
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&(dataflow_id, shared_memory_id.clone()));
                 if let Some(reason) = mirror_registration_refusal(
                     &self.tensor_pool,
                     &dataflow_id.to_string(),
                     &shared_memory_id,
+                    register_pending,
                     &origin_machine_id,
                     svc.machine_id().unwrap_or_default().as_str(),
                 ) {
