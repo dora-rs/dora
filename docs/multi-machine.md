@@ -244,6 +244,8 @@ dora daemon --coordinator-addr 203.0.113.10 --machine-id robot --zenoh-config-ov
 
 The overlay file is JSON5, the format of zenoh's own configuration. The `connect.endpoints` and `listen.endpoints` lists in the overlay are *added* to the endpoints that dora computes. Every other key, such as `region_name`, replaces dora's value. The overlay applies to the daemon and to all nodes that the daemon starts. (Setting `DORA_ZENOH_CONFIG_OVERLAY` in the daemon's environment has the same effect.) This is what puts the nodes of a network into the same region as their daemon. All daemons of one network use the same overlay file, and every region name used in an overlay must be listed in the router config. Do not use `ZENOH_CONFIG` for this. It replaces dora's whole configuration, including the direct connections between nodes on the same machine, so even local data would go through the router. Setting both is an error.
 
+`dora topic echo`, `hz` and `info` read node outputs straight from the daemons' zenoh sessions (see [the topic data channel](websocket-topic-data-channel.md#direct-subscriptions)). The CLI applies only its *own* `ZENOH_CONFIG` or `DORA_ZENOH_CONFIG_OVERLAY`. It cannot see an overlay that a daemon got through `--zenoh-config-overlay`. If that overlay sets a zenoh `namespace`, authentication or access control, set `DORA_ZENOH_CONFIG_OVERLAY` to the same file where you run `dora topic`. Otherwise the CLI connects but receives nothing, and it does not fall back to the coordinator relay: `topic echo` waits with a hint that names `DORA_TOPIC_DIRECT=off`, and `hz` and `info` show no messages. `DORA_TOPIC_DIRECT=off` makes these commands use the relay.
+
 Dataflows are started as usual, from any machine that can reach the coordinator:
 
 ```bash
@@ -353,6 +355,7 @@ Common mistakes:
 | `--zenoh-peer <endpoint>` | Older alternative: one shared meeting point that every daemon listens on and connects to. The connections between daemons are then left to zenoh's gossip discovery. |
 | `--zenoh-no-multicast` / `DORA_ZENOH_MULTICAST=off` | Start zenoh sessions without multicast discovery, for the daemon and its nodes. |
 | `--zenoh-config-overlay <PATH>` / `DORA_ZENOH_CONFIG_OVERLAY` | A JSON5 file that is added on top of dora's zenoh configuration, for the daemon and its nodes. Endpoint lists are added; other keys replace dora's values. |
+| `DORA_TOPIC_DIRECT=off` | Makes `dora topic echo`/`hz`/`info` read through the coordinator relay instead of straight from the daemons' zenoh sessions. |
 | `ZENOH_CONFIG` | Replaces dora's whole zenoh configuration. This also removes the planned connections between nodes. Prefer the overlay. |
 | `DORA_ZENOH_ENDPOINT_EXCHANGE_TIMEOUT_MS` | How long the daemons wait for the node addresses of other machines, for direct node-to-node connections (default 1500 ms). `0` makes all cross-machine data go through the daemons. |
 
