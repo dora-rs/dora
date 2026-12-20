@@ -174,6 +174,22 @@ impl PoolState {
                 if !cross_machine_enabled() {
                     return Ok(());
                 }
+                // Checked before anything touches the extension table or
+                // /dev/shm: on the origin, the derived mirror name is the
+                // sender node's live segment.
+                if let Some(reason) = mirror_registration_refusal(
+                    &self.tensor_pool,
+                    &dataflow_id.to_string(),
+                    &shared_memory_id,
+                    &origin_machine_id,
+                    svc.machine_id().unwrap_or_default().as_str(),
+                ) {
+                    tracing::warn!(
+                        "memory pool: refusing RegisterPool for {shared_memory_id} \
+                         from {origin_machine_id}: {reason}"
+                    );
+                    return Ok(());
+                }
                 // Never mirror for a dataflow this daemon has finished —
                 // see [`MemoryPoolSubscriber`]. Gated on the subscriber
                 // registry rather than `self.running`: the subscriber is
