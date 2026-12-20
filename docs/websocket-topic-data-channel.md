@@ -121,25 +121,37 @@ The 16-byte UUID prefix allows multiplexing multiple subscriptions on a single W
 
 ### End of a subscription
 
-When the subscription's dataflow finishes, the coordinator sends a JSON text
-event on the same connection:
+When the coordinator stops serving the subscription's dataflow, it sends a
+JSON text event on the same connection:
 
 ```json
-{ "event": "topic_end", "payload": { "subscription_id": "7f1b3a00-..." } }
+{ "event": "topic_end", "payload": { "subscription_id": "7f1b3a00-...", "reason": "finished" } }
 ```
 
 It comes after every binary frame the coordinator forwarded for that
 subscription, so the CLI can end the subscription on receipt: `dora topic
-echo` then exits instead of waiting.
+echo` then exits instead of waiting. The subscriptions share the connection,
+which stays open for the others, so the connection closing cannot carry this
+signal.
 
-It does not mean that every message the dataflow published arrived. A
-daemon's last frames can still be on their way to the coordinator when the
-dataflow's finish reaches it, because the coordinator handles control events
-before topic frames. Frames that arrive after the finish find no running
+`reason` says why the subscription ended:
+
+| `reason` | When |
+|----------|------|
+| `finished` | Every daemon reported the dataflow finished. |
+| `interrupted` | The dataflow did not finish: all its daemons disconnected and it is recovering, so its nodes may still be running, or its spawn failed. |
+
+Only `finished` is a clean end. A client should treat any other value, or a
+missing `reason`, like `interrupted`, so that reasons added later stay safe.
+`dora record --proxy` warns that messages may be missing unless the reason is
+`finished`.
+
+Even `finished` does not mean that every message the dataflow published
+arrived. A daemon's last frames can still be on their way to the coordinator
+when the dataflow's finish reaches it, because the coordinator handles control
+events before topic frames. Frames that arrive after the finish find no running
 dataflow and are dropped, as on the relay path in general. A client must not
 treat `topic_end` as proof that it saw the complete stream.
-The subscriptions share the connection, which stays open for the others, so
-the connection closing cannot carry this signal.
 
 Clients that don't know the event ignore it, as they ignore any unknown
 `event`; coordinators that predate it never send it, and the subscription
@@ -356,7 +368,7 @@ For high-throughput topics (camera images, point clouds), the binary frame chann
 | Zenoh subscriber failure | Per-topic task | Warning log, task exits |
 | Binary frame too short (<16 bytes) | CLI session_loop | Warning log, frame dropped |
 | Unknown subscription UUID | CLI session_loop | Frame dropped silently |
-| Dataflow finished | Coordinator | `topic_end` event after the last frame the coordinator forwarded; the CLI ends the subscription |
+| Dataflow finished, recovering or failed to spawn | Coordinator | `topic_end` event, with its `reason`, after the last frame the coordinator forwarded; the CLI ends the subscription |
 | WS connection closed | Either side | All tasks aborted, pending acks get error |
 
 ---

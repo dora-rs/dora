@@ -203,7 +203,10 @@ impl Coordinator {
                                 }
                             }
 
-                            close_topic_subscribers_on_finish(&mut finished_dataflow);
+                            close_topic_subscribers_on_finish(
+                                &mut finished_dataflow,
+                                crate::topic_subscriber::TopicEndReason::Finished,
+                            );
                             let dataflow_id = finished_dataflow.uuid;
                             send_status_log_message(
                                 &mut finished_dataflow.log_subscribers,

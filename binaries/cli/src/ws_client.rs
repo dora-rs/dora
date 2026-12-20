@@ -355,8 +355,9 @@ struct TopicBacklog {
     bytes: AtomicUsize,
     /// Frames dropped because the backlog was full.
     dropped: AtomicU64,
-    /// The coordinator told us the dataflow finished. Frames can still have
-    /// been dropped before that, see [`end_topic_subscription`].
+    /// The coordinator told us the dataflow finished, as opposed to it being
+    /// interrupted. Frames can still have been dropped before that, see
+    /// [`end_topic_subscription`].
     ended_cleanly: AtomicBool,
 }
 
@@ -412,7 +413,9 @@ impl TopicReceiver {
     }
 
     /// After disconnection, whether the coordinator signalled that the
-    /// dataflow finished, rather than the connection going away.
+    /// dataflow finished, rather than the connection going away or the
+    /// coordinator losing the dataflow (all its daemons disconnected, or its
+    /// spawn failed).
     ///
     /// This does not mean no frame was lost: the coordinator drops a
     /// daemon's frames that arrive after the finish.
@@ -451,27 +454,34 @@ pub(crate) fn topic_channel(limits: TopicBufferLimits) -> (TopicSubscriber, Topi
     (subscriber, TopicReceiver { rx, backlog })
 }
 
-/// The coordinator's `topic_end` event: the subscription's dataflow has
-/// finished, and every frame the coordinator forwarded for it has already
+/// The coordinator's `topic_end` event: the coordinator no longer serves the
+/// subscription's dataflow, and every frame it forwarded for it has already
 /// been sent. Dropping the subscriber's sender lets its receiver drain the
 /// queued frames and then see the end, so `dora topic echo` exits instead of
 /// waiting forever.
 ///
+/// Only the reason `finished` is a clean end. `interrupted` (all the
+/// dataflow's daemons lost the coordinator, or its spawn failed) is not, and
+/// neither is a missing or unknown reason.
+///
 /// A daemon's last frames may still have been on their way to the
-/// coordinator at the finish. The coordinator drops those, so a clean end
-/// does not mean the stream was complete.
+/// coordinator at the finish. The coordinator drops those, so even a clean
+/// end does not mean the stream was complete.
 fn end_topic_subscription(topic_subscribers: &mut TopicSubscribers, payload: &str) {
     #[derive(serde::Deserialize)]
     struct TopicEnd {
         subscription_id: Uuid,
+        #[serde(default)]
+        reason: Option<String>,
     }
     match serde_json::from_str::<TopicEnd>(payload) {
         Ok(end) => {
             if let Some(subscriber) = topic_subscribers.remove(&end.subscription_id) {
+                let finished = end.reason.as_deref() == Some("finished");
                 subscriber
                     .backlog
                     .ended_cleanly
-                    .store(true, Ordering::Release);
+                    .store(finished, Ordering::Release);
             }
         }
         Err(e) => tracing::warn!("failed to parse topic_end event: {e}"),
@@ -810,6 +820,38 @@ mod tests {
 
     fn raw(val: serde_json::Value) -> Box<RawValue> {
         serde_json::value::to_raw_value(&val).unwrap()
+    }
+
+    /// Only a `topic_end` whose reason is `finished` is a clean end. An orphan
+    /// reclaim (the dataflow is only recovering) or a failed spawn also ends
+    /// the subscription, but `dora record --proxy` must still warn then. A
+    /// missing or unknown reason is treated as not clean.
+    #[test]
+    fn topic_end_is_clean_only_when_the_dataflow_finished() {
+        for (reason, clean) in [
+            (Some("finished"), true),
+            (Some("interrupted"), false),
+            (Some("a-reason-added-later"), false),
+            (None, false),
+        ] {
+            let id = Uuid::new_v4();
+            let (subscriber, rx) = topic_channel(TopicBufferLimits::LIVE);
+            let mut subscribers = TopicSubscribers::from([(id, subscriber)]);
+            let mut payload = json!({ "subscription_id": id });
+            if let Some(reason) = reason {
+                payload["reason"] = json!(reason);
+            }
+            end_topic_subscription(&mut subscribers, &payload.to_string());
+            assert!(subscribers.is_empty(), "{reason:?}: the subscription ends");
+            assert!(
+                matches!(
+                    rx.recv_timeout(std::time::Duration::ZERO),
+                    Err(std_mpsc::RecvTimeoutError::Disconnected)
+                ),
+                "{reason:?}: the receiver sees the end"
+            );
+            assert_eq!(rx.ended_cleanly(), clean, "{reason:?}");
+        }
     }
 
     #[test]

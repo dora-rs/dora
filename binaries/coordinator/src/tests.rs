@@ -4521,7 +4521,10 @@ async fn close_topic_subscribers_on_finish_drains_all_subscribers() {
 
     // Call the real helper, not a mirror of it. If the helper is renamed
     // or its semantics change, this test must be updated or fails loudly.
-    super::close_topic_subscribers_on_finish(&mut dataflow);
+    super::close_topic_subscribers_on_finish(
+        &mut dataflow,
+        crate::topic_subscriber::TopicEndReason::Finished,
+    );
 
     // Wrap recv in a short timeout so a future regression where close()
     // silently drops the sender without closing fails loudly instead of
@@ -4572,12 +4575,16 @@ async fn close_topic_subscribers_on_finish_signals_end_on_a_shared_connection() 
         .unwrap();
     assert_eq!(queued, crate::topic_subscriber::FrameSent::Queued);
 
-    super::close_topic_subscribers_on_finish(&mut dataflow);
+    super::close_topic_subscribers_on_finish(
+        &mut dataflow,
+        crate::topic_subscriber::TopicEndReason::Finished,
+    );
 
     let mut ended_ids = vec![ended.try_recv().unwrap(), ended.try_recv().unwrap()];
-    ended_ids.sort();
-    let mut expected = vec![first, second];
-    expected.sort();
+    ended_ids.sort_by_key(|(id, _)| *id);
+    let finished = crate::topic_subscriber::TopicEndReason::Finished;
+    let mut expected = vec![(first, finished), (second, finished)];
+    expected.sort_by_key(|(id, _)| *id);
     assert_eq!(ended_ids, expected, "each subscription's end is signalled");
     assert!(ended.try_recv().is_err(), "each end is signalled once");
     assert!(
@@ -4608,10 +4615,107 @@ fn dataflow_finish_dispatch_calls_close_helper() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dataflow_events.rs"),
     )
     .expect("dataflow_events.rs must be readable at CARGO_MANIFEST_DIR/src/dataflow_events.rs");
+    // Whitespace-insensitive, so rustfmt's line breaks don't matter. The
+    // reason is part of the guard: only this call site may report a clean end.
+    let src: String = src.split_whitespace().collect();
     assert!(
-        src.contains("close_topic_subscribers_on_finish(&mut finished_dataflow)"),
-        "DataflowFinishedOnDaemon arm must still call close_topic_subscribers_on_finish; \
-             if you moved the cleanup, update this guard to point at the new call site"
+        src.contains(
+            "close_topic_subscribers_on_finish(&mutfinished_dataflow,\
+             crate::topic_subscriber::TopicEndReason::Finished"
+        ),
+        "DataflowFinishedOnDaemon arm must still call close_topic_subscribers_on_finish \
+             with TopicEndReason::Finished; if you moved the cleanup, update this guard to \
+             point at the new call site"
+    );
+}
+
+/// A topic subscriber on its own CLI connection, inserted into `dataflow`.
+/// The returned receiver gets the subscription's end and its reason.
+fn insert_topic_subscriber_on_connection(
+    dataflow: &mut RunningDataflow,
+) -> (
+    Uuid,
+    tokio::sync::mpsc::UnboundedReceiver<(Uuid, crate::topic_subscriber::TopicEndReason)>,
+) {
+    let (connection, _frames, ended) = crate::topic_subscriber::topic_frame_channel(4);
+    let id = Uuid::new_v4();
+    dataflow.topic_subscribers.insert(
+        id,
+        crate::topic_subscriber::TopicSubscriber::new(BTreeMap::new(), connection),
+    );
+    (id, ended)
+}
+
+/// An orphan reclaim ends the dataflow's topic subscriptions, but the dataflow
+/// is only `Recovering` and its nodes may still be publishing. The end must not
+/// be reported as a finish, or `dora record --proxy` would finalize the
+/// recording as complete without its "messages may be missing" note.
+#[tokio::test]
+async fn orphan_reclaim_ends_topic_subscriptions_as_interrupted() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let daemon_id = DaemonId::new(Some("a".to_string()));
+    let mut df = test_running_dataflow(dataflow_id, daemon_id, "sender".to_string().into());
+    let (subscription_id, mut ended) = insert_topic_subscriber_on_connection(&mut df);
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        Default::default(),
+        store.clone(),
+    );
+
+    crate::daemon_liveness::begin_orphaned_dataflow_reclaim(
+        dataflow_id,
+        &mut coordinator.running_dataflows,
+        &mut coordinator.reclaimed_launches,
+        &mut coordinator.dataflow_results,
+        &mut coordinator.resent_finish_reports,
+        &coordinator.clock,
+        store.as_ref(),
+    )
+    .await;
+
+    assert_eq!(
+        ended.try_recv().unwrap(),
+        (
+            subscription_id,
+            crate::topic_subscriber::TopicEndReason::Interrupted
+        )
+    );
+}
+
+/// A failed spawn ends the dataflow's topic subscriptions too, and that end is
+/// not a finish either.
+#[tokio::test]
+async fn failed_spawn_ends_topic_subscriptions_as_interrupted() {
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let daemon_id = DaemonId::new(Some("a".to_string()));
+    let mut df = test_running_dataflow(dataflow_id, daemon_id, "sender".to_string().into());
+    let (subscription_id, mut ended) = insert_topic_subscriber_on_connection(&mut df);
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        Default::default(),
+        Arc::new(InMemoryStore::new()),
+    );
+
+    crate::spawn_build::teardown_failed_spawn(
+        dataflow_id,
+        "spawn failed",
+        &BTreeSet::new(),
+        &mut coordinator.running_dataflows,
+        &mut coordinator.archived_dataflows,
+        &mut coordinator.dataflow_results,
+        &mut coordinator.daemon_connections,
+        &mut coordinator.pending_restarts,
+        &coordinator.clock,
+    )
+    .await;
+
+    assert_eq!(
+        ended.try_recv().unwrap(),
+        (
+            subscription_id,
+            crate::topic_subscriber::TopicEndReason::Interrupted
+        )
     );
 }
 

@@ -518,6 +518,8 @@ The record node deliberately does *not* set `queue_policy: backpressure` on its 
 
 When the dataflow finishes, `--proxy` mode stops and finalizes the recording on its own. The daemons' last messages before the finish can be missing from it: the coordinator handles the finish ahead of topic data still on its way, and drops what arrives after.
 
+The recording also stops when the coordinator loses the dataflow without it finishing: all its daemons disconnected and it is recovering, or its spawn failed. Then `--proxy` mode warns that messages may be missing, because the nodes may still be running.
+
 #### `dora replay`
 
 Replay a recorded `.drec` file by replacing source nodes with replay nodes. See [Debugging Guide](debugging.md#replaying-a-recording) for full workflows.

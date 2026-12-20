@@ -103,8 +103,8 @@ async fn send_log_line(
         .map_err(|_| ())
 }
 
-/// Tell the CLI that a topic subscription has ended because its dataflow
-/// finished, so `dora topic echo` and friends can exit.
+/// Tell the CLI that a topic subscription has ended, and why, so `dora topic
+/// echo` and friends can exit.
 ///
 /// Flush the frames already queued. The ended subscriber cannot enqueue more
 /// frames, and other subscriptions can keep publishing on the same connection.
@@ -112,6 +112,7 @@ async fn send_topic_end(
     ws_tx: &mut (impl futures::Sink<Message> + Unpin),
     binary_rx: &mut mpsc::Receiver<crate::topic_subscriber::TopicFrame>,
     subscription_id: Uuid,
+    reason: crate::topic_subscriber::TopicEndReason,
 ) -> Result<(), ()> {
     for _ in 0..binary_rx.len() {
         let Ok(frame) = binary_rx.try_recv() else {
@@ -121,7 +122,7 @@ async fn send_topic_end(
     }
     let event = dora_message::ws_protocol::WsEvent {
         event: "topic_end".to_owned(),
-        payload: serde_json::json!({ "subscription_id": subscription_id }),
+        payload: serde_json::json!({ "subscription_id": subscription_id, "reason": reason }),
     };
     let json = serde_json::to_string(&event).map_err(|_| ())?;
     ws_tx.send(Message::Text(json.into())).await.map_err(|_| ())
@@ -553,9 +554,9 @@ pub(crate) async fn handle_control_ws(
                     break;
                 }
             }
-            // A subscription whose dataflow has finished
-            Some(subscription_id) = ended_rx.recv() => {
-                if send_topic_end(&mut ws_tx, &mut binary_rx, subscription_id).await.is_err() {
+            // A subscription whose dataflow the coordinator no longer serves
+            Some((subscription_id, reason)) = ended_rx.recv() => {
+                if send_topic_end(&mut ws_tx, &mut binary_rx, subscription_id, reason).await.is_err() {
                     break;
                 }
             }
@@ -823,7 +824,14 @@ mod tests {
                 std::future::ready(Ok::<_, ()>(messages))
             });
             futures::pin_mut!(sink);
-            send_topic_end(&mut sink, &mut rx, ended_id).await.unwrap();
+            send_topic_end(
+                &mut sink,
+                &mut rx,
+                ended_id,
+                crate::topic_subscriber::TopicEndReason::Finished,
+            )
+            .await
+            .unwrap();
         }
 
         assert!(matches!(
@@ -888,7 +896,10 @@ mod tests {
                     )
                     .unwrap();
             }
-            subscriber.end(subscription_id);
+            subscriber.end(
+                subscription_id,
+                crate::topic_subscriber::TopicEndReason::Finished,
+            );
             // Both push channels are already ready when the handler sends the ack.
             done_tx.send(Ok(subscription_id)).unwrap();
             if let Some(Event::Control(ControlEvent::TopicUnsubscribe { done_tx, .. })) =
@@ -939,6 +950,7 @@ mod tests {
                 end.payload["subscription_id"],
                 serde_json::json!(subscription_id)
             );
+            assert_eq!(end.payload["reason"], "finished");
 
             ws.close(None).await.unwrap();
             coordinator.await.unwrap();

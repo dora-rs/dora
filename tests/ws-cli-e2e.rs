@@ -284,7 +284,7 @@ fn start_mock_topic_server(subscription_id: Uuid, payload: Vec<u8>, end: bool) -
                     }
                     let event = serde_json::json!({
                         "event": "topic_end",
-                        "payload": { "subscription_id": subscription_id },
+                        "payload": { "subscription_id": subscription_id, "reason": "finished" },
                     });
                     ws_tx
                         .send(Message::Text(event.to_string().into()))

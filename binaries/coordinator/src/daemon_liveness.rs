@@ -456,7 +456,12 @@ pub(crate) async fn begin_orphaned_dataflow_reclaim(
         },
     );
 
-    close_topic_subscribers_on_finish(&mut df);
+    // Not `Finished`: the dataflow is only recovering, and its nodes may still
+    // be running, so a `dora record --proxy` must not call this a clean end.
+    close_topic_subscribers_on_finish(
+        &mut df,
+        crate::topic_subscriber::TopicEndReason::Interrupted,
+    );
 
     // Release any in-flight `dora stop` waiters so they don't hang across the
     // reclaim window (deadlock #2 of #2028). There is no synthesized failure

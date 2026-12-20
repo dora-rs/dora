@@ -615,9 +615,12 @@ pub(crate) async fn teardown_failed_spawn(
         },
     );
 
-    // Close topic subscribers so attached clients see a clean end-of-
-    // stream rather than hanging.
-    close_topic_subscribers_on_finish(&mut df);
+    // Close topic subscribers so attached clients see the end of the stream
+    // rather than hanging. The dataflow failed, so the end is not clean.
+    close_topic_subscribers_on_finish(
+        &mut df,
+        crate::topic_subscriber::TopicEndReason::Interrupted,
+    );
 
     // Synthesize a `dataflow_results` entry so:
     //   - `dora list` shows the dataflow as Failed (instead of
