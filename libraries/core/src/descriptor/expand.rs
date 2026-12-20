@@ -259,6 +259,10 @@ fn check_module_file_inner(
     // Check nested module files exist and collect their declared outputs
     for node in &module_file.nodes {
         if let Some(ref mod_path) = node.module {
+            // Nested paths are expanded exactly like top-level ones. A linter
+            // that resolved the raw path would reject a module file that
+            // `dora run` accepts (#3805).
+            let mod_path = &expand_module_path(&node.id, mod_path)?;
             // The same field whitelist applies at every nesting level.
             // Without this, `dora expand --module m.yml` reports a file as
             // valid while `dora run` on a dataflow using it hard-fails.
@@ -336,6 +340,7 @@ fn collect_module_source_outputs(
         }
 
         let node_outputs = if let Some(ref mod_path) = node.module {
+            let mod_path = &expand_module_path(&node.id, mod_path)?;
             let nested = module_dir.join(mod_path);
             let nested_canonical = nested.canonicalize().with_context(|| {
                 format!(
@@ -584,6 +589,12 @@ fn expand_module_node(
 
     // Like a node's `path:`, a module path is not confined: it may be
     // absolute or climb out of the dataflow's directory with `..`.
+    // `module:` paths use the same environment-variable expansion as `env:`
+    // values, including `${VAR:-default}`, allowing a dataflow to choose an
+    // implementation at start time (#3805). The expanded path then gets
+    // the same validation as a literal path.
+    let module_path_str = &expand_module_path(&node.id, module_path_str)?;
+
     let module_path = base_dir.join(module_path_str);
     let canonical = dunce::canonicalize(&module_path)
         .with_context(|| format!("module file not found: {}", module_path.display()))?;
@@ -1137,6 +1148,17 @@ fn expand_env_references(value: &str) -> eyre::Result<String> {
     use serde::de::{IntoDeserializer, value::StrDeserializer};
     let deserializer: StrDeserializer<'_, serde::de::value::Error> = value.into_deserializer();
     Ok(serde_with_expand_env::with_expand_envs(deserializer)?)
+}
+
+/// A `module:` path with its `$VAR` / `${VAR}` references expanded, by the same
+/// rules as a string in an `env:` block. Every site that resolves a module path
+/// -- the real expansion and the standalone module linter -- goes through this,
+/// so `dora expand --module` and `dora run` cannot disagree about what a path
+/// means (#3805).
+fn expand_module_path(node_id: &NodeId, path: &str) -> eyre::Result<String> {
+    expand_env_references(path).wrap_err_with(|| {
+        format!("failed to expand environment variables in the module path of node `{node_id}`")
+    })
 }
 
 /// Replace every parameter reference with its value in a single left-to-right
@@ -2778,6 +2800,133 @@ nodes:
         // The inner node's own `env` wins over the module node's, matching
         // `merge_env` ("per-node entries override global ones") and `deploy`.
         assert_eq!(env["SHARED"], EnvValue::String("inner".to_string()));
+    }
+
+    /// A `module:` path may use the same `$VAR` / `${VAR}` / `${VAR:-default}`
+    /// references as an `env:` value (#3805).
+    ///
+    /// Nothing here mutates the process environment: `set_var` is unsafe while
+    /// other tests in this binary read the environment in parallel, and cargo
+    /// runs them on several threads. The selection case uses `CARGO_PKG_NAME`,
+    /// which cargo sets for every test process; the other two cases need no
+    /// variable to be set at all.
+    #[test]
+    fn module_path_expands_environment_variables() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path();
+
+        // The file the variable points at is named after the variable's own
+        // value, so the first assertion can only pass if the path was expanded.
+        let selected = env!("CARGO_PKG_NAME");
+        for (file_stem, module_name) in [(selected, "chosen"), ("ker", "ker")] {
+            write_file(
+                base,
+                &format!("{file_stem}_module.yml"),
+                &format!(
+                    r#"
+module:
+  name: {module_name}
+  outputs: [out]
+
+nodes:
+  - id: {module_name}
+    path: {module_name}.py
+    outputs: [out]
+"#
+                ),
+            );
+        }
+
+        let desc = parse_descriptor(
+            r#"
+nodes:
+  - id: m
+    module: ${CARGO_PKG_NAME}_module.yml
+"#,
+        );
+        let expanded = expand_modules(&desc, base).unwrap();
+        assert!(
+            expanded
+                .nodes
+                .iter()
+                .any(|n| n.id.to_string() == "m.chosen"),
+            "expected `${{CARGO_PKG_NAME}}` to select the `{selected}` module, got {:?}",
+            expanded
+                .nodes
+                .iter()
+                .map(|n| n.id.to_string())
+                .collect::<Vec<_>>()
+        );
+
+        // A default applies when the variable is not set.
+        let desc = parse_descriptor(
+            r#"
+nodes:
+  - id: m
+    module: ${DORA_TEST_MODULE_PATH_VAR_UNSET:-ker}_module.yml
+"#,
+        );
+        let expanded = expand_modules(&desc, base).unwrap();
+        assert!(
+            expanded.nodes.iter().any(|n| n.id.to_string() == "m.ker"),
+            "expected the default to select the ker module"
+        );
+
+        // An unset variable without a default is an error that names it,
+        // instead of a confusing "module file not found".
+        let desc = parse_descriptor(
+            r#"
+nodes:
+  - id: m
+    module: ${DORA_TEST_MODULE_PATH_VAR_MISSING}_module.yml
+"#,
+        );
+        // The full chain, because the context above it only names the node.
+        let err = format!("{:?}", expand_modules(&desc, base).unwrap_err());
+        assert!(
+            err.contains("DORA_TEST_MODULE_PATH_VAR_MISSING"),
+            "the error should name the missing variable, got: {err}"
+        );
+    }
+
+    /// `dora expand --module` resolves nested module paths through the same
+    /// expansion as `dora run`, so the linter cannot reject a module file the
+    /// runtime accepts (#3805).
+    #[test]
+    fn check_module_file_expands_environment_variables_in_nested_module_paths() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path();
+
+        let selected = env!("CARGO_PKG_NAME");
+        write_file(
+            base,
+            &format!("{selected}_inner.yml"),
+            r#"
+module:
+  name: inner
+  outputs: [out]
+
+nodes:
+  - id: inner
+    path: inner.py
+    outputs: [out]
+"#,
+        );
+        let outer = write_file(
+            base,
+            "outer_module.yml",
+            r#"
+module:
+  name: outer
+  outputs: [out]
+
+nodes:
+  - id: inner
+    module: ${CARGO_PKG_NAME}_inner.yml
+"#,
+        );
+
+        check_module_file(&outer).unwrap();
     }
 
     #[test]
