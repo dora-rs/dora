@@ -571,7 +571,7 @@ fn cli_topic_subscription_receives_binary_frames_immediately_after_subscribe_ack
 }
 
 /// When the dataflow finishes, the coordinator sends `topic_end` after the
-/// subscription's last frame. The CLI must deliver that frame and then end
+/// last frame it forwarded for the subscription. The CLI must deliver that frame and then end
 /// the subscription, so `dora topic echo` exits, even though the connection
 /// stays open.
 #[test]

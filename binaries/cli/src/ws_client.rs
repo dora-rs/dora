@@ -355,7 +355,8 @@ struct TopicBacklog {
     bytes: AtomicUsize,
     /// Frames dropped because the backlog was full.
     dropped: AtomicU64,
-    /// The coordinator told us the dataflow finished.
+    /// The coordinator told us the dataflow finished. Frames can still have
+    /// been dropped before that, see [`end_topic_subscription`].
     ended_cleanly: AtomicBool,
 }
 
@@ -411,7 +412,10 @@ impl TopicReceiver {
     }
 
     /// After disconnection, whether the coordinator signalled that the
-    /// dataflow finished.
+    /// dataflow finished, rather than the connection going away.
+    ///
+    /// This does not mean no frame was lost: the coordinator drops a
+    /// daemon's frames that arrive after the finish.
     pub fn ended_cleanly(&self) -> bool {
         self.backlog.ended_cleanly.load(Ordering::Acquire)
     }
@@ -448,9 +452,14 @@ pub(crate) fn topic_channel(limits: TopicBufferLimits) -> (TopicSubscriber, Topi
 }
 
 /// The coordinator's `topic_end` event: the subscription's dataflow has
-/// finished, and every frame for it has already been sent. Dropping the
-/// subscriber's sender lets its receiver drain the queued frames and then see
-/// the end, so `dora topic echo` exits instead of waiting forever.
+/// finished, and every frame the coordinator forwarded for it has already
+/// been sent. Dropping the subscriber's sender lets its receiver drain the
+/// queued frames and then see the end, so `dora topic echo` exits instead of
+/// waiting forever.
+///
+/// A daemon's last frames may still have been on their way to the
+/// coordinator at the finish. The coordinator drops those, so a clean end
+/// does not mean the stream was complete.
 fn end_topic_subscription(topic_subscribers: &mut TopicSubscribers, payload: &str) {
     #[derive(serde::Deserialize)]
     struct TopicEnd {

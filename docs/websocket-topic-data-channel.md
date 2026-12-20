@@ -128,8 +128,16 @@ event on the same connection:
 { "event": "topic_end", "payload": { "subscription_id": "7f1b3a00-..." } }
 ```
 
-It comes after every binary frame for that subscription, so the CLI can end
-the subscription on receipt: `dora topic echo` then exits instead of waiting.
+It comes after every binary frame the coordinator forwarded for that
+subscription, so the CLI can end the subscription on receipt: `dora topic
+echo` then exits instead of waiting.
+
+It does not mean that every message the dataflow published arrived. A
+daemon's last frames can still be on their way to the coordinator when the
+dataflow's finish reaches it, because the coordinator handles control events
+before topic frames. Frames that arrive after the finish find no running
+dataflow and are dropped, as on the relay path in general. A client must not
+treat `topic_end` as proof that it saw the complete stream.
 The subscriptions share the connection, which stays open for the others, so
 the connection closing cannot carry this signal.
 
@@ -348,7 +356,7 @@ For high-throughput topics (camera images, point clouds), the binary frame chann
 | Zenoh subscriber failure | Per-topic task | Warning log, task exits |
 | Binary frame too short (<16 bytes) | CLI session_loop | Warning log, frame dropped |
 | Unknown subscription UUID | CLI session_loop | Frame dropped silently |
-| Dataflow finished | Coordinator | `topic_end` event after the subscription's last frame; the CLI ends the subscription |
+| Dataflow finished | Coordinator | `topic_end` event after the last frame the coordinator forwarded; the CLI ends the subscription |
 | WS connection closed | Either side | All tasks aborted, pending acks get error |
 
 ---

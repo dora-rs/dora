@@ -516,6 +516,8 @@ The record node deliberately does *not* set `queue_policy: backpressure` on its 
 
 **Ctrl-C in `--proxy` mode:** the first press stops the recording and finalizes the file. A second press exits immediately with status `130`, for the case where finalizing is itself stuck (a full disk or a stalled network mount). The recording is flushed before finalizing, so an escalated exit costs only the file's footer — `dora replay` still reads it, as a recording that ends early.
 
+When the dataflow finishes, `--proxy` mode stops and finalizes the recording on its own. The daemons' last messages before the finish can be missing from it: the coordinator handles the finish ahead of topic data still on its way, and drops what arrives after.
+
 #### `dora replay`
 
 Replay a recorded `.drec` file by replacing source nodes with replay nodes. See [Debugging Guide](debugging.md#replaying-a-recording) for full workflows.
