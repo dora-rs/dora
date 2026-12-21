@@ -1182,9 +1182,10 @@ impl NodeUserConfig {
     /// Verify this config can be converted faithfully to Python objects.
     ///
     /// Unlike [`Self::to_json`], non-finite floats (`.inf`, `-.inf`, `.nan`)
-    /// are permitted because Python `float` represents them natively; YAML tags
-    /// and unhashable sequence/mapping keys are rejected with a JSON-pointer
-    /// path and without leaking the config value.
+    /// are permitted because Python `float` represents them natively; YAML tags,
+    /// unhashable sequence/mapping keys, and keys that YAML keeps apart but a
+    /// Python dict would merge (`1`, `1.0` and `true`) are rejected with a
+    /// JSON-pointer path and without leaking the config value.
     #[doc(hidden)]
     pub fn check_python_compatible(&self) -> Result<(), NodeUserConfigError> {
         let mut path = Vec::new();
@@ -1403,6 +1404,39 @@ fn yaml_value_to_json(
     }
 }
 
+/// A scalar mapping key as a Python dict compares it, where
+/// `True == 1 == 1.0` and `0 == -0.0`: YAML keeps such keys apart, but
+/// `pythonize` sets one dict entry for all of them, silently overwriting.
+#[derive(PartialEq, Eq, Hash)]
+enum PythonDictKey<'a> {
+    Null,
+    Int(i128),
+    /// A float with no integer equal to it, by its bits.
+    Float(u64),
+    Str(&'a str),
+}
+
+impl PythonDictKey<'_> {
+    /// `None` for NaN, which never equals another key.
+    fn number(n: &serde_yaml::Number) -> Option<Self> {
+        if let Some(i) = n.as_i64() {
+            return Some(Self::Int(i.into()));
+        }
+        if let Some(u) = n.as_u64() {
+            return Some(Self::Int(u.into()));
+        }
+        let f = n.as_f64()?;
+        if f.is_nan() {
+            None
+        } else if f.fract() == 0.0 && f.abs() < 2f64.powi(127) {
+            // exact: an integral float below 2^127 fits an i128
+            Some(Self::Int(f as i128))
+        } else {
+            Some(Self::Float(f.to_bits()))
+        }
+    }
+}
+
 fn check_yaml_python_compatible(
     value: &serde_yaml::Value,
     path: &mut Vec<String>,
@@ -1422,12 +1456,15 @@ fn check_yaml_python_compatible(
             Ok(())
         }
         serde_yaml::Value::Mapping(map) => {
+            let mut python_keys = std::collections::HashSet::new();
             for (key, item) in map {
-                let seg = match key {
-                    serde_yaml::Value::String(s) => s.clone(),
-                    serde_yaml::Value::Number(n) => n.to_string(),
-                    serde_yaml::Value::Bool(b) => b.to_string(),
-                    serde_yaml::Value::Null => "null".to_owned(),
+                let (seg, python_key) = match key {
+                    serde_yaml::Value::String(s) => (s.clone(), Some(PythonDictKey::Str(s))),
+                    serde_yaml::Value::Number(n) => (n.to_string(), PythonDictKey::number(n)),
+                    serde_yaml::Value::Bool(b) => {
+                        (b.to_string(), Some(PythonDictKey::Int(i128::from(*b))))
+                    }
+                    serde_yaml::Value::Null => ("null".to_owned(), Some(PythonDictKey::Null)),
                     serde_yaml::Value::Sequence(_)
                     | serde_yaml::Value::Mapping(_)
                     | serde_yaml::Value::Tagged(_) => {
@@ -1438,6 +1475,16 @@ fn check_yaml_python_compatible(
                         )));
                     }
                 };
+                if let Some(python_key) = python_key
+                    && !python_keys.insert(python_key)
+                {
+                    return Err(NodeUserConfigError(format!(
+                        "node config at `{}` has mapping keys that differ in YAML but are equal \
+                         in Python (such as `1`, `1.0` and `true`); a Python dict would keep \
+                         only one of their values",
+                        format_json_pointer(path)
+                    )));
+                }
                 path.push(seg);
                 let res = check_yaml_python_compatible(item, path);
                 path.pop();
@@ -3083,6 +3130,34 @@ nodes:
             let err = config.to_json().unwrap_err().to_string();
             assert!(err.contains(&format!("`{path}`")), "{yaml}: {err}");
             assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
+
+    /// Keys YAML keeps apart but a Python dict merges (`True == 1 == 1.0`)
+    /// would silently lose values in `Node.user_config()`.
+    #[test]
+    fn user_config_python_check_rejects_keys_python_merges() {
+        for (yaml, path) in [
+            ("{ 1: a, 1.0: b }", "/"),
+            ("{ 1: a, true: b }", "/"),
+            ("{ 0: a, false: b }", "/"),
+            ("{ 0: a, -0.0: b }", "/"),
+            ("{ outer: { 2: a, 2.0: b } }", "/outer"),
+            ("{ list: [{ 1.0: a, true: b }] }", "/list/0"),
+        ] {
+            let config = NodeUserConfig::from_yaml_text(yaml).unwrap();
+            let err = config.check_python_compatible().unwrap_err().to_string();
+            assert!(err.contains(&format!("`{path}`")), "{yaml}: {err}");
+        }
+        for yaml in [
+            "{ 1: a, '1': b, 1.5: c, 2: d, null: e, false: f }",
+            "{ .nan: a, 0: b, .inf: c }",
+            "{ 1e300: a, 18446744073709551615: b, -9223372036854775808: c }",
+        ] {
+            let config = NodeUserConfig::from_yaml_text(yaml).unwrap();
+            config
+                .check_python_compatible()
+                .unwrap_or_else(|err| panic!("{yaml}: {err}"));
         }
     }
 
