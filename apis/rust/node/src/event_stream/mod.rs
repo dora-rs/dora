@@ -4,7 +4,7 @@ use std::{
     pin::pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -251,6 +251,10 @@ pub struct EventStream {
     /// folds them in so callers see one number per input regardless of which
     /// transport the payload took (#3282).
     ingress_drops: HashMap<DataId, Arc<AtomicU64>>,
+    /// How many zenoh inputs that their arrival bound released are still in
+    /// `receiver` or `scheduler`. The node skips them when it gets to them, so
+    /// `is_empty` must not count them as pending (dora-rs/dora#4243).
+    released_waiting: Arc<AtomicUsize>,
     write_events_to: Option<WriteEventsTo>,
     start_timestamp: uhlc::Timestamp,
     use_scheduler: bool,
@@ -584,6 +588,7 @@ impl EventStream {
         // `drain_drop_counts` can read what the zenoh IO workers recorded.
         let mut ingress_drops: HashMap<DataId, Arc<AtomicU64>> = HashMap::new();
         let stop_enqueued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released_waiting = Arc::new(AtomicUsize::new(0));
         if let Some(session) = zenoh_session {
             use zenoh::Wait;
             use zenoh::qos::CongestionControl;
@@ -680,6 +685,7 @@ impl EventStream {
                         input,
                         ingress_drops_cb.clone(),
                         stop_enqueued.clone(),
+                        released_waiting.clone(),
                     );
                     let decoder = decoder.clone();
                     let first_undecodable_cb = first_undecodable.clone();
@@ -941,6 +947,7 @@ impl EventStream {
             clock,
             scheduler,
             ingress_drops,
+            released_waiting,
             write_events_to,
             use_scheduler,
             scheduler_maybe_nonempty: false,
@@ -1269,8 +1276,13 @@ impl EventStream {
 
     /// Check if there are any buffered events in the scheduler, the
     /// receiver, or the passthrough buffer used by pattern-aware helpers.
+    ///
+    /// Zenoh inputs that their arrival bound released are never delivered, so
+    /// they don't count: a stream that holds only those is empty.
     pub fn is_empty(&self) -> bool {
-        self.pending_passthrough.is_empty() && self.scheduler.is_empty() && self.receiver.is_empty()
+        self.pending_passthrough.is_empty()
+            && self.scheduler.len() + self.receiver.len()
+                <= self.released_waiting.load(Ordering::Acquire)
     }
 
     /// Returns and resets the accumulated drop counts per input ID.
@@ -4980,6 +4992,7 @@ mod tests {
             &input_with_queue_size(queue_size),
             dropped,
             Arc::default(),
+            events.released_waiting.clone(),
         )
         .unwrap();
         (node, events, tx, bound)
@@ -5051,6 +5064,7 @@ mod tests {
                 &input_with_queue_size(10),
                 Arc::default(),
                 Arc::default(),
+                events.released_waiting.clone(),
             )
             .unwrap();
 
@@ -5165,6 +5179,52 @@ mod tests {
         drop(tx);
         let received = receive_with_recv(&mut events);
         assert_eq!(input_values(&received, &cam), [Some(2)]);
+    }
+
+    /// A stream that holds only inputs their arrival bound released has
+    /// nothing to deliver, so `is_empty` reports it empty, whether the released
+    /// message still waits in the channel or was already moved into the
+    /// scheduler (dora-rs/dora#4243).
+    #[test]
+    fn is_empty_ignores_released_inputs() {
+        use arrow::array::Array;
+        for absorb_first in [false, true] {
+            let cam = DataId::from("cam".to_string());
+            let (_node, mut events, tx, bound) = stream_with_arrival_bound(&cam, 1, 16);
+            arrive(&events, &tx, &bound, &cam, 1, MetadataParameters::new());
+            if absorb_first {
+                events.absorb_ready_events();
+            }
+            assert!(!events.is_empty(), "message 1 is still deliverable");
+
+            // Message 2 releases message 1 but hasn't reached the channel yet.
+            let metadata = Metadata::new(uhlc::HLC::default().new_timestamp());
+            let (data, waiting) = bound.wrap(
+                arrow::array::Int32Array::from(vec![2]).into_data(),
+                &metadata,
+            );
+            bound.admit(waiting.unwrap());
+            assert!(
+                events.is_empty(),
+                "only a released message is left (absorb_first: {absorb_first})"
+            );
+
+            tx.try_send(EventItem::ZenohInput {
+                id: cam.clone(),
+                metadata: Arc::new(metadata),
+                data,
+            })
+            .unwrap();
+            assert!(!events.is_empty(), "message 2 is deliverable");
+
+            let received = events.recv_timeout(Duration::from_millis(100));
+            assert_eq!(
+                input_values(received.as_slice(), &cam),
+                [Some(2)],
+                "absorb_first: {absorb_first}"
+            );
+            assert!(events.is_empty(), "everything was delivered or skipped");
+        }
     }
 
     /// An input queued when `Stop` is delivered is still delivered after it:

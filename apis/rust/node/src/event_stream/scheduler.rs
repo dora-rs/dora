@@ -315,6 +315,11 @@ impl<E: ParamKeyed> KeyedQueue<E> {
         self.events.is_empty() && self.params.is_empty()
     }
 
+    /// The number of entries, parameter changes included.
+    pub(crate) fn len(&self) -> usize {
+        self.events.len() + self.params.len()
+    }
+
     /// Add `event` at the back. A parameter change of a key with a pending
     /// change replaces that change in place instead.
     pub(crate) fn push(&mut self, event: E) {
@@ -394,11 +399,6 @@ impl<E: ParamKeyed> KeyedQueue<E> {
 
 #[cfg(test)]
 impl<E> KeyedQueue<E> {
-    /// The number of entries, parameter changes included.
-    pub(crate) fn len(&self) -> usize {
-        self.events.len() + self.params.len()
-    }
-
     /// All entries, parameter changes included, in position order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &E> {
         let mut events = self.events.iter().peekable();
@@ -751,6 +751,16 @@ impl Scheduler {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.non_input.is_empty() && !inputs_queued(&self.event_queues)
+    }
+
+    /// The number of queued events, inputs and control events alike.
+    pub(crate) fn len(&self) -> usize {
+        self.non_input.len()
+            + self
+                .event_queues
+                .values()
+                .map(|(_size, queue)| queue.len())
+                .sum::<usize>()
     }
 }
 
