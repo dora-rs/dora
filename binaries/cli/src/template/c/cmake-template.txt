@@ -46,7 +46,7 @@ else()
     ExternalProject_Add(Dora
         PREFIX ${CMAKE_CURRENT_BINARY_DIR}/dora
         GIT_REPOSITORY https://github.com/dora-rs/dora.git
-        GIT_TAG main
+        GIT_TAG __DORA_GIT_TAG__
         BUILD_IN_SOURCE True
         CONFIGURE_COMMAND ""
         BUILD_COMMAND

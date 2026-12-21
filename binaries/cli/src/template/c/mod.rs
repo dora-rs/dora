@@ -78,7 +78,8 @@ fn create_cmakefile(root: PathBuf, use_path_deps: bool) -> Result<(), eyre::ErrR
         CMAKEFILE.replace("__DORA_PATH__", &super::workspace_dir()?)
     } else {
         CMAKEFILE.replace("__DORA_PATH__", "")
-    };
+    }
+    .replace("__DORA_GIT_TAG__", super::DORA_GIT_TAG);
 
     let cmake_path = root.join("CMakeLists.txt");
     fs::write(&cmake_path, cmake_file)
@@ -131,7 +132,8 @@ fn create_node_cmakefile(
         NODE_CMAKE
             .replace("___name___", name)
             .replace("__DORA_PATH__", "")
-    };
+    }
+    .replace("__DORA_GIT_TAG__", super::DORA_GIT_TAG);
 
     let cmake_path = root.join("CMakeLists.txt");
     fs::write(&cmake_path, cmake_content)
