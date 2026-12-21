@@ -32,11 +32,7 @@ impl Executable for Graph {
 fn create(dataflow: std::path::PathBuf, mermaid: bool, open: bool) -> eyre::Result<()> {
     if mermaid {
         let visualized = visualize_as_mermaid(&dataflow)?;
-        println!("{visualized}");
-        println!(
-            "Paste the above output on https://mermaid.live/ or in a \
-            ```mermaid code block on GitHub to display it."
-        );
+        write_mermaid(&visualized, &mut std::io::stdout(), &mut std::io::stderr())?;
     } else {
         let html = visualize_as_html(&dataflow)?;
 
@@ -79,6 +75,23 @@ fn create(dataflow: std::path::PathBuf, mermaid: bool, open: bool) -> eyre::Resu
     Ok(())
 }
 
+/// Writes only the diagram to `out`, so that it can be redirected to a file or
+/// piped into another tool. The usage hint goes to `hint_out`.
+fn write_mermaid(
+    visualized: &str,
+    out: &mut impl Write,
+    hint_out: &mut impl Write,
+) -> eyre::Result<()> {
+    writeln!(out, "{visualized}").context("failed to write Mermaid diagram")?;
+    writeln!(
+        hint_out,
+        "Paste the above output on https://mermaid.live/ or in a \
+        ```mermaid code block on GitHub to display it."
+    )
+    .context("failed to write usage hint")?;
+    Ok(())
+}
+
 pub fn visualize_as_html(dataflow: &Path) -> eyre::Result<String> {
     let mermaid = visualize_as_mermaid(dataflow)?;
     Ok(MERMAID_TEMPLATE.replacen("____insert____", &mermaid, 1))
@@ -99,4 +112,20 @@ pub fn visualize_as_mermaid(dataflow: &Path) -> eyre::Result<String> {
         .context("failed to visualize descriptor")?;
 
     Ok(visualized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mermaid_output_contains_only_the_diagram() {
+        let diagram = "flowchart TB\n  a -- out --> b";
+        let (mut out, mut hint) = (Vec::new(), Vec::new());
+
+        write_mermaid(diagram, &mut out, &mut hint).unwrap();
+
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{diagram}\n"));
+        assert!(String::from_utf8(hint).unwrap().contains("mermaid.live"));
+    }
 }
