@@ -1636,13 +1636,10 @@ def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]
 # values, the dropped-log-lines field. A node of one release reads what a
 # node of another wrote, and `cargo-semver-checks` sees a removed constant
 # but not a changed value.
-PUB_STR_CONST_RE = re.compile(
-    r"((?:#\[[^\]]*\]\s*)*)\bpub\s+const\s+(\w+)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*$"
-)
 # The start of every `pub const NAME: &str = `, to find values that are not
 # literals.
 PUB_STR_DECL_RE = re.compile(r"\bpub\s+const\s+(\w+)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*")
-STR_LITERAL_OR_MACRO_RE = re.compile(r'(?:r#*)?"|\w+\s*!')
+MACRO_CALL_RE = re.compile(r"\w+\s*!")
 
 
 RUST_ESCAPE_RE = re.compile(r"\\(?:\n[ \t\n\r]*|x([0-9a-fA-F]{2})|u\{([0-9a-fA-F_]+)\}|(.))", re.DOTALL)
@@ -1682,24 +1679,24 @@ def parse_str_consts(files: dict[str, str]) -> dict[str, str]:
         src = strip_cfg_test_modules(lex_rust(text))
         module = "::".join(Path(rel).with_suffix("").parts)
         scopes = item_scopes(src.masked, src.code)
+        literals = {start: (end, value) for start, end, value in src.strings}
         for decl in PUB_STR_DECL_RE.finditer(src.masked):
-            if not STR_LITERAL_OR_MACRO_RE.match(src.masked, decl.end()):
-                key = "::".join([module, *enclosing_scopes(scopes, decl.start()), decl.group(1)])
+            at = decl.start()
+            name = "::".join([module, *enclosing_scopes(scopes, at), decl.group(1)])
+            if MACRO_CALL_RE.match(src.masked, decl.end()):
+                continue
+            end, value = literals.get(decl.end(), (None, None))
+            # Comments are blanked in `masked`, so only the `;` may follow.
+            if end is None or not src.masked[end:].lstrip().startswith(";"):
                 raise ValueError(
-                    f"`{key}` is not a string literal; write the value out so the "
+                    f"`{name}` is not a string literal; write the value out so the "
                     "gate can check it (a #[deprecated] alias too)"
                 )
-        for start, end, value in src.strings:
-            if not src.masked[end : end + 8].lstrip().startswith(";"):
-                continue
-            if match := PUB_STR_CONST_RE.search(src.code[max(0, start - 300) : start]):
-                # Compare what the program sees, not how the source spells it.
-                if src.code[start] == '"':
-                    value = unescape_rust(value)
-                name = "::".join([module, *enclosing_scopes(scopes, start), match.group(2)])
-                attrs, _ = collect_attribute_run(match.group(1), 0)
-                scope_cfgs = enclosing_cfgs(scopes, start)
-                add_unique(consts, cfgs, name, [*scope_cfgs, *attrs], value, in_fn(scopes, start))
+            # Compare what the program sees, not how the source spells it.
+            if src.code[decl.end()] == '"':
+                value = unescape_rust(value)
+            scope_cfgs = [*enclosing_cfgs(scopes, at), *preceding_cfgs(src.code, at)]
+            add_unique(consts, cfgs, name, scope_cfgs, value, in_fn(scopes, at))
     return consts
 
 

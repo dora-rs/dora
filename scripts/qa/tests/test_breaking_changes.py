@@ -429,8 +429,17 @@ class StrConstTest(unittest.TestCase):
         findings = diff_str_consts(parse_str_consts(self.OLD), parse_str_consts(new))
         self.assertEqual([f.level for f in findings], [WARN])
 
+    def test_comments_and_line_breaks_around_a_literal(self):
+        for value in ['"x" /* key */', '"x" // key\n', '\n    "x"\n        ']:
+            self.assertEqual(
+                parse_str_consts({"m.rs": f"pub const A: &str = {value};\n"}), {"m::A": "x"}, value
+            )
+
     def test_a_value_that_is_not_a_literal_fails_loudly(self):
-        for value in ["NEW", "super::NEW", "Self::K", "<F>::K", "::dora_message::A", "(A)"]:
+        for value in [
+            "NEW", "super::NEW", "Self::K", "<F>::K", "::dora_message::A", "(A)",
+            '"  x ".trim_ascii()', '["a", "b"][0]',
+        ]:
             with self.assertRaises(ValueError, msg=value):
                 parse_str_consts({"m.rs": f"pub const OLD: &str = {value};\n"})
 
