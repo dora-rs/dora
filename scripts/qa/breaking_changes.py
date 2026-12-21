@@ -107,6 +107,29 @@ class Baseline:
                 return text, self.fallback
         return None, None
 
+    def read_many(self, rels: list[str]) -> dict[str, str]:
+        """Contents of each of `rels` at the baseline ref, in one git call;
+        a path the ref lacks is left out."""
+        if not rels:
+            return {}
+        proc = subprocess.run(
+            ["git", "-C", str(self.root), "cat-file", "--batch"],
+            input="".join(f"{self.ref}:{rel}\n" for rel in rels).encode(),
+            capture_output=True,
+            check=True,
+        )
+        out, pos, files = proc.stdout, 0, {}
+        for rel in rels:
+            header_end = out.index(b"\n", pos)
+            header = out[pos:header_end].split()
+            pos = header_end + 1
+            if header[-1] == b"missing":
+                continue
+            size = int(header[2])
+            files[rel] = out[pos : pos + size].decode("utf-8", errors="replace")
+            pos += size + 1  # the contents are followed by a newline
+        return files
+
     def list_dir(self, rel: str) -> list[str]:
         """Paths under `rel` at the baseline ref (recursive, repo-relative)."""
         proc = subprocess.run(
@@ -215,6 +238,110 @@ def balanced_block(
             if depth == 0:
                 return text[open_idx + 1 : i], i + 1
     raise ValueError(f"unbalanced {open_ch}{close_ch}")
+
+
+@dataclass
+class RustSource:
+    """A Rust file with its comments blanked out, plus a second copy in which
+    the contents of string and char literals are blanked as well.
+
+    Both keep every character's offset (and every newline), so a position
+    found in `masked` -- where a brace or a `fn` inside a string can no longer
+    mislead a bracket count or a regex -- indexes `code` and the original
+    file alike. `strings` holds each string literal as `(start, end,
+    contents)`, `start..end` covering the quotes too.
+    """
+
+    code: str
+    masked: str
+    strings: list[tuple[int, int, str]]
+
+    def line_of(self, pos: int) -> int:
+        return self.code.count("\n", 0, pos) + 1
+
+
+LEX_TOKEN_RE = re.compile(r"""//|/\*|\b[bc]?r(#*)"|"|'""")
+BLOCK_COMMENT_RE = re.compile(r"/\*|\*/")
+
+
+def lex_rust(text: str) -> RustSource:
+    """Blank comments (nested block comments included) and literal contents.
+
+    A small lexer rather than regexes, because the two go wrong in each
+    other's company: `"http://..."` looks like a comment and `'{'` like an
+    opening brace.
+    """
+    code, masked = list(text), list(text)
+    strings: list[tuple[int, int, str]] = []
+    n, i = len(text), 0
+
+    def blank(start: int, end: int, *, keep_code: bool) -> None:
+        piece = re.sub(r"[^\n]", " ", text[start:end])
+        masked[start:end] = piece
+        if not keep_code:
+            code[start:end] = piece
+
+    while (token := LEX_TOKEN_RE.search(text, i)) is not None:
+        i, kind = token.start(), token.group(0)
+        if kind == "//":
+            end = text.find("\n", i)
+            end = n if end == -1 else end
+            blank(i, end, keep_code=False)
+            i = end
+        elif kind == "/*":
+            depth, j = 1, i + 2
+            while depth and (m := BLOCK_COMMENT_RE.search(text, j)):
+                depth += 1 if m.group(0) == "/*" else -1
+                j = m.end()
+            j = j if not depth else n
+            blank(i, j, keep_code=False)
+            i = j
+        elif kind.endswith('"') and kind != '"':  # a raw string, r#"..."#
+            hashes = token.group(1)
+            close = text.find('"' + hashes, token.end())
+            end = n if close == -1 else close
+            strings.append((i, min(n, end + 1 + len(hashes)), text[token.end() : end]))
+            blank(token.end(), end, keep_code=True)
+            i = min(n, end + 1 + len(hashes))
+        elif kind == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            end = min(j, n)
+            strings.append((i, min(n, end + 1), text[i + 1 : end]))
+            blank(i + 1, end, keep_code=True)
+            i = end + 1
+        else:
+            # A char literal ('x', '\n', '\u{7b}'), not a lifetime ('a).
+            if text[i + 1 : i + 2] == "\\":
+                close = text.find("'", i + 3)
+            elif text[i + 2 : i + 3] == "'":
+                close = i + 2
+            else:
+                close = -1
+            if close == -1:
+                i += 1
+            else:
+                blank(i + 1, close, keep_code=True)
+                i = close + 1
+    return RustSource("".join(code), "".join(masked), strings)
+
+
+def test_code_spans(src: RustSource) -> tuple[list[tuple[int, int]], list[str]]:
+    """Spans of `#[cfg(test)] mod name { ... }` blocks, and the names of
+    `#[cfg(test)] mod name;` declarations, whose bodies live in other files."""
+    spans, external = [], []
+    for match in re.finditer(
+        r"#\[cfg\(\s*(?:test|all\((?![^\]]*\b(?:not|any)\s*\()[^\]]*\btest\b[^\]]*\))\s*\)\]\s*(?:#\[[^\]]*\]\s*)*"
+        r"(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*([{;])",
+        src.masked,
+    ):
+        if match.group(2) == ";":
+            external.append(match.group(1))
+        else:
+            _, end = balanced_block(src.masked, match.end() - 1)
+            spans.append((match.start(), end))
+    return spans, external
 
 
 def split_top_level(text: str, sep: str = ",") -> list[str]:
@@ -1024,19 +1151,73 @@ def normalize_member(entry: str, postcard: bool = False) -> str:
     return entry + suffix
 
 
-def strip_cfg_test_modules(text: str) -> str:
-    """Drop `#[cfg(test)] mod ... { ... }` blocks.
+def blank_spans(src: RustSource, spans: list[tuple[int, int]]) -> RustSource:
+    """`src` with `spans` blanked in both copies, offsets unchanged."""
+    code, masked = list(src.code), list(src.masked)
+    for start, end in spans:
+        for j in range(start, end):
+            if code[j] != "\n":
+                code[j] = masked[j] = " "
+    kept = [s for s in src.strings if not any(a <= s[0] < b for a, b in spans)]
+    return RustSource("".join(code), "".join(masked), kept)
+
+
+def strip_cfg_test_modules(src: RustSource) -> RustSource:
+    """Blank `#[cfg(test)] mod ... { ... }` blocks.
 
     Test modules define serde types of their own -- `bulk_bytes.rs` has six --
     and they are not the wire protocol. Left in, deleting a test fixture would
     be reported as a protocol break.
     """
-    while True:
-        match = re.search(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+\w+\s*\{", text)
-        if not match:
-            return text
-        _, end = balanced_block(text, match.end() - 1)
-        text = text[: match.start()] + text[end:]
+    return blank_spans(src, test_code_spans(src)[0])
+
+
+def _body_start(masked: str, i: int) -> int | None:
+    """Index of the `{` that opens the item whose header starts at `i`, or
+    None if a `;` ends it first. Brackets are skipped, so the `;` of an array
+    type (`fn f(x: [u8; 4])`) does not end the header."""
+    depth = 0
+    for j in range(i, len(masked)):
+        ch = masked[j]
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif depth == 0 and ch == "{":
+            return j
+        elif depth == 0 and ch == ";":
+            return None
+    return None
+
+
+def item_scopes(masked: str) -> list[tuple[int, int, str]]:
+    """`(start, end, name)` of every `fn` body and `impl` block, nested ones
+    included. An `impl` is named after its self type (`impl Deserialize for
+    Raw` -> `Raw`), so `fn deserialize` in two impls of one module differ."""
+    scopes = []
+    # An `impl` block starts its line; this keeps out `-> impl Trait`.
+    item_re = r"\bfn\s+(\w+)|^[ \t]*(?:unsafe\s+)?impl\b"
+    for match in re.finditer(item_re, masked, flags=re.MULTILINE):
+        brace = _body_start(masked, match.end())
+        if brace is None:
+            continue  # a declaration without a body (trait method, extern fn)
+        if match.group(1):
+            name = match.group(1)
+        else:
+            header = masked[match.end() : brace].replace("->", "  ")
+            header = re.sub(r"<[^<>]*>", "", re.sub(r"<[^<>]*>", "", header))
+            target = re.findall(r"\bfor\s+([\w:]+)", header) or re.findall(r"[\w:]+", header)
+            if not target:
+                continue
+            name = target[0].split("::")[-1]
+        _, end = balanced_block(masked, brace)
+        scopes.append((brace, end, name))
+    return scopes
+
+
+def enclosing_scopes(scopes: list[tuple[int, int, str]], pos: int) -> list[str]:
+    """Names of the `impl`s and `fn`s around `pos`, outermost first."""
+    return [name for start, end, name in scopes if start < pos < end]
 
 
 ITEM_RE = re.compile(
@@ -1061,7 +1242,8 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
     """
     types: dict[str, dict] = {}
     for rel, text in sorted(files.items()):
-        text = strip_cfg_test_modules(strip_rust_comments(text))
+        src = strip_cfg_test_modules(lex_rust(text))
+        text, scopes = src.code, item_scopes(src.masked)
         # Full relative path, not just the stem: two `mod.rs`-style files in
         # different subdirectories would otherwise collide and one would
         # silently overwrite the other, shrinking the checked set on both
@@ -1109,7 +1291,17 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
             else:
                 members = []
                 i = rest
-            types[f"{module}::{name}"] = {
+            # A type declared inside a function -- an overlay that reads one
+            # key out of a message, a shadow struct that writes one beside it
+            # -- is named after the impls and functions around it: two
+            # functions in one module may each declare a `BuildOverlay`, and
+            # under the bare name the second would silently replace the first.
+            # `diff_wire_types` still pairs it with its old self when it moves
+            # (see `pair_moved_types`).
+            key = "::".join([module, *enclosing_scopes(scopes, item.start()), name])
+            if key in types:
+                raise ValueError(f"two serde types are both named `{key}`")
+            types[key] = {
                 "kind": kind,
                 "members": members,
                 "container": serde_wire_attrs(joined),
@@ -1143,6 +1335,31 @@ def read_wire_sources(root: Path) -> dict[str, str]:
     return {str(p.relative_to(base)): p.read_text() for p in base.rglob("*.rs")}
 
 
+def pair_moved_types(old: dict[str, dict], new: dict[str, dict]) -> dict[str, dict]:
+    """`new`, with a type that only changed scope renamed back to its old key.
+
+    A type declared in a function is keyed by that function's name, so
+    hoisting it to module level, or renaming the function, would otherwise
+    read as one type removed and another added -- and the type would not be
+    compared with its old self. A gone key is paired with a new one of the
+    same module and type name when exactly one candidate on each side fits.
+    """
+
+    def bare(name: str) -> tuple[str, str]:
+        parts = name.split("::")
+        return parts[0], parts[-1]
+
+    gone = [name for name in old if name not in new]
+    added = [name for name in new if name not in old]
+    renamed = {}
+    for name in gone:
+        fits = [a for a in added if bare(a) == bare(name)]
+        rivals = [g for g in gone if bare(g) == bare(name)]
+        if len(fits) == 1 and len(rivals) == 1:
+            renamed[fits[0]] = name
+    return {renamed.get(name, name): value for name, value in new.items()}
+
+
 def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]:
     """Findings between two `parse_wire_types` results."""
     findings: list[Finding] = []
@@ -1157,6 +1374,7 @@ def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]
     def respell(member: str) -> str:
         return PREDECESSOR_NAME_RE.sub(lambda m: PREDECESSOR_NAMES[m.group(1)], member)
 
+    new = pair_moved_types(old, new)
     old = {**old, **{name: old[pred] for name, pred in substituted.items()}}
     new = {
         **new,
@@ -1259,6 +1477,443 @@ def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]
                     f"frozen reference for `{name}` and must stay as released",
                 )
             )
+    return findings
+
+
+# --------------------------------------------------------------------------
+# Surface 4b: JSON keys built by hand, outside every serde type
+# --------------------------------------------------------------------------
+
+# Where dora's components put a key into a JSON message, or take one out of
+# it, with their own hands: `map.insert("key".into(), ..)` beside a
+# serialized enum, `json!({"key": ..})`, `value["key"] = ..`, JSON text in a
+# string (`format!(r#"{{"id":"{id}","method":"daemon_event",..}}"#)`), and
+# the `.get("key")` / `.remove("key")` that read such a key back. The
+# postcard surface above reads the serde types of `dora-message` and cannot
+# see these keys, yet an older peer depends on them exactly as on a serde
+# field: a coordinator that stops reading `user_configs` silently drops what
+# an older CLI sends.
+#
+# Only these crates are scanned: the ones that talk to each other across
+# releases. Extensions, runtimes and bridges are outside the 1.x guarantee
+# (docs/api-rust.md), and a key in another crate is not seen at all. Serde
+# types declared outside `dora-message`, keys held in a constant of another
+# file, and values other than the `"method"` of JSON text are not checked.
+JSON_KEY_SOURCES = {
+    "libraries/message/src": "dora-message",
+    "binaries/coordinator/src": "dora-coordinator",
+    "binaries/daemon/src": "dora-daemon",
+    "binaries/cli/src": "dora-cli",
+    "apis/rust/node/src": "dora-node-api",
+}
+
+# Every key the scan finds written by hand is classified here, per file: in
+# JSON_WIRE_WRITES if a dora component of another release reads it, in
+# NOT_WIRE_JSON if it never leaves one component or one release. An
+# unclassified key fails the gate, so a new one cannot slip in unseen, and a
+# known name written in a new file has to be classified again. A key spelled
+# `name=value` is the value of a key in JSON text, such as the `method` that
+# tells the daemon what a frame is.
+_MSG = "libraries/message/src/cli_to_coordinator.rs"
+_HELLO = "binaries/coordinator/src/ws_control.rs"
+_DAEMON_LOG = "binaries/daemon/src/spawn/prepared.rs"
+_NODE_LOG = "apis/rust/node/src/node/mod.rs"
+_ENVELOPE = "WS envelope, coordinator <-> daemon"
+JSON_WIRE_WRITES: dict[tuple[str, str], str] = {
+    (_MSG, "path_fallbacks"): "beside `ControlRequest::Build`/`Start`, CLI -> coordinator",
+    (_MSG, "user_configs"): "beside `ControlRequest::Build`/`Start`, CLI -> coordinator",
+    (_MSG, "user_config"): "beside `ControlRequest::AddNode`/`ReplaceNode`, CLI -> coordinator",
+    (_HELLO, "supports_node_config"): "in `ControlRequestReply::HelloOk`, coordinator -> CLI",
+    # Replies of the public WebSocket control protocol
+    # (docs/websocket-control-plane.md); the dora CLI does not read them, other
+    # WS clients may.
+    (_HELLO, "subscribed"): "log-subscribe reply, coordinator -> WS clients",
+    (_HELLO, "unsubscribed"): "topic-unsubscribe reply, coordinator -> WS clients",
+    (_HELLO, "subscription_id"): "topic-unsubscribe reply, coordinator -> WS clients",
+    # The `WsResponse` envelope, written as text to skip a `Value` round trip.
+    (_HELLO, "id"): "`WsResponse` envelope, coordinator -> CLI",
+    (_HELLO, "result"): "`WsResponse` envelope, coordinator -> CLI",
+    (_HELLO, "error"): "`WsResponse` envelope, coordinator -> CLI",
+    # The request envelope that the coordinator and the daemon write as text
+    # and read through serde mirrors of their own; `method` says whether the
+    # frame expects a reply.
+    **{
+        (path, key): _ENVELOPE
+        for path in (
+            "binaries/coordinator/src/state.rs",
+            "binaries/coordinator/src/ws_daemon.rs",
+            "binaries/daemon/src/coordinator.rs",
+        )
+        for key in ("id", "method", "params", "method=daemon_event")
+    },
+    ("binaries/coordinator/src/state.rs", "method=daemon_command"): _ENVELOPE,
+    # The structured log line `DoraNode::log_with_fields` prints; the daemon
+    # parses it (`LogMessageHelper`), and the node and the daemon may come
+    # from different releases.
+    **{
+        (_NODE_LOG, key): "structured log line, node -> daemon"
+        for key in ("timestamp", "level", "node_id", "message", "target", "fields")
+    },
+    # The daemon's per-node JSONL log file. `dora logs` reads it back, from
+    # disk or through the coordinator, also when an older daemon wrote it.
+    **{
+        (_DAEMON_LOG, key): "JSONL node log file, daemon -> `dora logs`"
+        for key in ("ts", "level", "node", "msg", "target", "fields")
+    },
+    (_DAEMON_LOG, "stream"): "JSONL node log file, daemon -> `dora logs` (not parsed today)",
+}
+
+# The places where a wire key is read by hand. A read of a key whose name is
+# in JSON_WIRE_WRITES must be listed here or in NOT_WIRE_JSON; one listed
+# here must stay, or what older peers send is dropped.
+_CLI_LOG = "binaries/cli/src/output.rs"
+JSON_WIRE_READS: dict[tuple[str, str], str] = {
+    (_MSG, "path_fallbacks"): "coordinator side of `ControlRequest::from_wire_value`",
+    (_MSG, "user_configs"): "coordinator side of `ControlRequest::from_wire_value`",
+    (_MSG, "user_config"): "coordinator side of `ControlRequest::from_wire_value`",
+    ("binaries/cli/src/ws_client.rs", "supports_node_config"): "CLI side of the Hello handshake",
+    **{
+        (_CLI_LOG, key): "`parse_jsonl_line`, the daemon's JSONL log file"
+        for key in ("ts", "level", "node", "msg", "target", "fields")
+    },
+}
+
+_INTEGRATION_TESTING = (
+    "integration-testing input/output files; read back through the serde "
+    "types of `integration_testing_format`, which the wire surface checks"
+)
+_TRACING_FIELDS = "fields of a tracing event, read as a fallback for `LogMessage`"
+# Keys the scan finds that never travel between dora components of different
+# releases, with the reason. A key of `*` covers every key in that file.
+NOT_WIRE_JSON: dict[tuple[str, str], str] = {
+    ("binaries/coordinator/src/ws_daemon.rs", "ws_error"): (
+        "passed between tasks of one coordinator process"
+    ),
+    ("binaries/cli/src/command/recording/export/foxglove.rs", "*"): (
+        "a Foxglove export file (`dora recording export`), read by Foxglove"
+    ),
+    ("binaries/cli/src/command/topic/echo.rs", "*"): "`dora topic echo` output for people",
+    **{
+        ("binaries/cli/src/command/replay.rs", key): (
+            "a node of the dataflow YAML that `dora replay` rewrites; the YAML "
+            "schema surface checks it"
+        )
+        for key in ("path", "env", "id")
+    },
+    ("binaries/cli/src/command/record.rs", "id"): (
+        "a node of the dataflow YAML that `dora record` reads; the YAML schema "
+        "surface checks it"
+    ),
+    (_NODE_LOG, "fields_dropped"): "no dora component reads it; a hint for people",
+    ("apis/rust/node/src/daemon_connection/json_to_arrow.rs", "inner"): (
+        "wraps a JSON value in-process before Arrow decoding"
+    ),
+    **{
+        ("apis/rust/node/src/daemon_connection/node_integration_testing.rs", key): (
+            _INTEGRATION_TESTING
+        )
+        for key in ("id", "time_offset_secs", "data", "data_type", "inner")
+    },
+    **{
+        ("apis/rust/node/src/event_stream/mod.rs", key): _INTEGRATION_TESTING
+        for key in ("id", "type", "time_offset_secs", "metadata", "recording_status", "events")
+    },
+    **{
+        ("libraries/message/src/common.rs", key): _TRACING_FIELDS
+        for key in ("node_id", "message", "target")
+    },
+}
+
+# Context around a key token. `before` is matched against the code just
+# ahead of it with trailing whitespace removed, so deep indentation cannot
+# push the method name out of sight.
+JSON_WRITE_BEFORE_RE = re.compile(r"\.\s*insert\s*\($")
+# `.insert("key".into(), ..)` and its spellings: a JSON object's keys are
+# owned `String`s, so a bare `.insert("key")` is a set of `&str`, not JSON.
+JSON_WRITE_AFTER_RE = re.compile(r"\s*\.\s*(?:into|to_string|to_owned)\s*\(\s*\)\s*,")
+JSON_WRITE_FROM_BEFORE_RE = re.compile(r"\.\s*insert\s*\(\s*String\s*::\s*from\s*\($")
+JSON_READ_BEFORE_RE = re.compile(r"\.\s*(?:get|get_mut|remove|contains_key)\s*\($")
+# `value["key"]`: an index right after an expression, not an array literal
+# (`vec!["key"]`, `&["key"]`) or a slice pattern (`["key"] =>`).
+JSON_INDEX_BEFORE_RE = re.compile(r"[\w)\]]\[$")
+JSON_INDEX_ASSIGN_RE = re.compile(r"\s*\]\s*=(?![=>])")
+JSON_MACRO_RE = re.compile(r"\bjson\s*!\s*([({\[])")
+# A key in JSON text: `"key":` in a raw string, `\"key\":` in a plain one,
+# with its value when that is a plain string.
+JSON_TEXT_KEY_RE = re.compile(r'\\?"([A-Za-z_][\w-]*)\\?"\s*:\s*(?:\\?"([A-Za-z_][\w-]*)\\?")?')
+JSON_TEXT_VALUE_KEYS = {"method"}
+JSON_KEY_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+LOCAL_STR_CONST_RE = re.compile(r"\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*$")
+
+
+@dataclass
+class JsonKeyScan:
+    """`(file, key) -> lines` of the keys written and read by hand."""
+
+    writes: dict[tuple[str, str], list[int]] = field(default_factory=dict)
+    reads: dict[tuple[str, str], list[int]] = field(default_factory=dict)
+
+
+def json_key_crate(rel: str) -> str | None:
+    return next(
+        (name for prefix, name in JSON_KEY_SOURCES.items() if rel.startswith(prefix + "/")),
+        None,
+    )
+
+
+def is_test_file(rel: str) -> bool:
+    path = Path(rel)
+    return "tests" in path.parts[:-1] or path.name == "tests.rs" or path.stem.endswith("_tests")
+
+
+def test_module_files(rel: str, names: list[str]) -> list[str]:
+    """The files that `#[cfg(test)] mod name;` in `rel` points at."""
+    path = Path(rel)
+    parent = path.parent if path.name in ("lib.rs", "main.rs", "mod.rs") else path.with_suffix("")
+    return [
+        candidate.as_posix()
+        for name in names
+        for candidate in (parent / f"{name}.rs", parent / name / "mod.rs")
+    ]
+
+
+def key_tokens(src: RustSource) -> list[tuple[int, int, str]]:
+    """String literals, plus each use of a `const NAME: &str = "..."` that
+    the same file declares -- so moving a key into a constant is not read as
+    the key going away."""
+    tokens = list(src.strings)
+    consts = {}
+    for start, end, value in src.strings:
+        if match := LOCAL_STR_CONST_RE.search(src.masked[max(0, start - 120) : start]):
+            consts[match.group(1)] = (start, value)
+    for name, (defined_at, value) in consts.items():
+        for use in re.finditer(rf"\b{name}\b", src.masked):
+            if not defined_at - 120 < use.start() < defined_at:
+                tokens.append((use.start(), use.end(), value))
+    return tokens
+
+
+def scan_json_keys(files: dict[str, str]) -> JsonKeyScan:
+    """Hand-built JSON keys in `files`, keyed by repo-relative path.
+
+    Test code is left out: `#[cfg(test)]` modules, the files they point at,
+    and files under a `tests` directory or named `tests.rs`/`*_tests.rs`.
+    """
+    scan = JsonKeyScan()
+    sources = {
+        rel: lex_rust(text)
+        for rel, text in files.items()
+        if json_key_crate(rel) and not is_test_file(rel)
+    }
+    skipped = set()
+    for rel, src in sources.items():
+        spans, external = test_code_spans(src)
+        sources[rel] = blank_spans(src, spans)
+        skipped.update(test_module_files(rel, external))
+
+    def record(kind: dict, rel: str, key: str, start: int) -> None:
+        kind.setdefault((rel, key), []).append(src.line_of(start))
+
+    for rel, src in sorted(sources.items()):
+        if rel in skipped:
+            continue
+        macros = []
+        for match in JSON_MACRO_RE.finditer(src.masked):
+            open_ch = match.group(1)
+            close_ch = {"(": ")", "{": "}", "[": "]"}[open_ch]
+            _, end = balanced_block(src.masked, match.end() - 1, open_ch, close_ch)
+            macros.append((match.end(), end))
+        for start, end, key in key_tokens(src):
+            if key.lstrip().startswith("{"):
+                for match in JSON_TEXT_KEY_RE.finditer(key):
+                    record(scan.writes, rel, match.group(1), start)
+                    if match.group(1) in JSON_TEXT_VALUE_KEYS and match.group(2):
+                        record(scan.writes, rel, f"{match.group(1)}={match.group(2)}", start)
+                continue
+            if not JSON_KEY_NAME_RE.fullmatch(key):
+                continue
+            before = src.masked[max(0, start - 200) : start].rstrip()
+            after = src.masked[end : end + 40]
+            if (
+                (JSON_WRITE_BEFORE_RE.search(before) and JSON_WRITE_AFTER_RE.match(after))
+                or (JSON_WRITE_FROM_BEFORE_RE.search(before) and re.match(r"\s*\)\s*,", after))
+                or (any(a <= start < b for a, b in macros) and re.match(r"\s*:(?!:)", after))
+            ):
+                record(scan.writes, rel, key, start)
+            elif JSON_INDEX_BEFORE_RE.search(before) and after.lstrip().startswith("]"):
+                kind = scan.writes if JSON_INDEX_ASSIGN_RE.match(after) else scan.reads
+                record(kind, rel, key, start)
+            elif JSON_READ_BEFORE_RE.search(before) and after.lstrip().startswith(")"):
+                record(scan.reads, rel, key, start)
+    return scan
+
+
+def read_json_key_sources(root: Path) -> dict[str, str]:
+    return {
+        path.relative_to(root).as_posix(): path.read_text(errors="replace")
+        for prefix in JSON_KEY_SOURCES
+        for path in sorted((root / prefix).rglob("*.rs"))
+    }
+
+
+def check_json_wire_keys(root: Path, baseline: Baseline) -> SurfaceResult:
+    result = SurfaceResult(name="Hand-built JSON keys")
+    old_paths = [
+        rel
+        for prefix in JSON_KEY_SOURCES
+        for rel in baseline.list_dir(prefix)
+        if rel.endswith(".rs")
+    ]
+    if not old_paths:
+        result.skipped = "none of the scanned crates exist in the baseline"
+        return result
+    old = scan_json_keys(baseline.read_many(old_paths))
+    new = scan_json_keys(read_json_key_sources(root))
+    result.findings = diff_json_keys(old, new)
+    result.summary = f"{len(JSON_WIRE_WRITES)} keys written, {len(JSON_WIRE_READS)} read"
+    return result
+
+
+def _bare_key(key: str) -> str:
+    return key.partition("=")[0]
+
+
+def diff_json_keys(
+    old: JsonKeyScan,
+    new: JsonKeyScan,
+    writes: dict[tuple[str, str], str] = JSON_WIRE_WRITES,
+    reads: dict[tuple[str, str], str] = JSON_WIRE_READS,
+    not_wire: dict[tuple[str, str], str] = NOT_WIRE_JSON,
+) -> list[Finding]:
+    """Findings between two `scan_json_keys` results.
+
+    What the baseline writes or reads is taken to be on the wire unless
+    `not_wire` says otherwise, so dropping an entry from the tables cannot
+    hide a removal. Sites are counted per crate and key: moving a write to
+    another file of the crate is fine (the new file must be classified),
+    while losing one of two writes -- `user_config` beside `AddNode` but no
+    longer beside `ReplaceNode` -- is not.
+    """
+    findings: list[Finding] = []
+
+    def exempt(site: tuple[str, str]) -> bool:
+        return site in not_wire or (site[0], "*") in not_wire
+
+    names = {_bare_key(k) for _, k in writes} | {
+        _bare_key(k) for (rel, k) in old.writes if not exempt((rel, k))
+    }
+
+    def tally(sites: dict, keep) -> dict[tuple[str, str], list[str]]:
+        out: dict[tuple[str, str], list[str]] = {}
+        for (rel, key), lines in sorted(sites.items()):
+            if keep((rel, key)):
+                out.setdefault((json_key_crate(rel) or rel, key), []).extend(
+                    f"{rel}:{line}" for line in lines
+                )
+        return out
+
+    for verb, kind, table, extra in (
+        ("writes", "writes", writes, lambda site: True),
+        ("reads", "reads", reads, lambda site: _bare_key(site[1]) in names),
+    ):
+        old_sites, new_sites = getattr(old, kind), getattr(new, kind)
+        before = tally(old_sites, lambda s: not exempt(s) and extra(s))
+        after = tally(new_sites, lambda s: s in table)
+        for (crate, key), was in sorted(before.items()):
+            now = after.get((crate, key), [])
+            if len(now) < len(was):
+                findings.append(
+                    Finding(
+                        BREAK,
+                        f"`{key}`: {crate} {verb} this JSON key at {len(now)} "
+                        f"place(s), the baseline at {len(was)} ({', '.join(was)}); "
+                        "peers of older releases still rely on it",
+                    )
+                )
+        for site, lines in sorted(new_sites.items()):
+            if site in table or exempt(site) or not extra(site):
+                continue
+            findings.append(
+                Finding(
+                    BREAK,
+                    f"`{site[1]}`: {verb[:-1]} by hand at {site[0]}:{lines[0]}, but "
+                    f"(file, key) is in neither JSON_WIRE_{kind.upper()} nor "
+                    "NOT_WIRE_JSON in scripts/qa/breaking_changes.py; classify it "
+                    "so the gate guards it",
+                )
+            )
+        for site in sorted(table.keys() - new_sites.keys()):
+            findings.append(
+                Finding(
+                    BREAK,
+                    f"`{site[1]}`: listed in JSON_WIRE_{kind.upper()} for {site[0]}, "
+                    "but the scan no longer finds it there; update the entry",
+                )
+            )
+        if kind == "writes":
+            old_keys = {(json_key_crate(r) or r, k) for r, k in old_sites}
+            for crate, key in sorted({(json_key_crate(r) or r, k) for r, k in after} - old_keys):
+                note = next(d for (r, k), d in table.items() if k == key and json_key_crate(r) == crate)
+                findings.append(Finding(WARN, f"`{key}`: {crate} writes it ({note})"))
+    for site in sorted(not_wire):
+        rel, key = site
+        found = any(r == rel and key in ("*", k) for r, k in [*new.writes, *new.reads])
+        if not found:
+            findings.append(Finding(WARN, f"NOT_WIRE_JSON entry `{key}` for {rel} matches nothing"))
+    return findings
+
+
+# --------------------------------------------------------------------------
+# Surface 4c: string constants of dora-message
+# --------------------------------------------------------------------------
+
+# `pub const NAME: &str = "..."` in `dora-message` names things on the wire:
+# metadata parameter keys (`request_id`, `goal_status`, `_framing`) and their
+# values, the dropped-log-lines field. A node of one release reads what a
+# node of another wrote, and `cargo-semver-checks` sees a removed constant
+# but not a changed value.
+PUB_STR_CONST_RE = re.compile(r"\bpub\s+const\s+(\w+)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*$")
+
+
+def parse_str_consts(files: dict[str, str]) -> dict[str, str]:
+    """`module::NAME -> value` for every `pub const NAME: &str = "..."`."""
+    consts = {}
+    for rel, text in sorted(files.items()):
+        src = strip_cfg_test_modules(lex_rust(text))
+        module = "::".join(Path(rel).with_suffix("").parts)
+        for start, end, value in src.strings:
+            match = PUB_STR_CONST_RE.search(src.masked[max(0, start - 160) : start])
+            if match and src.masked[end : end + 8].lstrip().startswith(";"):
+                consts[f"{module}::{match.group(1)}"] = value
+    return consts
+
+
+def check_str_consts(root: Path, baseline: Baseline) -> SurfaceResult:
+    result = SurfaceResult(name="String constants (dora-message)")
+    old_paths = [rel for rel in baseline.list_dir(WIRE_DIR) if rel.endswith(".rs")]
+    if not old_paths:
+        result.skipped = "no dora-message sources in the baseline"
+        return result
+    old = parse_str_consts(
+        {rel[len(WIRE_DIR) + 1 :]: text for rel, text in baseline.read_many(old_paths).items()}
+    )
+    new = parse_str_consts(read_wire_sources(root))
+    result.findings = diff_str_consts(old, new)
+    result.summary = f"{len(new)} constants"
+    return result
+
+
+def diff_str_consts(old: dict[str, str], new: dict[str, str]) -> list[Finding]:
+    findings = []
+    for name, value in sorted(old.items()):
+        if name not in new:
+            findings.append(Finding(BREAK, f"`{name}` (\"{value}\") removed"))
+        elif new[name] != value:
+            findings.append(
+                Finding(BREAK, f"`{name}` changed from \"{value}\" to \"{new[name]}\"")
+            )
+    for name in sorted(new.keys() - old.keys()):
+        findings.append(Finding(WARN, f"`{name}` = \"{new[name]}\" added"))
     return findings
 
 
@@ -1500,6 +2155,16 @@ _INPUT_MAPPING_STRING_ONLY = (
     "forms never loaded"
 )
 ACCEPTED_FINDINGS: dict[str, list[tuple[str, str, str]]] = {
+    "v1.2.0": [
+        (
+            "Hand-built JSON keys",
+            "`method`: dora-coordinator reads this JSON key at 0 place(s), the "
+            "baseline at 1 (binaries/coordinator/src/ws_daemon.rs:88); peers of "
+            "older releases still rely on it",
+            "#4429 reads `method` through the serde struct in `is_daemon_request` "
+            "instead of `Value::get`; the key and its meaning are unchanged",
+        ),
+    ],
     "v1.1.0": [
         # #3707: the schema describes InputMapping as the string it is.
         (SCHEMA_SURFACE, detail, _INPUT_MAPPING_STRING_ONLY)
@@ -1548,6 +2213,8 @@ CHECKS = [
     check_cxx_bridge,
     check_schema,
     check_wire_format,
+    check_json_wire_keys,
+    check_str_consts,
     check_cli,
     check_python_floor,
 ]

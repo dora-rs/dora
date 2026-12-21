@@ -254,7 +254,7 @@ Soft during 0.x, hard from 1.0 on. It runs as a step of the `breaking-changes` g
 
 ### 3.13 `breaking-changes` failed
 
-**Cause**: a surface dora 1.x freezes changed. The report names the surface and the item — a removed `dora` flag, a reordered postcard field, a YAML property that became required, a raised `requires-python`.
+**Cause**: a surface dora 1.x freezes changed. The report names the surface and the item — a removed `dora` flag, a reordered postcard field, a JSON key that a component no longer writes or reads, a YAML property that became required, a raised `requires-python`.
 
 **Fix**, in the order worth trying:
 
@@ -263,7 +263,10 @@ Soft during 0.x, hard from 1.0 on. It runs as a step of the `breaking-changes` g
 3. **The change is genuinely needed and genuinely breaking.** Keep the old surface working alongside the new one — a deprecated alias, an added variant rather than a changed one, a new optional field rather than a required one. Removing the old form waits for 2.0.
 4. **The finding cannot affect anything that works today.** Some removals only take away something that never worked: #3707 drops object forms of `InputMapping` from the schema that dora's string-only `Deserialize` has rejected since 1.0, so no dataflow that loads can depend on them. Add the exact finding text to `ACCEPTED_FINDINGS` in `scripts/qa/breaking_changes.py`, under the baseline tag it was reported against, with the surface name and a one-line reason. The gate then prints it as `accept` with the reason and does not fail on it. The bar is that no dataflow, peer or user code that works today can notice the change, and a maintainer has to agree in review; anything short of that belongs under (3). Entries are keyed by baseline, so they stop applying once a newer release becomes the baseline, and an entry that matches nothing is listed at the end of the report so a stale one stays visible. A baseline given as a commit hash matches no entry. A failure from the `cargo-semver-checks` step goes in `scripts/qa/semver_accept.py` instead (3.12).
 
-Two failures that read oddly:
+Failures that read oddly:
+
+- **"... by hand at `<file>:<line>`, but (file, key) is in neither JSON_WIRE_WRITES nor NOT_WIRE_JSON"** (or `JSON_WIRE_READS`) — a key went into a JSON value outside any serde type, where the postcard surface cannot see it, or a key that is on the wire is now read by hand somewhere new. If a dora component of another release reads it (a key beside a control request, a capability flag in a reply), add `(file, key)` to `JSON_WIRE_WRITES` (or `JSON_WIRE_READS`) in `scripts/qa/breaking_changes.py` with a note on where it travels. If it never leaves one component or one release (an export file format, a value passed between tasks of one process, a dataflow YAML field the schema surface already covers), add it to `NOT_WIRE_JSON` with the reason. Classification is per file, so moving a write to another file means moving its entry too.
+- **"`<key>`: `<crate>` writes (reads) this JSON key at N place(s), the baseline at M"** — sites are counted per crate and key against the last release, so a pure refactor that merges two writes into one helper, or reads the key through a serde struct instead of `.get`, reads as a removal. Check that every message the release wrote (read) the key in still does, then accept the exact finding text under (4) above, with the PR that made the change. This surface compares only with the release, not with `--fallback-baseline`: a key added and removed between two releases was never seen by a released peer.
 
 - **"major version bump ..."** — a 2.0 withdraws the promises the gate measures against, so it stops there rather than reporting a green or a red that means nothing. When the bump is deliberate, `ALLOW_MAJOR_BUMP=1 make qa-breaking` (and set the same variable on the `breaking-changes` job for the PR that carries it).
 - **"the generated surface files are stale"** — regenerating changed the tree, so the comparison ran against an out-of-date snapshot and its "ok" meant nothing. Commit the regenerated files and read the report again.

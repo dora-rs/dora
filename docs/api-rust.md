@@ -894,6 +894,8 @@ back it:
    | `dora-cli` — the `dora` command | `binaries/cli/cli-surface.txt`, a clap-generated snapshot |
    | `dora-cli` — the YAML schema | JSON-Schema-aware diff: removed property, newly required property, removed enum value, `additionalProperties` closing |
    | the wire protocol | field and variant *order* of every serde type in `dora-message` — what postcard actually encodes |
+   | the wire protocol — keys built by hand | JSON keys that `dora-message`, the CLI, the coordinator, the daemon or the node API write outside a serde type (`map.insert("user_configs".into(), ..)`, `json!({..})`, `value["key"] = ..`, JSON text in `format!`), and the reads of those keys (`.get("key")`, `.remove("key")`). Every written key, and every read of a written key's name, is classified per file in `JSON_WIRE_WRITES`/`JSON_WIRE_READS` or `NOT_WIRE_JSON`; a wire key written or read at fewer places than in the release fails |
+   | the wire protocol — string constants | the value of every `pub const NAME: &str` in `dora-message`, such as the metadata keys `request_id` and `_framing` |
    | the Python floor | `requires-python` and the abi3 tag in both wheels |
 
    Everything but the first row is read out of source text or a checked-in

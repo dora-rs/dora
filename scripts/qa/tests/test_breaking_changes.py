@@ -20,22 +20,32 @@ from breaking_changes import (  # noqa: E402
     ACCEPTED,
     ACCEPTED_FINDINGS,
     BREAK,
+    JSON_WIRE_READS,
+    JSON_WIRE_WRITES,
     NON_POSTCARD_MODULES,
+    NOT_WIRE_JSON,
     WARN,
     Finding,
+    JsonKeyScan,
     SurfaceResult,
     abi3_floor,
     accept_findings,
     compare_ordered,
+    diff_json_keys,
     diff_schema,
+    diff_str_consts,
     diff_wire_types,
     flatten_schema,
+    lex_rust,
     parse_c_header,
     parse_cli_surface,
     parse_cxx_bridge,
+    parse_str_consts,
     parse_wire_types,
     python_floor,
+    read_json_key_sources,
     read_wire_sources,
+    scan_json_keys,
     split_json_variant_bodies,
     tag_sort_key,
     version_tuple,
@@ -217,6 +227,301 @@ class WireFormatTest(unittest.TestCase):
     def test_non_serde_types_are_ignored(self):
         self.assertNotIn("m::S", parse_wire_types({"m.rs": "pub struct S { a: u8 }"}))
 
+    def test_types_inside_functions_are_named_after_them(self):
+        # coordinator_to_daemon.rs declares a `BuildOverlay` in each of two
+        # functions. Under the bare name the second replaced the first, so a
+        # field dropped from the first went unseen.
+        source = {
+            "m.rs": "fn first() {\n"
+            "    #[derive(Deserialize)]\n    struct Overlay { a: u8 }\n}\n"
+            "fn second() {\n"
+            "    #[derive(Deserialize)]\n    struct Overlay { b: u8 }\n}\n"
+        }
+        parsed = parse_wire_types(source)
+        self.assertEqual(parsed["m::first::Overlay"]["members"], ["a: u8"])
+        self.assertEqual(parsed["m::second::Overlay"]["members"], ["b: u8"])
+
+    def test_types_in_impls_are_named_after_the_impl(self):
+        source = {
+            "m.rs": "impl Deserialize for A {\n    fn deserialize() {\n"
+            "        #[derive(Deserialize)]\n        struct Raw { a: u8 }\n    }\n}\n"
+            "impl<'de> Deserialize<'de> for B {\n    fn deserialize() -> [u8; 4] {\n"
+            "        #[derive(Deserialize)]\n        struct Raw { b: u8 }\n    }\n}\n"
+        }
+        parsed = parse_wire_types(source)
+        self.assertEqual(parsed["m::A::deserialize::Raw"]["members"], ["a: u8"])
+        self.assertEqual(parsed["m::B::deserialize::Raw"]["members"], ["b: u8"])
+
+    def test_two_types_with_one_name_fail_loudly(self):
+        source = {
+            "m.rs": "fn f() { #[derive(Serialize)] struct S { a: u8 } }\n"
+            "fn f() { #[derive(Serialize)] struct S { b: u8 } }\n"
+        }
+        with self.assertRaises(ValueError):
+            parse_wire_types(source)
+
+    def test_a_type_moved_out_of_its_function_is_compared_with_itself(self):
+        old = parse_wire_types(
+            {"m.rs": "fn f() {\n    #[derive(Serialize)]\n    struct S { a: u8 }\n}\n"}
+        )
+        new = parse_wire_types({"m.rs": "#[derive(Serialize)]\nstruct S { a: u16 }\n"})
+        findings = diff_wire_types(old, new)
+        self.assertFalse(find(findings, "removed from the wire protocol"))
+        self.assertTrue(find(findings, "a: u8"))
+
+    def test_braces_in_literals_do_not_end_a_test_module(self):
+        # A `"{"` inside a test module used to unbalance the brace count, and
+        # the whole file then failed to parse.
+        source = {
+            "m.rs": "#[cfg(test)]\nmod tests {\n    const A: &str = \"{\";\n"
+            "    const B: char = '}';\n}\n"
+            "#[derive(Serialize)]\npub struct Real { pub a: u8 }\n"
+        }
+        self.assertIn("m::Real", parse_wire_types(source))
+
+
+class RustLexerTest(unittest.TestCase):
+    def test_literals_and_comments_are_masked(self):
+        src = lex_rust(
+            'let a = "x//y{"; // c {\n'
+            "/* a /* nested */ { */ let c = '{'; let l: &'a str = r#\"q\"z{\"#;"
+        )
+        self.assertNotIn("{", src.masked)
+        self.assertNotIn("//", src.masked)
+        self.assertIn("&'a str", src.masked)  # a lifetime is not a char literal
+        self.assertEqual([s[2] for s in src.strings], ["x//y{", 'q"z{'])
+        self.assertEqual(len(src.masked), len(src.code))
+        self.assertIn('"x//y{"', src.code)
+        self.assertNotIn("nested", src.code)
+
+
+MSG = "libraries/message/src/m.rs"
+
+
+class JsonKeyScanTest(unittest.TestCase):
+    """The scan that finds JSON keys written or read outside serde types."""
+
+    def keys(self, text, rel=MSG):
+        scan = scan_json_keys({rel: text})
+        return (
+            sorted(key for _, key in scan.writes),
+            sorted(key for _, key in scan.reads),
+        )
+
+    def test_finds_each_way_of_writing_a_key(self):
+        writes, _ = self.keys(
+            'payload.insert("a".into(), v);\n'
+            'payload.insert("b".to_string(), v);\n'
+            'obj.insert(\n    "c".to_owned(),\n    v,\n);\n'
+            'map.insert(String::from("d"), v);\n'
+            'let v = serde_json::json!({"e": 1, "f": {"g": "not: a key"}});\n'
+            'entry["h"] = serde_json::Value::Bool(true);\n'
+        )
+        self.assertEqual(writes, ["a", "b", "c", "d", "e", "f", "g", "h"])
+
+    def test_finds_keys_in_json_text(self):
+        # The coordinator <-> daemon envelope is written with `format!`.
+        writes, _ = self.keys(
+            'format!(r#"{{"id":"{id}","method":"daemon_event","params":{p}}}"#);\n'
+            'let s = "{ \\"inner\\": 1 }";\n'
+        )
+        self.assertEqual(writes, ["id", "inner", "method", "method=daemon_event", "params"])
+
+    def test_finds_each_way_of_reading_a_key(self):
+        _, reads = self.keys(
+            'payload.remove("a");\nv.get("b");\nv.get_mut("c");\n'
+            'm.contains_key("d");\nlet x = &v["e"];\nif v["f"] == 1 {}\n'
+        )
+        self.assertEqual(reads, ["a", "b", "c", "d", "e", "f"])
+
+    def test_ignores_other_string_arguments(self):
+        writes, reads = self.keys(
+            'set.insert("a");\nformat!("{}: {}", x, y);\nv.get(&key);\n'
+            'map.insert("b".into(), "c".into());\nlet s = "d".to_string();\n'
+            'let l = vec!["e"];\nf(&["g"]);\n'
+            'match a { ["h"] => 1, _ => 2 }\nif let ["i"] = a {}\n'
+        )
+        self.assertEqual((writes, reads), (["b"], []))
+
+    def test_deep_indentation_does_not_hide_a_key(self):
+        indent = " " * 120
+        writes, reads = self.keys(
+            f"obj.insert(\n{indent}\"a\".into(),\n{indent}v,\n);\n"
+            f"v.get(\n{indent}\"b\",\n);\n"
+        )
+        self.assertEqual((writes, reads), (["a"], []))
+        _, reads = self.keys(f"v.get(\n{indent}\"b\"\n);\n")
+        self.assertEqual(reads, ["b"])
+
+    def test_a_key_moved_into_a_local_constant_is_still_found(self):
+        writes, reads = self.keys(
+            'const KEY: &str = "path_fallbacks";\n'
+            "fn f() { payload.insert(KEY.into(), v); payload.remove(KEY); }\n"
+        )
+        self.assertEqual((writes, reads), (["path_fallbacks"], ["path_fallbacks"]))
+
+    def test_ignores_test_code(self):
+        source = {
+            MSG: (
+                "#[cfg(test)]\nmod tests {\n"
+                '    fn t() { v.insert("in_test_mod".into(), x); let s = "{"; }\n}\n'
+                "#[cfg(all(feature = \"x\", test))]\nmod gated {\n"
+                '    fn t() { v.insert("in_gated_mod".into(), x); }\n}\n'
+                "#[cfg(test)]\nmod more;\n"
+                'fn real() { v.insert("real".into(), x); }\n'
+            ),
+            "libraries/message/src/m/more.rs": 'fn t() { v.insert("in_mod_file".into(), x); }',
+            "libraries/message/src/tests.rs": 'fn t() { v.insert("in_tests_rs".into(), x); }',
+            "binaries/cli/src/tests/a.rs": 'fn t() { v.insert("in_tests_dir".into(), x); }',
+        }
+        scan = scan_json_keys(source)
+        self.assertEqual(list(scan.writes), [(MSG, "real")])
+
+    def test_production_code_gated_on_not_test_is_scanned(self):
+        writes, _ = self.keys(
+            "#[cfg(all(not(test), unix))]\nmod real {\n"
+            '    fn f() { v.insert("kept".into(), x); }\n}\n'
+        )
+        self.assertEqual(writes, ["kept"])
+
+    def test_only_the_listed_crates_are_scanned(self):
+        scan = scan_json_keys({"libraries/other/src/c.rs": 'v.insert("k".into(), x);'})
+        self.assertEqual(scan.writes, {})
+
+
+def scan_of(writes=(), reads=()):
+    """A scan with one site per `(file, key)`, or several for a repeated one."""
+    out = JsonKeyScan()
+    for kind, sites in ((out.writes, writes), (out.reads, reads)):
+        for site in sites:
+            kind.setdefault(site, []).append(len(kind.get(site, [])) + 1)
+    return out
+
+
+COORD = "binaries/coordinator/src/ws_control.rs"
+CLI = "binaries/cli/src/ws_client.rs"
+
+
+class JsonKeyDiffTest(unittest.TestCase):
+    KEY = (COORD, "supports_node_config")
+    READ = (CLI, "supports_node_config")
+
+    def diff(self, old, new, writes=None, reads=None, not_wire=None):
+        return diff_json_keys(
+            old,
+            new,
+            {self.KEY: "HelloOk"} if writes is None else writes,
+            {self.READ: "handshake"} if reads is None else reads,
+            not_wire or {},
+        )
+
+    def test_unchanged_is_clean(self):
+        same = scan_of([self.KEY], [self.READ])
+        self.assertEqual(self.diff(same, same), [])
+
+    def test_a_removed_key_breaks(self):
+        findings = self.diff(scan_of([self.KEY], [self.READ]), scan_of([], [self.READ]))
+        self.assertTrue(find(findings, "dora-coordinator writes this JSON key at 0 place(s)"))
+
+    def test_dropping_the_entry_too_does_not_hide_the_removal(self):
+        findings = self.diff(scan_of([self.KEY]), scan_of(), writes={}, reads={})
+        self.assertTrue(find(findings, "at 0 place(s)"))
+
+    def test_losing_one_of_two_writes_breaks(self):
+        # `user_config` beside `AddNode` but no longer beside `ReplaceNode`.
+        findings = self.diff(
+            scan_of([self.KEY, self.KEY], [self.READ]), scan_of([self.KEY], [self.READ])
+        )
+        self.assertTrue(find(findings, "at 1 place(s), the baseline at 2"))
+
+    def test_a_move_within_the_crate_is_clean_once_classified(self):
+        moved = ("binaries/coordinator/src/other.rs", "supports_node_config")
+        old, new = scan_of([self.KEY], [self.READ]), scan_of([moved], [self.READ])
+        self.assertTrue(find(self.diff(old, new), "neither JSON_WIRE_WRITES"))
+        self.assertEqual(
+            [f.level for f in self.diff(old, new, writes={moved: "HelloOk"})], []
+        )
+
+    def test_a_move_to_another_crate_breaks(self):
+        moved = ("binaries/daemon/src/a.rs", "supports_node_config")
+        findings = self.diff(
+            scan_of([self.KEY], [self.READ]), scan_of([moved], [self.READ]), writes={moved: "x"}
+        )
+        self.assertTrue(find(findings, "dora-coordinator writes this JSON key at 0"))
+
+    def test_an_unlisted_key_breaks(self):
+        findings = self.diff(scan_of(), scan_of([(CLI, "new_key")]), writes={}, reads={})
+        self.assertTrue(find(findings, "neither JSON_WIRE_WRITES nor NOT_WIRE_JSON"))
+
+    def test_a_known_name_in_a_new_file_must_be_classified(self):
+        # A `not_wire` entry for one file does not exempt the name elsewhere.
+        here = ("binaries/cli/src/export.rs", "timestamp")
+        there = (CLI, "timestamp")
+        findings = self.diff(
+            scan_of([here]), scan_of([here, there]), writes={}, reads={},
+            not_wire={here: "export file"},
+        )
+        self.assertTrue(find(findings, "at binaries/cli/src/ws_client.rs:1"))
+
+    def test_a_file_wildcard_exempts_the_whole_file(self):
+        site = ("binaries/cli/src/export.rs", "anything")
+        findings = self.diff(
+            scan_of(), scan_of([site]), writes={}, reads={},
+            not_wire={("binaries/cli/src/export.rs", "*"): "export file"},
+        )
+        self.assertEqual(findings, [])
+
+    def test_a_listed_new_key_is_a_note(self):
+        findings = self.diff(scan_of(), scan_of([self.KEY], [self.READ]))
+        self.assertEqual([f.level for f in findings], [WARN])
+
+    def test_a_listed_key_the_scan_cannot_find_breaks(self):
+        findings = self.diff(scan_of(), scan_of([], [self.READ]))
+        self.assertTrue(find(findings, "no longer finds it there"))
+
+    def test_a_not_wire_key_may_come_and_go(self):
+        local = (COORD, "ws_error")
+        not_wire = {local: "one process"}
+        gone = self.diff(scan_of([local]), scan_of(), {}, {}, not_wire)
+        self.assertEqual([f.level for f in gone], [WARN])  # the stale entry
+        self.assertEqual(self.diff(scan_of(), scan_of([local]), {}, {}, not_wire), [])
+
+    def test_a_dropped_reader_breaks(self):
+        findings = self.diff(scan_of([self.KEY], [self.READ]), scan_of([self.KEY]))
+        self.assertTrue(find(findings, "dora-cli reads this JSON key at 0 place(s)"))
+
+    def test_a_new_read_of_a_wire_key_must_be_classified(self):
+        other = ("binaries/cli/src/other.rs", "supports_node_config")
+        findings = self.diff(
+            scan_of([self.KEY], [self.READ]), scan_of([self.KEY], [self.READ, other])
+        )
+        self.assertTrue(find(findings, "neither JSON_WIRE_READS"))
+
+    def test_reads_of_other_keys_are_not_tracked(self):
+        name = (CLI, "name")
+        findings = self.diff(
+            scan_of([self.KEY], [self.READ, name]), scan_of([self.KEY], [self.READ])
+        )
+        self.assertEqual(findings, [])
+
+    def test_the_tables_do_not_overlap(self):
+        self.assertFalse(JSON_WIRE_WRITES.keys() & NOT_WIRE_JSON.keys())
+        self.assertFalse(JSON_WIRE_READS.keys() & NOT_WIRE_JSON.keys())
+
+
+class StrConstTest(unittest.TestCase):
+    OLD = {"metadata.rs": 'pub const REQUEST_ID: &str = "request_id";\npub const SEQ: &str = "seq";\n'}
+
+    def test_value_change_and_removal_break(self):
+        new = {"metadata.rs": 'pub const REQUEST_ID: &str = "req_id";\nconst SEQ: &str = "seq";\n'}
+        findings = diff_str_consts(parse_str_consts(self.OLD), parse_str_consts(new))
+        self.assertTrue(find(findings, 'changed from "request_id" to "req_id"'))
+        self.assertTrue(find(findings, "`metadata::SEQ`"))
+
+    def test_an_addition_is_a_note(self):
+        new = {"metadata.rs": self.OLD["metadata.rs"] + 'pub const FIN: &str = "fin";\n'}
+        findings = diff_str_consts(parse_str_consts(self.OLD), parse_str_consts(new))
+        self.assertEqual([f.level for f in findings], [WARN])
 
 class JsonVariantBodyTest(unittest.TestCase):
     """Struct-variant bodies in the JSON-framed control-plane modules.
@@ -813,6 +1118,19 @@ class RealRepoCoverageTest(unittest.TestCase):
         flat = flatten_schema(json.loads((ROOT / "dora-schema.json").read_text()))
         self.assertGreaterEqual(len(flat), 100)
         self.assertIn("#/$defs/Node", flat)
+
+    def test_json_wire_keys(self):
+        # Every listed site must be found: a narrowed pattern would otherwise
+        # shrink both sides of the comparison at once.
+        scan = scan_json_keys(read_json_key_sources(ROOT))
+        self.assertEqual(sorted(JSON_WIRE_WRITES.keys() - scan.writes.keys()), [])
+        self.assertEqual(sorted(JSON_WIRE_READS.keys() - scan.reads.keys()), [])
+        self.assertGreaterEqual(len(JSON_WIRE_WRITES), 30)
+
+    def test_str_consts(self):
+        consts = parse_str_consts(read_wire_sources(ROOT))
+        self.assertGreaterEqual(len(consts), 20)
+        self.assertEqual(consts.get("metadata::REQUEST_ID"), "request_id")
 
     def test_cli_snapshot(self):
         parsed = parse_cli_surface((ROOT / "binaries/cli/cli-surface.txt").read_text())
