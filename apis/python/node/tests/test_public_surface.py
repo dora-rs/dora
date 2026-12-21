@@ -98,6 +98,7 @@ FROZEN_CLASS_MEMBERS = {
             "send_service_response",
             "timestamp",
             "try_recv",
+            "user_config",
         },
     ),
     "DoraStatus": frozenset({"CONTINUE", "STOP", "STOP_ALL"}),

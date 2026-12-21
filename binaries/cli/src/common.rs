@@ -73,6 +73,21 @@ pub(crate) fn handle_dataflow_result(
     }
 }
 
+/// Returns `true` if `request` carries any per-node `config:` block that
+/// relies on the coordinator decoding the out-of-band `user_configs` /
+/// `user_config` wire fields.
+pub(crate) fn request_carries_node_config(request: &ControlRequest) -> bool {
+    match request {
+        ControlRequest::Build { dataflow, .. } | ControlRequest::Start { dataflow, .. } => {
+            dataflow.nodes.iter().any(|n| n.config.is_some())
+        }
+        ControlRequest::AddNode { node, .. } | ControlRequest::ReplaceNode { node, .. } => {
+            node.config.is_some()
+        }
+        _ => false,
+    }
+}
+
 /// Send a control request and deserialize the reply.
 ///
 /// Returns `Err` if the coordinator replies with
@@ -82,6 +97,12 @@ pub(crate) fn send_control_request(
     session: &WsSession,
     request: &ControlRequest,
 ) -> eyre::Result<ControlRequestReply> {
+    if request_carries_node_config(request) && !session.supports_node_config() {
+        eyre::bail!(
+            "cannot deliver per-node `config:` blocks: the connected coordinator \
+             does not support per-node `config:` delivery; upgrade dora-coordinator"
+        );
+    }
     let request_bytes = serde_json::to_vec(&request.to_wire_value()?)
         .wrap_err("failed to serialize control request")?;
     let reply_raw = session
@@ -695,5 +716,78 @@ mod coordinator_rejected_tests {
         // Before the fix this retried every 50 ms for the whole 5 s.
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn legacy_coordinator_without_node_config_capability_rejects_config_requests() {
+        use crate::common::send_control_request;
+        use dora_message::SessionId;
+        use dora_message::cli_to_coordinator::ControlRequest;
+        use dora_message::descriptor::{Descriptor, Node, NodeUserConfig};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                use futures::{SinkExt, StreamExt};
+                use tokio_tungstenite::tungstenite::Message;
+                listener.set_nonblocking(true).unwrap();
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let Message::Text(text) = msg {
+                        let req: dora_message::ws_protocol::WsRequest =
+                            serde_json::from_str(&text).unwrap();
+                        // Legacy 1.2 coordinator: HelloOk without `supports_node_config`.
+                        let reply = if req.params.get("Hello").is_some() {
+                            serde_json::json!({
+                                "id": req.id,
+                                "result": { "HelloOk": { "dora_version": "1.2.0" } }
+                            })
+                        } else {
+                            serde_json::json!({
+                                "id": req.id,
+                                "result": { "DaemonConnected": true }
+                            })
+                        };
+                        ws.send(Message::Text(reply.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+        });
+
+        let session = connect_to_coordinator(addr).expect("legacy HelloOk should connect");
+        assert!(!session.supports_node_config());
+
+        // Plain requests without `config:` still work against an older coordinator.
+        send_control_request(&session, &ControlRequest::DaemonConnected)
+            .expect("non-config request should succeed against legacy coordinator");
+
+        // Any request carrying `node.config` must fail fast instead of silently dropping it.
+        let mut node = Node::new("worker".parse().unwrap());
+        node.path = Some("./worker".into());
+        node.config = Some(NodeUserConfig::from_yaml_text("rate_hz: 10").unwrap());
+        let start_req = ControlRequest::Start {
+            build_id: None,
+            session_id: SessionId::generate(),
+            dataflow: Descriptor::new(vec![node]),
+            name: None,
+            local_working_dir: None,
+            uv: false,
+            write_events_to: None,
+        };
+        let err = send_control_request(&session, &start_req)
+            .expect_err("config-bearing request must fail on legacy coordinator");
+        assert!(
+            format!("{err:#}").contains("does not support per-node `config:` delivery"),
+            "{err:#}"
+        );
     }
 }

@@ -18,6 +18,7 @@ Usage:
 
 from __future__ import annotations
 
+import copy
 import datetime
 import uuid
 from collections import deque
@@ -53,6 +54,7 @@ class MockNode:
         dataflow_id: Value returned by dataflow_id(). Defaults to "".
         node_config: Value returned by node_config(). Defaults to an empty
             dict.
+        user_config: Value returned by user_config(). Defaults to None.
         is_restart: Value returned by is_restart(). Defaults to False.
         restart_count: Value returned by restart_count(). Defaults to 0.
         service_responses: Output id to list of payloads. Each
@@ -70,6 +72,7 @@ class MockNode:
         dataflow_descriptor: dict[str, Any] | None = None,
         dataflow_id: str | None = None,
         node_config: dict[str, Any] | None = None,
+        user_config: Any = None,
         is_restart: bool = False,
         restart_count: int = 0,
         service_responses: dict[str, list[Any]] | None = None,
@@ -94,6 +97,7 @@ class MockNode:
         self._dataflow_descriptor = dataflow_descriptor or {}
         self._dataflow_id = dataflow_id or ""
         self._node_config = node_config or {}
+        self._user_config = user_config
         self._is_restart = is_restart
         self._restart_count = restart_count
         self._service_responses = {
@@ -282,6 +286,10 @@ class MockNode:
     def node_config(self) -> dict[str, Any]:
         """Return the node configuration passed at construction."""
         return dict(self._node_config)
+
+    def user_config(self) -> Any:
+        """Return a copy of the user config passed at construction, or None."""
+        return copy.deepcopy(self._user_config)
 
     def is_restart(self) -> bool:
         """Return whether this mock represents a restarted node."""

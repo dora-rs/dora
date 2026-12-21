@@ -282,17 +282,13 @@ pub(crate) fn reestablish_running_dataflow(
         return df.ready_barrier_released;
     }
 
-    let descriptor: dora_message::descriptor::Descriptor =
-        match serde_json::from_str(&record.descriptor_json) {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::warn!(
-                    "cannot re-establish running dataflow {}: failed to parse descriptor: {e}",
-                    record.uuid
-                );
-                return false;
-            }
-        };
+    let descriptor = match crate::state::restore_persisted_descriptor(record) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!("cannot re-establish running dataflow {}: {e}", record.uuid);
+            return false;
+        }
+    };
     let nodes = match descriptor.resolve_aliases_and_set_defaults() {
         Ok(n) => n,
         Err(e) => {

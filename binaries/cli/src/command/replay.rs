@@ -54,6 +54,13 @@ pub struct Replay {
     /// Just generate modified YAML, don't run
     #[clap(long, value_name = "PATH")]
     output_yaml: Option<String>,
+
+    /// Restore per-node `config:` blocks onto non-replaced live nodes from a
+    /// local dataflow YAML file (`dora record` intentionally omits `config:`
+    /// from recordings to prevent secrets from leaking to sibling nodes or
+    /// `.drec` artifacts).
+    #[clap(long, value_name = "DATAFLOW_YAML")]
+    config_from: Option<String>,
 }
 
 impl Executable for Replay {
@@ -207,6 +214,10 @@ fn run_replay(args: Replay) -> eyre::Result<()> {
         args.speed,
         args.r#loop,
     );
+
+    if let Some(config_from_path) = &args.config_from {
+        restore_live_node_configs_from_file(nodes, &nodes_to_replace, Path::new(config_from_path))?;
+    }
     let sizing = raise_replayed_input_queue_sizes(nodes, &nodes_to_replace, &recorded_counts);
     for input in &sizing.lossy {
         // Nothing holds the replay node for an input that is not under
@@ -351,6 +362,7 @@ fn replace_recorded_nodes_with_replay(
                 "ros2",
                 "path_sha256",
                 "path_fallback",
+                "config",
                 "inputs",
                 "input_types",
                 // The daemon turns every line the process prints into an
@@ -392,6 +404,61 @@ fn replace_recorded_nodes_with_replay(
                 serde_yaml::Value::String("DORA_REPLAY_LOOP".to_string()),
                 serde_yaml::Value::String("true".to_string()),
             );
+        }
+    }
+}
+
+/// Restore per-node `config:` blocks from `source_path` onto live (non-replaced)
+/// nodes in `nodes`. Replaced nodes (`dora-replay-node`) never receive the
+/// original node's `config:`.
+fn restore_live_node_configs_from_file(
+    nodes: &mut serde_yaml::Sequence,
+    nodes_to_replace: &BTreeSet<String>,
+    source_path: &Path,
+) -> eyre::Result<()> {
+    let raw = std::fs::read_to_string(source_path).wrap_err_with(|| {
+        format!(
+            "failed to read --config-from file `{}`",
+            source_path.display()
+        )
+    })?;
+    let source: serde_yaml::Value = serde_yaml::from_str(&raw).wrap_err_with(|| {
+        format!(
+            "failed to parse --config-from YAML `{}`",
+            source_path.display()
+        )
+    })?;
+    restore_live_node_configs(nodes, nodes_to_replace, &source);
+    Ok(())
+}
+
+fn restore_live_node_configs(
+    nodes: &mut serde_yaml::Sequence,
+    nodes_to_replace: &BTreeSet<String>,
+    source: &serde_yaml::Value,
+) {
+    let Some(source_nodes) = source.get("nodes").and_then(|v| v.as_sequence()) else {
+        return;
+    };
+    let mut configs_by_id: BTreeMap<String, serde_yaml::Value> = BTreeMap::new();
+    for src in source_nodes {
+        if let Some(id) = src.get("id").and_then(|v| v.as_str())
+            && let Some(cfg) = src.get("config")
+        {
+            configs_by_id.insert(id.to_string(), cfg.clone());
+        }
+    }
+    for node in nodes.iter_mut() {
+        let Some(id) = node.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+            continue;
+        };
+        if nodes_to_replace.contains(&id) {
+            continue;
+        }
+        if let Some(cfg) = configs_by_id.get(&id)
+            && let Some(map) = node.as_mapping_mut()
+        {
+            map.insert(serde_yaml::Value::String("config".to_string()), cfg.clone());
         }
     }
 }
@@ -1137,5 +1204,40 @@ nodes:
                  replay node's declared outputs {declared:?}",
             );
         }
+    }
+
+    #[test]
+    fn restore_live_node_configs_applies_only_to_non_replaced_nodes() {
+        let mut recorded: serde_yaml::Value = serde_yaml::from_str(
+            "nodes:\n  - id: sensor\n    path: ./sensor\n    outputs: [frame]\n  - id: processor\n    path: ./proc\n    inputs: { frame: sensor/frame }\n",
+        )
+        .unwrap();
+        let original: serde_yaml::Value = serde_yaml::from_str(
+            "nodes:\n  - id: sensor\n    path: ./sensor\n    config:\n      token: sensor-secret\n  - id: processor\n    path: ./proc\n    config:\n      threshold: 0.75\n      timeout_s: .inf\n",
+        )
+        .unwrap();
+
+        let nodes_to_replace = BTreeSet::from(["sensor".to_string()]);
+        let nodes = recorded["nodes"].as_sequence_mut().unwrap();
+        replace_recorded_nodes_with_replay(
+            nodes,
+            &nodes_to_replace,
+            Path::new("dora-replay-node"),
+            Path::new("rec.drec"),
+            1.0,
+            false,
+        );
+        restore_live_node_configs(nodes, &nodes_to_replace, &original);
+
+        assert!(
+            nodes[0].get("config").is_none(),
+            "replaced sensor replay node must not get original config"
+        );
+        assert_eq!(nodes[1]["config"]["threshold"].as_f64(), Some(0.75));
+        assert!(
+            nodes[1]["config"]["timeout_s"]
+                .as_f64()
+                .is_some_and(|v| v.is_infinite() && v.is_sign_positive())
+        );
     }
 }

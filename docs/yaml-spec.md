@@ -299,6 +299,28 @@ When using `module:`, pass configuration values via `params:`:
 
 Inside the module, params are available as `$PARAM_<UPPERCASE_KEY>` in `args:` and as environment variables. See the [Modules Guide](modules.md) for full documentation.
 
+### Custom Configuration (`config`)
+
+Standard (`path:`) and dynamic (`path: dynamic`) nodes accept an optional `config:` key holding arbitrary YAML configuration passed through to that node without interpretation by Dora:
+
+```yaml
+- id: motor-bridge
+  path: ./motor-bridge
+  config:
+    transport:
+      kind: shm_ring
+      map_offset: 65536
+    ports: [16, 17]
+```
+
+- **Supported node kinds:** `config:` is only allowed on standard (`path:`) and dynamic (`path: dynamic`) nodes. It is rejected on `module:`, `operator:`, `operators:`, and `ros2:` nodes.
+- **Per-node delivery:** Each node receives only its own `config:` block; `config:` is stripped from the shared `dataflow_descriptor()` so large or sensitive configs do not affect sibling nodes.
+- **No `$VAR` expansion:** Unlike `env:`, `$VAR` / `${VAR}` environment-variable expansion is **not** performed on `config:`. Strings in `config:` are delivered verbatim.
+- **Size limit:** A node's serialized `config:` YAML must not exceed 64 KiB (`65536` bytes), enforced by `dora validate`, descriptor resolution, and node spawn. Store larger configurations in a separate file and pass its path instead.
+- **Reading at runtime:**
+  - Rust: `node.user_config()` (returns `Option<&NodeUserConfig>`) or `node.user_config_as::<T>()`
+  - Python: `node.user_config()` (returns the deserialized Python object, or `None` when unset)
+
 ### Environment
 
 ```yaml
@@ -311,7 +333,7 @@ env:
     __dora_env: HOST_VAR   # read from host environment at runtime
 ```
 
-Environment variables apply to both `build` commands and node execution. Values support `$VAR` / `${VAR}` / `${VAR:-default}` expansion syntax. Expansion happens once, against the environment of the `dora` CLI that reads the file. Write `$$` for a literal `$` (`PASSWORD: p$$ssw0rd`). A value whose expansion contains `$` (say `HOST_VAR='a$b'`) reaches the node unchanged. The coordinator and daemon do not expand it again. Coordinators from dora releases before this change still expand it one more time, against their own environment.
+Environment variables apply to both `build` commands and node execution. Values support `$VAR` / `${VAR}` / `${VAR:-default}` expansion syntax. Expansion applies only to `env:` — not to `config:`. Expansion happens once, against the environment of the `dora` CLI that reads the file. Write `$$` for a literal `$` (`PASSWORD: p$$ssw0rd`). A value whose expansion contains `$` (say `HOST_VAR='a$b'`) reaches the node unchanged. The coordinator and daemon do not expand it again. Coordinators from dora releases before this change still expand it one more time, against their own environment.
 
 Some names are reserved and are dropped (with a warning in the daemon log) when set on a node:
 
