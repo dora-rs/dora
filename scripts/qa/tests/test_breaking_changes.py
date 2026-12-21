@@ -28,11 +28,14 @@ from breaking_changes import (  # noqa: E402
     accept_findings,
     compare_ordered,
     diff_schema,
+    diff_str_consts,
     diff_wire_types,
     flatten_schema,
+    lex_rust,
     parse_c_header,
     parse_cli_surface,
     parse_cxx_bridge,
+    parse_str_consts,
     parse_wire_types,
     python_floor,
     read_wire_sources,
@@ -217,6 +220,178 @@ class WireFormatTest(unittest.TestCase):
     def test_non_serde_types_are_ignored(self):
         self.assertNotIn("m::S", parse_wire_types({"m.rs": "pub struct S { a: u8 }"}))
 
+    def test_types_inside_functions_are_named_after_them(self):
+        # coordinator_to_daemon.rs declares a `BuildOverlay` in each of two
+        # functions. Under the bare name the second replaced the first, so a
+        # field dropped from the first went unseen.
+        source = {
+            "m.rs": "fn first() {\n"
+            "    #[derive(Deserialize)]\n    struct Overlay { a: u8 }\n}\n"
+            "fn second() {\n"
+            "    #[derive(Deserialize)]\n    struct Overlay { b: u8 }\n}\n"
+        }
+        parsed = parse_wire_types(source)
+        self.assertEqual(parsed["m::first::Overlay"]["members"], ["a: u8"])
+        self.assertEqual(parsed["m::second::Overlay"]["members"], ["b: u8"])
+
+    def test_types_in_impls_are_named_after_the_impl(self):
+        source = {
+            "m.rs": "impl Deserialize for A {\n    fn deserialize() {\n"
+            "        #[derive(Deserialize)]\n        struct Raw { a: u8 }\n    }\n}\n"
+            "impl<'de> Deserialize<'de> for B {\n    fn deserialize() -> [u8; 4] {\n"
+            "        #[derive(Deserialize)]\n        struct Raw { b: u8 }\n    }\n}\n"
+        }
+        parsed = parse_wire_types(source)
+        self.assertEqual(parsed["m::A as Deserialize::deserialize::Raw"]["members"], ["a: u8"])
+        self.assertEqual(parsed["m::B as Deserialize<'de>::deserialize::Raw"]["members"], ["b: u8"])
+
+    def test_scope_names_survive_where_clauses_and_signatures(self):
+        source = {
+            "m.rs": "impl<T> Foo<T>\nwhere\n    T: for<'de> Deserialize<'de>,\n{\n"
+            "    fn f() {\n        #[derive(Serialize)]\n        struct A { a: u8 }\n    }\n}\n"
+            "fn g() -> Result<(\n    u16,\n    impl Stream<Item = u8>,\n)> {\n"
+            "    #[derive(Serialize)]\n    struct B { b: u8 }\n}\n"
+            "pub mod legacy {\n    #[derive(Serialize)]\n    pub struct A { c: u8 }\n}\n"
+        }
+        self.assertEqual(
+            sorted(parse_wire_types(source)), ["m::Foo<T>::f::A", "m::g::B", "m::legacy::A"]
+        )
+
+    def test_cfg_pairs_and_generic_impls_are_kept_apart(self):
+        source = {
+            "m.rs": "#[cfg(unix)]\n#[derive(Serialize)]\npub struct E { a: u8 }\n"
+            "#[cfg(not(unix))]\n#[derive(Serialize)]\npub struct E { b: u8 }\n"
+            "impl<'de> Deserialize<'de> for W<u8> {\n    fn deserialize() {\n"
+            "        #[derive(Deserialize)]\n        struct Raw { a: u8 }\n    }\n}\n"
+            "impl<'de> Deserialize<'de> for W<u16> {\n    fn deserialize() {\n"
+            "        #[derive(Deserialize)]\n        struct Raw { b: u16 }\n    }\n}\n"
+        }
+        self.assertEqual(
+            sorted(parse_wire_types(source)),
+            [
+                "m::E #[cfg(not(unix))]",
+                "m::E #[cfg(unix)]",
+                "m::W<u16> as Deserialize<'de>::deserialize::Raw",
+                "m::W<u8> as Deserialize<'de>::deserialize::Raw",
+            ],
+        )
+
+    def test_the_order_of_a_cfg_pair_does_not_matter(self):
+        unix = "#[cfg(unix)]\n#[derive(Serialize)]\npub struct E { a: u8 }\n"
+        windows = "#[cfg(\n    windows\n)]\n#[derive(Serialize)]\npub struct E { b: u8 }\n"
+        old = parse_wire_types({"m.rs": unix + windows})
+        new = parse_wire_types({"m.rs": windows + unix})
+        self.assertEqual(diff_wire_types(old, new), [])
+
+    def test_two_types_with_one_name_fail_loudly(self):
+        source = {
+            "m.rs": "fn f() { #[derive(Serialize)] struct S { a: u8 } }\n"
+            "fn f() { #[derive(Serialize)] struct S { b: u8 } }\n"
+        }
+        with self.assertRaises(ValueError):
+            parse_wire_types(source)
+
+    def test_a_type_moved_out_of_its_function_is_compared_with_itself(self):
+        old = parse_wire_types(
+            {"m.rs": "fn f() {\n    #[derive(Serialize)]\n    struct S { a: u8 }\n}\n"}
+        )
+        new = parse_wire_types({"m.rs": "#[derive(Serialize)]\nstruct S { a: u16 }\n"})
+        findings = diff_wire_types(old, new)
+        self.assertFalse(find(findings, "removed from the wire protocol"))
+        self.assertTrue(find(findings, "a: u8"))
+
+    def test_braces_in_literals_do_not_end_a_test_module(self):
+        # A `"{"` inside a test module used to unbalance the brace count, and
+        # the whole file then failed to parse.
+        source = {
+            "m.rs": "#[cfg(test)]\nmod tests {\n    const A: &str = \"{\";\n"
+            "    const B: char = '}';\n}\n"
+            "#[derive(Serialize)]\npub struct Real { pub a: u8 }\n"
+        }
+        self.assertIn("m::Real", parse_wire_types(source))
+
+
+class RustLexerTest(unittest.TestCase):
+    def test_literals_and_comments_are_masked(self):
+        src = lex_rust(
+            'let a = "x//y{"; // c {\n'
+            "/* a /* nested */ { */ let c = '{'; let l: &'a str = r#\"q\"z{\"#;"
+        )
+        self.assertNotIn("{", src.masked)
+        self.assertNotIn("//", src.masked)
+        self.assertIn("&'a str", src.masked)  # a lifetime is not a char literal
+        self.assertEqual([s[2] for s in src.strings], ["x//y{", 'q"z{'])
+        self.assertEqual(len(src.masked), len(src.code))
+        self.assertIn('"x//y{"', src.code)
+        self.assertNotIn("nested", src.code)
+
+
+class StrConstTest(unittest.TestCase):
+    OLD = {"metadata.rs": 'pub const REQUEST_ID: &str = "request_id";\npub const SEQ: &str = "seq";\n'}
+
+    def test_value_change_and_removal_break(self):
+        new = {"metadata.rs": 'pub const REQUEST_ID: &str = "req_id";\nconst SEQ: &str = "seq";\n'}
+        findings = diff_str_consts(parse_str_consts(self.OLD), parse_str_consts(new))
+        self.assertTrue(find(findings, 'changed from "request_id" to "req_id"'))
+        self.assertTrue(find(findings, "`metadata::SEQ`"))
+
+    def test_a_move_is_a_note(self):
+        new = {
+            "metadata.rs": 'pub const SEQ: &str = "seq";\n'
+            'pub mod keys { pub const REQUEST_ID: &str = "request_id"; }\n'
+        }
+        findings = diff_str_consts(parse_str_consts(self.OLD), parse_str_consts(new))
+        self.assertEqual([f.level for f in findings], [WARN])
+        self.assertTrue(find(findings, "moved to `metadata::keys::REQUEST_ID`", WARN))
+
+    def test_constants_of_two_impls_are_kept_apart(self):
+        consts = parse_str_consts(
+            {"m.rs": 'impl A { pub const KIND: &str = "a"; }\nimpl B { pub const KIND: &str = "b"; }\n'}
+        )
+        self.assertEqual(consts, {"m::A::KIND": "a", "m::B::KIND": "b"})
+
+    def test_a_deprecated_alias_keeps_the_old_name(self):
+        new = {
+            "metadata.rs": 'pub const SERVICE_REQUEST_ID: &str = "request_id";\n'
+            "#[deprecated]\npub const REQUEST_ID: &str = SERVICE_REQUEST_ID;\n"
+            'pub const SEQ: &str = "seq";\n'
+        }
+        findings = diff_str_consts(parse_str_consts(self.OLD), parse_str_consts(new))
+        self.assertEqual([f.level for f in findings], [WARN])
+
+    def test_an_alias_takes_its_own_files_value(self):
+        old = {
+            "a.rs": 'pub const LOG_FIELD: &str = "dropped";\n',
+            "b.rs": 'pub const FIELD: &str = "dropped";\n',
+        }
+        new = {
+            "a.rs": 'const FIELD: &str = "dropped_lines";\n'
+            "#[deprecated]\npub const LOG_FIELD: &str = FIELD;\n",
+            "b.rs": old["b.rs"],
+        }
+        findings = diff_str_consts(parse_str_consts(old), parse_str_consts(new))
+        self.assertTrue(find(findings, 'changed from "dropped" to "dropped_lines"'))
+
+    def test_chained_and_qualified_aliases_resolve(self):
+        consts = parse_str_consts(
+            {
+                "keys.rs": 'pub const NEW: &str = "v";\n',
+                "m.rs": "pub const MID: &str = crate::keys::NEW;\npub const OLD: &str = MID;\n",
+            }
+        )
+        self.assertEqual(consts, {"keys::NEW": "v", "m::MID": "v", "m::OLD": "v"})
+
+    def test_cfg_paired_constants_are_kept_apart(self):
+        consts = parse_str_consts(
+            {"m.rs": '#[cfg(unix)]\npub const S: &str = "/tmp/s";\n'
+             '#[cfg(windows)]\npub const S: &str = "s";\n'}
+        )
+        self.assertEqual(sorted(consts.values()), ["/tmp/s", "s"])
+
+    def test_an_addition_is_a_note(self):
+        new = {"metadata.rs": self.OLD["metadata.rs"] + 'pub const FIN: &str = "fin";\n'}
+        findings = diff_str_consts(parse_str_consts(self.OLD), parse_str_consts(new))
+        self.assertEqual([f.level for f in findings], [WARN])
 
 class JsonVariantBodyTest(unittest.TestCase):
     """Struct-variant bodies in the JSON-framed control-plane modules.
@@ -813,6 +988,11 @@ class RealRepoCoverageTest(unittest.TestCase):
         flat = flatten_schema(json.loads((ROOT / "dora-schema.json").read_text()))
         self.assertGreaterEqual(len(flat), 100)
         self.assertIn("#/$defs/Node", flat)
+
+    def test_str_consts(self):
+        consts = parse_str_consts(read_wire_sources(ROOT))
+        self.assertGreaterEqual(len(consts), 20)
+        self.assertEqual(consts.get("metadata::REQUEST_ID"), "request_id")
 
     def test_cli_snapshot(self):
         parsed = parse_cli_surface((ROOT / "binaries/cli/cli-surface.txt").read_text())

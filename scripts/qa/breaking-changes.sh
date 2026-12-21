@@ -10,6 +10,7 @@
 #     - the C++ node API (cxx bridge)
 #     - the dataflow YAML schema
 #     - the postcard wire format of dora-message
+#     - the values of dora-message's `pub const NAME: &str` (metadata keys)
 #     - the `dora` command surface (via its checked-in snapshot)
 #     - the Python support floor (requires-python / abi3)
 #     - a major version bump, which withdraws the promises the rest of

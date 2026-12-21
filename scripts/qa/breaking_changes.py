@@ -107,6 +107,29 @@ class Baseline:
                 return text, self.fallback
         return None, None
 
+    def read_many(self, rels: list[str]) -> dict[str, str]:
+        """Contents of each of `rels` at the baseline ref, in one git call;
+        a path the ref lacks is left out."""
+        if not rels:
+            return {}
+        proc = subprocess.run(
+            ["git", "-C", str(self.root), "cat-file", "--batch"],
+            input="".join(f"{self.ref}:{rel}\n" for rel in rels).encode(),
+            capture_output=True,
+            check=True,
+        )
+        out, pos, files = proc.stdout, 0, {}
+        for rel in rels:
+            header_end = out.index(b"\n", pos)
+            header = out[pos:header_end].split()
+            pos = header_end + 1
+            if header[-1] == b"missing":
+                continue
+            size = int(header[2])
+            files[rel] = out[pos : pos + size].decode("utf-8", errors="replace")
+            pos += size + 1  # the contents are followed by a newline
+        return files
+
     def list_dir(self, rel: str) -> list[str]:
         """Paths under `rel` at the baseline ref (recursive, repo-relative)."""
         proc = subprocess.run(
@@ -215,6 +238,110 @@ def balanced_block(
             if depth == 0:
                 return text[open_idx + 1 : i], i + 1
     raise ValueError(f"unbalanced {open_ch}{close_ch}")
+
+
+@dataclass
+class RustSource:
+    """A Rust file with its comments blanked out, plus a second copy in which
+    the contents of string and char literals are blanked as well.
+
+    Both keep every character's offset (and every newline), so a position
+    found in `masked` -- where a brace or a `fn` inside a string can no longer
+    mislead a bracket count or a regex -- indexes `code` and the original
+    file alike. `strings` holds each string literal as `(start, end,
+    contents)`, `start..end` covering the quotes too.
+    """
+
+    code: str
+    masked: str
+    strings: list[tuple[int, int, str]]
+
+    def line_of(self, pos: int) -> int:
+        return self.code.count("\n", 0, pos) + 1
+
+
+LEX_TOKEN_RE = re.compile(r"""//|/\*|\b[bc]?r(#*)"|"|'""")
+BLOCK_COMMENT_RE = re.compile(r"/\*|\*/")
+
+
+def lex_rust(text: str) -> RustSource:
+    """Blank comments (nested block comments included) and literal contents.
+
+    A small lexer rather than regexes, because the two go wrong in each
+    other's company: `"http://..."` looks like a comment and `'{'` like an
+    opening brace.
+    """
+    code, masked = list(text), list(text)
+    strings: list[tuple[int, int, str]] = []
+    n, i = len(text), 0
+
+    def blank(start: int, end: int, *, keep_code: bool) -> None:
+        piece = re.sub(r"[^\n]", " ", text[start:end])
+        masked[start:end] = piece
+        if not keep_code:
+            code[start:end] = piece
+
+    while (token := LEX_TOKEN_RE.search(text, i)) is not None:
+        i, kind = token.start(), token.group(0)
+        if kind == "//":
+            end = text.find("\n", i)
+            end = n if end == -1 else end
+            blank(i, end, keep_code=False)
+            i = end
+        elif kind == "/*":
+            depth, j = 1, i + 2
+            while depth and (m := BLOCK_COMMENT_RE.search(text, j)):
+                depth += 1 if m.group(0) == "/*" else -1
+                j = m.end()
+            j = j if not depth else n
+            blank(i, j, keep_code=False)
+            i = j
+        elif kind.endswith('"') and kind != '"':  # a raw string, r#"..."#
+            hashes = token.group(1)
+            close = text.find('"' + hashes, token.end())
+            end = n if close == -1 else close
+            strings.append((i, min(n, end + 1 + len(hashes)), text[token.end() : end]))
+            blank(token.end(), end, keep_code=True)
+            i = min(n, end + 1 + len(hashes))
+        elif kind == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            end = min(j, n)
+            strings.append((i, min(n, end + 1), text[i + 1 : end]))
+            blank(i + 1, end, keep_code=True)
+            i = end + 1
+        else:
+            # A char literal ('x', '\n', '\u{7b}'), not a lifetime ('a).
+            if text[i + 1 : i + 2] == "\\":
+                close = text.find("'", i + 3)
+            elif text[i + 2 : i + 3] == "'":
+                close = i + 2
+            else:
+                close = -1
+            if close == -1:
+                i += 1
+            else:
+                blank(i + 1, close, keep_code=True)
+                i = close + 1
+    return RustSource("".join(code), "".join(masked), strings)
+
+
+def test_code_spans(src: RustSource) -> tuple[list[tuple[int, int]], list[str]]:
+    """Spans of `#[cfg(test)] mod name { ... }` blocks, and the names of
+    `#[cfg(test)] mod name;` declarations, whose bodies live in other files."""
+    spans, external = [], []
+    for match in re.finditer(
+        r"#\[cfg\(\s*(?:test|all\((?![^\]]*\b(?:not|any)\s*\()[^\]]*\btest\b[^\]]*\))\s*\)\]\s*(?:#\[[^\]]*\]\s*)*"
+        r"(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*([{;])",
+        src.masked,
+    ):
+        if match.group(2) == ";":
+            external.append(match.group(1))
+        else:
+            _, end = balanced_block(src.masked, match.end() - 1)
+            spans.append((match.start(), end))
+    return spans, external
 
 
 def split_top_level(text: str, sep: str = ",") -> list[str]:
@@ -1024,19 +1151,173 @@ def normalize_member(entry: str, postcard: bool = False) -> str:
     return entry + suffix
 
 
-def strip_cfg_test_modules(text: str) -> str:
-    """Drop `#[cfg(test)] mod ... { ... }` blocks.
+def blank_spans(src: RustSource, spans: list[tuple[int, int]]) -> RustSource:
+    """`src` with `spans` blanked in both copies, offsets unchanged."""
+    code, masked = list(src.code), list(src.masked)
+    for start, end in spans:
+        for j in range(start, end):
+            if code[j] != "\n":
+                code[j] = masked[j] = " "
+    kept = [s for s in src.strings if not any(a <= s[0] < b for a, b in spans)]
+    return RustSource("".join(code), "".join(masked), kept)
+
+
+def strip_cfg_test_modules(src: RustSource) -> RustSource:
+    """Blank `#[cfg(test)] mod ... { ... }` blocks.
 
     Test modules define serde types of their own -- `bulk_bytes.rs` has six --
     and they are not the wire protocol. Left in, deleting a test fixture would
     be reported as a protocol break.
     """
-    while True:
-        match = re.search(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+\w+\s*\{", text)
-        if not match:
-            return text
-        _, end = balanced_block(text, match.end() - 1)
-        text = text[: match.start()] + text[end:]
+    return blank_spans(src, test_code_spans(src)[0])
+
+
+def _body_start(masked: str, i: int) -> int | None:
+    """Index of the `{` that opens the item whose header starts at `i`, or
+    None if a `;` ends it first. Brackets are skipped, so the `;` of an array
+    type (`fn f(x: [u8; 4])`) does not end the header; a bracket closed that
+    was not opened here means `i` was not an item header at all."""
+    depth = 0
+    for j in range(i, len(masked)):
+        ch = masked[j]
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif depth == 0 and ch == "{":
+            return j
+        elif depth == 0 and ch == ";":
+            return None
+    return None
+
+
+def cfg_suffix(attrs: list[str]) -> str:
+    """The item's `#[cfg(..)]` attributes, without any whitespace, so the
+    text does not depend on how rustfmt lays them out."""
+    return " ".join(re.sub(r"\s+", "", a) for a in attrs if a.startswith("#[cfg"))
+
+
+def add_unique(table: dict, cfgs: dict, key: str, attrs: list[str], value) -> None:
+    """Put `value` in `table` under `key`, or -- for two items of one name
+    compiled under different `#[cfg]`s -- under `key` plus each item's cfg.
+    Both get the suffix, so the keys do not depend on which comes first. Two
+    items that still clash cannot be told apart, so that is an error rather
+    than a silent overwrite."""
+    if key in table or f"{key} " in cfgs:
+        cfgs[f"{key} "] = ""  # marks `key` as split: later ones get a suffix too
+        if key in table:
+            first = table.pop(key)
+            first_key = f"{key} {cfgs[key]}".rstrip()
+            if first_key in table:
+                raise ValueError(f"two items are both named `{first_key}`")
+            table[first_key] = first
+        key = f"{key} {cfg_suffix(attrs)}".rstrip()
+        if key in table:
+            raise ValueError(f"two items are both named `{key}`")
+    else:
+        cfgs[key] = cfg_suffix(attrs)
+    table[key] = value
+
+
+def strip_generics(text: str) -> str:
+    """`text` without its `<...>` groups, however deeply nested."""
+    text = text.replace("->", "  ")
+    out, depth = [], 0
+    for ch in text:
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _type_name(text: str) -> str | None:
+    """The last path segment of the type at the start of `text`, past any
+    `&`, lifetime, `mut`, `dyn` or opening bracket."""
+    match = re.match(r"(?:\s|[&(\[*]|'\w+|\b(?:mut|dyn|const)\b)*([\w:]+)", text)
+    return match.group(1).split("::")[-1] if match else None
+
+
+def _skip_angles(text: str, i: int) -> int:
+    """Index after the `<...>` group opening at `i`."""
+    depth = 0
+    for j in range(i, len(text)):
+        depth += {"<": 1, ">": -1}.get(text[j], 0)
+        if depth == 0:
+            return j + 1
+    return len(text)
+
+
+def _impl_type(text: str) -> str | None:
+    """A type as an impl header spells it, path prefixes and references
+    dropped and generic arguments kept: `&'a std::sync::Arc<T>` -> `Arc<T>`."""
+    text = re.sub(r"^(?:\s|&|\*|'\w+|\b(?:mut|dyn|const)\b)*", "", text)
+    text = re.sub(r"\b(?:\w+\s*::\s*)+(?=\w)", "", collapse_ws(text))
+    return re.sub(r",(?=[>)])", "", text.replace(" ", "")) or None
+
+
+def impl_name(header: str) -> str | None:
+    """`Foo<T>` for `impl<T> Foo<T> where ..`, `Foo as From<A>` for `impl
+    From<A> for Foo`: the impl's own parameter list and `where` clause are
+    dropped, the self type's and trait's arguments are kept, so the two
+    impls of `Deserialize for Wrapper<u8>` and `for Wrapper<u16>` differ."""
+    header = header.replace("->", "  ")
+    stripped = header.lstrip()
+    if stripped.startswith("<"):
+        stripped = stripped[_skip_angles(stripped, 0) :]
+    depth, cut, split = 0, len(stripped), None
+    for i, ch in enumerate(stripped):
+        depth += {"<": 1, ">": -1}.get(ch, 0)
+        if depth == 0 and re.match(r"\bwhere\b", stripped[i:]) and (i == 0 or not stripped[i - 1].isalnum()):
+            cut = i
+            break
+        if depth == 0 and split is None and re.match(r"\sfor\s", stripped[i:]):
+            split = i
+    stripped = stripped[:cut]
+    if split is None or split >= cut:
+        return _impl_type(stripped)
+    trait, self_type = _impl_type(stripped[:split]), _impl_type(stripped[split + 4 :])
+    return f"{self_type or '_'} as {trait or '_'}"
+
+
+# What may come right before an item: nothing, the end of another item, a
+# block opening, or an attribute. This keeps out an `impl` that only begins
+# a line inside a signature (`-> (u16,\n impl Stream)`).
+ITEM_START_CHARS = ("", ";", "{", "}", "]")
+
+
+def item_scopes(masked: str) -> list[tuple[int, int, str, str]]:
+    """`(start, end, name, kind)` of every `fn` body, `impl` block and inline
+    `mod`, nested ones included. An `impl` is named after its self type and
+    trait, so `fn deserialize` in two impls of one module differ."""
+    scopes = []
+    item_re = (
+        r"\bfn\s+(\w+)"
+        r"|^[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*(?=\{)"
+        r"|^[ \t]*(?:unsafe\s+)?(impl)\b"
+    )
+    for match in re.finditer(item_re, masked, flags=re.MULTILINE):
+        if not match.group(1) and masked[: match.start()].rstrip()[-1:] not in ITEM_START_CHARS:
+            continue
+        brace = _body_start(masked, match.end())
+        if brace is None:
+            continue  # a declaration without a body (trait method, extern fn)
+        name = match.group(1) or match.group(2) or impl_name(masked[match.end() : brace])
+        if not name:
+            continue
+        kind = "fn" if match.group(1) else "mod" if match.group(2) else "impl"
+        _, end = balanced_block(masked, brace)
+        scopes.append((brace, end, name, kind))
+    return scopes
+
+
+def enclosing_scopes(scopes: list[tuple[int, int, str, str]], pos: int) -> list[str]:
+    """Names of the `impl`s, `fn`s and `mod`s around `pos`, outermost first."""
+    return [name for start, end, name, _ in scopes if start < pos < end]
 
 
 ITEM_RE = re.compile(
@@ -1060,8 +1341,10 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
     collected rather than scanned forward from the derive.
     """
     types: dict[str, dict] = {}
+    cfgs: dict[str, str] = {}
     for rel, text in sorted(files.items()):
-        text = strip_cfg_test_modules(strip_rust_comments(text))
+        src = strip_cfg_test_modules(lex_rust(text))
+        text, scopes = src.code, item_scopes(src.masked)
         # Full relative path, not just the stem: two `mod.rs`-style files in
         # different subdirectories would otherwise collide and one would
         # silently overwrite the other, shrinking the checked set on both
@@ -1109,13 +1392,23 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
             else:
                 members = []
                 i = rest
-            types[f"{module}::{name}"] = {
+            # A type declared inside a function -- an overlay that reads one
+            # key out of a message, a shadow struct that writes one beside it
+            # -- is named after the impls and functions around it: two
+            # functions in one module may each declare a `BuildOverlay`, and
+            # under the bare name the second would silently replace the first.
+            # `diff_wire_types` still pairs it with its old self when it moves
+            # (see `pair_moved_types`).
+            key = "::".join([module, *enclosing_scopes(scopes, item.start()), name])
+            # A `#[cfg(unix)]` / `#[cfg(windows)]` pair of one type gets
+            # one key per cfg (see `add_unique`).
+            add_unique(types, cfgs, key, attrs, {
                 "kind": kind,
                 "members": members,
                 "container": serde_wire_attrs(joined),
                 "optional": optional,
                 "omittable": omittable,
-            }
+            })
     return types
 
 
@@ -1143,6 +1436,31 @@ def read_wire_sources(root: Path) -> dict[str, str]:
     return {str(p.relative_to(base)): p.read_text() for p in base.rglob("*.rs")}
 
 
+def pair_moved_types(old: dict[str, dict], new: dict[str, dict]) -> dict[str, dict]:
+    """`new`, with a type that only changed scope renamed back to its old key.
+
+    A type declared in a function is keyed by that function's name, so
+    hoisting it to module level, or renaming the function, would otherwise
+    read as one type removed and another added -- and the type would not be
+    compared with its old self. A gone key is paired with a new one of the
+    same module and type name when exactly one candidate on each side fits.
+    """
+
+    def bare(name: str) -> tuple[str, str]:
+        parts = name.split("::")
+        return parts[0], parts[-1]
+
+    gone = [name for name in old if name not in new]
+    added = [name for name in new if name not in old]
+    renamed = {}
+    for name in gone:
+        fits = [a for a in added if bare(a) == bare(name)]
+        rivals = [g for g in gone if bare(g) == bare(name)]
+        if len(fits) == 1 and len(rivals) == 1:
+            renamed[fits[0]] = name
+    return {renamed.get(name, name): value for name, value in new.items()}
+
+
 def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]:
     """Findings between two `parse_wire_types` results."""
     findings: list[Finding] = []
@@ -1157,6 +1475,7 @@ def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]
     def respell(member: str) -> str:
         return PREDECESSOR_NAME_RE.sub(lambda m: PREDECESSOR_NAMES[m.group(1)], member)
 
+    new = pair_moved_types(old, new)
     old = {**old, **{name: old[pred] for name, pred in substituted.items()}}
     new = {
         **new,
@@ -1259,6 +1578,128 @@ def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]
                     f"frozen reference for `{name}` and must stay as released",
                 )
             )
+    return findings
+
+
+# --------------------------------------------------------------------------
+# Surface 4b: string constants of dora-message
+# --------------------------------------------------------------------------
+
+# `pub const NAME: &str = "..."` in `dora-message` names things on the wire:
+# metadata parameter keys (`request_id`, `goal_status`, `_framing`) and their
+# values, the dropped-log-lines field. A node of one release reads what a
+# node of another wrote, and `cargo-semver-checks` sees a removed constant
+# but not a changed value.
+LOCAL_STR_CONST_RE = re.compile(r"\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*$")
+PUB_STR_CONST_RE = re.compile(
+    r"((?:#\[[^\]]*\]\s*)*)\bpub\s+const\s+(\w+)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*$"
+)
+# `pub const OLD: &str = NEW;`: a deprecated alias keeps the old name alive.
+PUB_STR_ALIAS_RE = re.compile(
+    r"\bpub\s+const\s+(\w+)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*((?:\w+\s*::\s*)*(\w+))\s*;"
+)
+
+
+def parse_str_consts(files: dict[str, str]) -> dict[str, str]:
+    """`module::[scope::]NAME -> value` for every `pub const NAME: &str`
+    that is a literal or names another constant, named after the impls,
+    functions and inline modules around it.
+
+    An alias (`pub const OLD: &str = NEW;`) takes NEW's value: a bare or
+    `Self::` NEW from a constant of the same file, a path-qualified one from
+    the `pub` constant at that module path. One that resolves to nothing or
+    to more than one value is left out, which reports it as removed."""
+    consts: dict[str, str] = {}
+    cfgs: dict[str, str] = {}
+    local: dict[str, dict[str, set[str]]] = {}
+    aliases = []
+    for rel, text in sorted(files.items()):
+        src = strip_cfg_test_modules(lex_rust(text))
+        module = "::".join(Path(rel).with_suffix("").parts)
+        scopes = item_scopes(src.masked)
+        here = local.setdefault(module, {})
+        for start, end, value in src.strings:
+            if not src.masked[end : end + 8].lstrip().startswith(";"):
+                continue
+            if any_const := LOCAL_STR_CONST_RE.search(src.masked[max(0, start - 120) : start]):
+                here.setdefault(any_const.group(1), set()).add(value)
+            if match := PUB_STR_CONST_RE.search(src.code[max(0, start - 300) : start]):
+                name = "::".join([module, *enclosing_scopes(scopes, start), match.group(2)])
+                attrs, _ = collect_attribute_run(match.group(1), 0)
+                add_unique(consts, cfgs, name, attrs, value)
+        for match in PUB_STR_ALIAS_RE.finditer(src.masked):
+            scope = enclosing_scopes(scopes, match.start())
+            path = re.findall(r"\w+", match.group(2))
+            aliases.append((module, "::".join([module, *scope, match.group(1)]), match.group(1), path))
+
+    def resolve(module: str, path: list[str]) -> set[str]:
+        *prefix, name = path
+        prefix = [p for p in prefix if p not in ("Self", "self", "crate", "super", "dora_message")]
+        if not prefix:
+            return local.get(module, {}).get(name, set())
+        want = "::".join([*prefix, name])
+        return {
+            value
+            for key, value in consts.items()
+            if (bare := key.split(" ")[0]) == want or bare.endswith(f"::{want}")
+        }
+
+    pending = aliases
+    while pending:  # an alias may name another alias
+        left = []
+        for module, key, bare, path in pending:
+            values = resolve(module, path)
+            if len(values) == 1:
+                consts.setdefault(key, next(iter(values)))
+                local.setdefault(module, {}).setdefault(bare, set()).update(values)
+            else:
+                left.append((module, key, bare, path))
+        if len(left) == len(pending):
+            break
+        pending = left
+    return consts
+
+
+def check_str_consts(root: Path, baseline: Baseline) -> SurfaceResult:
+    result = SurfaceResult(name="String constants (dora-message)")
+    old_paths = [rel for rel in baseline.list_dir(WIRE_DIR) if rel.endswith(".rs")]
+    if not old_paths:
+        result.skipped = "no dora-message sources in the baseline"
+        return result
+    old = parse_str_consts(
+        {rel[len(WIRE_DIR) + 1 :]: text for rel, text in baseline.read_many(old_paths).items()}
+    )
+    new = parse_str_consts(read_wire_sources(root))
+    result.findings = diff_str_consts(old, new)
+    result.summary = f"{len(new)} constants"
+    return result
+
+
+def diff_str_consts(old: dict[str, str], new: dict[str, str]) -> list[Finding]:
+    """A removed or changed value breaks. A constant that only moved -- gone
+    from one path, and the same name and value added at exactly one other --
+    is a note: the value on the wire is the same."""
+    findings = []
+    gone = {name: value for name, value in old.items() if name not in new}
+    added = {name: value for name, value in new.items() if name not in old}
+
+    def bare(name: str) -> str:
+        return name.rsplit("::", 1)[-1]
+
+    for name, value in sorted(gone.items()):
+        moved = [n for n, v in added.items() if bare(n) == bare(name) and v == value]
+        if len(moved) == 1:
+            findings.append(Finding(WARN, f"`{name}` (\"{value}\") moved to `{moved[0]}`"))
+            del added[moved[0]]
+        else:
+            findings.append(Finding(BREAK, f"`{name}` (\"{value}\") removed"))
+    for name, value in sorted(old.items()):
+        if name in new and new[name] != value:
+            findings.append(
+                Finding(BREAK, f"`{name}` changed from \"{value}\" to \"{new[name]}\"")
+            )
+    for name in sorted(added):
+        findings.append(Finding(WARN, f"`{name}` = \"{added[name]}\" added"))
     return findings
 
 
@@ -1548,6 +1989,7 @@ CHECKS = [
     check_cxx_bridge,
     check_schema,
     check_wire_format,
+    check_str_consts,
     check_cli,
     check_python_floor,
 ]
