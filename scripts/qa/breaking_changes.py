@@ -1674,8 +1674,10 @@ def parse_str_consts(files: dict[str, str]) -> dict[str, str]:
 
     An alias (`pub const OLD: &str = NEW;`) takes NEW's value: a bare or
     `Self::` NEW from a constant of the same file, a path-qualified one from
-    the `pub` constant at that module path. One that resolves to nothing or
-    to more than one value is left out, which reports it as removed."""
+    the `pub` constant at that module path. Aliases are keyed with their
+    cfgs like literal constants (see `add_unique`). One that resolves to
+    nothing or to more than one value is an error: left out, it would go
+    unchecked on both sides of the diff."""
     consts: dict[str, str] = {}
     cfgs: dict[str, str] = {}
     local: dict[str, dict[str, set[str]]] = {}
@@ -1701,7 +1703,9 @@ def parse_str_consts(files: dict[str, str]) -> dict[str, str]:
         for match in PUB_STR_ALIAS_RE.finditer(src.masked):
             scope = enclosing_scopes(scopes, match.start())
             path = re.findall(r"\w+", match.group(2))
-            aliases.append((module, "::".join([module, *scope, match.group(1)]), match.group(1), path))
+            alias_cfgs = [*enclosing_cfgs(scopes, match.start()), *preceding_cfgs(src.code, match.start())]
+            key = "::".join([module, *scope, match.group(1)])
+            aliases.append((module, key, match.group(1), path, alias_cfgs, in_fn(scopes, match.start())))
 
     def resolve(module: str, path: list[str]) -> set[str]:
         *prefix, name = path
@@ -1718,15 +1722,21 @@ def parse_str_consts(files: dict[str, str]) -> dict[str, str]:
     pending = aliases
     while pending:  # an alias may name another alias
         left = []
-        for module, key, bare, path in pending:
+        for alias in pending:
+            module, key, bare, path, alias_cfgs, alias_in_fn = alias
             values = resolve(module, path)
             if len(values) == 1:
-                consts.setdefault(key, next(iter(values)))
+                add_unique(consts, cfgs, key, alias_cfgs, next(iter(values)), alias_in_fn)
                 local.setdefault(module, {}).setdefault(bare, set()).update(values)
             else:
-                left.append((module, key, bare, path))
+                left.append(alias)
         if len(left) == len(pending):
-            break
+            # Left out, it would be unchecked on both sides of the diff.
+            raise ValueError(
+                "cannot resolve the value of "
+                + ", ".join(f"`{alias[1]}`" for alias in left)
+                + " (it names no constant, or one with more than one value)"
+            )
         pending = left
     return consts
 

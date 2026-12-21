@@ -363,6 +363,26 @@ class RustLexerTest(unittest.TestCase):
 class StrConstTest(unittest.TestCase):
     OLD = {"metadata.rs": 'pub const REQUEST_ID: &str = "request_id";\npub const SEQ: &str = "seq";\n'}
 
+    def test_cfg_split_aliases_are_each_gated(self):
+        consts = parse_str_consts({
+            "m.rs": 'const U: &str = "u";\nconst W: &str = "w";\n'
+            "#[cfg(unix)]\npub const A: &str = U;\n#[cfg(windows)]\npub const A: &str = W;\n"
+            '#[cfg(unix)]\npub const B: &str = "b";\n#[cfg(windows)]\npub const B: &str = W;\n'
+        })
+        self.assertEqual(consts["m::A #[cfg(unix)]"], "u")
+        self.assertEqual(consts["m::A #[cfg(windows)]"], "w")
+        self.assertEqual(consts["m::B #[cfg(unix)]"], "b")
+        self.assertEqual(consts["m::B #[cfg(windows)]"], "w")
+
+    def test_an_unresolvable_alias_fails_loudly(self):
+        for source in [
+            "pub const A: &str = other_crate::B;\n",
+            '#[cfg(unix)]\nconst S: &str = "/";\n#[cfg(windows)]\nconst S: &str = "\\\\";\n'
+            "pub const SEP: &str = S;\n",
+        ]:
+            with self.assertRaises(ValueError):
+                parse_str_consts({"m.rs": source})
+
     def test_values_are_compared_as_the_program_sees_them(self):
         def value(literal):
             return parse_str_consts({"a.rs": f"pub const A: &str = {literal};\n"})["a::A"]
