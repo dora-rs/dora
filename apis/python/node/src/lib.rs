@@ -2300,24 +2300,12 @@ mod tests {
                     .unwrap()
                     .extract()
                     .unwrap();
-                let atexit = py.import("atexit").unwrap();
-                let logging = py.import("logging").unwrap();
-                let already_installed = logging.hasattr("oldBasicConfig").unwrap();
-                let before: usize = atexit.call_method0("_ncallbacks").unwrap().extract().unwrap();
                 setup_logging(py).unwrap();
                 let after: usize = atexit
                     .call_method0("_ncallbacks")
                     .unwrap()
                     .extract()
                     .unwrap();
-                if !already_installed {
-                    assert_eq!(
-                        after,
-                        before + 1,
-                        "setup_logging must register _shutdown_tracing with atexit"
-                    );
-                }
-                let after: usize = atexit.call_method0("_ncallbacks").unwrap().extract().unwrap();
                 if !already_installed {
                     assert_eq!(
                         after,
