@@ -563,6 +563,24 @@ fn run_record(args: Record) -> eyre::Result<()> {
         serde_yaml::Value::Mapping(env_mapping),
     );
 
+    let has_node_configs = descriptor
+        .get("nodes")
+        .and_then(|v| v.as_sequence())
+        .is_some_and(|nodes| {
+            nodes.iter().any(|n| {
+                n.as_mapping().is_some_and(|m| {
+                    m.contains_key(serde_yaml::Value::String("config".to_string()))
+                })
+            })
+        });
+    if has_node_configs {
+        eprintln!(
+            "warning: per-node `config:` blocks are omitted from the `.drec` recording \
+             descriptor to avoid storing secrets; pass `--config-from <dataflow.yml>` \
+             to `dora replay` to restore them on live nodes"
+        );
+    }
+
     let modified_yaml = descriptor_with_record_node(descriptor, record_node, &yaml_bytes)?;
 
     // If --output-yaml, just write and exit

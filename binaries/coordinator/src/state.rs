@@ -756,12 +756,26 @@ pub(crate) fn restore_persisted_descriptor(
             )
         })?;
     for (node_id, yaml) in &record.user_configs_yaml {
-        let parsed_id: NodeId = node_id.parse().map_err(|e| {
-            eyre::eyre!(
-                "invalid node id `{node_id}` in persisted user_configs_yaml for `{}`: {e}",
-                record.uuid
-            )
-        })?;
+        let Ok(parsed_id) = node_id.parse::<NodeId>() else {
+            tracing::warn!(
+                uuid = %record.uuid,
+                node_id = %node_id,
+                "ignoring orphaned `dataflow_user_configs` entry with invalid node id"
+            );
+            continue;
+        };
+        let Some(node) = descriptor.nodes.iter_mut().find(|n| n.id == parsed_id) else {
+            // Older 1.x coordinators do not know about `dataflow_user_configs`
+            // and leave its rows untouched when editing or removing nodes in
+            // `DATAFLOWS`. Tolerate orphaned side-table rows so a downgrade
+            // followed by an upgrade never makes a dataflow unrecoverable.
+            tracing::warn!(
+                uuid = %record.uuid,
+                node_id = %node_id,
+                "ignoring orphaned `dataflow_user_configs` entry for node absent from persisted descriptor"
+            );
+            continue;
+        };
         let config =
             dora_message::descriptor::NodeUserConfig::from_yaml_text(yaml).map_err(|e| {
                 eyre::eyre!(
@@ -769,12 +783,6 @@ pub(crate) fn restore_persisted_descriptor(
                     record.uuid
                 )
             })?;
-        let Some(node) = descriptor.nodes.iter_mut().find(|n| n.id == parsed_id) else {
-            eyre::bail!(
-                "persisted `config:` refers to unknown node `{node_id}` in `{}`",
-                record.uuid
-            );
-        };
         node.config = Some(config);
     }
     Ok(descriptor)
@@ -1564,5 +1572,40 @@ mod zenoh_endpoint_registry_tests {
                 .zenoh_endpoints_for(&daemon("B"), local(40002))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn restore_persisted_descriptor_skips_orphaned_user_config_rows() {
+        let descriptor: dora_message::descriptor::Descriptor =
+            serde_json::from_str(r#"{"nodes":[{"id":"active","path":"./active"}]}"#).unwrap();
+        let record = DataflowRecord {
+            uuid: Uuid::new_v4(),
+            name: Some("downgrade-upgrade".into()),
+            descriptor_json: serde_json::to_string(&descriptor).unwrap(),
+            user_configs_yaml: BTreeMap::from([
+                ("active".into(), "rate_hz: 50\n".into()),
+                // Orphan left behind after an older coordinator removed `removed_node`.
+                ("removed_node".into(), "stale: true\n".into()),
+                ("invalid/node/id".into(), "bad: true\n".into()),
+            ]),
+            status: dora_coordinator_store::DataflowStatus::Running,
+            daemon_ids: Vec::new(),
+            node_to_daemon: BTreeMap::new(),
+            uv: false,
+            ready_barrier_released: false,
+            barrier_exited_before_subscribe: Vec::new(),
+            generation: 1,
+            created_at: 100,
+            updated_at: 200,
+        };
+
+        let restored = restore_persisted_descriptor(&record)
+            .expect("orphaned user_configs_yaml rows must not fail recovery");
+        assert_eq!(restored.nodes.len(), 1);
+        let cfg = restored.nodes[0]
+            .config
+            .as_ref()
+            .expect("active node config must still be restored");
+        assert_eq!(cfg.to_yaml_text().unwrap(), "rate_hz: 50\n");
     }
 }

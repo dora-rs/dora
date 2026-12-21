@@ -1129,6 +1129,43 @@ mod tests {
             );
             assert_eq!(store.list_dataflows().unwrap().len(), 2);
 
+            // Overwriting with an empty `user_configs_yaml` (e.g. after the
+            // last configured node is removed or replaced) must remove the
+            // `DATAFLOW_USER_CONFIGS` side-table row so reopening does not
+            // re-attach stale config.
+            let mut cleared = loaded_rich.clone();
+            cleared.user_configs_yaml.clear();
+            cleared.generation += 1;
+            store.put_dataflow(&cleared).unwrap();
+        }
+
+        {
+            let store = RedbStore::open(&db_path).unwrap();
+            let loaded_cleared = store.get_dataflow(&uuid_rich).unwrap().unwrap();
+            assert!(
+                loaded_cleared.user_configs_yaml.is_empty(),
+                "cleared user_configs_yaml must stay empty after reopen"
+            );
+            {
+                let read_txn = store.db.begin_read().unwrap();
+                let configs_table = read_txn.open_table(DATAFLOW_USER_CONFIGS).unwrap();
+                assert!(
+                    configs_table
+                        .get(uuid_rich.as_bytes().as_slice())
+                        .unwrap()
+                        .is_none(),
+                    "put_dataflow with empty user_configs_yaml must delete side-table row"
+                );
+            }
+
+            // Re-insert a config row so we also verify `delete_dataflow` cascades.
+            let mut restored_rich = loaded_cleared;
+            restored_rich
+                .user_configs_yaml
+                .insert("worker".to_string(), rich_yaml);
+            restored_rich.generation += 1;
+            store.put_dataflow(&restored_rich).unwrap();
+
             // Deleting a dataflow cascades to DATAFLOW_USER_CONFIGS too.
             store.delete_dataflow(&uuid_rich).unwrap();
             assert!(store.get_dataflow(&uuid_rich).unwrap().is_none());
@@ -1145,9 +1182,30 @@ mod tests {
 
     #[test]
     fn existing_v5_database_without_user_configs_table_opens_seamlessly() {
+        /// Exact verbatim copy of pre-PR `DataflowRecord` on `origin/main`
+        /// (schema v5). Encoding with this independent struct rather than
+        /// `StoredDataflowRecordV5Ref` pins the exact positional postcard
+        /// field order so any drift relative to v5 binaries fails this test.
+        #[derive(serde::Serialize)]
+        struct PrePrDataflowRecordV5 {
+            uuid: Uuid,
+            name: Option<String>,
+            descriptor_json: String,
+            status: crate::DataflowStatus,
+            daemon_ids: Vec<DaemonId>,
+            node_to_daemon: std::collections::BTreeMap<String, String>,
+            uv: bool,
+            ready_barrier_released: bool,
+            barrier_exited_before_subscribe: Vec<String>,
+            generation: u64,
+            created_at: u64,
+            updated_at: u64,
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("legacy-v5.redb");
         let uuid = Uuid::new_v4();
+        let daemon_id = DaemonId::new(Some("edge-a".to_string()));
 
         // Create a raw v5 redb database with ONLY the pre-existing v5 tables
         // and a v5 DataflowRecord row (no DATAFLOW_USER_CONFIGS table).
@@ -1162,21 +1220,24 @@ mod tests {
                 txn.open_table(NODE_PARAMS).unwrap();
                 txn.open_table(NODE_PARAM_TOMBSTONES).unwrap();
                 let mut dataflows = txn.open_table(DATAFLOWS).unwrap();
-                let v5_row = StoredDataflowRecordV5Ref {
+                let legacy_row = PrePrDataflowRecordV5 {
                     uuid,
-                    name: &Some("legacy-v5-df".to_string()),
-                    descriptor_json: r#"{"nodes":[]}"#,
-                    status: &crate::DataflowStatus::Running,
-                    daemon_ids: &[],
-                    node_to_daemon: &std::collections::BTreeMap::new(),
-                    uv: false,
+                    name: Some("legacy-v5-df".to_string()),
+                    descriptor_json: r#"{"nodes":[]}"#.to_string(),
+                    status: crate::DataflowStatus::Running,
+                    daemon_ids: vec![daemon_id.clone()],
+                    node_to_daemon: std::collections::BTreeMap::from([(
+                        "sensor".to_string(),
+                        daemon_id.to_string(),
+                    )]),
+                    uv: true,
                     ready_barrier_released: true,
-                    barrier_exited_before_subscribe: &[],
+                    barrier_exited_before_subscribe: vec!["init-node".to_string()],
                     generation: 3,
                     created_at: 100,
                     updated_at: 200,
                 };
-                let bytes = encode(&v5_row).unwrap();
+                let bytes = encode(&legacy_row).unwrap();
                 dataflows
                     .insert(uuid.as_bytes().as_slice(), bytes.as_slice())
                     .unwrap();
@@ -1184,13 +1245,25 @@ mod tests {
             txn.commit().unwrap();
         }
 
-        // Opening with the new binary must succeed without --recreate-store,
-        // load the legacy row with empty user_configs_yaml, and persist new
-        // user_configs_yaml rows cleanly.
+        // Opening with the new binary must succeed without --recreate-store
+        // and preserve every v5 field with empty user_configs_yaml.
         let store = RedbStore::open(&db_path).unwrap();
         let loaded = store.get_dataflow(&uuid).unwrap().unwrap();
+        assert_eq!(loaded.uuid, uuid);
         assert_eq!(loaded.name.as_deref(), Some("legacy-v5-df"));
+        assert_eq!(loaded.descriptor_json, r#"{"nodes":[]}"#);
+        assert_eq!(loaded.status, crate::DataflowStatus::Running);
+        assert_eq!(loaded.daemon_ids, vec![daemon_id.clone()]);
+        assert_eq!(
+            loaded.node_to_daemon.get("sensor").map(String::as_str),
+            Some(daemon_id.to_string().as_str())
+        );
+        assert!(loaded.uv);
+        assert!(loaded.ready_barrier_released);
+        assert_eq!(loaded.barrier_exited_before_subscribe, vec!["init-node"]);
         assert_eq!(loaded.generation, 3);
+        assert_eq!(loaded.created_at, 100);
+        assert_eq!(loaded.updated_at, 200);
         assert!(loaded.user_configs_yaml.is_empty());
         assert_eq!(store.list_dataflows().unwrap().len(), 1);
     }

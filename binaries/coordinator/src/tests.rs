@@ -10785,3 +10785,84 @@ async fn relinking_to_a_live_single_daemon_entry_does_not_replay() {
         "a relink must not trigger the rebuilt-entry replay; got {events:?}"
     );
 }
+
+/// Auto-recovery onto a legacy daemon that does not advertise
+/// `supports_node_config` must NOT mark exited nodes as running or retry
+/// forever: it must fail the dataflow terminally, tear down its live entry,
+/// and never send a `Spawn` without `config:` support.
+#[tokio::test]
+async fn auto_recovery_on_legacy_daemon_fails_dataflow_terminally() {
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let node: NodeId = "sender".to_string().into();
+    let mut daemon_connections = DaemonConnections::default();
+    // `DaemonConnection::new` starts with `supports_node_config = false` (legacy 1.2 daemon).
+    let (daemon_id, mut rx) = connected_test_daemon(&mut daemon_connections, "legacy-m1");
+    assert!(!daemon_connections.supports_node_config(&daemon_id));
+
+    let mut df = test_running_dataflow(dataflow_id, daemon_id.clone(), node.clone());
+    df.nodes.get_mut(&node).expect("sender node").config = Some(
+        dora_message::descriptor::NodeUserConfig::from_yaml_text("device: /dev/rpmsg0\n").unwrap(),
+    );
+    df.exited_nodes.insert(node.clone());
+
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let initial_record = df.make_record(StoreDataflowStatus::Running).unwrap();
+    store.put_dataflow(&initial_record).unwrap();
+
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        daemon_connections,
+        store.clone(),
+    );
+
+    // Daemon reports no running dataflows, triggering the auto-recovery path.
+    coordinator
+        .handle_daemon_status_report(daemon_id.clone(), vec![])
+        .await
+        .expect("handle_daemon_status_report");
+
+    // 1. No Spawn command was sent to the legacy daemon.
+    let events = received_daemon_events(&mut rx);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, DaemonCoordinatorEvent::Spawn(_))),
+        "legacy daemon must never receive a Spawn for a node with config:; got {events:?}"
+    );
+
+    // 2. The dataflow is removed from `running_dataflows` (so it does not keep
+    //    retrying on every heartbeat or affect `dora node add` placement).
+    assert!(
+        !coordinator.running_dataflows.contains_key(&dataflow_id),
+        "incompatible auto-recovery must tear down the live running_dataflows entry"
+    );
+
+    // 3. The store records a terminal Failed verdict with the capability reason.
+    let stored = store
+        .get_dataflow(&dataflow_id)
+        .unwrap()
+        .expect("record present");
+    match stored.status {
+        StoreDataflowStatus::Failed { error, terminal } => {
+            assert!(
+                terminal,
+                "auto-recovery capability failure must be terminal"
+            );
+            assert!(
+                error.contains("config:"),
+                "failure reason should explain missing config: support, got: {error}"
+            );
+        }
+        other => panic!("expected terminal Failed status, got: {other:?}"),
+    }
+
+    // 4. Synthesized results mark the dataflow as Failed for `dora list`.
+    let results = coordinator
+        .dataflow_results
+        .get(&dataflow_id)
+        .expect("synthesized dataflow_results present");
+    assert!(
+        !results.values().all(|r| r.is_ok()),
+        "synthesized dataflow_results must report Failed"
+    );
+}

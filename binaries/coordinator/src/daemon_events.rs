@@ -706,6 +706,7 @@ impl Coordinator {
         )
         .await;
         let now = Instant::now();
+        let mut incompatible_recovery: Vec<(DataflowId, String, BTreeSet<DaemonId>)> = Vec::new();
         for (uuid, df) in &mut self.running_dataflows {
             if !df.daemons.contains(&daemon_id) {
                 continue;
@@ -746,6 +747,41 @@ impl Coordinator {
             if spawn_nodes.is_empty() {
                 continue;
             }
+            // Check daemon capability BEFORE mutating `last_recovery_attempt`
+            // or `exited_nodes`. A legacy daemon cannot deliver per-node
+            // `config:` blocks, so fail the dataflow terminally instead of
+            // marking nodes as running and retrying every recovery interval.
+            if !self.daemon_connections.supports_node_config(&daemon_id)
+                && spawn_nodes
+                    .iter()
+                    .any(|nid| df.nodes.get(nid).is_some_and(|n| n.config.is_some()))
+            {
+                let msg = format!(
+                    "auto-recovery failed for dataflow {uuid} on daemon {daemon_id}: \
+                     daemon does not support per-node `config:` blocks"
+                );
+                tracing::error!("{msg}");
+                if let Err(e) = df
+                    .make_record(StoreDataflowStatus::Failed {
+                        error: msg.clone(),
+                        terminal: true,
+                    })
+                    .and_then(|r| self.store.put_dataflow(&r))
+                {
+                    tracing::warn!(
+                        dataflow = %uuid,
+                        "failed to persist auto-recovery capability failure: {e}"
+                    );
+                }
+                let rollback_daemons: BTreeSet<DaemonId> = df
+                    .daemons
+                    .iter()
+                    .filter(|d| **d != daemon_id)
+                    .cloned()
+                    .collect();
+                incompatible_recovery.push((*uuid, msg, rollback_daemons));
+                continue;
+            }
             df.last_recovery_attempt.insert(daemon_id.clone(), now);
             // These nodes run again, so they constrain `dora node add`
             // placement again (#3672).
@@ -756,17 +792,6 @@ impl Coordinator {
                 "auto-recovery: re-spawning {} node(s) for dataflow {uuid} on daemon {daemon_id}",
                 spawn_nodes.len()
             );
-            if !self.daemon_connections.supports_node_config(&daemon_id)
-                && spawn_nodes
-                    .iter()
-                    .any(|nid| df.nodes.get(nid).is_some_and(|n| n.config.is_some()))
-            {
-                tracing::warn!(
-                    "auto-recovery: skipping re-spawn for dataflow {uuid} on daemon {daemon_id}: \
-                     daemon does not support per-node `config:` blocks"
-                );
-                continue;
-            }
             let mut nodes_for_daemon = df.nodes.clone();
             for (id, resolved) in &mut nodes_for_daemon {
                 if !spawn_nodes.contains(id) {
@@ -802,6 +827,21 @@ impl Coordinator {
             {
                 tracing::warn!("failed to send re-spawn to daemon {daemon_id}: {e}");
             }
+        }
+        for (uuid, err_msg, rollback_daemons) in incompatible_recovery {
+            self.resent_finish_reports.remove(&uuid);
+            crate::spawn_build::teardown_failed_spawn(
+                uuid,
+                &err_msg,
+                &rollback_daemons,
+                &mut self.running_dataflows,
+                &mut self.archived_dataflows,
+                &mut self.dataflow_results,
+                &mut self.daemon_connections,
+                &mut self.pending_restarts,
+                &self.clock,
+            )
+            .await;
         }
 
         // State catch-up: for dataflows the daemon reports as running,
