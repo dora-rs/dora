@@ -207,3 +207,77 @@ fn validate_dataflow(dataflow: &Path, strict_types: bool, offline: bool) -> eyre
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_dataflow_enforces_config_schema_as_hard_error_without_strict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let node_dir = tmp.path().join("my-node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::write(
+            node_dir.join("dora-node.yml"),
+            r#"
+apiVersion: 2
+name: my-node
+namespace: demo
+runtime: rust
+entrypoint: my-node
+outputs:
+  status:
+    type: std/core/v1/String
+config_schema:
+  type: object
+  required: [device]
+  additionalProperties: false
+  properties:
+    device:
+      type: string
+    rate_hz:
+      type: integer
+      minimum: 1
+"#,
+        )
+        .unwrap();
+
+        let bad_df = tmp.path().join("bad.yml");
+        std::fs::write(
+            &bad_df,
+            r#"
+nodes:
+  - id: bridge
+    path: my-node/my-node
+    outputs: [status]
+    config:
+      rate_hz: 0
+"#,
+        )
+        .unwrap();
+
+        // Non-strict `validate_dataflow` must fail with config schema errors.
+        let err = validate_dataflow(&bad_df, false, true)
+            .expect_err("config_schema violation must fail even without --strict-types");
+        assert!(
+            err.to_string().contains("config schema error"),
+            "unexpected error: {err:#}"
+        );
+
+        let good_df = tmp.path().join("good.yml");
+        std::fs::write(
+            &good_df,
+            r#"
+nodes:
+  - id: bridge
+    path: my-node/my-node
+    outputs: [status]
+    config:
+      device: /dev/rpmsg0
+      rate_hz: 50
+"#,
+        )
+        .unwrap();
+        validate_dataflow(&good_df, false, true).expect("valid config must pass validate_dataflow");
+    }
+}

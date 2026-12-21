@@ -1356,7 +1356,11 @@ outputs:
   status:
     type: std/core/v1/String
 config_schema:
-  $ref: "#"
+  type: object
+  properties:
+    rate_hz:
+      type: integer
+      minimum: "not-a-number"
 "##,
         )
         .unwrap();

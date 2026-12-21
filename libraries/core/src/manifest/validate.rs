@@ -538,12 +538,25 @@ outputs:
         m.api_version = 2;
         assert_eq!(m.validate(&TypeRegistry::new()), vec![]);
 
-        m.config_schema = Some(serde_json::json!({"$ref": "#"}));
+        m.config_schema = Some(serde_json::json!("not-an-object-or-boolean"));
         let issues = m.validate(&TypeRegistry::new());
         assert!(
             issues.iter().any(|i| i.field == "config_schema"),
-            "invalid config_schema must be reported: {issues:?}"
+            "non-object/boolean config_schema must be reported: {issues:?}"
         );
+
+        #[cfg(feature = "config-schema")]
+        {
+            m.config_schema = Some(serde_json::json!({
+                "type": "object",
+                "properties": { "rate_hz": { "type": "integer", "minimum": "not-a-number" } }
+            }));
+            let issues = m.validate(&TypeRegistry::new());
+            assert!(
+                issues.iter().any(|i| i.field == "config_schema"),
+                "malformed JSON Schema keyword must be reported by boon: {issues:?}"
+            );
+        }
     }
 
     #[test]

@@ -347,7 +347,7 @@ Field rules:
 | `inputs.*.type` etc. | recommended | type URNs; omitted = untyped (validation skips) |
 | `platforms`, `dora` | recommended | platform facet for search + pre-dispatch check; dora compat range |
 | `description`, `categories`, `keywords` | recommended | drive search |
-| `config_schema` | optional (`apiVersion: 2`) | JSON Schema (Draft 2020-12 default, local `#...` refs only) validating each node's `config:` block in `dora validate` / `dora build` |
+| `config_schema` | optional (`apiVersion: 2`) | JSON Schema (Draft 2020-12 default; external URL `$ref`s blocked) validating each node's `config:` block in `dora validate` / `dora build`. Nodes declaring `config_schema` require JSON-representable YAML in `config:` (no `.inf`/`.nan`, custom tags, or non-string map keys); per JSON Schema rules `type: integer` accepts integral floats such as `1.0`/`1e1` |
 | `env`, `types`, `requirements`, `example` | optional | |
 
 The manifest schema is published as JSON Schema (like `dora-schema.json`) for
