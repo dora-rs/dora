@@ -556,22 +556,18 @@ mod shm_tests {
 
     #[test]
     fn container_default_shm_size_is_reported() {
-        let warning = small_shm_warning(64 * MIB).expect("64 MiB should be reported");
+        let warning = small_shm_warning(64 * MIB).unwrap_or_default();
         assert!(warning.contains("64 MiB free, enough for 8 node(s)"));
         assert!(warning.contains("--shm-size"));
-        assert!(
-            small_shm_warning(0)
-                .unwrap()
-                .contains("enough for 0 node(s)")
-        );
+        assert!(small_shm_warning(0).is_some_and(|w| w.contains("enough for 0 node(s)")));
         assert_eq!(small_shm_warning(65 * MIB), None);
     }
 
     #[test]
     fn available_bytes_reads_the_filesystem() {
-        let dir = tempdir().unwrap();
-        assert!(available_bytes(dir.path()).unwrap() > 0);
-        assert!(available_bytes(&dir.path().join("nope")).is_err());
+        let dir = std::env::temp_dir();
+        assert!(available_bytes(&dir).is_ok_and(|bytes| bytes > 0));
+        assert!(available_bytes(&dir.join("dora-doctor-missing")).is_err());
     }
 }
 
