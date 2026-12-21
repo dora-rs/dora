@@ -199,7 +199,7 @@ pub(crate) async fn handle_control_ws(
     // Channel for binary topic data frames
     let (binary_tx, mut binary_rx) = crate::topic_subscriber::topic_frame_channel(64);
     let mut topic_subscriptions: Vec<Uuid> = Vec::new();
-    let mut publish_session: Option<zenoh::Session> = None;
+    let mut publish_session = TopicPublishSession::default();
 
     loop {
         tokio::select! {
@@ -594,7 +594,7 @@ async fn publish_topic(
     output_id: &dora_message::id::DataId,
     data_json: &str,
     clock: &dora_core::uhlc::HLC,
-    session: &mut Option<zenoh::Session>,
+    publish: &mut TopicPublishSession,
 ) -> Result<(), String> {
     let topic = dora_core::topics::zenoh_daemon_control_topic(dataflow_id, node_id, output_id);
 
@@ -630,22 +630,100 @@ async fn publish_topic(
         .serialize()
         .map_err(|e| format!("failed to serialize event: {e}"))?;
 
-    if session.is_none() {
-        *session = Some(
+    let session = match &mut publish.session {
+        Some(session) => session,
+        None => publish.session.insert(
             dora_core::topics::open_zenoh_session()
                 .await
                 .map_err(|e| format!("failed to open zenoh session: {e}"))?,
-        );
-    }
-
-    session
-        .as_mut()
-        .expect("zenoh publish session initialized")
-        .put(&topic, payload)
-        .await
-        .map_err(|e| format!("failed to publish to zenoh: {e}"))?;
+        ),
+    };
+    topic_publisher(
+        session,
+        &mut publish.publishers,
+        topic,
+        TOPIC_PUB_MATCH_TIMEOUT,
+    )
+    .await?
+    .put(payload)
+    .await
+    .map_err(|e| format!("failed to publish to zenoh: {e}"))?;
 
     Ok(())
+}
+
+/// How long the first `topic pub` to an output on a connection waits for zenoh
+/// to report a subscriber before publishing anyway (#4589).
+const TOPIC_PUB_MATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The zenoh session a control connection publishes `topic pub` data on, and
+/// one publisher per control topic it has published to.
+///
+/// Every CLI call is a new connection, so the session is new on its first
+/// publish and does not know the daemons' subscribers yet: a `put` right away
+/// can reach nobody. The publisher is declared once per topic and waits for
+/// that match, so later messages of the same call go straight out.
+#[derive(Default)]
+struct TopicPublishSession {
+    session: Option<zenoh::Session>,
+    publishers: std::collections::HashMap<String, zenoh::pubsub::Publisher<'static>>,
+}
+
+/// The publisher for `topic`, declared on first use. A new publisher waits up
+/// to `match_timeout` for a subscriber. Without one it is still returned, since
+/// zenoh may just be slow to tell; the put then reaches whoever is there.
+async fn topic_publisher<'a>(
+    session: &zenoh::Session,
+    publishers: &'a mut std::collections::HashMap<String, zenoh::pubsub::Publisher<'static>>,
+    topic: String,
+    match_timeout: std::time::Duration,
+) -> Result<&'a zenoh::pubsub::Publisher<'static>, String> {
+    use std::collections::hash_map::Entry;
+    match publishers.entry(topic) {
+        Entry::Occupied(entry) => Ok(entry.into_mut()),
+        Entry::Vacant(entry) => {
+            let publisher = session
+                .declare_publisher(entry.key().clone())
+                .await
+                .map_err(|e| format!("failed to declare zenoh publisher: {e}"))?;
+            if !wait_for_subscriber(&publisher, match_timeout).await {
+                tracing::warn!(
+                    "no subscriber for `{}` after {match_timeout:?}; publishing anyway",
+                    entry.key()
+                );
+            }
+            Ok(entry.insert(publisher))
+        }
+    }
+}
+
+/// Whether `publisher` has a matching subscriber, waiting up to `timeout` for
+/// one to appear.
+async fn wait_for_subscriber(
+    publisher: &zenoh::pubsub::Publisher<'_>,
+    timeout: std::time::Duration,
+) -> bool {
+    // Registered before the first read, so a match between the two is not missed.
+    let Ok(listener) = publisher.matching_listener().await else {
+        return false;
+    };
+    if publisher
+        .matching_status()
+        .await
+        .is_ok_and(|status| status.matching())
+    {
+        return true;
+    }
+    tokio::time::timeout(timeout, async {
+        while let Ok(status) = listener.recv_async().await {
+            if status.matching() {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Encode `array` into a single-column Arrow IPC stream (column named `data`),
@@ -928,5 +1006,82 @@ mod tests {
             dora_message::topic_protocol_mismatch_message("client", Some(1)),
             "should reuse the shared message rather than a local variant"
         );
+    }
+
+    /// A peer session on loopback with scouting off, dialing `connect`.
+    async fn loopback_session(connect: Option<String>) -> zenoh::Session {
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        config
+            .insert_json5("listen/endpoints", r#"["tcp/127.0.0.1:0"]"#)
+            .unwrap();
+        if let Some(endpoint) = connect {
+            config
+                .insert_json5("connect/endpoints", &format!("[\"{endpoint}\"]"))
+                .unwrap();
+        }
+        zenoh::open(config).await.unwrap()
+    }
+
+    /// #4589: the first `topic pub` of a connection runs on a session that was
+    /// opened right before it. It must not `put` before zenoh knows the
+    /// daemon's subscriber, or the message goes nowhere.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_publish_on_a_new_session_reaches_an_existing_subscriber() {
+        use std::time::Duration;
+
+        // The coordinator dials a rendezvous peer, not the daemon itself, and
+        // learns of the daemon by gossip only after its session is open, as
+        // with `inter_daemon_peer` or multicast scouting in a real cluster.
+        let rendezvous = loopback_session(None).await;
+        let endpoint = rendezvous.info().locators().await[0].to_string();
+        let daemon = loopback_session(Some(endpoint.clone())).await;
+        let topic = "dora/test/4589/control".to_string();
+        let subscriber = daemon.declare_subscriber(&topic).await.unwrap();
+
+        for round in 0..5 {
+            let mut publish = TopicPublishSession {
+                session: Some(loopback_session(Some(endpoint.clone())).await),
+                ..Default::default()
+            };
+            let session = publish.session.as_ref().unwrap();
+            for message in 0..2u8 {
+                topic_publisher(
+                    session,
+                    &mut publish.publishers,
+                    topic.clone(),
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap()
+                .put(vec![round, message])
+                .await
+                .unwrap();
+            }
+            for message in 0..2u8 {
+                let sample = tokio::time::timeout(Duration::from_secs(5), subscriber.recv_async())
+                    .await
+                    .unwrap_or_else(|_| panic!("round {round}: message {message} was lost"))
+                    .unwrap();
+                assert_eq!(sample.payload().to_bytes().as_ref(), [round, message]);
+            }
+            assert_eq!(publish.publishers.len(), 1, "one publisher per topic");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_for_subscriber_gives_up_after_the_timeout() {
+        use std::time::{Duration, Instant};
+
+        let session = loopback_session(None).await;
+        let publisher = session
+            .declare_publisher("dora/test/4589/nobody")
+            .await
+            .unwrap();
+        let start = Instant::now();
+        assert!(!wait_for_subscriber(&publisher, Duration::from_millis(200)).await);
+        assert!(start.elapsed() >= Duration::from_millis(200));
     }
 }
