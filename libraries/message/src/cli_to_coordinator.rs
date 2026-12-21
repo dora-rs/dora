@@ -422,8 +422,18 @@ struct DataflowWireFields {
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct NodeWireFields {
     /// The node's `config:` block, as YAML text.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
     user_config: Option<String>,
+}
+
+/// A present `user_config` must be a string; `null` is an error, as it was
+/// before the field moved into [`NodeWireFields`].
+fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    <String as serde::Deserialize>::deserialize(d).map(Some)
 }
 
 impl ControlRequest {
@@ -845,6 +855,10 @@ mod path_fallback_tests {
             dataflow_id: Uuid::new_v4(),
             node,
         };
+        let mut add_null = add.to_wire_value().unwrap();
+        add_null["AddNode"]["user_config"] = serde_json::Value::Null;
+        assert!(ControlRequest::from_wire_value(add_null).is_err());
+
         let mut add_conflict = add.to_wire_value().unwrap();
         add_conflict["AddNode"]["node"]["config"] = serde_json::json!({"rate": 20});
         assert!(ControlRequest::from_wire_value(add_conflict).is_err());
