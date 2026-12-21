@@ -371,6 +371,8 @@ class StrConstTest(unittest.TestCase):
         self.assertEqual(value('"\\u{5f}a"'), "_a")
         self.assertEqual(value('"a\\\\b"'), value('r"a\\b"'))
         self.assertEqual(value('"a\\\n    b"'), "ab")
+        # rustc skips only ASCII whitespace after a line continuation.
+        self.assertEqual(value('"a\\\n\u3000b"'), "a\u3000b")
         self.assertEqual(value('"tab\\t\\"q\\""'), 'tab\t"q"')
 
     def test_cfg_attr_is_not_part_of_a_split_key(self):
