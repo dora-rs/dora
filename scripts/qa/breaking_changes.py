@@ -1196,7 +1196,7 @@ def _body_start(masked: str, i: int) -> int | None:
 def cfg_suffix(attrs: list[str]) -> str:
     """The item's `#[cfg(..)]` attributes, without any whitespace, so the
     text does not depend on how rustfmt lays them out."""
-    return " ".join(re.sub(r"\s+", "", a) for a in attrs if a.startswith("#[cfg"))
+    return " ".join(re.sub(r"\s+", "", a) for a in attrs if a.startswith("#[cfg("))
 
 
 def add_unique(
@@ -1318,7 +1318,7 @@ def preceding_cfgs(code: str, pos: int) -> list[str]:
     if not run:
         return []
     attrs, _ = collect_attribute_run(run.group(0), 0)
-    return [a for a in attrs if a.startswith("#[cfg")]
+    return [a for a in attrs if a.startswith("#[cfg(")]
 
 
 def item_scopes(masked: str, code: str | None = None) -> list[tuple[int, int, str, str, list[str]]]:
@@ -1646,6 +1646,27 @@ PUB_STR_ALIAS_RE = re.compile(
 )
 
 
+RUST_ESCAPE_RE = re.compile(r"\\(?:\n\s*|x([0-9a-fA-F]{2})|u\{([0-9a-fA-F_]+)\}|(.))", re.DOTALL)
+RUST_SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", "\\": "\\", "'": "'", '"': '"'}
+
+
+def unescape_rust(body: str) -> str:
+    """The value of a non-raw string literal with body `body`: escapes
+    decoded, and a `\\` at a line end dropped together with the line break
+    and the next line's leading whitespace, as rustc does."""
+
+    def one(m: re.Match) -> str:
+        if m.group(1):
+            return chr(int(m.group(1), 16))
+        if m.group(2):
+            return chr(int(m.group(2).replace("_", ""), 16))
+        if m.group(3) is not None:
+            return RUST_SIMPLE_ESCAPES.get(m.group(3), m.group(0))
+        return ""
+
+    return RUST_ESCAPE_RE.sub(one, body)
+
+
 def parse_str_consts(files: dict[str, str]) -> dict[str, str]:
     """`module::[scope::]NAME -> value` for every `pub const NAME: &str`
     that is a literal or names another constant, named after the impls,
@@ -1667,6 +1688,9 @@ def parse_str_consts(files: dict[str, str]) -> dict[str, str]:
         for start, end, value in src.strings:
             if not src.masked[end : end + 8].lstrip().startswith(";"):
                 continue
+            # Compare what the program sees, not how the source spells it.
+            if src.code[start] == '"':
+                value = unescape_rust(value)
             if any_const := LOCAL_STR_CONST_RE.search(src.masked[max(0, start - 120) : start]):
                 here.setdefault(any_const.group(1), set()).add(value)
             if match := PUB_STR_CONST_RE.search(src.code[max(0, start - 300) : start]):

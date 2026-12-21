@@ -363,6 +363,27 @@ class RustLexerTest(unittest.TestCase):
 class StrConstTest(unittest.TestCase):
     OLD = {"metadata.rs": 'pub const REQUEST_ID: &str = "request_id";\npub const SEQ: &str = "seq";\n'}
 
+    def test_values_are_compared_as_the_program_sees_them(self):
+        def value(literal):
+            return parse_str_consts({"a.rs": f"pub const A: &str = {literal};\n"})["a::A"]
+
+        self.assertEqual(value('"\\x5fa"'), "_a")
+        self.assertEqual(value('"\\u{5f}a"'), "_a")
+        self.assertEqual(value('"a\\\\b"'), value('r"a\\b"'))
+        self.assertEqual(value('"a\\\n    b"'), "ab")
+        self.assertEqual(value('"tab\\t\\"q\\""'), 'tab\t"q"')
+
+    def test_cfg_attr_is_not_part_of_a_split_key(self):
+        old = parse_str_consts({
+            "a.rs": '#[cfg(unix)]\npub const A: &str = "u";\n'
+            '#[cfg(windows)]\npub const A: &str = "w";\n'
+        })
+        new = parse_str_consts({
+            "a.rs": '#[cfg(unix)]\npub const A: &str = "u";\n'
+            '#[cfg(windows)]\n#[cfg_attr(docsrs, doc(cfg(windows)))]\npub const A: &str = "w";\n'
+        })
+        self.assertEqual(old, new)
+
     def test_consts_in_cfg_split_modules_and_impls_are_told_apart(self):
         consts = parse_str_consts({
             "a.rs": '#[cfg(unix)]\npub mod imp { pub const SEP: &str = "/"; }\n'
@@ -372,7 +393,7 @@ class StrConstTest(unittest.TestCase):
             '#[cfg(not(unix))]\nimpl Foo { pub const K: &str = "w"; }\n'
         })
         self.assertEqual(consts["a::imp::SEP #[cfg(unix)]"], "/")
-        self.assertEqual(consts["a::imp::SEP #[cfg(windows)]"], "\\\\")
+        self.assertEqual(consts["a::imp::SEP #[cfg(windows)]"], "\\")
         self.assertEqual(consts["a::Foo::K #[cfg(unix)]"], "u")
         self.assertEqual(consts["a::Foo::K #[cfg(not(unix))]"], "w")
 
