@@ -4173,8 +4173,6 @@ mod domain_and_qos_tests {
 
     #[test]
     fn feedback_forwarder_exits_when_goal_done_sender_drops_on_pending_stream() {
-        use futures::StreamExt;
-
         let (tx, _rx) = flume::unbounded();
         let (goal_done_tx, goal_done_rx) = futures::channel::oneshot::channel::<()>();
         let (finished_tx, finished_rx) = std::sync::mpsc::channel();
