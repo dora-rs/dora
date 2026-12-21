@@ -10704,3 +10704,11 @@ async fn relinking_to_a_live_single_daemon_entry_does_not_replay() {
         "a relink must not trigger the rebuilt-entry replay; got {events:?}"
     );
 }
+
+#[test]
+fn parse_timeout_secs_accepts_only_positive_whole_seconds() {
+    assert_eq!(parse_timeout_secs("90"), Some(Duration::from_secs(90)));
+    for raw in ["", "0", "-5", "1.5", "90s", " 90"] {
+        assert_eq!(parse_timeout_secs(raw), None, "accepted {raw:?}");
+    }
+}
