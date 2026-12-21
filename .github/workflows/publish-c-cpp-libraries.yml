@@ -57,10 +57,15 @@ jobs:
         if: matrix.use_cross
         # Pinned: this builds release archives, and the default branch moves.
         # This is the revision that built v1.2.0.
-        run: cargo install cross --git https://github.com/cross-rs/cross --rev a9301e91f72bba3850460512685f6b16062015ff
+        run: cargo install cross --locked --git https://github.com/cross-rs/cross --rev a9301e91f72bba3850460512685f6b16062015ff
 
       - name: Build all C/C++ libraries
         shell: bash
+        env:
+          # The image holds the compiler and sysroot, and its `main` tag is
+          # rebuilt, so pin the one that built v1.2.0. Overrides Cross.toml,
+          # which the nightly cross-check keeps using.
+          CROSS_TARGET_AARCH64_UNKNOWN_LINUX_GNU_IMAGE: ghcr.io/cross-rs/aarch64-unknown-linux-gnu@sha256:150a58228574013be64f2897e3f37092cde6f577b3a217423e300a8cccf089e9
         run: |
           BUILD_CMD="cargo"
           if [ "${{ matrix.use_cross }}" = "true" ]; then
