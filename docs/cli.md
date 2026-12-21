@@ -282,6 +282,10 @@ dora run <PATH> [OPTIONS]
 | `--log-level <LEVEL>` | `stdout` | Min display level: `error\|warn\|info\|debug\|trace\|stdout` |
 | `--log-format <FORMAT>` | `pretty` | Output format: `pretty\|json\|compact`; `json` emits JSON Lines (one object per log message) |
 | `--log-filter <FILTER>` | | Per-node level overrides: `"node1=debug,node2=warn"` |
+| `--env <KEY=VALUE>` | | Set an environment variable for every node (repeatable). Merges into the dataflow-level `env:`; a node's own `env:` wins. Not applied to `build:` commands. Values that would not reach the node unchanged, such as ones containing `$`, are refused |
+| `--locked` | false | Use pinned git commits from the lockfile during the pre-run build |
+| `--write-lockfile` | false | Write the resolved git commits to the lockfile. Conflicts with `--locked` |
+| `--lockfile <PATH>` | `<dataflow-stem>.dora-lock.yaml` | Lockfile path |
 
 **Examples:**
 
@@ -390,7 +394,10 @@ dora build <PATH> [OPTIONS]
 | `--uv` | false | Use `uv` for Python builds |
 | `--local` | false | Force local build (skip coordinator) |
 | `--strict-types` | false | Treat type warnings as errors (non-zero exit code) |
+| `--parallel` | false | Build nodes concurrently (local builds) |
 | `--locked` | false | Use pinned hub/git commits from the lockfile (no resolution) |
+| `--write-lockfile` | false | Write the resolved commits to the lockfile. Conflicts with `--locked` |
+| `--lockfile <PATH>` | `<dataflow-stem>.dora-lock.yaml` | Lockfile path |
 | `--offline` | false | Do not refresh the hub index over the network; cache only |
 | `--hub-override <PKG=PATH>` | — | Substitute a local checkout for a hub package (repeatable; local builds only) |
 
@@ -423,6 +430,7 @@ dora start <PATH> [OPTIONS]
 | `--debug` | false | Enable debug topics (equivalent to `enable_debug_inspection: true`) |
 | `--hot-reload` | false | Watch Python files and reload on change |
 | `--uv` | false | Use `uv` for Python nodes |
+| `--env <KEY=VALUE>` | | Set an environment variable for every node (repeatable). Merges into the dataflow-level `env:`; a node's own `env:` wins. Not applied to `build:` commands. Values that would not reach the node unchanged, such as ones containing `$`, are refused. Stored with the dataflow by the coordinator, so don't pass secrets |
 | `--exit-when-nodes-finish[=BOOL]` | descriptor | Finish once all nodes have, treating `dora/timer/...` inputs as a clock rather than as work. Overrides `exit_when_nodes_finish:` in the YAML; omit it and the YAML decides |
 | `--coordinator-addr <IP>` | `127.0.0.1` | Coordinator address |
 | `--coordinator-port <PORT>` | `6013` | Coordinator port |
@@ -1486,6 +1494,9 @@ All environment variables serve as fallbacks. CLI flags always take precedence.
 | `DORA_LOG_FILTER` | | `run`, `logs` | Default per-node level overrides |
 | `DORA_ALLOW_SHELL_NODES` | | `run`, `daemon` | Enable shell node execution (same as `--allow-shell-nodes`) |
 | `DORA_RUNTIME_TYPE_CHECK` | | `run`, `start` | Runtime type checking: `warn` (log mismatches) or `error` (fail on mismatch). See [Type Annotations](types.md#runtime-type-checking) |
+| `DORA_SPAWN_RESULT_TIMEOUT_SECS` | `60` | `up`, `coordinator` | Seconds to wait for every daemon to report that its nodes were spawned |
+| `DORA_BUILD_RESULT_TIMEOUT_SECS` | `1200` | `up`, `coordinator` | Seconds to wait for every daemon to report its build result |
+| `DORA_FINISH_DRAIN_GRACE_SECS` | `120` | `run`, `up`, `daemon` | Seconds a node may keep running once its dataflow is otherwise finished before the daemon stops it; `off` disables this |
 
 ```bash
 # Set defaults for a development session
