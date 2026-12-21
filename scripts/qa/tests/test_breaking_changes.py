@@ -250,7 +250,7 @@ class WireFormatTest(unittest.TestCase):
         }
         parsed = parse_wire_types(source)
         self.assertEqual(parsed["m::A as Deserialize::deserialize::Raw"]["members"], ["a: u8"])
-        self.assertEqual(parsed["m::B as Deserialize::deserialize::Raw"]["members"], ["b: u8"])
+        self.assertEqual(parsed["m::B as Deserialize<'de>::deserialize::Raw"]["members"], ["b: u8"])
 
     def test_scope_names_survive_where_clauses_and_signatures(self):
         source = {
@@ -261,8 +261,34 @@ class WireFormatTest(unittest.TestCase):
             "pub mod legacy {\n    #[derive(Serialize)]\n    pub struct A { c: u8 }\n}\n"
         }
         self.assertEqual(
-            sorted(parse_wire_types(source)), ["m::Foo::f::A", "m::g::B", "m::legacy::A"]
+            sorted(parse_wire_types(source)), ["m::Foo<T>::f::A", "m::g::B", "m::legacy::A"]
         )
+
+    def test_cfg_pairs_and_generic_impls_are_kept_apart(self):
+        source = {
+            "m.rs": "#[cfg(unix)]\n#[derive(Serialize)]\npub struct E { a: u8 }\n"
+            "#[cfg(not(unix))]\n#[derive(Serialize)]\npub struct E { b: u8 }\n"
+            "impl<'de> Deserialize<'de> for W<u8> {\n    fn deserialize() {\n"
+            "        #[derive(Deserialize)]\n        struct Raw { a: u8 }\n    }\n}\n"
+            "impl<'de> Deserialize<'de> for W<u16> {\n    fn deserialize() {\n"
+            "        #[derive(Deserialize)]\n        struct Raw { b: u16 }\n    }\n}\n"
+        }
+        self.assertEqual(
+            sorted(parse_wire_types(source)),
+            [
+                "m::E #[cfg(not(unix))]",
+                "m::E #[cfg(unix)]",
+                "m::W<u16> as Deserialize<'de>::deserialize::Raw",
+                "m::W<u8> as Deserialize<'de>::deserialize::Raw",
+            ],
+        )
+
+    def test_the_order_of_a_cfg_pair_does_not_matter(self):
+        unix = "#[cfg(unix)]\n#[derive(Serialize)]\npub struct E { a: u8 }\n"
+        windows = "#[cfg(\n    windows\n)]\n#[derive(Serialize)]\npub struct E { b: u8 }\n"
+        old = parse_wire_types({"m.rs": unix + windows})
+        new = parse_wire_types({"m.rs": windows + unix})
+        self.assertEqual(diff_wire_types(old, new), [])
 
     def test_two_types_with_one_name_fail_loudly(self):
         source = {
@@ -378,6 +404,45 @@ class JsonKeyScanTest(unittest.TestCase):
             'fn b() { const K: &str = "beta"; m.insert(K.into(), x); }\n'
         )
         self.assertEqual(writes, ["alpha", "beta"])
+
+    def test_a_key_in_a_qualified_constant_is_found(self):
+        writes, _ = self.keys(
+            'mod keys { pub const A: &str = "a"; }\n'
+            'impl R { const B: &str = "b"; fn f() { m.insert(Self::B.into(), v); } }\n'
+            "fn f() { m.insert(keys::A.into(), v); }\n"
+        )
+        self.assertEqual(writes, ["a", "b"])
+
+    def test_json_text_in_a_constant_counts_where_it_is_used(self):
+        scan = scan_json_keys(
+            {MSG: 'const HELLO: &str = r#"{"subscribed":true}"#;\nfn f() { send(HELLO); }\n'}
+        )
+        self.assertEqual(scan.writes, {(MSG, "subscribed"): [2]})  # the use only
+        scan = scan_json_keys({MSG: 'fn f() { send(r#"{"subscribed":true}"#); }\n'})
+        self.assertEqual(scan.writes, {(MSG, "subscribed"): [1]})
+
+    def test_associated_constants_need_their_path(self):
+        writes, _ = self.keys(
+            'impl Hello {\n    const KEY: &str = "node_id";\n'
+            "    fn a() { m.insert(Self::KEY.into(), v); }\n}\n"
+            "fn b() { m.insert(KEY.into(), v); m.insert(Hello::KEY.into(), v); }\n"
+            'const KEY: &str = "dataflow_id";\n'
+        )
+        self.assertEqual(writes, ["dataflow_id", "node_id"])
+        scan = scan_json_keys(
+            {
+                MSG: 'impl Hello {\n    const KEY: &str = "node_id";\n'
+                "    fn a() { m.insert(Self::KEY.into(), v); }\n}\n"
+                "fn b() { m.insert(KEY.into(), v); m.insert(Hello::KEY.into(), v); }\n"
+                'const KEY: &str = "dataflow_id";\n'
+            }
+        )
+        self.assertEqual(scan.writes[(MSG, "node_id")], [3, 5])
+        self.assertEqual(scan.writes[(MSG, "dataflow_id")], [5])
+
+    def test_json_text_in_a_constant_used_elsewhere_is_counted(self):
+        scan = scan_json_keys({MSG: 'pub const HELLO: &str = r#"{"method":"hello"}"#;\n'})
+        self.assertIn((MSG, "method=hello"), scan.writes)
 
     def test_ignores_test_code(self):
         source = {
@@ -569,6 +634,44 @@ class StrConstTest(unittest.TestCase):
             {"m.rs": 'impl A { pub const KIND: &str = "a"; }\nimpl B { pub const KIND: &str = "b"; }\n'}
         )
         self.assertEqual(consts, {"m::A::KIND": "a", "m::B::KIND": "b"})
+
+    def test_a_deprecated_alias_keeps_the_old_name(self):
+        new = {
+            "metadata.rs": 'pub const SERVICE_REQUEST_ID: &str = "request_id";\n'
+            "#[deprecated]\npub const REQUEST_ID: &str = SERVICE_REQUEST_ID;\n"
+            'pub const SEQ: &str = "seq";\n'
+        }
+        findings = diff_str_consts(parse_str_consts(self.OLD), parse_str_consts(new))
+        self.assertEqual([f.level for f in findings], [WARN])
+
+    def test_an_alias_takes_its_own_files_value(self):
+        old = {
+            "a.rs": 'pub const LOG_FIELD: &str = "dropped";\n',
+            "b.rs": 'pub const FIELD: &str = "dropped";\n',
+        }
+        new = {
+            "a.rs": 'const FIELD: &str = "dropped_lines";\n'
+            "#[deprecated]\npub const LOG_FIELD: &str = FIELD;\n",
+            "b.rs": old["b.rs"],
+        }
+        findings = diff_str_consts(parse_str_consts(old), parse_str_consts(new))
+        self.assertTrue(find(findings, 'changed from "dropped" to "dropped_lines"'))
+
+    def test_chained_and_qualified_aliases_resolve(self):
+        consts = parse_str_consts(
+            {
+                "keys.rs": 'pub const NEW: &str = "v";\n',
+                "m.rs": "pub const MID: &str = crate::keys::NEW;\npub const OLD: &str = MID;\n",
+            }
+        )
+        self.assertEqual(consts, {"keys::NEW": "v", "m::MID": "v", "m::OLD": "v"})
+
+    def test_cfg_paired_constants_are_kept_apart(self):
+        consts = parse_str_consts(
+            {"m.rs": '#[cfg(unix)]\npub const S: &str = "/tmp/s";\n'
+             '#[cfg(windows)]\npub const S: &str = "s";\n'}
+        )
+        self.assertEqual(sorted(consts.values()), ["/tmp/s", "s"])
 
     def test_an_addition_is_a_note(self):
         new = {"metadata.rs": self.OLD["metadata.rs"] + 'pub const FIN: &str = "fin";\n'}

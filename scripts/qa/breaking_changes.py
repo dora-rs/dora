@@ -1193,6 +1193,34 @@ def _body_start(masked: str, i: int) -> int | None:
     return None
 
 
+def cfg_suffix(attrs: list[str]) -> str:
+    """The item's `#[cfg(..)]` attributes, without any whitespace, so the
+    text does not depend on how rustfmt lays them out."""
+    return " ".join(re.sub(r"\s+", "", a) for a in attrs if a.startswith("#[cfg"))
+
+
+def add_unique(table: dict, cfgs: dict, key: str, attrs: list[str], value) -> None:
+    """Put `value` in `table` under `key`, or -- for two items of one name
+    compiled under different `#[cfg]`s -- under `key` plus each item's cfg.
+    Both get the suffix, so the keys do not depend on which comes first. Two
+    items that still clash cannot be told apart, so that is an error rather
+    than a silent overwrite."""
+    if key in table or f"{key} " in cfgs:
+        cfgs[f"{key} "] = ""  # marks `key` as split: later ones get a suffix too
+        if key in table:
+            first = table.pop(key)
+            first_key = f"{key} {cfgs[key]}".rstrip()
+            if first_key in table:
+                raise ValueError(f"two items are both named `{first_key}`")
+            table[first_key] = first
+        key = f"{key} {cfg_suffix(attrs)}".rstrip()
+        if key in table:
+            raise ValueError(f"two items are both named `{key}`")
+    else:
+        cfgs[key] = cfg_suffix(attrs)
+    table[key] = value
+
+
 def strip_generics(text: str) -> str:
     """`text` without its `<...>` groups, however deeply nested."""
     text = text.replace("->", "  ")
@@ -1214,16 +1242,46 @@ def _type_name(text: str) -> str | None:
     return match.group(1).split("::")[-1] if match else None
 
 
+def _skip_angles(text: str, i: int) -> int:
+    """Index after the `<...>` group opening at `i`."""
+    depth = 0
+    for j in range(i, len(text)):
+        depth += {"<": 1, ">": -1}.get(text[j], 0)
+        if depth == 0:
+            return j + 1
+    return len(text)
+
+
+def _impl_type(text: str) -> str | None:
+    """A type as an impl header spells it, path prefixes and references
+    dropped and generic arguments kept: `&'a std::sync::Arc<T>` -> `Arc<T>`."""
+    text = re.sub(r"^(?:\s|&|\*|'\w+|\b(?:mut|dyn|const)\b)*", "", text)
+    text = re.sub(r"\b(?:\w+\s*::\s*)+(?=\w)", "", collapse_ws(text))
+    return re.sub(r",(?=[>)])", "", text.replace(" ", "")) or None
+
+
 def impl_name(header: str) -> str | None:
-    """`Foo` for `impl<T> Foo<T> where ..`, `Foo as From` for `impl From<A>
-    for Foo`. Two `From` impls of one type that differ only in generics get
-    the same name, which `parse_wire_types` reports rather than hides."""
-    header = re.split(r"\bwhere\b", strip_generics(header), maxsplit=1)[0]
-    trait, sep, self_type = header.rpartition(" for ")
-    if not sep:
-        return _type_name(header)
-    self_name, trait_name = _type_name(self_type), _type_name(trait)
-    return f"{self_name or '_'} as {trait_name or '_'}"
+    """`Foo<T>` for `impl<T> Foo<T> where ..`, `Foo as From<A>` for `impl
+    From<A> for Foo`: the impl's own parameter list and `where` clause are
+    dropped, the self type's and trait's arguments are kept, so the two
+    impls of `Deserialize for Wrapper<u8>` and `for Wrapper<u16>` differ."""
+    header = header.replace("->", "  ")
+    stripped = header.lstrip()
+    if stripped.startswith("<"):
+        stripped = stripped[_skip_angles(stripped, 0) :]
+    depth, cut, split = 0, len(stripped), None
+    for i, ch in enumerate(stripped):
+        depth += {"<": 1, ">": -1}.get(ch, 0)
+        if depth == 0 and re.match(r"\bwhere\b", stripped[i:]) and (i == 0 or not stripped[i - 1].isalnum()):
+            cut = i
+            break
+        if depth == 0 and split is None and re.match(r"\sfor\s", stripped[i:]):
+            split = i
+    stripped = stripped[:cut]
+    if split is None or split >= cut:
+        return _impl_type(stripped)
+    trait, self_type = _impl_type(stripped[:split]), _impl_type(stripped[split + 4 :])
+    return f"{self_type or '_'} as {trait or '_'}"
 
 
 # What may come right before an item: nothing, the end of another item, a
@@ -1232,8 +1290,8 @@ def impl_name(header: str) -> str | None:
 ITEM_START_CHARS = ("", ";", "{", "}", "]")
 
 
-def item_scopes(masked: str) -> list[tuple[int, int, str]]:
-    """`(start, end, name)` of every `fn` body, `impl` block and inline
+def item_scopes(masked: str) -> list[tuple[int, int, str, str]]:
+    """`(start, end, name, kind)` of every `fn` body, `impl` block and inline
     `mod`, nested ones included. An `impl` is named after its self type and
     trait, so `fn deserialize` in two impls of one module differ."""
     scopes = []
@@ -1251,14 +1309,15 @@ def item_scopes(masked: str) -> list[tuple[int, int, str]]:
         name = match.group(1) or match.group(2) or impl_name(masked[match.end() : brace])
         if not name:
             continue
+        kind = "fn" if match.group(1) else "mod" if match.group(2) else "impl"
         _, end = balanced_block(masked, brace)
-        scopes.append((brace, end, name))
+        scopes.append((brace, end, name, kind))
     return scopes
 
 
-def enclosing_scopes(scopes: list[tuple[int, int, str]], pos: int) -> list[str]:
-    """Names of the `impl`s and `fn`s around `pos`, outermost first."""
-    return [name for start, end, name in scopes if start < pos < end]
+def enclosing_scopes(scopes: list[tuple[int, int, str, str]], pos: int) -> list[str]:
+    """Names of the `impl`s, `fn`s and `mod`s around `pos`, outermost first."""
+    return [name for start, end, name, _ in scopes if start < pos < end]
 
 
 ITEM_RE = re.compile(
@@ -1282,6 +1341,7 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
     collected rather than scanned forward from the derive.
     """
     types: dict[str, dict] = {}
+    cfgs: dict[str, str] = {}
     for rel, text in sorted(files.items()):
         src = strip_cfg_test_modules(lex_rust(text))
         text, scopes = src.code, item_scopes(src.masked)
@@ -1340,15 +1400,15 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
             # `diff_wire_types` still pairs it with its old self when it moves
             # (see `pair_moved_types`).
             key = "::".join([module, *enclosing_scopes(scopes, item.start()), name])
-            if key in types:
-                raise ValueError(f"two serde types are both named `{key}`")
-            types[key] = {
+            # A `#[cfg(unix)]` / `#[cfg(windows)]` pair of one type gets
+            # one key per cfg (see `add_unique`).
+            add_unique(types, cfgs, key, attrs, {
                 "kind": kind,
                 "members": members,
                 "container": serde_wire_attrs(joined),
                 "optional": optional,
                 "omittable": omittable,
-            }
+            })
     return types
 
 
@@ -1729,28 +1789,62 @@ def test_module_files(rel: str, names: list[str]) -> list[str]:
 def key_tokens(src: RustSource) -> list[tuple[int, int, str]]:
     """String literals, plus each use of a `const NAME: &str = "..."` that
     the same file declares -- so moving a key into a constant is not read as
-    the key going away. A use takes the value of the nearest definition
-    before it whose scope contains it, or else of the first one in the file
-    (a module-level constant used above its definition)."""
-    tokens = list(src.strings)
+    the key going away. Uses resolve as Rust resolves them, roughly: a
+    constant in a function is seen after it in that function, an associated
+    constant through `Self::NAME` in its impl or `Type::NAME`, any other one
+    bare or path-qualified anywhere in the file. A JSON-text literal is
+    counted at the uses of its constant, not also at the definition -- unless
+    nothing in this file uses it, as for a `pub const` used elsewhere."""
     scopes = item_scopes(src.masked)
-    defs: dict[str, list[tuple[int, int, list[str], str]]] = {}
+    defs: dict[str, list[dict]] = {}
     for start, _, value in src.strings:
         if match := LOCAL_STR_CONST_RE.search(src.masked[max(0, start - 120) : start]):
-            name_at = max(0, start - 120) + match.start(1)
+            around = [sc for sc in scopes if sc[0] < start < sc[1]]
+            inner = around[-1] if around else None
             defs.setdefault(match.group(1), []).append(
-                (name_at, start, enclosing_scopes(scopes, start), value)
+                {
+                    "name_at": max(0, start - 120) + match.start(1),
+                    "literal": start,
+                    "value": value,
+                    "kind": inner[3] if inner and inner[3] in ("fn", "impl") else "module",
+                    "span": (inner[0], inner[1]) if inner else (0, len(src.masked)),
+                    "self_type": re.match(r"\w*", inner[2]).group(0) if inner else "",
+                }
             )
+    tokens, used = [], set()
     for name, found in defs.items():
-        for use in re.finditer(rf"\b{name}\b", src.masked):
-            if any(use.start() == name_at for name_at, *_ in found):
+        for use in re.finditer(rf"(?:\b\w+\s*::\s*)*\b{name}\b", src.masked):
+            name_start = use.end() - len(name)
+            if any(name_start == d["name_at"] for d in found):
                 continue
-            around = enclosing_scopes(scopes, use.start())
-            fits = [
-                d for d in found if d[2] == around[: len(d[2])] and d[1] < use.start()
-            ] or [d for d in found if not d[2]]
+            path = re.findall(r"(\w+)\s*::", use.group(0))
+            qualifier = path[-1] if path else None
+            pos = use.start()
+
+            def visible(d: dict) -> bool:
+                inside = d["span"][0] < pos < d["span"][1]
+                if d["kind"] == "impl":
+                    return (qualifier == "Self" and inside) or (
+                        qualifier is not None and qualifier == d["self_type"]
+                    )
+                if qualifier == "Self":
+                    return False
+                if d["kind"] == "fn":
+                    return qualifier is None and inside and d["literal"] < pos
+                return True
+
+            fits = sorted(
+                (d for d in found if visible(d)),
+                key=lambda d: (d["literal"] < pos, d["literal"]),
+            )
             if fits:
-                tokens.append((use.start(), use.end(), fits[-1][3]))
+                tokens.append((use.start(), use.end(), fits[-1]["value"]))
+                used.add(fits[-1]["literal"])
+    defined = {d["literal"] for found in defs.values() for d in found}
+    for start, end, value in src.strings:
+        if start in defined and start in used and value.lstrip().startswith("{"):
+            continue
+        tokens.append((start, end, value))
     return tokens
 
 
@@ -1951,24 +2045,72 @@ def diff_json_keys(
 # values, the dropped-log-lines field. A node of one release reads what a
 # node of another wrote, and `cargo-semver-checks` sees a removed constant
 # but not a changed value.
-PUB_STR_CONST_RE = re.compile(r"\bpub\s+const\s+(\w+)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*$")
+PUB_STR_CONST_RE = re.compile(
+    r"((?:#\[[^\]]*\]\s*)*)\bpub\s+const\s+(\w+)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*$"
+)
+# `pub const OLD: &str = NEW;`: a deprecated alias keeps the old name alive.
+PUB_STR_ALIAS_RE = re.compile(
+    r"\bpub\s+const\s+(\w+)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*((?:\w+\s*::\s*)*(\w+))\s*;"
+)
 
 
 def parse_str_consts(files: dict[str, str]) -> dict[str, str]:
-    """`module::[scope::]NAME -> value` for every `pub const NAME: &str =
-    "..."`, named after the impls, functions and inline modules around it."""
-    consts = {}
+    """`module::[scope::]NAME -> value` for every `pub const NAME: &str`
+    that is a literal or names another constant, named after the impls,
+    functions and inline modules around it.
+
+    An alias (`pub const OLD: &str = NEW;`) takes NEW's value: a bare or
+    `Self::` NEW from a constant of the same file, a path-qualified one from
+    the `pub` constant at that module path. One that resolves to nothing or
+    to more than one value is left out, which reports it as removed."""
+    consts: dict[str, str] = {}
+    cfgs: dict[str, str] = {}
+    local: dict[str, dict[str, set[str]]] = {}
+    aliases = []
     for rel, text in sorted(files.items()):
         src = strip_cfg_test_modules(lex_rust(text))
         module = "::".join(Path(rel).with_suffix("").parts)
         scopes = item_scopes(src.masked)
+        here = local.setdefault(module, {})
         for start, end, value in src.strings:
-            match = PUB_STR_CONST_RE.search(src.masked[max(0, start - 160) : start])
-            if match and src.masked[end : end + 8].lstrip().startswith(";"):
-                name = "::".join([module, *enclosing_scopes(scopes, start), match.group(1)])
-                if name in consts:
-                    raise ValueError(f"two string constants are both named `{name}`")
-                consts[name] = value
+            if not src.masked[end : end + 8].lstrip().startswith(";"):
+                continue
+            if any_const := LOCAL_STR_CONST_RE.search(src.masked[max(0, start - 120) : start]):
+                here.setdefault(any_const.group(1), set()).add(value)
+            if match := PUB_STR_CONST_RE.search(src.code[max(0, start - 300) : start]):
+                name = "::".join([module, *enclosing_scopes(scopes, start), match.group(2)])
+                attrs, _ = collect_attribute_run(match.group(1), 0)
+                add_unique(consts, cfgs, name, attrs, value)
+        for match in PUB_STR_ALIAS_RE.finditer(src.masked):
+            scope = enclosing_scopes(scopes, match.start())
+            path = re.findall(r"\w+", match.group(2))
+            aliases.append((module, "::".join([module, *scope, match.group(1)]), match.group(1), path))
+
+    def resolve(module: str, path: list[str]) -> set[str]:
+        *prefix, name = path
+        prefix = [p for p in prefix if p not in ("Self", "self", "crate", "super", "dora_message")]
+        if not prefix:
+            return local.get(module, {}).get(name, set())
+        want = "::".join([*prefix, name])
+        return {
+            value
+            for key, value in consts.items()
+            if (bare := key.split(" ")[0]) == want or bare.endswith(f"::{want}")
+        }
+
+    pending = aliases
+    while pending:  # an alias may name another alias
+        left = []
+        for module, key, bare, path in pending:
+            values = resolve(module, path)
+            if len(values) == 1:
+                consts.setdefault(key, next(iter(values)))
+                local.setdefault(module, {}).setdefault(bare, set()).update(values)
+            else:
+                left.append((module, key, bare, path))
+        if len(left) == len(pending):
+            break
+        pending = left
     return consts
 
 
