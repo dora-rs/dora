@@ -1199,12 +1199,20 @@ def cfg_suffix(attrs: list[str]) -> str:
     return " ".join(re.sub(r"\s+", "", a) for a in attrs if a.startswith("#[cfg"))
 
 
-def add_unique(table: dict, cfgs: dict, key: str, attrs: list[str], value) -> None:
+def add_unique(
+    table: dict, cfgs: dict, key: str, attrs: list[str], value, in_fn: bool = False
+) -> None:
     """Put `value` in `table` under `key`, or -- for two items of one name
     compiled under different `#[cfg]`s -- under `key` plus each item's cfg.
-    Both get the suffix, so the keys do not depend on which comes first. Two
-    items that still clash cannot be told apart, so that is an error rather
-    than a silent overwrite."""
+    `attrs` holds the cfgs of the enclosing `fn`s, `impl`s and `mod`s too, so
+    a `#[cfg(unix)]` / `#[cfg(windows)]` pair of functions that each declare
+    one type splits the same way. Both get the suffix, so the keys do not
+    depend on which comes first.
+
+    Inside a function (`in_fn`), two items that still clash sit in sibling
+    blocks (`if .. { struct P } else { struct P }`); the later ones get a
+    position, `#2`, `#3`, in source order. Anywhere else they cannot be told
+    apart, so that is an error rather than a silent overwrite."""
     if key in table or f"{key} " in cfgs:
         cfgs[f"{key} "] = ""  # marks `key` as split: later ones get a suffix too
         if key in table:
@@ -1215,7 +1223,12 @@ def add_unique(table: dict, cfgs: dict, key: str, attrs: list[str], value) -> No
             table[first_key] = first
         key = f"{key} {cfg_suffix(attrs)}".rstrip()
         if key in table:
-            raise ValueError(f"two items are both named `{key}`")
+            if not in_fn:
+                raise ValueError(f"two items are both named `{key}`")
+            n = 2
+            while f"{key} #{n}" in table:
+                n += 1
+            key = f"{key} #{n}"
     else:
         cfgs[key] = cfg_suffix(attrs)
     table[key] = value
@@ -1290,10 +1303,31 @@ def impl_name(header: str) -> str | None:
 ITEM_START_CHARS = ("", ";", "{", "}", "]")
 
 
-def item_scopes(masked: str) -> list[tuple[int, int, str, str]]:
-    """`(start, end, name, kind)` of every `fn` body, `impl` block and inline
-    `mod`, nested ones included. An `impl` is named after its self type and
-    trait, so `fn deserialize` in two impls of one module differ."""
+# Qualifiers that may stand between an item's attributes and its `fn`.
+FN_QUALIFIERS_RE = re.compile(
+    r"(?:\bpub(?:\s*\([^)]*\))?|\b(?:async|const|unsafe|default)\b|\bextern\s*(?:\"[^\"]*\")?|\s)*$"
+)
+ATTR_RUN_END_RE = re.compile(r"(?:#\[[^\]]*\]\s*)+$")
+
+
+def preceding_cfgs(code: str, pos: int) -> list[str]:
+    """The `#[cfg(..)]` attributes of the item whose keyword is at `pos`."""
+    head = code[max(0, pos - 600) : pos]
+    head = head[: FN_QUALIFIERS_RE.search(head).start()]
+    run = ATTR_RUN_END_RE.search(head)
+    if not run:
+        return []
+    attrs, _ = collect_attribute_run(run.group(0), 0)
+    return [a for a in attrs if a.startswith("#[cfg")]
+
+
+def item_scopes(masked: str, code: str | None = None) -> list[tuple[int, int, str, str, list[str]]]:
+    """`(start, end, name, kind, cfgs)` of every `fn` body, `impl` block and
+    inline `mod`, nested ones included. An `impl` is named after its self type
+    and trait, so `fn deserialize` in two impls of one module differ. `cfgs`
+    are the scope's own `#[cfg]` attributes, read from `code` (the unmasked
+    text, so `feature = ".."` values survive)."""
+    code = masked if code is None else code
     scopes = []
     item_re = (
         r"\bfn\s+(\w+)"
@@ -1311,13 +1345,24 @@ def item_scopes(masked: str) -> list[tuple[int, int, str, str]]:
             continue
         kind = "fn" if match.group(1) else "mod" if match.group(2) else "impl"
         _, end = balanced_block(masked, brace)
-        scopes.append((brace, end, name, kind))
+        scopes.append((brace, end, name, kind, preceding_cfgs(code, match.start())))
     return scopes
 
 
-def enclosing_scopes(scopes: list[tuple[int, int, str, str]], pos: int) -> list[str]:
+def enclosing_scopes(scopes: list[tuple[int, int, str, str, list[str]]], pos: int) -> list[str]:
     """Names of the `impl`s, `fn`s and `mod`s around `pos`, outermost first."""
-    return [name for start, end, name, _ in scopes if start < pos < end]
+    return [name for start, end, name, *_ in scopes if start < pos < end]
+
+
+def enclosing_cfgs(scopes: list[tuple[int, int, str, str, list[str]]], pos: int) -> list[str]:
+    """The `#[cfg]`s of the scopes around `pos`, outermost first."""
+    return [cfg for start, end, *_, cfgs in scopes if start < pos < end for cfg in cfgs]
+
+
+def in_fn(scopes: list[tuple[int, int, str, str, list[str]]], pos: int) -> bool:
+    """Whether the innermost scope around `pos` is a function body."""
+    around = [(start, kind) for start, end, _, kind, _ in scopes if start < pos < end]
+    return bool(around) and max(around)[1] == "fn"
 
 
 ITEM_RE = re.compile(
@@ -1344,7 +1389,7 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
     cfgs: dict[str, str] = {}
     for rel, text in sorted(files.items()):
         src = strip_cfg_test_modules(lex_rust(text))
-        text, scopes = src.code, item_scopes(src.masked)
+        text, scopes = src.code, item_scopes(src.masked, src.code)
         # Full relative path, not just the stem: two `mod.rs`-style files in
         # different subdirectories would otherwise collide and one would
         # silently overwrite the other, shrinking the checked set on both
@@ -1402,13 +1447,14 @@ def parse_wire_types(files: dict[str, str]) -> dict[str, dict]:
             key = "::".join([module, *enclosing_scopes(scopes, item.start()), name])
             # A `#[cfg(unix)]` / `#[cfg(windows)]` pair of one type gets
             # one key per cfg (see `add_unique`).
-            add_unique(types, cfgs, key, attrs, {
+            at_item = item.start()
+            add_unique(types, cfgs, key, [*enclosing_cfgs(scopes, at_item), *attrs], {
                 "kind": kind,
                 "members": members,
                 "container": serde_wire_attrs(joined),
                 "optional": optional,
                 "omittable": omittable,
-            })
+            }, in_fn(scopes, at_item))
     return types
 
 
@@ -1616,7 +1662,7 @@ def parse_str_consts(files: dict[str, str]) -> dict[str, str]:
     for rel, text in sorted(files.items()):
         src = strip_cfg_test_modules(lex_rust(text))
         module = "::".join(Path(rel).with_suffix("").parts)
-        scopes = item_scopes(src.masked)
+        scopes = item_scopes(src.masked, src.code)
         here = local.setdefault(module, {})
         for start, end, value in src.strings:
             if not src.masked[end : end + 8].lstrip().startswith(";"):
@@ -1626,7 +1672,8 @@ def parse_str_consts(files: dict[str, str]) -> dict[str, str]:
             if match := PUB_STR_CONST_RE.search(src.code[max(0, start - 300) : start]):
                 name = "::".join([module, *enclosing_scopes(scopes, start), match.group(2)])
                 attrs, _ = collect_attribute_run(match.group(1), 0)
-                add_unique(consts, cfgs, name, attrs, value)
+                scope_cfgs = enclosing_cfgs(scopes, start)
+                add_unique(consts, cfgs, name, [*scope_cfgs, *attrs], value, in_fn(scopes, start))
         for match in PUB_STR_ALIAS_RE.finditer(src.masked):
             scope = enclosing_scopes(scopes, match.start())
             path = re.findall(r"\w+", match.group(2))

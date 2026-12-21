@@ -285,11 +285,34 @@ class WireFormatTest(unittest.TestCase):
 
     def test_two_types_with_one_name_fail_loudly(self):
         source = {
-            "m.rs": "fn f() { #[derive(Serialize)] struct S { a: u8 } }\n"
-            "fn f() { #[derive(Serialize)] struct S { b: u8 } }\n"
+            "m.rs": "mod n { #[derive(Serialize)] struct S { a: u8 } }\n"
+            "mod n { #[derive(Serialize)] struct S { b: u8 } }\n"
         }
         with self.assertRaises(ValueError):
             parse_wire_types(source)
+
+    def test_types_in_cfg_split_functions_are_told_apart(self):
+        def source(first, second):
+            return {
+                "m.rs": f"#[cfg({first})]\npub fn read() {{ #[derive(Deserialize)] struct Raw {{ a: u8 }} }}\n"
+                f"#[cfg({second})]\npub fn read() {{ #[derive(Deserialize)] struct Raw {{ b: u8 }} }}\n"
+            }
+
+        types = parse_wire_types(source("unix", "windows"))
+        self.assertEqual(types["m::read::Raw #[cfg(unix)]"]["members"], ["a: u8"])
+        self.assertEqual(types["m::read::Raw #[cfg(windows)]"]["members"], ["b: u8"])
+        # The keys do not depend on the order of the pair.
+        swapped = parse_wire_types(source("windows", "unix"))
+        self.assertEqual(sorted(types), sorted(swapped))
+
+    def test_types_in_sibling_blocks_of_one_function_get_a_position(self):
+        source = {
+            "m.rs": "fn f(v: u8) {\n    if v == 1 { #[derive(Deserialize)] struct P { a: u8 } }\n"
+            "    else { #[derive(Deserialize)] struct P { b: u8 } }\n}\n"
+        }
+        types = parse_wire_types(source)
+        self.assertEqual(types["m::f::P"]["members"], ["a: u8"])
+        self.assertEqual(types["m::f::P #2"]["members"], ["b: u8"])
 
     def test_a_type_moved_out_of_its_function_is_compared_with_itself(self):
         old = parse_wire_types(
@@ -339,6 +362,19 @@ class RustLexerTest(unittest.TestCase):
 
 class StrConstTest(unittest.TestCase):
     OLD = {"metadata.rs": 'pub const REQUEST_ID: &str = "request_id";\npub const SEQ: &str = "seq";\n'}
+
+    def test_consts_in_cfg_split_modules_and_impls_are_told_apart(self):
+        consts = parse_str_consts({
+            "a.rs": '#[cfg(unix)]\npub mod imp { pub const SEP: &str = "/"; }\n'
+            '#[cfg(windows)]\npub mod imp { pub const SEP: &str = "\\\\"; }\n'
+            'pub struct Foo;\n'
+            '#[cfg(unix)]\nimpl Foo { pub const K: &str = "u"; }\n'
+            '#[cfg(not(unix))]\nimpl Foo { pub const K: &str = "w"; }\n'
+        })
+        self.assertEqual(consts["a::imp::SEP #[cfg(unix)]"], "/")
+        self.assertEqual(consts["a::imp::SEP #[cfg(windows)]"], "\\\\")
+        self.assertEqual(consts["a::Foo::K #[cfg(unix)]"], "u")
+        self.assertEqual(consts["a::Foo::K #[cfg(not(unix))]"], "w")
 
     def test_value_change_and_removal_break(self):
         new = {"metadata.rs": 'pub const REQUEST_ID: &str = "req_id";\nconst SEQ: &str = "seq";\n'}
