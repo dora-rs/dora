@@ -77,6 +77,7 @@ fn report_degraded_and_clear_end_to_end() -> eyre::Result<()> {
 
     let clear_signal = root.join("clear.signal");
     let exit_signal = root.join("exit.signal");
+    let done_signal = root.join("done.signal");
     let yaml = format!(
         r#"nodes:
   - id: spawned_bridge
@@ -84,13 +85,13 @@ fn report_degraded_and_clear_end_to_end() -> eyre::Result<()> {
     args: "--ignored --exact spawned_bridge_node --nocapture"
     env:
       DORA_HEALTH_CLEAR_SIGNAL: {clear}
-      DORA_HEALTH_EXIT_SIGNAL: {exit}
+      DORA_HEALTH_DONE_SIGNAL: {done}
   - id: dynamic_bridge
     path: dynamic
 "#,
         exe = serde_json::to_string(&executable.to_string_lossy())?,
         clear = serde_json::to_string(&clear_signal.to_string_lossy())?,
-        exit = serde_json::to_string(&exit_signal.to_string_lossy())?,
+        done = serde_json::to_string(&done_signal.to_string_lossy())?,
     );
     let graph_path = root.join("dataflow.yml");
     fs::write(&graph_path, yaml)?;
@@ -127,7 +128,7 @@ fn report_degraded_and_clear_end_to_end() -> eyre::Result<()> {
         String::from_utf8_lossy(&start_out.stderr)
     );
 
-    // Spawn the dynamic bridge process separately (exercises DynamicNodeConfigWireReply
+    // Spawn the dynamic bridge process separately (exercises DynamicNodeConfigReplyV2
     // JSON `capabilities` plumbing).
     let mut dynamic_child = Command::new(&executable)
         .args(["--ignored", "--exact", "dynamic_bridge_node", "--nocapture"])
@@ -193,6 +194,9 @@ fn report_degraded_and_clear_end_to_end() -> eyre::Result<()> {
         &[("dynamic_bridge", "Failed")],
         Duration::from_secs(20),
     )?;
+
+    // Release the static node cleanly now that all dynamic-node transitions are verified.
+    let _ = fs::write(&done_signal, "done");
 
     guard.keep_on_drop = false;
     Ok(())
@@ -272,15 +276,15 @@ fn spawned_bridge_node() -> eyre::Result<()> {
         return Ok(());
     }
     let clear_signal = PathBuf::from(std::env::var("DORA_HEALTH_CLEAR_SIGNAL")?);
-    let exit_signal = PathBuf::from(std::env::var("DORA_HEALTH_EXIT_SIGNAL")?);
+    let done_signal = PathBuf::from(std::env::var("DORA_HEALTH_DONE_SIGNAL")?);
 
     let (mut node, _events) = DoraNode::init_from_env()?;
     node.report_degraded("peer offline")?;
     wait_for_file(&clear_signal, Duration::from_secs(30))?;
     node.clear_degraded()?;
-    wait_for_file(&exit_signal, Duration::from_secs(30))?;
-    // Keep alive briefly so the coordinator can observe `dynamic_bridge` Stopped and Failed.
-    thread::sleep(Duration::from_secs(25));
+    // Stay alive until the test finishes verifying dynamic_bridge `Stopped` and
+    // `Failed` (a static node exiting would finish the dataflow prematurely).
+    wait_for_file(&done_signal, Duration::from_secs(120))?;
     Ok(())
 }
 
