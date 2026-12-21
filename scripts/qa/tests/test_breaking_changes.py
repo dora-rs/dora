@@ -304,11 +304,22 @@ class WireFormatTest(unittest.TestCase):
         # A `"{"` inside a test module used to unbalance the brace count, and
         # the whole file then failed to parse.
         source = {
-            "m.rs": "#[cfg(test)]\nmod tests {\n    const A: &str = \"{\";\n"
-            "    const B: char = '}';\n}\n"
+            "m.rs": "#[cfg(test)]\nmod tests {\n    const A: &str = \"{\";\n}\n"
             "#[derive(Serialize)]\npub struct Real { pub a: u8 }\n"
         }
         self.assertIn("m::Real", parse_wire_types(source))
+
+    def test_double_slash_in_a_string_is_not_a_comment(self):
+        # A `//` inside a string literal (a URL, say) used to cut the rest of
+        # the line off as a comment.
+        source = {
+            "m.rs": "#[derive(Serialize)]\npub struct Real {\n"
+            '    #[serde(rename = "a//b")]\n    pub a: u8,\n    pub b: u16,\n}\n'
+        }
+        members = parse_wire_types(source)["m::Real"]["members"]
+        self.assertEqual(len(members), 2)
+        self.assertTrue(members[0].startswith("a: u8"))
+        self.assertEqual(members[1], "b: u16")
 
 
 class RustLexerTest(unittest.TestCase):
