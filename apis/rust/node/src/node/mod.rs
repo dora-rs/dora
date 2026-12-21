@@ -5104,7 +5104,23 @@ mod operator_boundary_tests {
         });
         let ack_state = Arc::new(AckState::new(output_id.clone(), &required, ready.clone()));
 
-        let (mut node, _events, mut rx) = init_testing_node();
+        let (tx, mut rx) = crate::integration_testing::output_channel();
+        let (mut node, _events) = DoraNode::init_testing(
+            crate::integration_testing::TestingInput::Input(
+                crate::integration_testing::IntegrationTestInput::new(
+                    "test-node".parse().unwrap(),
+                    vec![crate::integration_testing::TimedIncomingEvent {
+                        time_offset_secs: 0.1,
+                        event: crate::integration_testing::IncomingEvent::Stop,
+                    }],
+                ),
+            ),
+            crate::integration_testing::TestingOutput::ToChannel(tx),
+            crate::integration_testing::TestingOptions {
+                skip_output_time_offsets: true,
+            },
+        )
+        .unwrap();
         let mut publishers = HashMap::new();
         publishers.insert(output_id.clone(), DirectOutput { publisher, ready });
         node.zenoh_publishers = Arc::new(publishers);
@@ -5114,10 +5130,8 @@ mod operator_boundary_tests {
             handle: None,
             ack_subscribers: Vec::new(),
         });
-        node.sample_allocator = SampleAllocator {
-            shm_provider: Some(Arc::new(provider)),
-            zero_copy_threshold: 64,
-        };
+        node.sample_allocator.shm_provider = Some(Arc::new(provider));
+        node.sample_allocator.zero_copy_threshold = 64;
         node.zenoh_session = Some(session.clone());
 
         assert!(node.output_direct_ready(&output_id));
