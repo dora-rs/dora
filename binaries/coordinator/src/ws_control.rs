@@ -686,13 +686,51 @@ async fn topic_publisher<'a>(
                 .declare_publisher(entry.key().clone())
                 .await
                 .map_err(|e| format!("failed to declare zenoh publisher: {e}"))?;
-            if !wait_for_subscriber(&publisher, match_timeout).await {
+            let deadline = tokio::time::Instant::now() + match_timeout;
+            if wait_for_subscriber(&publisher, match_timeout).await {
+                // A match means one receiving daemon is known, not all of
+                // them: others may still be joining by gossip.
+                wait_for_peers_to_settle(session, TOPIC_PUB_PEER_SETTLE, deadline).await;
+            } else {
                 tracing::warn!(
                     "no subscriber for `{}` after {match_timeout:?}; publishing anyway",
                     entry.key()
                 );
             }
             Ok(entry.insert(publisher))
+        }
+    }
+}
+
+/// How long the session's set of zenoh peers must stay unchanged, after a
+/// first subscriber matched, before the first `topic pub` put goes out.
+const TOPIC_PUB_PEER_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Waits until `session` has had the same peers for `quiet`, or until
+/// `deadline`.
+///
+/// zenoh only says whether a publisher has *some* subscriber, and the
+/// coordinator doesn't know how many daemons will subscribe. A fresh session
+/// learns of the daemons one by one as it connects to them by gossip or
+/// scouting, so the first match can come from one daemon while another,
+/// with its own receivers, is not known yet (#4634 review). Once no new peer
+/// has appeared for `quiet`, the subscribers of the peers it has are known.
+async fn wait_for_peers_to_settle(
+    session: &zenoh::Session,
+    quiet: std::time::Duration,
+    deadline: tokio::time::Instant,
+) {
+    let poll = quiet / 4;
+    let mut peers: Vec<_> = session.info().peers_zid().await.collect();
+    peers.sort_unstable();
+    let mut unchanged_since = tokio::time::Instant::now();
+    while unchanged_since.elapsed() < quiet && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(poll).await;
+        let mut now: Vec<_> = session.info().peers_zid().await.collect();
+        now.sort_unstable();
+        if now != peers {
+            peers = now;
+            unchanged_since = tokio::time::Instant::now();
         }
     }
 }
@@ -1027,21 +1065,32 @@ mod tests {
 
     /// #4589: the first `topic pub` of a connection runs on a session that was
     /// opened right before it. It must not `put` before zenoh knows the
-    /// daemon's subscriber, or the message goes nowhere.
+    /// daemons' subscribers, or the message goes nowhere — including on a
+    /// second daemon that is learned of after the first one already matched.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn first_publish_on_a_new_session_reaches_an_existing_subscriber() {
+    async fn first_publish_on_a_new_session_reaches_every_existing_subscriber() {
         use std::time::Duration;
 
-        // The coordinator dials a rendezvous peer, not the daemon itself, and
-        // learns of the daemon by gossip only after its session is open, as
-        // with `inter_daemon_peer` or multicast scouting in a real cluster.
+        // The coordinator dials a rendezvous peer and learns of the other
+        // daemon by gossip only after its session is open, as with
+        // `inter_daemon_peer` or multicast scouting in a real cluster. The
+        // rendezvous daemon also has a receiver, so it matches at once.
+        let topic = "dora/test/4589/control".to_string();
         let rendezvous = loopback_session(None).await;
         let endpoint = rendezvous.info().locators().await[0].to_string();
-        let daemon = loopback_session(Some(endpoint.clone())).await;
-        let topic = "dora/test/4589/control".to_string();
-        let subscriber = daemon.declare_subscriber(&topic).await.unwrap();
+        let gossiped = loopback_session(Some(endpoint.clone())).await;
+        let subscribers = [
+            (
+                "rendezvous",
+                rendezvous.declare_subscriber(&topic).await.unwrap(),
+            ),
+            (
+                "gossiped",
+                gossiped.declare_subscriber(&topic).await.unwrap(),
+            ),
+        ];
 
-        for round in 0..5 {
+        for round in 0..10 {
             let mut publish = TopicPublishSession {
                 session: Some(loopback_session(Some(endpoint.clone())).await),
                 ..Default::default()
@@ -1060,12 +1109,17 @@ mod tests {
                 .await
                 .unwrap();
             }
-            for message in 0..2u8 {
-                let sample = tokio::time::timeout(Duration::from_secs(5), subscriber.recv_async())
-                    .await
-                    .unwrap_or_else(|_| panic!("round {round}: message {message} was lost"))
-                    .unwrap();
-                assert_eq!(sample.payload().to_bytes().as_ref(), [round, message]);
+            for (daemon, subscriber) in &subscribers {
+                for message in 0..2u8 {
+                    let sample =
+                        tokio::time::timeout(Duration::from_secs(5), subscriber.recv_async())
+                            .await
+                            .unwrap_or_else(|_| {
+                                panic!("round {round}: message {message} to {daemon} was lost")
+                            })
+                            .unwrap();
+                    assert_eq!(sample.payload().to_bytes().as_ref(), [round, message]);
+                }
             }
             assert_eq!(publish.publishers.len(), 1, "one publisher per topic");
         }
