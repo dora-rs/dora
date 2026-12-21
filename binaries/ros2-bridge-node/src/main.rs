@@ -4170,7 +4170,10 @@ mod domain_and_qos_tests {
         assert_eq!(qos.history, History::KeepLast { depth: 3 });
         assert_eq!(qos.durability, Durability::TransientLocal);
     }
+}
 
+#[cfg(test)]
+mod action_feedback_forwarder_tests {
     #[test]
     fn feedback_forwarder_exits_when_goal_done_sender_drops_on_pending_stream() {
         let (tx, _rx) = flume::unbounded();
@@ -4202,6 +4205,7 @@ mod domain_and_qos_tests {
 
         let (tx, rx) = flume::unbounded();
         let (goal_done_tx, goal_done_rx) = futures::channel::oneshot::channel::<()>();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
         let data1 = Int32Array::from(vec![1]).into_data();
         let data2 = Int32Array::from(vec![2]).into_data();
 
@@ -4210,14 +4214,22 @@ mod domain_and_qos_tests {
         // the pending tail triggers exit.
         drop(goal_done_tx);
 
-        let stream = futures::stream::iter(vec![Ok::<_, ()>(Some(data1)), Ok(Some(data2))])
-            .chain(futures::stream::pending());
-        futures::executor::block_on(super::forward_feedback_until_done(
-            stream,
-            goal_done_rx,
-            &tx,
-            |data| data,
-        ));
+        let handle = std::thread::spawn(move || {
+            let stream = futures::stream::iter(vec![Ok::<_, ()>(Some(data1)), Ok(Some(data2))])
+                .chain(futures::stream::pending());
+            futures::executor::block_on(super::forward_feedback_until_done(
+                stream,
+                goal_done_rx,
+                &tx,
+                |data| data,
+            ));
+            let _ = finished_tx.send(());
+        });
+
+        finished_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("feedback forwarder must exit after draining buffered items (#4623)");
+        handle.join().unwrap();
 
         let mut forwarded = Vec::new();
         while let Ok(super::ActionEvent::Feedback(data)) = rx.try_recv() {
