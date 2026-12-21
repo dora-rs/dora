@@ -1,3 +1,3 @@
 # Print received inputs in the terminal
 
-Check example at [examples/speech-to-text](examples/speech-to-text)
+Used by the [queue_size_latest_data_rust](../dataflow.yaml) test dataflow.

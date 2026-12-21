@@ -608,7 +608,7 @@ Dora supports four communication patterns built on top of the dataflow:
 - **Action**: goal/feedback/result via `goal_id`/`goal_status` metadata, with cancellation support
 - **Streaming**: session/segment/chunk via `session_id`/`segment_id`/`seq`/`fin`/`flush` metadata, with queue flush for interruption
 
-See [Communication Patterns](../../../docs/patterns.md) for details and examples.
+See [Communication Patterns](patterns.md) for details and examples.
 
 ## Full Example
 
