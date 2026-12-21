@@ -951,6 +951,6 @@ jobs:
           env-vars: ImageOS
           # Save only on `main`; PRs restore-only (see clippy job note).
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo install cargo-lichking
+      - run: cargo install cargo-lichking --locked --version 0.9.0
       - name: Check dependency licenses
         run: cargo lichking check
