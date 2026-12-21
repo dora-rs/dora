@@ -249,8 +249,20 @@ class WireFormatTest(unittest.TestCase):
             "        #[derive(Deserialize)]\n        struct Raw { b: u8 }\n    }\n}\n"
         }
         parsed = parse_wire_types(source)
-        self.assertEqual(parsed["m::A::deserialize::Raw"]["members"], ["a: u8"])
-        self.assertEqual(parsed["m::B::deserialize::Raw"]["members"], ["b: u8"])
+        self.assertEqual(parsed["m::A as Deserialize::deserialize::Raw"]["members"], ["a: u8"])
+        self.assertEqual(parsed["m::B as Deserialize::deserialize::Raw"]["members"], ["b: u8"])
+
+    def test_scope_names_survive_where_clauses_and_signatures(self):
+        source = {
+            "m.rs": "impl<T> Foo<T>\nwhere\n    T: for<'de> Deserialize<'de>,\n{\n"
+            "    fn f() {\n        #[derive(Serialize)]\n        struct A { a: u8 }\n    }\n}\n"
+            "fn g() -> Result<(\n    u16,\n    impl Stream<Item = u8>,\n)> {\n"
+            "    #[derive(Serialize)]\n    struct B { b: u8 }\n}\n"
+            "pub mod legacy {\n    #[derive(Serialize)]\n    pub struct A { c: u8 }\n}\n"
+        }
+        self.assertEqual(
+            sorted(parse_wire_types(source)), ["m::Foo::f::A", "m::g::B", "m::legacy::A"]
+        )
 
     def test_two_types_with_one_name_fail_loudly(self):
         source = {
@@ -359,6 +371,13 @@ class JsonKeyScanTest(unittest.TestCase):
             "fn f() { payload.insert(KEY.into(), v); payload.remove(KEY); }\n"
         )
         self.assertEqual((writes, reads), (["path_fallbacks"], ["path_fallbacks"]))
+
+    def test_a_constant_defined_twice_resolves_per_scope(self):
+        writes, _ = self.keys(
+            'fn a() { const K: &str = "alpha"; m.insert(K.into(), x); }\n'
+            'fn b() { const K: &str = "beta"; m.insert(K.into(), x); }\n'
+        )
+        self.assertEqual(writes, ["alpha", "beta"])
 
     def test_ignores_test_code(self):
         source = {
@@ -482,9 +501,27 @@ class JsonKeyDiffTest(unittest.TestCase):
     def test_a_not_wire_key_may_come_and_go(self):
         local = (COORD, "ws_error")
         not_wire = {local: "one process"}
-        gone = self.diff(scan_of([local]), scan_of(), {}, {}, not_wire)
-        self.assertEqual([f.level for f in gone], [WARN])  # the stale entry
+        # The entry stays needed while the baseline still has the site.
+        self.assertEqual(self.diff(scan_of([local]), scan_of(), {}, {}, not_wire), [])
         self.assertEqual(self.diff(scan_of(), scan_of([local]), {}, {}, not_wire), [])
+        stale = self.diff(scan_of(), scan_of(), {}, {}, not_wire)
+        self.assertEqual([f.level for f in stale], [WARN])
+
+    def test_renaming_a_not_wire_file_is_clean(self):
+        old_path, new_path = "binaries/cli/src/export.rs", "binaries/cli/src/export2.rs"
+        for entry in [(new_path, "*"), (new_path, "frame_id")]:
+            findings = self.diff(
+                scan_of([(old_path, "frame_id")]), scan_of([(new_path, "frame_id")]),
+                {}, {}, {entry: "export file"},
+            )
+            self.assertEqual(findings, [], entry)
+
+    def test_a_dropped_compatibility_read_breaks(self):
+        # Only older peers still write `old_flag`, so no write keeps the name
+        # tracked; its JSON_WIRE_READS entry does.
+        read = (CLI, "old_flag")
+        findings = self.diff(scan_of([], [read]), scan_of(), {}, {read: "compat"})
+        self.assertTrue(find(findings, "no longer finds it there"))
 
     def test_a_dropped_reader_breaks(self):
         findings = self.diff(scan_of([self.KEY], [self.READ]), scan_of([self.KEY]))
@@ -517,6 +554,21 @@ class StrConstTest(unittest.TestCase):
         findings = diff_str_consts(parse_str_consts(self.OLD), parse_str_consts(new))
         self.assertTrue(find(findings, 'changed from "request_id" to "req_id"'))
         self.assertTrue(find(findings, "`metadata::SEQ`"))
+
+    def test_a_move_is_a_note(self):
+        new = {
+            "metadata.rs": 'pub const SEQ: &str = "seq";\n'
+            'pub mod keys { pub const REQUEST_ID: &str = "request_id"; }\n'
+        }
+        findings = diff_str_consts(parse_str_consts(self.OLD), parse_str_consts(new))
+        self.assertEqual([f.level for f in findings], [WARN])
+        self.assertTrue(find(findings, "moved to `metadata::keys::REQUEST_ID`", WARN))
+
+    def test_constants_of_two_impls_are_kept_apart(self):
+        consts = parse_str_consts(
+            {"m.rs": 'impl A { pub const KIND: &str = "a"; }\nimpl B { pub const KIND: &str = "b"; }\n'}
+        )
+        self.assertEqual(consts, {"m::A::KIND": "a", "m::B::KIND": "b"})
 
     def test_an_addition_is_a_note(self):
         new = {"metadata.rs": self.OLD["metadata.rs"] + 'pub const FIN: &str = "fin";\n'}

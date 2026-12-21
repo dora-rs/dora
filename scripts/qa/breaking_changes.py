@@ -1175,7 +1175,8 @@ def strip_cfg_test_modules(src: RustSource) -> RustSource:
 def _body_start(masked: str, i: int) -> int | None:
     """Index of the `{` that opens the item whose header starts at `i`, or
     None if a `;` ends it first. Brackets are skipped, so the `;` of an array
-    type (`fn f(x: [u8; 4])`) does not end the header."""
+    type (`fn f(x: [u8; 4])`) does not end the header; a bracket closed that
+    was not opened here means `i` was not an item header at all."""
     depth = 0
     for j in range(i, len(masked)):
         ch = masked[j]
@@ -1183,6 +1184,8 @@ def _body_start(masked: str, i: int) -> int | None:
             depth += 1
         elif ch in ")]":
             depth -= 1
+            if depth < 0:
+                return None
         elif depth == 0 and ch == "{":
             return j
         elif depth == 0 and ch == ";":
@@ -1190,26 +1193,64 @@ def _body_start(masked: str, i: int) -> int | None:
     return None
 
 
+def strip_generics(text: str) -> str:
+    """`text` without its `<...>` groups, however deeply nested."""
+    text = text.replace("->", "  ")
+    out, depth = [], 0
+    for ch in text:
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _type_name(text: str) -> str | None:
+    """The last path segment of the type at the start of `text`, past any
+    `&`, lifetime, `mut`, `dyn` or opening bracket."""
+    match = re.match(r"(?:\s|[&(\[*]|'\w+|\b(?:mut|dyn|const)\b)*([\w:]+)", text)
+    return match.group(1).split("::")[-1] if match else None
+
+
+def impl_name(header: str) -> str | None:
+    """`Foo` for `impl<T> Foo<T> where ..`, `Foo as From` for `impl From<A>
+    for Foo`. Two `From` impls of one type that differ only in generics get
+    the same name, which `parse_wire_types` reports rather than hides."""
+    header = re.split(r"\bwhere\b", strip_generics(header), maxsplit=1)[0]
+    trait, sep, self_type = header.rpartition(" for ")
+    if not sep:
+        return _type_name(header)
+    self_name, trait_name = _type_name(self_type), _type_name(trait)
+    return f"{self_name or '_'} as {trait_name or '_'}"
+
+
+# What may come right before an item: nothing, the end of another item, a
+# block opening, or an attribute. This keeps out an `impl` that only begins
+# a line inside a signature (`-> (u16,\n impl Stream)`).
+ITEM_START_CHARS = ("", ";", "{", "}", "]")
+
+
 def item_scopes(masked: str) -> list[tuple[int, int, str]]:
-    """`(start, end, name)` of every `fn` body and `impl` block, nested ones
-    included. An `impl` is named after its self type (`impl Deserialize for
-    Raw` -> `Raw`), so `fn deserialize` in two impls of one module differ."""
+    """`(start, end, name)` of every `fn` body, `impl` block and inline
+    `mod`, nested ones included. An `impl` is named after its self type and
+    trait, so `fn deserialize` in two impls of one module differ."""
     scopes = []
-    # An `impl` block starts its line; this keeps out `-> impl Trait`.
-    item_re = r"\bfn\s+(\w+)|^[ \t]*(?:unsafe\s+)?impl\b"
+    item_re = (
+        r"\bfn\s+(\w+)"
+        r"|^[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*(?=\{)"
+        r"|^[ \t]*(?:unsafe\s+)?(impl)\b"
+    )
     for match in re.finditer(item_re, masked, flags=re.MULTILINE):
+        if not match.group(1) and masked[: match.start()].rstrip()[-1:] not in ITEM_START_CHARS:
+            continue
         brace = _body_start(masked, match.end())
         if brace is None:
             continue  # a declaration without a body (trait method, extern fn)
-        if match.group(1):
-            name = match.group(1)
-        else:
-            header = masked[match.end() : brace].replace("->", "  ")
-            header = re.sub(r"<[^<>]*>", "", re.sub(r"<[^<>]*>", "", header))
-            target = re.findall(r"\bfor\s+([\w:]+)", header) or re.findall(r"[\w:]+", header)
-            if not target:
-                continue
-            name = target[0].split("::")[-1]
+        name = match.group(1) or match.group(2) or impl_name(masked[match.end() : brace])
+        if not name:
+            continue
         _, end = balanced_block(masked, brace)
         scopes.append((brace, end, name))
     return scopes
@@ -1496,9 +1537,12 @@ def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]
 #
 # Only these crates are scanned: the ones that talk to each other across
 # releases. Extensions, runtimes and bridges are outside the 1.x guarantee
-# (docs/api-rust.md), and a key in another crate is not seen at all. Serde
-# types declared outside `dora-message`, keys held in a constant of another
-# file, and values other than the `"method"` of JSON text are not checked.
+# (docs/api-rust.md), and a key in another crate is not seen at all. Not
+# checked either: serde types declared outside `dora-message`, keys held in a
+# constant of another file (the string-constants surface checks the values
+# of `dora-message`'s), keys put in through `.entry`, `from_iter` or
+# `.pointer`, JSON text that does not start with `{`, and values other than
+# the `"method"` of JSON text.
 JSON_KEY_SOURCES = {
     "libraries/message/src": "dora-message",
     "binaries/coordinator/src": "dora-coordinator",
@@ -1576,13 +1620,19 @@ JSON_WIRE_READS: dict[tuple[str, str], str] = {
         (_CLI_LOG, key): "`parse_jsonl_line`, the daemon's JSONL log file"
         for key in ("ts", "level", "node", "msg", "target", "fields")
     },
+    # A node that logs through dora-tracing's `with_node_stdout` prints
+    # tracing-subscriber JSON, which carries these in `fields`;
+    # `LogMessageHelper` falls back to them.
+    **{
+        ("libraries/message/src/common.rs", key): "tracing JSON log line, node -> daemon"
+        for key in ("node_id", "message", "target")
+    },
 }
 
 _INTEGRATION_TESTING = (
     "integration-testing input/output files; read back through the serde "
     "types of `integration_testing_format`, which the wire surface checks"
 )
-_TRACING_FIELDS = "fields of a tracing event, read as a fallback for `LogMessage`"
 # Keys the scan finds that never travel between dora components of different
 # releases, with the reason. A key of `*` covers every key in that file.
 NOT_WIRE_JSON: dict[tuple[str, str], str] = {
@@ -1592,7 +1642,10 @@ NOT_WIRE_JSON: dict[tuple[str, str], str] = {
     ("binaries/cli/src/command/recording/export/foxglove.rs", "*"): (
         "a Foxglove export file (`dora recording export`), read by Foxglove"
     ),
-    ("binaries/cli/src/command/topic/echo.rs", "*"): "`dora topic echo` output for people",
+    ("binaries/cli/src/command/topic/echo.rs", "*"): (
+        "`dora topic echo --format json` output for scripts, not a message "
+        "between dora components"
+    ),
     **{
         ("binaries/cli/src/command/replay.rs", key): (
             "a node of the dataflow YAML that `dora replay` rewrites; the YAML "
@@ -1617,10 +1670,6 @@ NOT_WIRE_JSON: dict[tuple[str, str], str] = {
     **{
         ("apis/rust/node/src/event_stream/mod.rs", key): _INTEGRATION_TESTING
         for key in ("id", "type", "time_offset_secs", "metadata", "recording_status", "events")
-    },
-    **{
-        ("libraries/message/src/common.rs", key): _TRACING_FIELDS
-        for key in ("node_id", "message", "target")
     },
 }
 
@@ -1680,16 +1729,28 @@ def test_module_files(rel: str, names: list[str]) -> list[str]:
 def key_tokens(src: RustSource) -> list[tuple[int, int, str]]:
     """String literals, plus each use of a `const NAME: &str = "..."` that
     the same file declares -- so moving a key into a constant is not read as
-    the key going away."""
+    the key going away. A use takes the value of the nearest definition
+    before it whose scope contains it, or else of the first one in the file
+    (a module-level constant used above its definition)."""
     tokens = list(src.strings)
-    consts = {}
-    for start, end, value in src.strings:
+    scopes = item_scopes(src.masked)
+    defs: dict[str, list[tuple[int, int, list[str], str]]] = {}
+    for start, _, value in src.strings:
         if match := LOCAL_STR_CONST_RE.search(src.masked[max(0, start - 120) : start]):
-            consts[match.group(1)] = (start, value)
-    for name, (defined_at, value) in consts.items():
+            name_at = max(0, start - 120) + match.start(1)
+            defs.setdefault(match.group(1), []).append(
+                (name_at, start, enclosing_scopes(scopes, start), value)
+            )
+    for name, found in defs.items():
         for use in re.finditer(rf"\b{name}\b", src.masked):
-            if not defined_at - 120 < use.start() < defined_at:
-                tokens.append((use.start(), use.end(), value))
+            if any(use.start() == name_at for name_at, *_ in found):
+                continue
+            around = enclosing_scopes(scopes, use.start())
+            fits = [
+                d for d in found if d[2] == around[: len(d[2])] and d[1] < use.start()
+            ] or [d for d in found if not d[2]]
+            if fits:
+                tokens.append((use.start(), use.end(), fits[-1][3]))
     return tokens
 
 
@@ -1787,9 +1848,11 @@ def diff_json_keys(
 ) -> list[Finding]:
     """Findings between two `scan_json_keys` results.
 
-    What the baseline writes or reads is taken to be on the wire unless
-    `not_wire` says otherwise, so dropping an entry from the tables cannot
-    hide a removal. Sites are counted per crate and key: moving a write to
+    What the baseline writes by hand is taken to be on the wire unless
+    `not_wire` covers its crate and key, so dropping a JSON_WIRE_WRITES entry
+    cannot hide a removal; a read that only older peers' writes give meaning
+    to is kept by its JSON_WIRE_READS entry. A new `not_wire` entry can still
+    exempt a key -- which is why it has to be written down and reviewed. Sites are counted per crate and key: moving a write to
     another file of the crate is fine (the new file must be classified),
     while losing one of two writes -- `user_config` beside `AddNode` but no
     longer beside `ReplaceNode` -- is not.
@@ -1799,8 +1862,23 @@ def diff_json_keys(
     def exempt(site: tuple[str, str]) -> bool:
         return site in not_wire or (site[0], "*") in not_wire
 
-    names = {_bare_key(k) for _, k in writes} | {
-        _bare_key(k) for (rel, k) in old.writes if not exempt((rel, k))
+    def crate_of(rel: str) -> str:
+        return json_key_crate(rel) or rel
+
+    # A baseline site is matched to today's tables by crate and key as well as
+    # by path, so renaming or deleting a file whose keys are not on the wire
+    # does not turn them into removed wire keys.
+    wired = {(crate_of(r), k) for r, k in [*writes, *reads]}
+    exempt_now = {(crate_of(r), k) for r, k in not_wire if k != "*"} | {
+        (crate_of(r), k) for r, k in [*new.writes, *new.reads] if (r, "*") in not_wire
+    }
+
+    def exempt_then(site: tuple[str, str]) -> bool:
+        key = (crate_of(site[0]), site[1])
+        return exempt(site) or (key in exempt_now and key not in wired)
+
+    names = {_bare_key(k) for _, k in [*writes, *reads]} | {
+        _bare_key(k) for (rel, k) in old.writes if not exempt_then((rel, k))
     }
 
     def tally(sites: dict, keep) -> dict[tuple[str, str], list[str]]:
@@ -1817,7 +1895,7 @@ def diff_json_keys(
         ("reads", "reads", reads, lambda site: _bare_key(site[1]) in names),
     ):
         old_sites, new_sites = getattr(old, kind), getattr(new, kind)
-        before = tally(old_sites, lambda s: not exempt(s) and extra(s))
+        before = tally(old_sites, lambda s: not exempt_then(s) and extra(s))
         after = tally(new_sites, lambda s: s in table)
         for (crate, key), was in sorted(before.items()):
             now = after.get((crate, key), [])
@@ -1855,10 +1933,11 @@ def diff_json_keys(
             for crate, key in sorted({(json_key_crate(r) or r, k) for r, k in after} - old_keys):
                 note = next(d for (r, k), d in table.items() if k == key and json_key_crate(r) == crate)
                 findings.append(Finding(WARN, f"`{key}`: {crate} writes it ({note})"))
+    # An entry stays needed while the baseline still has the site it covers.
     for site in sorted(not_wire):
         rel, key = site
-        found = any(r == rel and key in ("*", k) for r, k in [*new.writes, *new.reads])
-        if not found:
+        sites = [*new.writes, *new.reads, *old.writes, *old.reads]
+        if not any(r == rel and key in ("*", k) for r, k in sites):
             findings.append(Finding(WARN, f"NOT_WIRE_JSON entry `{key}` for {rel} matches nothing"))
     return findings
 
@@ -1876,15 +1955,20 @@ PUB_STR_CONST_RE = re.compile(r"\bpub\s+const\s+(\w+)\s*:\s*&\s*(?:'static\s+)?s
 
 
 def parse_str_consts(files: dict[str, str]) -> dict[str, str]:
-    """`module::NAME -> value` for every `pub const NAME: &str = "..."`."""
+    """`module::[scope::]NAME -> value` for every `pub const NAME: &str =
+    "..."`, named after the impls, functions and inline modules around it."""
     consts = {}
     for rel, text in sorted(files.items()):
         src = strip_cfg_test_modules(lex_rust(text))
         module = "::".join(Path(rel).with_suffix("").parts)
+        scopes = item_scopes(src.masked)
         for start, end, value in src.strings:
             match = PUB_STR_CONST_RE.search(src.masked[max(0, start - 160) : start])
             if match and src.masked[end : end + 8].lstrip().startswith(";"):
-                consts[f"{module}::{match.group(1)}"] = value
+                name = "::".join([module, *enclosing_scopes(scopes, start), match.group(1)])
+                if name in consts:
+                    raise ValueError(f"two string constants are both named `{name}`")
+                consts[name] = value
     return consts
 
 
@@ -1904,16 +1988,30 @@ def check_str_consts(root: Path, baseline: Baseline) -> SurfaceResult:
 
 
 def diff_str_consts(old: dict[str, str], new: dict[str, str]) -> list[Finding]:
+    """A removed or changed value breaks. A constant that only moved -- gone
+    from one path, and the same name and value added at exactly one other --
+    is a note: the value on the wire is the same."""
     findings = []
-    for name, value in sorted(old.items()):
-        if name not in new:
+    gone = {name: value for name, value in old.items() if name not in new}
+    added = {name: value for name, value in new.items() if name not in old}
+
+    def bare(name: str) -> str:
+        return name.rsplit("::", 1)[-1]
+
+    for name, value in sorted(gone.items()):
+        moved = [n for n, v in added.items() if bare(n) == bare(name) and v == value]
+        if len(moved) == 1:
+            findings.append(Finding(WARN, f"`{name}` (\"{value}\") moved to `{moved[0]}`"))
+            del added[moved[0]]
+        else:
             findings.append(Finding(BREAK, f"`{name}` (\"{value}\") removed"))
-        elif new[name] != value:
+    for name, value in sorted(old.items()):
+        if name in new and new[name] != value:
             findings.append(
                 Finding(BREAK, f"`{name}` changed from \"{value}\" to \"{new[name]}\"")
             )
-    for name in sorted(new.keys() - old.keys()):
-        findings.append(Finding(WARN, f"`{name}` = \"{new[name]}\" added"))
+    for name in sorted(added):
+        findings.append(Finding(WARN, f"`{name}` = \"{added[name]}\" added"))
     return findings
 
 
