@@ -894,7 +894,7 @@ back it:
    | `dora-cli` — the `dora` command | `binaries/cli/cli-surface.txt`, a clap-generated snapshot |
    | `dora-cli` — the YAML schema | JSON-Schema-aware diff: removed property, newly required property, removed enum value, `additionalProperties` closing |
    | the wire protocol | field and variant *order* of every serde type in `dora-message` — what postcard actually encodes |
-   | the wire protocol — string constants | the value of every `pub const NAME: &str` in `dora-message`, such as the metadata keys `request_id` and `_framing` |
+   | the wire protocol — string constants | the value of every `pub const NAME: &str` in `dora-message`, such as the metadata keys `request_id` and `_framing`; each must be a string literal (a `#[deprecated]` alias spells its value out) |
    | the Python floor | `requires-python` and the abi3 tag in both wheels |
 
    Everything but the first row is read out of source text or a checked-in

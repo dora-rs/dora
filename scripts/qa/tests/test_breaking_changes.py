@@ -363,26 +363,6 @@ class RustLexerTest(unittest.TestCase):
 class StrConstTest(unittest.TestCase):
     OLD = {"metadata.rs": 'pub const REQUEST_ID: &str = "request_id";\npub const SEQ: &str = "seq";\n'}
 
-    def test_cfg_split_aliases_are_each_gated(self):
-        consts = parse_str_consts({
-            "m.rs": 'const U: &str = "u";\nconst W: &str = "w";\n'
-            "#[cfg(unix)]\npub const A: &str = U;\n#[cfg(windows)]\npub const A: &str = W;\n"
-            '#[cfg(unix)]\npub const B: &str = "b";\n#[cfg(windows)]\npub const B: &str = W;\n'
-        })
-        self.assertEqual(consts["m::A #[cfg(unix)]"], "u")
-        self.assertEqual(consts["m::A #[cfg(windows)]"], "w")
-        self.assertEqual(consts["m::B #[cfg(unix)]"], "b")
-        self.assertEqual(consts["m::B #[cfg(windows)]"], "w")
-
-    def test_an_unresolvable_alias_fails_loudly(self):
-        for source in [
-            "pub const A: &str = other_crate::B;\n",
-            '#[cfg(unix)]\nconst S: &str = "/";\n#[cfg(windows)]\nconst S: &str = "\\\\";\n'
-            "pub const SEP: &str = S;\n",
-        ]:
-            with self.assertRaises(ValueError):
-                parse_str_consts({"m.rs": source})
-
     def test_values_are_compared_as_the_program_sees_them(self):
         def value(literal):
             return parse_str_consts({"a.rs": f"pub const A: &str = {literal};\n"})["a::A"]
@@ -440,37 +420,28 @@ class StrConstTest(unittest.TestCase):
         )
         self.assertEqual(consts, {"m::A::KIND": "a", "m::B::KIND": "b"})
 
-    def test_a_deprecated_alias_keeps_the_old_name(self):
+    def test_a_deprecated_alias_spells_out_its_value(self):
         new = {
             "metadata.rs": 'pub const SERVICE_REQUEST_ID: &str = "request_id";\n'
-            "#[deprecated]\npub const REQUEST_ID: &str = SERVICE_REQUEST_ID;\n"
+            '#[deprecated]\npub const REQUEST_ID: &str = "request_id";\n'
             'pub const SEQ: &str = "seq";\n'
         }
         findings = diff_str_consts(parse_str_consts(self.OLD), parse_str_consts(new))
         self.assertEqual([f.level for f in findings], [WARN])
 
-    def test_an_alias_takes_its_own_files_value(self):
-        old = {
-            "a.rs": 'pub const LOG_FIELD: &str = "dropped";\n',
-            "b.rs": 'pub const FIELD: &str = "dropped";\n',
-        }
-        new = {
-            "a.rs": 'const FIELD: &str = "dropped_lines";\n'
-            "#[deprecated]\npub const LOG_FIELD: &str = FIELD;\n",
-            "b.rs": old["b.rs"],
-        }
-        findings = diff_str_consts(parse_str_consts(old), parse_str_consts(new))
-        self.assertTrue(find(findings, 'changed from "dropped" to "dropped_lines"'))
+    def test_a_value_that_is_not_a_literal_fails_loudly(self):
+        for value in ["NEW", "super::NEW", "Self::K", "<F>::K", "::dora_message::A", "(A)"]:
+            with self.assertRaises(ValueError, msg=value):
+                parse_str_consts({"m.rs": f"pub const OLD: &str = {value};\n"})
 
-    def test_chained_and_qualified_aliases_resolve(self):
-        consts = parse_str_consts(
-            {
-                "keys.rs": 'pub const NEW: &str = "v";\n',
-                "m.rs": "pub const MID: &str = crate::keys::NEW;\npub const OLD: &str = MID;\n",
-            }
-        )
-        self.assertEqual(consts, {"keys::NEW": "v", "m::MID": "v", "m::OLD": "v"})
-
+    def test_macro_values_and_private_constants_are_not_gated(self):
+        consts = parse_str_consts({
+            "m.rs": 'pub const VERSION: &str = env!("CARGO_PKG_VERSION");\n'
+            "pub const BOTH: &str = concat!(\"a\", \"b\");\n"
+            "const PRIVATE: &str = A;\npub(crate) const CRATE: &str = A;\n"
+            'pub const RAW: &str = r#"x"#;\n'
+        })
+        self.assertEqual(consts, {"m::RAW": "x"})
     def test_cfg_paired_constants_are_kept_apart(self):
         consts = parse_str_consts(
             {"m.rs": '#[cfg(unix)]\npub const S: &str = "/tmp/s";\n'

@@ -1636,14 +1636,13 @@ def diff_wire_types(old: dict[str, dict], new: dict[str, dict]) -> list[Finding]
 # values, the dropped-log-lines field. A node of one release reads what a
 # node of another wrote, and `cargo-semver-checks` sees a removed constant
 # but not a changed value.
-LOCAL_STR_CONST_RE = re.compile(r"\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*$")
 PUB_STR_CONST_RE = re.compile(
     r"((?:#\[[^\]]*\]\s*)*)\bpub\s+const\s+(\w+)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*$"
 )
-# `pub const OLD: &str = NEW;`: a deprecated alias keeps the old name alive.
-PUB_STR_ALIAS_RE = re.compile(
-    r"\bpub\s+const\s+(\w+)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*((?:\w+\s*::\s*)*(\w+))\s*;"
-)
+# The start of every `pub const NAME: &str = `, to find values that are not
+# literals.
+PUB_STR_DECL_RE = re.compile(r"\bpub\s+const\s+(\w+)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*")
+STR_LITERAL_OR_MACRO_RE = re.compile(r'(?:r#*)?"|\w+\s*!')
 
 
 RUST_ESCAPE_RE = re.compile(r"\\(?:\n[ \t\n\r]*|x([0-9a-fA-F]{2})|u\{([0-9a-fA-F_]+)\}|(.))", re.DOTALL)
@@ -1669,75 +1668,38 @@ def unescape_rust(body: str) -> str:
 
 def parse_str_consts(files: dict[str, str]) -> dict[str, str]:
     """`module::[scope::]NAME -> value` for every `pub const NAME: &str`
-    that is a literal or names another constant, named after the impls,
-    functions and inline modules around it.
+    whose value is a string literal, named after the impls, functions and
+    inline modules around it and split by cfg like the wire types (see
+    `add_unique`).
 
-    An alias (`pub const OLD: &str = NEW;`) takes NEW's value: a bare or
-    `Self::` NEW from a constant of the same file, a path-qualified one from
-    the `pub` constant at that module path. Aliases are keyed with their
-    cfgs like literal constants (see `add_unique`). One that resolves to
-    nothing or to more than one value is an error: left out, it would go
-    unchecked on both sides of the diff."""
+    Any other value is an error, except a macro call (`env!`, `concat!`),
+    which is not a wire key and is left out. That covers an alias
+    (`pub const OLD: &str = NEW;`): following it would take rustc's name
+    resolution, so a deprecated alias spells the value out instead."""
     consts: dict[str, str] = {}
     cfgs: dict[str, str] = {}
-    local: dict[str, dict[str, set[str]]] = {}
-    aliases = []
     for rel, text in sorted(files.items()):
         src = strip_cfg_test_modules(lex_rust(text))
         module = "::".join(Path(rel).with_suffix("").parts)
         scopes = item_scopes(src.masked, src.code)
-        here = local.setdefault(module, {})
+        for decl in PUB_STR_DECL_RE.finditer(src.masked):
+            if not STR_LITERAL_OR_MACRO_RE.match(src.masked, decl.end()):
+                key = "::".join([module, *enclosing_scopes(scopes, decl.start()), decl.group(1)])
+                raise ValueError(
+                    f"`{key}` is not a string literal; write the value out so the "
+                    "gate can check it (a #[deprecated] alias too)"
+                )
         for start, end, value in src.strings:
             if not src.masked[end : end + 8].lstrip().startswith(";"):
                 continue
-            # Compare what the program sees, not how the source spells it.
-            if src.code[start] == '"':
-                value = unescape_rust(value)
-            if any_const := LOCAL_STR_CONST_RE.search(src.masked[max(0, start - 120) : start]):
-                here.setdefault(any_const.group(1), set()).add(value)
             if match := PUB_STR_CONST_RE.search(src.code[max(0, start - 300) : start]):
+                # Compare what the program sees, not how the source spells it.
+                if src.code[start] == '"':
+                    value = unescape_rust(value)
                 name = "::".join([module, *enclosing_scopes(scopes, start), match.group(2)])
                 attrs, _ = collect_attribute_run(match.group(1), 0)
                 scope_cfgs = enclosing_cfgs(scopes, start)
                 add_unique(consts, cfgs, name, [*scope_cfgs, *attrs], value, in_fn(scopes, start))
-        for match in PUB_STR_ALIAS_RE.finditer(src.masked):
-            scope = enclosing_scopes(scopes, match.start())
-            path = re.findall(r"\w+", match.group(2))
-            alias_cfgs = [*enclosing_cfgs(scopes, match.start()), *preceding_cfgs(src.code, match.start())]
-            key = "::".join([module, *scope, match.group(1)])
-            aliases.append((module, key, match.group(1), path, alias_cfgs, in_fn(scopes, match.start())))
-
-    def resolve(module: str, path: list[str]) -> set[str]:
-        *prefix, name = path
-        prefix = [p for p in prefix if p not in ("Self", "self", "crate", "super", "dora_message")]
-        if not prefix:
-            return local.get(module, {}).get(name, set())
-        want = "::".join([*prefix, name])
-        return {
-            value
-            for key, value in consts.items()
-            if (bare := key.split(" ")[0]) == want or bare.endswith(f"::{want}")
-        }
-
-    pending = aliases
-    while pending:  # an alias may name another alias
-        left = []
-        for alias in pending:
-            module, key, bare, path, alias_cfgs, alias_in_fn = alias
-            values = resolve(module, path)
-            if len(values) == 1:
-                add_unique(consts, cfgs, key, alias_cfgs, next(iter(values)), alias_in_fn)
-                local.setdefault(module, {}).setdefault(bare, set()).update(values)
-            else:
-                left.append(alias)
-        if len(left) == len(pending):
-            # Left out, it would be unchecked on both sides of the diff.
-            raise ValueError(
-                "cannot resolve the value of "
-                + ", ".join(f"`{alias[1]}`" for alias in left)
-                + " (it names no constant, or one with more than one value)"
-            )
-        pending = left
     return consts
 
 
