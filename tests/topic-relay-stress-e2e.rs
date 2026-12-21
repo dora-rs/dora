@@ -78,8 +78,8 @@ const WARMUP: Duration = Duration::from_secs(3);
 /// phase's `dora stop` is timed under load. A slower stop is reported.
 const STOP_MARGIN: Duration = Duration::from_secs(10);
 /// How often a daemon sends the coordinator a heartbeat (the watchdog interval
-/// in `binaries/daemon/src/lib.rs`). Only a heartbeat resets the age the
-/// coordinator reports, so an age past this is how late the next one is.
+/// in `binaries/daemon/src/lib.rs`), on a fixed schedule. Only a heartbeat
+/// resets the age the coordinator reports (see [`heartbeat_delays`]).
 const DAEMON_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The cargo profile to build and run: see the module docs.
@@ -299,6 +299,9 @@ fn deploy(tmp: &Path, daemons: usize) -> Deployment {
                 .arg(coordinator_port.to_string())
                 .arg("--store")
                 .arg(format!("redb:{}", tmp.join("coordinator.redb").display()))
+                // The drop counts are read from the warnings in the logs, so
+                // an inherited filter must not hide them.
+                .env("RUST_LOG", "info")
                 .stdout(Stdio::from(out))
                 .stderr(Stdio::from(err))
                 .spawn()
@@ -330,6 +333,7 @@ fn deploy(tmp: &Path, daemons: usize) -> Deployment {
                 .arg(listen_port.to_string())
                 .arg("--zenoh-peer")
                 .arg(&zenoh_peer)
+                .env("RUST_LOG", "info")
                 .stdout(Stdio::from(out))
                 .stderr(Stdio::from(err))
                 .spawn()
@@ -389,24 +393,36 @@ fn dataflow_yaml(tmp: &Path, daemons: usize, payload_bytes: usize, tick_ms: u64)
              inputs:\n      tick: dora/timer/millis/{tick_ms}\n    \
              outputs:\n      - payload\n    \
              env:\n      DORA_TEST_PAYLOAD_BYTES: \"{payload_bytes}\"\n      \
-             DORA_TEST_SENT_LOG: \"{sent_log}\"\n",
+             DORA_TEST_SENT_LOG: '{sent_log}'\n",
             path = source.display(),
-            sent_log = sent_log(tmp, i).display(),
+            // Single-quoted, where a backslash in a Windows path is literal
+            // and only a quote needs escaping, by doubling it.
+            sent_log = sent_log(tmp, i).display().to_string().replace('\'', "''"),
         )
         .unwrap();
     }
     yaml
 }
 
-/// The samples of one phase, in milliseconds.
+/// The samples of one phase: round trips in milliseconds, and when each
+/// daemon's heartbeats reached the coordinator.
 #[derive(Default)]
 struct Samples {
     machines_rtt: Vec<f64>,
     list_rtt: Vec<f64>,
-    /// How late each heartbeat seen in the phase reached the coordinator.
-    heartbeat_lateness: Vec<f64>,
+    /// Each daemon's heartbeat arrivals, oldest first.
+    heartbeats: BTreeMap<String, Vec<HeartbeatArrival>>,
     /// Each daemon's heartbeat age in the last sample.
-    heartbeat_ages: BTreeMap<String, u64>,
+    last_age: BTreeMap<String, u64>,
+}
+
+/// When a heartbeat reached the coordinator: the time of a sample less the
+/// age it reported, from the sample with the fastest round trip among those
+/// that saw this heartbeat, as that one pins the time best.
+#[derive(Clone, Copy)]
+struct HeartbeatArrival {
+    at: Instant,
+    rtt: f64,
 }
 
 impl Samples {
@@ -414,26 +430,83 @@ impl Samples {
         self.machines_rtt.push(sample.machines_rtt);
         self.list_rtt.push(sample.list_rtt);
         for (daemon, age) in sample.heartbeat_ages {
-            if let Some(last) = self.heartbeat_ages.insert(daemon, age)
-                && age < last
-            {
-                self.heartbeat_lateness.push(heartbeat_lateness(last));
+            let arrival = HeartbeatArrival {
+                at: sample.taken_at - Duration::from_millis(age),
+                rtt: sample.machines_rtt,
+            };
+            // The age only falls when a new heartbeat resets it.
+            let new_heartbeat = self
+                .last_age
+                .insert(daemon.clone(), age)
+                .is_none_or(|last| age < last);
+            let arrivals = self.heartbeats.entry(daemon).or_default();
+            match arrivals.last_mut() {
+                Some(last) if !new_heartbeat => {
+                    if arrival.rtt < last.rtt {
+                        *last = arrival;
+                    }
+                }
+                _ => arrivals.push(arrival),
             }
         }
     }
 }
 
-/// How late a heartbeat came, from the last age sampled before it reset it.
-/// The raw age is a sawtooth from 0 to the heartbeat interval even on an idle
-/// coordinator, so only the overshoot past the interval says anything.
-/// Samples are about 100 ms apart, so this can be up to that much low.
-fn heartbeat_lateness(last_age_ms: u64) -> f64 {
-    last_age_ms.saturating_sub(DAEMON_HEARTBEAT_INTERVAL.as_millis() as u64) as f64
+/// How late each heartbeat in `phase` reached the coordinator, in ms.
+///
+/// A daemon sends a heartbeat on a fixed 5 s schedule (a `tokio` interval,
+/// which keeps its schedule when a tick is late), and the coordinator's age
+/// resets when one arrives. So each arrival's offset from that schedule is its
+/// absolute delay, whether the daemon's event loop or the coordinator's held it
+/// up. The schedule is anchored on the idle phase's earliest arrival in it, so
+/// idle delays start at 0 and show the idle jitter. A delay of a whole
+/// interval or more reads as an earlier heartbeat on time.
+fn heartbeat_delays(idle: &Samples, phase: &Samples) -> Vec<f64> {
+    let interval = millis(DAEMON_HEARTBEAT_INTERVAL);
+    // Early arrivals by up to this much read as early, not as late by almost
+    // an interval: the estimate is a few ms off either way.
+    let tolerance = interval / 20.0;
+    let mut delays = Vec::new();
+    for (daemon, arrivals) in &phase.heartbeats {
+        let Some(idle_arrivals) = idle.heartbeats.get(daemon) else {
+            continue;
+        };
+        let reference = idle_arrivals[0].at;
+        let offset = |arrival: &HeartbeatArrival| signed_millis(arrival.at, reference);
+        // Each idle arrival's place in the schedule, in (-interval/2, interval/2].
+        let anchor = idle_arrivals
+            .iter()
+            .map(|arrival| {
+                let phase = offset(arrival).rem_euclid(interval);
+                if phase > interval / 2.0 {
+                    phase - interval
+                } else {
+                    phase
+                }
+            })
+            .fold(f64::INFINITY, f64::min);
+        delays.extend(arrivals.iter().map(|arrival| {
+            (offset(arrival) - anchor + tolerance).rem_euclid(interval) - tolerance
+        }));
+    }
+    delays
+}
+
+/// `a - b` in milliseconds, negative when `a` is earlier.
+fn signed_millis(a: Instant, b: Instant) -> f64 {
+    if a >= b {
+        millis(a - b)
+    } else {
+        -millis(b - a)
+    }
 }
 
 /// One sample of the control plane: round trips in milliseconds, and each
-/// daemon's heartbeat age as the coordinator reports it.
+/// daemon's heartbeat age as the coordinator reported it at `taken_at`.
 struct Sample {
+    /// The middle of the `ConnectedMachines` round trip, the best guess at
+    /// when the coordinator read the ages.
+    taken_at: Instant,
     machines_rtt: f64,
     list_rtt: f64,
     heartbeat_ages: Vec<(String, u64)>,
@@ -459,13 +532,16 @@ fn take_sample(session: &WsSession, daemons: usize) -> eyre::Result<Sample> {
             .collect(),
         other => eyre::bail!("unexpected reply to ConnectedMachines: {other:?}"),
     };
-    let machines_rtt = millis(started.elapsed());
+    let elapsed = started.elapsed();
+    let taken_at = started + elapsed / 2;
+    let machines_rtt = millis(elapsed);
     let started = Instant::now();
     match request(session, &ControlRequest::List)? {
         ControlRequestReply::DataflowList(_) => {}
         other => eyre::bail!("unexpected reply to List: {other:?}"),
     }
     Ok(Sample {
+        taken_at,
         machines_rtt,
         list_rtt: millis(started.elapsed()),
         heartbeat_ages,
@@ -561,6 +637,9 @@ struct Phase {
     client_dropped: Vec<u64>,
     /// Frames the sources sent from the subscribers' start to the stop.
     sent: u64,
+    /// How late each heartbeat reached the coordinator, in ms. Needs the idle
+    /// phase's heartbeats to anchor their schedule, so set once both ran.
+    heartbeat_delay: Vec<f64>,
 }
 
 /// Run the dataflow once: start it, optionally subscribe to it, sample the
@@ -679,6 +758,7 @@ fn run_phase(
         received,
         client_dropped,
         sent,
+        heartbeat_delay: Vec::new(),
     }
 }
 
@@ -706,13 +786,13 @@ fn percentile(values: &[f64], p: f64) -> f64 {
 
 /// The report: a `#` line naming the configuration, the control plane's
 /// numbers for each phase, then the loaded phase's frames by where they went.
-fn report(config: &str, phases: &[&Phase], frames: &[(String, u64)]) -> String {
+fn report(config: &str, phases: &[&Phase], frames: &[(String, i64)]) -> String {
     let mut out = format!("# {config}\nphase\tmetric\tn\tp50_ms\tp95_ms\tmax_ms\n");
     for phase in phases {
         for (metric, values) in [
             ("connected_machines_rtt", &phase.samples.machines_rtt),
             ("list_rtt", &phase.samples.list_rtt),
-            ("heartbeat_lateness", &phase.samples.heartbeat_lateness),
+            ("heartbeat_delay", &phase.heartbeat_delay),
         ] {
             writeln!(
                 out,
@@ -741,29 +821,42 @@ fn report(config: &str, phases: &[&Phase], frames: &[(String, u64)]) -> String {
 }
 
 /// The loaded phase's frames: how many the sources sent from the subscribers'
-/// start to the stop (a little more than they were subscribed for), where the
-/// relay dropped them, and what each subscriber got.
-fn frame_counts(drops: &Drops, loaded: &Phase) -> Vec<(String, u64)> {
+/// start to the stop, where the relay dropped them, what each subscriber got,
+/// and what is left unaccounted for.
+///
+/// A subscriber's unaccounted frames are what the sources sent less what it
+/// received and what the daemons, the coordinator's queue and its own backlog
+/// dropped. They include its share of the fan-out drops, the coordinator's
+/// drops after its last warning, and the frames sent between the subscriber's
+/// start and its subscription reaching the daemons. A count well past those
+/// means a drop the test doesn't read, such as a reworded warning.
+fn frame_counts(drops: &Drops, loaded: &Phase) -> Vec<(String, i64)> {
+    let count = |n: u64| n as i64;
     let mut frames = vec![
-        ("sent".to_owned(), loaded.sent),
-        ("dropped_daemon".to_owned(), drops.daemon),
+        ("sent".to_owned(), count(loaded.sent)),
+        ("dropped_daemon".to_owned(), count(drops.daemon)),
         (
             "dropped_coordinator_queue_at_least".to_owned(),
-            drops.coordinator_queue,
+            count(drops.coordinator_queue),
         ),
         (
             "dropped_coordinator_fanout_at_least_all_subscribers".to_owned(),
-            drops.coordinator_fanout,
+            count(drops.coordinator_fanout),
         ),
     ];
-    for (i, (received, dropped)) in loaded
+    let upstream = count(drops.daemon + drops.coordinator_queue);
+    for (i, (&received, &dropped)) in loaded
         .received
         .iter()
         .zip(&loaded.client_dropped)
         .enumerate()
     {
-        frames.push((format!("received_subscriber_{i}"), *received));
-        frames.push((format!("dropped_client_subscriber_{i}"), *dropped));
+        frames.push((format!("received_subscriber_{i}"), count(received)));
+        frames.push((format!("dropped_client_subscriber_{i}"), count(dropped)));
+        frames.push((
+            format!("unaccounted_subscriber_{i}"),
+            count(loaded.sent) - upstream - count(received) - count(dropped),
+        ));
     }
     frames
 }
@@ -794,8 +887,10 @@ fn control_plane_under_topic_relay_load() {
     .expect("write dataflow yml");
     let deployment = deploy(tmp.path(), daemons);
 
-    let idle = run_phase(&deployment, tmp.path(), "idle", 0, phase);
-    let loaded = run_phase(&deployment, tmp.path(), "loaded", subscribers, phase);
+    let mut idle = run_phase(&deployment, tmp.path(), "idle", 0, phase);
+    let mut loaded = run_phase(&deployment, tmp.path(), "loaded", subscribers, phase);
+    loaded.heartbeat_delay = heartbeat_delays(&idle.samples, &loaded.samples);
+    idle.heartbeat_delay = heartbeat_delays(&idle.samples, &idle.samples);
 
     // Without frames reaching every subscriber, the loaded phase measured
     // nothing the idle one didn't.
@@ -866,20 +961,76 @@ fn drops_are_read_from_the_logs() {
 }
 
 #[test]
-fn heartbeat_lateness_counts_only_the_overshoot() {
-    let sample = |ages: &[(&str, u64)]| Sample {
-        machines_rtt: 1.0,
+fn heartbeat_arrivals_come_from_the_fastest_sample() {
+    let base = Instant::now();
+    let at = |ms: u64| base + Duration::from_millis(ms);
+    let sample = |taken_at_ms: u64, rtt: f64, age: u64| Sample {
+        taken_at: at(taken_at_ms),
+        machines_rtt: rtt,
         list_rtt: 1.0,
-        heartbeat_ages: ages.iter().map(|(d, a)| (d.to_string(), *a)).collect(),
+        heartbeat_ages: vec![("M0".to_owned(), age)],
     };
     let mut samples = Samples::default();
-    samples.push(sample(&[("M0", 5300), ("M1", 1000)]));
-    // M0's next heartbeat came 300 ms late; M1's age only grows.
-    samples.push(sample(&[("M0", 100), ("M1", 5200)]));
-    samples.push(sample(&[("M0", 200), ("M1", 5400)]));
-    // M1's came 400 ms late.
-    samples.push(sample(&[("M0", 300), ("M1", 50)]));
-    assert_eq!(samples.heartbeat_lateness, [300.0, 400.0]);
+    // Two samples of the heartbeat that arrived at 1000 ms, the second one
+    // faster and a millisecond more exact.
+    samples.push(sample(1500, 4.0, 499));
+    samples.push(sample(1600, 1.0, 600));
+    // The age falls: a new heartbeat, at 6010 ms.
+    samples.push(sample(6050, 2.0, 40));
+    let arrivals: Vec<_> = samples.heartbeats["M0"]
+        .iter()
+        .map(|arrival| signed_millis(arrival.at, base))
+        .collect();
+    assert_eq!(arrivals, [1000.0, 6010.0]);
+}
+
+#[test]
+fn heartbeat_delay_is_the_offset_from_the_idle_schedule() {
+    let base = Instant::now();
+    let samples = |arrivals_ms: &[u64]| Samples {
+        heartbeats: BTreeMap::from([(
+            "M0".to_owned(),
+            arrivals_ms
+                .iter()
+                .map(|&ms| HeartbeatArrival {
+                    at: base + Duration::from_millis(ms),
+                    rtt: 1.0,
+                })
+                .collect(),
+        )]),
+        ..Samples::default()
+    };
+    // Idle: on a schedule of 1000 ms + k * 5 s, with a little jitter.
+    let idle = samples(&[1002, 6000, 11001]);
+    assert_eq!(heartbeat_delays(&idle, &idle), [2.0, 0.0, 1.0]);
+    // Loaded: every heartbeat 300 ms late reads as 300 ms each time, not just
+    // the first, and a slightly early one reads as early.
+    let loaded = samples(&[16300, 21300, 26300, 30990]);
+    assert_eq!(
+        heartbeat_delays(&idle, &loaded),
+        [300.0, 300.0, 300.0, -10.0]
+    );
+}
+
+#[test]
+fn unaccounted_frames_are_what_no_count_explains() {
+    let loaded = Phase {
+        name: "loaded",
+        samples: Samples::default(),
+        stop: Duration::ZERO,
+        received: vec![60, 55],
+        client_dropped: vec![0, 5],
+        sent: 100,
+        heartbeat_delay: Vec::new(),
+    };
+    let drops = Drops {
+        daemon: 30,
+        coordinator_queue: 2,
+        coordinator_fanout: 1,
+    };
+    let frames: BTreeMap<_, _> = frame_counts(&drops, &loaded).into_iter().collect();
+    assert_eq!(frames["unaccounted_subscriber_0"], 8);
+    assert_eq!(frames["unaccounted_subscriber_1"], 8);
 }
 
 #[test]
