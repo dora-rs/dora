@@ -2145,8 +2145,8 @@ mod tests {
             let node = Python::attach(|py| Py::new(py, testing_node()).unwrap());
             let thread_ran = gate.run_with_python_thread(|py| {
                 let gate = gate.clone();
-                // What `tcp_send` does with the rest of a write once the
-                // daemon's socket buffer is full.
+                // Mirror the TCP writer handing the remaining bytes to the
+                // blocking hook once the daemon's socket buffer is full.
                 node.borrow(py).node.run(py, move |_node| {
                     // SAFETY: `wait` only waits on a channel.
                     unsafe { dora_node_api::blocking_hook::run_blocking(|| gate.wait()) }

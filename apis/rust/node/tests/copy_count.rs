@@ -6,11 +6,12 @@
 //! copy. The destination sample is allocated *outside* the measured region (as
 //! in production, where it is the SHM sample), so:
 //!
-//! | strategy                       | payload copies | intermediate alloc |
-//! |--------------------------------|----------------|--------------------|
-//! | construct in place (write dst) | 0              | ~0                 |
-//! | IPC fast `encode_ipc_into`     | 1 (into dst)   | ~0                 |
-//! | IPC fallback `encode_ipc_to_vec` | 2 (array->Vec->dst) | >= payload   |
+//! | strategy                         | payload copies      | intermediate alloc |
+//! |----------------------------------|---------------------|--------------------|
+//! | construct in place (write dst)   | 0                   | ~0                 |
+//! | IPC fast `encode_ipc_into`       | 1 (into dst)        | ~0                 |
+//! | TCP SendMessage / NextEvents     | 0 (borrowed)        | < 64 KiB           |
+//! | IPC fallback `encode_ipc_to_vec` | 2 (array->Vec->dst) | >= payload         |
 //!
 //! The first two write straight into the caller's buffer and never allocate a
 //! second payload-sized buffer; the fallback allocates a full payload-sized
@@ -18,9 +19,8 @@
 //! for the #1745 two-copy SHM path that W0-A removed and the fast-vs-fallback
 //! distinction W0-B introduced.
 //!
-//! Scope: this asserts the **encoder primitives** (`encode_ipc_into`,
-//! `encode_uint8_ipc_header`, `encode_ipc_to_vec`) materialize no payload-sized
-//! intermediate. It does not drive the full `send_output`/`zenoh_publish`
+//! This measures the encoder primitives, including both TCP frame builders
+//! written to a sink. It does not drive the full `send_output`/`zenoh_publish`
 //! SHM/daemon path, so the per-path rows in the PR's copy table (the SHM-move
 //! and daemon-fallback copy-out) are validated end-to-end by the benchmark, not
 //! asserted here. The "construct in place" block writes to a plain local `Vec`
@@ -102,6 +102,8 @@ const NO_PAYLOAD_INTERMEDIATE: usize = PAYLOAD / 8;
 /// `--test-threads=1`.)
 #[test]
 fn send_strategies_intermediate_allocation() {
+    daemon_tcp_allocations();
+
     // --- construct in place: build straight into a pre-allocated sample (0
     // copies from a source array — the write *is* the construction). ---
     {
@@ -172,4 +174,57 @@ fn send_strategies_intermediate_allocation() {
              the official writer is expected to stage a payload-sized Vec"
         );
     }
+}
+
+/// Count both directions in the same isolated process. The payload and the
+/// sink are outside the measurement, just as for the IPC paths above.
+fn daemon_tcp_allocations() {
+    use dora_message::{
+        aligned_vec::AVec,
+        common::{DataMessage, Timestamped},
+        daemon_to_node::{DaemonReply, NodeEvent},
+        metadata::Metadata,
+        node_to_daemon::DaemonRequest,
+        tcp_frame::TcpFrame,
+    };
+    use std::io::Write;
+
+    let timestamp = dora_message::uhlc::HLC::default().new_timestamp();
+    let metadata = Metadata::new(timestamp);
+    let mut bytes = AVec::with_capacity(128, PAYLOAD);
+    bytes.resize(PAYLOAD, 42);
+    let data = DataMessage::Vec(bytes);
+    let request = Timestamped {
+        inner: DaemonRequest::SendMessage {
+            output_id: "image".to_string().into(),
+            metadata: metadata.clone(),
+            data: Some(data.clone()),
+        },
+        timestamp,
+    };
+    let reply = DaemonReply::NextEvents(vec![Timestamped {
+        inner: NodeEvent::Input {
+            id: "image".to_string().into(),
+            metadata: metadata.into(),
+            data: Some(data.into()),
+        },
+        timestamp,
+    }]);
+
+    let mut sink = std::io::sink();
+    let (sent, ()) = allocated_during(|| {
+        for part in TcpFrame::request(&request).unwrap().segments() {
+            sink.write_all(part).unwrap();
+        }
+    });
+    let (received, ()) = allocated_during(|| {
+        for part in TcpFrame::reply(&reply).unwrap().segments() {
+            sink.write_all(part).unwrap();
+        }
+    });
+    eprintln!("4 MiB TCP allocations: request {sent}, reply {received}");
+    assert!(
+        sent < 64 * 1024 && received < 64 * 1024,
+        "4 MiB TCP frames allocated {sent} bytes for SendMessage and {received} for NextEvents"
+    );
 }

@@ -1,53 +1,53 @@
+use dora_message::{daemon_to_node::DaemonReply, tcp_frame::TcpFrame};
+use std::io::{self, IoSlice};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-
-/// Payload size (excluding the 8-byte header) at or below which
-/// [`socket_stream_send`] coalesces the header and body into one buffer.
-/// Chosen to cover normal control messages and small data outputs while
-/// keeping the extra copy trivial; larger payloads are written
-/// header-then-body without copying. Mirrors the node-side transport's
-/// `COALESCE_THRESHOLD`.
-const COALESCE_THRESHOLD: usize = 16 * 1024;
 
 pub async fn socket_stream_send(
     connection: &mut (impl AsyncWrite + Unpin),
     message: &[u8],
 ) -> std::io::Result<()> {
-    if message.len() > dora_message::MAX_MESSAGE_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "outgoing message size {} exceeds maximum {}",
-                message.len(),
-                dora_message::MAX_MESSAGE_BYTES
-            ),
-        ));
+    socket_stream_send_segments(connection, TcpFrame::raw(message)?.segments()).await
+}
+
+pub async fn send_daemon_reply(
+    connection: &mut (impl AsyncWrite + Unpin),
+    reply: &DaemonReply,
+) -> std::io::Result<()> {
+    socket_stream_send_segments(connection, TcpFrame::reply(reply)?.segments()).await
+}
+
+async fn socket_stream_send_segments<'a>(
+    connection: &mut (impl AsyncWrite + Unpin),
+    segments: impl Iterator<Item = &'a [u8]>,
+) -> std::io::Result<()> {
+    // Coalesced frames need only one ordinary write. Gather larger frames
+    // so TCP_NODELAY doesn't send the header and timestamps on their own.
+    if segments.size_hint().1 == Some(1) || !connection.is_write_vectored() {
+        for part in segments {
+            connection.write_all(part).await?;
+        }
+        return Ok(());
     }
-    let len_raw = (message.len() as u64).to_le_bytes();
-    // For a small message, concatenate the 8-byte length header and the payload
-    // into a single buffer and write it in one call. The connection has
-    // `TCP_NODELAY` enabled, so writing the header separately would flush it as
-    // its own tiny TCP segment before the body — an extra syscall and a runt
-    // segment on every message.
-    //
-    // Above the threshold we skip the coalescing copy and write the header and
-    // body separately: this is the daemon→node reply writer, and a
-    // `DaemonReply::NextEvents` carries data-plane payloads up to
-    // `MAX_MESSAGE_BYTES` (64 MiB) whenever an output takes the daemon path
-    // instead of direct zenoh. Copying tens of MiB just to avoid one runt
-    // header segment is the wrong trade — for a large body that header segment
-    // is negligible anyway. The wire format (8-byte LE length prefix + body) is
-    // identical on both paths. This mirrors the node-side transport
-    // (`apis/rust/node/src/daemon_connection/tcp.rs`).
-    if message.len() <= COALESCE_THRESHOLD {
-        let mut buf = Vec::with_capacity(8 + message.len());
-        buf.extend_from_slice(&len_raw);
-        buf.extend_from_slice(message);
-        connection.write_all(&buf).await?;
-    } else {
-        connection.write_all(&len_raw).await?;
-        connection.write_all(message).await?;
+
+    const MAX_SLICES: usize = 64;
+    let mut segments = segments.filter(|part| !part.is_empty()).map(IoSlice::new);
+    let mut batch =
+        Vec::with_capacity(segments.size_hint().1.unwrap_or(MAX_SLICES).min(MAX_SLICES));
+    loop {
+        batch.clear();
+        batch.extend(segments.by_ref().take(MAX_SLICES));
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut pending = batch.as_mut_slice();
+        while !pending.is_empty() {
+            let n = connection.write_vectored(pending).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            IoSlice::advance_slices(&mut pending, n);
+        }
     }
-    Ok(())
 }
 
 /// Receive a length-prefixed frame, with a configurable timeout for the header
@@ -152,8 +152,121 @@ mod tests {
     use super::{
         next_accept_backoff, socket_stream_receive_with_header_timeout, socket_stream_send,
     };
-    use std::{io::ErrorKind, time::Duration};
-    use tokio::io::{AsyncWriteExt, duplex};
+    use std::{
+        io::{self, ErrorKind, IoSlice},
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
+    use tokio::io::{AsyncWrite, AsyncWriteExt, duplex};
+
+    #[derive(Default)]
+    struct TestWriter {
+        vectored: bool,
+        limit: usize,
+        batches: Vec<usize>,
+        wire: Vec<u8>,
+    }
+
+    impl AsyncWrite for TestWriter {
+        fn is_write_vectored(&self) -> bool {
+            self.vectored
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            assert!(self.vectored);
+            self.batches.push(bufs.len());
+            let mut written = 0;
+            for buf in bufs {
+                let n = buf.len().min(self.limit - written);
+                self.wire.extend_from_slice(&buf[..n]);
+                written += n;
+                if written == self.limit {
+                    break;
+                }
+            }
+            Poll::Ready(Ok(written))
+        }
+
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let n = buf.len().min(self.limit);
+            self.wire.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    const PARTS: [&[u8]; 3] = [b"ab", b"cdefg", b"hij"];
+
+    #[tokio::test]
+    async fn partial_vectored_writes_resume_across_boundaries() {
+        let mut writer = TestWriter {
+            vectored: true,
+            limit: 4,
+            ..Default::default()
+        };
+        super::socket_stream_send_segments(&mut writer, PARTS.into_iter())
+            .await
+            .unwrap();
+        assert_eq!(writer.wire, b"abcdefghij");
+        assert_eq!(writer.batches, [3, 2, 1]);
+    }
+
+    #[tokio::test]
+    async fn vectored_write_zero_is_an_error() {
+        let mut writer = TestWriter {
+            vectored: true,
+            ..Default::default()
+        };
+        let err = super::socket_stream_send_segments(&mut writer, PARTS.into_iter())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
+        assert_eq!(writer.batches, [3]);
+    }
+
+    #[tokio::test]
+    async fn non_vectored_writer_handles_short_writes() {
+        let mut writer = TestWriter {
+            limit: 2,
+            ..Default::default()
+        };
+        super::socket_stream_send_segments(&mut writer, PARTS.into_iter())
+            .await
+            .unwrap();
+        assert_eq!(writer.wire, b"abcdefghij");
+        assert!(writer.batches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn vectored_writes_are_batched() {
+        let mut writer = TestWriter {
+            vectored: true,
+            limit: usize::MAX,
+            ..Default::default()
+        };
+        let bytes: Vec<u8> = (0..131).collect();
+        super::socket_stream_send_segments(&mut writer, bytes.chunks(1))
+            .await
+            .unwrap();
+        assert_eq!(writer.wire, bytes);
+        assert_eq!(writer.batches, [64, 64, 3]);
+    }
 
     /// Receive a frame using the default header timeout, mirroring the
     /// production request/response call sites.
@@ -170,6 +283,19 @@ mod tests {
     // frames must round-trip.
 
     #[tokio::test]
+    async fn oversize_reply_writes_nothing() {
+        let reply = dora_message::daemon_to_node::DaemonReply::ExtensionReply {
+            payload: vec![0; dora_message::MAX_MESSAGE_BYTES],
+        };
+        let mut wire = Vec::new();
+        let err = super::send_daemon_reply(&mut wire, &reply)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"));
+        assert!(wire.is_empty());
+    }
+
+    #[tokio::test]
     async fn framing_roundtrip() {
         let (mut a, mut b) = duplex(64 * 1024);
         let payload = b"hello dora framing".to_vec();
@@ -180,11 +306,9 @@ mod tests {
 
     #[tokio::test]
     async fn large_payload_above_coalesce_threshold_roundtrips() {
-        // Payloads larger than COALESCE_THRESHOLD take the header-then-body
-        // two-write path (no coalescing copy). The framing must stay
-        // byte-identical to the coalesced small-payload path.
+        // Borrowing the body separately must preserve the wire format.
         let (mut a, mut b) = duplex(1024 * 1024);
-        let payload: Vec<u8> = (0..(super::COALESCE_THRESHOLD + 4096))
+        let payload: Vec<u8> = (0..(dora_message::tcp_frame::COALESCE_THRESHOLD + 4096))
             .map(|i| i as u8)
             .collect();
         let writer = tokio::spawn(async move {

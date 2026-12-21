@@ -7,7 +7,7 @@ use super::{BackpressureConfig, Connection, Listener};
 use crate::{
     Event,
     socket_stream_utils::{
-        accept_failed, socket_stream_receive_with_header_timeout, socket_stream_send,
+        accept_failed, send_daemon_reply, socket_stream_receive_with_header_timeout,
     },
 };
 use dora_core::uhlc::HLC;
@@ -185,9 +185,7 @@ impl Connection for TcpConnection {
             // don't send empty replies
             return Ok(());
         }
-        let serialized = dora_message::encode_presized(&message, message.encode_size_hint())
-            .wrap_err("failed to serialize DaemonReply")?;
-        socket_stream_send(&mut self.0, &serialized)
+        send_daemon_reply(&mut self.0, &message)
             .await
             .wrap_err("failed to send DaemonReply")?;
         Ok(())
@@ -204,6 +202,51 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
         (TcpConnection(server.unwrap().0), client.unwrap())
+    }
+
+    #[tokio::test]
+    async fn batched_reply_matches_postcard_on_the_socket() {
+        use dora_message::{
+            aligned_vec::AVec, common::DataMessage, daemon_to_node::NodeEvent, metadata::Metadata,
+        };
+        use tokio::io::AsyncReadExt;
+
+        let (mut conn, mut client) = connected_pair().await;
+        let timestamp = HLC::default().new_timestamp();
+        let input = |len| {
+            let mut bytes = AVec::with_capacity(128, len);
+            bytes.resize(len, 42);
+            NodeEvent::Input {
+                id: "image".to_string().into(),
+                metadata: Metadata::new(timestamp).into(),
+                data: Some(DataMessage::Vec(bytes).into()),
+            }
+        };
+        let reply = DaemonReply::NextEvents(
+            [
+                input(2 << 20),
+                NodeEvent::ParamDeleted { key: "gain".into() },
+                input(128),
+                input(1 << 20),
+            ]
+            .into_iter()
+            .map(|inner| Timestamped { inner, timestamp })
+            .collect(),
+        );
+        let expected = dora_message::encode_presized(&reply, reply.encode_size_hint()).unwrap();
+        let mut wire = vec![0; 8 + expected.len()];
+        let (sent, read) = tokio::join!(
+            async {
+                conn.send_reply(DaemonReply::Empty).await.unwrap();
+                conn.send_reply(reply).await.unwrap();
+                conn.0.shutdown().await
+            },
+            client.read_exact(&mut wire),
+        );
+        sent.unwrap();
+        read.unwrap();
+        assert_eq!(&wire[..8], &(expected.len() as u64).to_le_bytes());
+        assert!(wire[8..] == expected);
     }
 
     #[tokio::test]
