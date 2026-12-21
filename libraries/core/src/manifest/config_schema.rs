@@ -9,8 +9,10 @@
 //!   rejected both by the structural precheck and by a custom `NoExternalRefs`
 //!   [`boon::UrlLoader`] (which blocks `file://`, `http://`, `https://`, etc.
 //!   when compiling from `mem:///config_schema.json`).
-//! - Schema node count, nesting depth, and unguarded self-referencing `$ref`
-//!   cycles are bounded before compilation, and `boon` uses Rust's linear-time
+//! - Schema node count, nesting depth, combined `$ref`+subschema chain depth,
+//!   same-instance evaluation complexity budget, non-root `$id`/`id`, `$ref`
+//!   targets outside subschema positions, and unguarded self-referencing `$ref`
+//!   cycles are checked before compilation, and `boon` uses Rust's linear-time
 //!   `regex` crate so a hostile third-party manifest cannot hang `dora validate`
 //!   or `dora build`.
 //! - Validation error messages are built strictly from the error kind and the
@@ -204,12 +206,14 @@ fn precheck_schema(schema: &Value) -> Vec<String> {
 
     let mut nodes = 0usize;
     let mut subschemas = Vec::new();
+    let mut subschema_ptrs: HashSet<*const Value> = HashSet::new();
     let mut anchors: HashMap<&str, &Value> = HashMap::new();
     walk_subschema(
         schema,
         0,
         &mut nodes,
         &mut subschemas,
+        &mut subschema_ptrs,
         &mut anchors,
         &mut errors,
     );
@@ -233,16 +237,18 @@ fn precheck_schema(schema: &Value) -> Vec<String> {
     }
 
     // Reject any local `#...` reference (`#/...` pointer or `#anchor`) that
-    // cannot be resolved against the root schema or collected `$anchor`s so
-    // unusual encodings or unknown anchors cannot bypass the checks below.
+    // cannot be resolved to a collected subschema within the root schema. This
+    // blocks both unknown pointers/anchors AND `$ref`s pointing into opaque
+    // data positions (`default`, `const`, `enum`, `examples`, unknown keywords)
+    // that `walk_subschema` does not inspect as subschemas.
     for node in &subschemas {
         if let Some(map) = node.as_object() {
             for ref_kw in ["$ref", "$dynamicRef", "$recursiveRef"] {
                 if let Some(target_str) = map.get(ref_kw).and_then(Value::as_str)
-                    && resolve_local_ref(schema, &anchors, target_str).is_none()
+                    && resolve_local_ref(schema, &anchors, &subschema_ptrs, target_str).is_none()
                 {
                     errors.push(format!(
-                        "config_schema `{ref_kw}` target `{}` could not be resolved",
+                        "config_schema `{ref_kw}` target `{}` could not be resolved to a subschema",
                         sanitize(target_str)
                     ));
                     return errors;
@@ -251,8 +257,8 @@ fn precheck_schema(schema: &Value) -> Vec<String> {
         }
     }
 
-    // Reject deep `$ref` + combinator nesting chains AND exponential `$ref`
-    // diamond DAGs FIRST so neither `has_unguarded_cycle` nor `boon` can
+    // Reject deep `$ref` + subschema nesting chains AND exponential same-instance
+    // `$ref` diamond DAGs FIRST so neither `has_unguarded_cycle` nor `boon` can
     // recurse deeply or spend exponential time on a 2 MiB tokio worker stack.
     let mut budget_memo: HashMap<*const Value, (usize, usize)> = HashMap::new();
     let mut chain_visiting: HashSet<*const Value> = HashSet::new();
@@ -261,6 +267,7 @@ fn precheck_schema(schema: &Value) -> Vec<String> {
             schema,
             node,
             &anchors,
+            &subschema_ptrs,
             0,
             &mut chain_visiting,
             &mut budget_memo,
@@ -278,6 +285,13 @@ fn precheck_schema(schema: &Value) -> Vec<String> {
                 ));
                 return errors;
             }
+            Err(EvalBudgetExceeded::UnresolvedRef) => {
+                errors.push(
+                    "config_schema contains a `$ref` that could not be resolved to a subschema"
+                        .into(),
+                );
+                return errors;
+            }
         }
     }
 
@@ -287,7 +301,14 @@ fn precheck_schema(schema: &Value) -> Vec<String> {
     let mut safe: HashSet<*const Value> = HashSet::new();
     let mut visiting: HashSet<*const Value> = HashSet::new();
     for node in &subschemas {
-        if has_unguarded_cycle(schema, node, &anchors, &mut visiting, &mut safe) {
+        if has_unguarded_cycle(
+            schema,
+            node,
+            &anchors,
+            &subschema_ptrs,
+            &mut visiting,
+            &mut safe,
+        ) {
             errors.push(
                 "config_schema contains an unguarded recursive `$ref` cycle \
                  (a `$ref` cycle must pass through a property or array item)"
@@ -348,6 +369,7 @@ fn walk_subschema<'a>(
     depth: usize,
     nodes: &mut usize,
     subschemas: &mut Vec<&'a Value>,
+    subschema_ptrs: &mut HashSet<*const Value>,
     anchors: &mut HashMap<&'a str, &'a Value>,
     errors: &mut Vec<String>,
 ) {
@@ -369,8 +391,12 @@ fn walk_subschema<'a>(
     }
 
     let Some(map) = value.as_object() else {
-        // Boolean schemas and malformed non-object subschemas (which `boon`
-        // will reject during compilation) still have their subtree bounded.
+        if value.is_boolean() {
+            subschema_ptrs.insert(std::ptr::from_ref(value));
+            return;
+        }
+        // Malformed non-object, non-boolean subschemas (which `boon` will
+        // reject during compilation) still have their subtree bounded.
         if let Value::Array(items) = value {
             for item in items {
                 walk_data_limits(item, depth + 1, nodes, errors);
@@ -383,6 +409,7 @@ fn walk_subschema<'a>(
     };
 
     subschemas.push(value);
+    subschema_ptrs.insert(std::ptr::from_ref(value));
 
     for anchor_kw in ["$anchor", "$dynamicAnchor"] {
         if let Some(name) = map.get(anchor_kw).and_then(Value::as_str) {
@@ -423,33 +450,83 @@ fn walk_subschema<'a>(
             | "then"
             | "else"
             | "contentSchema" => {
-                walk_subschema(child, depth + 1, nodes, subschemas, anchors, errors);
+                walk_subschema(
+                    child,
+                    depth + 1,
+                    nodes,
+                    subschemas,
+                    subschema_ptrs,
+                    anchors,
+                    errors,
+                );
             }
             // `items` is a single subschema in Draft 2020-12 or an array of
             // subschemas in Draft-07.
             "items" => match child {
                 Value::Array(items) => {
-                    walk_subschema_array(items, depth + 1, nodes, subschemas, anchors, errors);
+                    walk_subschema_array(
+                        items,
+                        depth + 1,
+                        nodes,
+                        subschemas,
+                        subschema_ptrs,
+                        anchors,
+                        errors,
+                    );
                 }
                 _ => {
-                    walk_subschema(child, depth + 1, nodes, subschemas, anchors, errors);
+                    walk_subschema(
+                        child,
+                        depth + 1,
+                        nodes,
+                        subschemas,
+                        subschema_ptrs,
+                        anchors,
+                        errors,
+                    );
                 }
             },
             // Array-of-subschemas keywords.
             "allOf" | "anyOf" | "oneOf" | "prefixItems" => match child {
                 Value::Array(items) => {
-                    walk_subschema_array(items, depth + 1, nodes, subschemas, anchors, errors);
+                    walk_subschema_array(
+                        items,
+                        depth + 1,
+                        nodes,
+                        subschemas,
+                        subschema_ptrs,
+                        anchors,
+                        errors,
+                    );
                 }
                 _ => walk_data_limits(child, depth + 1, nodes, errors),
             },
             // Map of arbitrary names (which may include `"$ref"`) -> subschema.
             "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
-                walk_subschema_map(child, depth + 1, nodes, subschemas, anchors, false, errors);
+                walk_subschema_map(
+                    child,
+                    depth + 1,
+                    nodes,
+                    subschemas,
+                    subschema_ptrs,
+                    anchors,
+                    false,
+                    errors,
+                );
             }
             // Draft-07 `dependencies` maps property names to either a subschema
             // (object/boolean) or a property-name list (array of strings).
             "dependencies" => {
-                walk_subschema_map(child, depth + 1, nodes, subschemas, anchors, true, errors);
+                walk_subschema_map(
+                    child,
+                    depth + 1,
+                    nodes,
+                    subschemas,
+                    subschema_ptrs,
+                    anchors,
+                    true,
+                    errors,
+                );
             }
             // Non-schema keywords (`const`, `enum`, `default`, `examples`,
             // annotations, etc.): enforce size/depth limits only.
@@ -466,6 +543,7 @@ fn walk_subschema_array<'a>(
     depth: usize,
     nodes: &mut usize,
     subschemas: &mut Vec<&'a Value>,
+    subschema_ptrs: &mut HashSet<*const Value>,
     anchors: &mut HashMap<&'a str, &'a Value>,
     errors: &mut Vec<String>,
 ) {
@@ -483,18 +561,28 @@ fn walk_subschema_array<'a>(
         return;
     }
     for item in items {
-        walk_subschema(item, depth + 1, nodes, subschemas, anchors, errors);
+        walk_subschema(
+            item,
+            depth + 1,
+            nodes,
+            subschemas,
+            subschema_ptrs,
+            anchors,
+            errors,
+        );
         if !errors.is_empty() {
             return;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_subschema_map<'a>(
     value: &'a Value,
     depth: usize,
     nodes: &mut usize,
     subschemas: &mut Vec<&'a Value>,
+    subschema_ptrs: &mut HashSet<*const Value>,
     anchors: &mut HashMap<&'a str, &'a Value>,
     allow_array_values: bool,
     errors: &mut Vec<String>,
@@ -520,7 +608,15 @@ fn walk_subschema_map<'a>(
         if allow_array_values && child.is_array() {
             walk_data_limits(child, depth + 1, nodes, errors);
         } else {
-            walk_subschema(child, depth + 1, nodes, subschemas, anchors, errors);
+            walk_subschema(
+                child,
+                depth + 1,
+                nodes,
+                subschemas,
+                subschema_ptrs,
+                anchors,
+                errors,
+            );
         }
         if !errors.is_empty() {
             return;
@@ -530,12 +626,14 @@ fn walk_subschema_map<'a>(
 
 /// Returns `true` if `node` can reach itself via `$ref`/`$dynamicRef`/
 /// `$recursiveRef` and same-instance combinators (`allOf`, `anyOf`, `oneOf`,
-/// `not`, `if`, `then`, `else`, `dependentSchemas`) without ever descending
-/// into a child property or array element.
+/// `not`, `if`, `then`, `else`, `dependentSchemas`, draft-07 `dependencies`)
+/// without ever descending into a child property or array element, or if any
+/// `$ref` target fails to resolve to a known subschema (fail-closed).
 fn has_unguarded_cycle(
     root: &Value,
     node: &Value,
     anchors: &HashMap<&str, &Value>,
+    subschema_ptrs: &HashSet<*const Value>,
     visiting: &mut HashSet<*const Value>,
     safe: &mut HashSet<*const Value>,
 ) -> bool {
@@ -550,12 +648,17 @@ fn has_unguarded_cycle(
     let mut cyclic = false;
     if let Some(map) = node.as_object() {
         for ref_kw in ["$ref", "$dynamicRef", "$recursiveRef"] {
-            if let Some(target_str) = map.get(ref_kw).and_then(Value::as_str)
-                && let Some(target) = resolve_local_ref(root, anchors, target_str)
-                && has_unguarded_cycle(root, target, anchors, visiting, safe)
-            {
-                cyclic = true;
-                break;
+            if let Some(target_str) = map.get(ref_kw).and_then(Value::as_str) {
+                let Some(target) = resolve_local_ref(root, anchors, subschema_ptrs, target_str)
+                else {
+                    // Fail closed if an unresolvable or data-position ref ever reaches here.
+                    cyclic = true;
+                    break;
+                };
+                if has_unguarded_cycle(root, target, anchors, subschema_ptrs, visiting, safe) {
+                    cyclic = true;
+                    break;
+                }
             }
         }
 
@@ -563,7 +666,14 @@ fn has_unguarded_cycle(
             for kw in ["allOf", "anyOf", "oneOf"] {
                 if let Some(branches) = map.get(kw).and_then(Value::as_array) {
                     for branch in branches {
-                        if has_unguarded_cycle(root, branch, anchors, visiting, safe) {
+                        if has_unguarded_cycle(
+                            root,
+                            branch,
+                            anchors,
+                            subschema_ptrs,
+                            visiting,
+                            safe,
+                        ) {
                             cyclic = true;
                             break;
                         }
@@ -578,7 +688,7 @@ fn has_unguarded_cycle(
         if !cyclic {
             for kw in ["not", "if", "then", "else"] {
                 if let Some(sub) = map.get(kw)
-                    && has_unguarded_cycle(root, sub, anchors, visiting, safe)
+                    && has_unguarded_cycle(root, sub, anchors, subschema_ptrs, visiting, safe)
                 {
                     cyclic = true;
                     break;
@@ -589,7 +699,16 @@ fn has_unguarded_cycle(
         if !cyclic && let Some(dep_schemas) = map.get("dependentSchemas").and_then(Value::as_object)
         {
             for sub in dep_schemas.values() {
-                if has_unguarded_cycle(root, sub, anchors, visiting, safe) {
+                if has_unguarded_cycle(root, sub, anchors, subschema_ptrs, visiting, safe) {
+                    cyclic = true;
+                    break;
+                }
+            }
+        }
+
+        if !cyclic && let Some(deps) = map.get("dependencies").and_then(Value::as_object) {
+            for sub in deps.values().filter(|v| !v.is_array()) {
+                if has_unguarded_cycle(root, sub, anchors, subschema_ptrs, visiting, safe) {
                     cyclic = true;
                     break;
                 }
@@ -607,16 +726,25 @@ fn has_unguarded_cycle(
 enum EvalBudgetExceeded {
     Depth,
     Cost,
+    UnresolvedRef,
 }
 
-/// Computes `(max_tail_depth, eval_cost)` for `node` in O(V + E) memoized time,
-/// rejecting schemas whose acyclic `$ref` + subschema nesting exceeds
-/// [`MAX_REF_CHAIN_DEPTH`] OR whose expanded evaluation work exceeds
-/// [`MAX_EVAL_COST`] (e.g. a compact exponential `$ref` diamond DAG).
+/// Computes `(max_tail_depth, same_instance_cost)` for `node` in O(V + E)
+/// memoized time:
+/// - `max_tail_depth` bounds combined `$ref` + subschema recursion depth across
+///   both same-instance and instance-descending edges (`MAX_REF_CHAIN_DEPTH`),
+///   preventing stack overflow during compilation or validation.
+/// - `same_instance_cost` sums expanded work strictly across same-instance
+///   edges (`$ref`/`$dynamicRef`/`$recursiveRef`, `allOf`/`anyOf`/`oneOf`,
+///   `not`, `if`/`then`/`else`, `dependentSchemas`, non-array `dependencies`),
+///   rejecting exponential `$ref` diamond DAGs (`MAX_EVAL_COST`) without
+///   penalizing ordinary nested-struct schemas (whose work across `properties`
+///   or `items` is bounded by `MAX_EVAL_COST * |config_instance|`).
 fn check_eval_budget(
     root: &Value,
     node: &Value,
     anchors: &HashMap<&str, &Value>,
+    subschema_ptrs: &HashSet<*const Value>,
     current_depth: usize,
     visiting: &mut HashSet<*const Value>,
     memo: &mut HashMap<*const Value, (usize, usize)>,
@@ -645,11 +773,18 @@ fn check_eval_budget(
             return Ok(());
         };
         for ref_kw in ["$ref", "$dynamicRef", "$recursiveRef"] {
-            if let Some(target_str) = map.get(ref_kw).and_then(Value::as_str)
-                && let Some(target) = resolve_local_ref(root, anchors, target_str)
-            {
-                let (child_depth, child_cost) =
-                    check_eval_budget(root, target, anchors, current_depth + 1, visiting, memo)?;
+            if let Some(target_str) = map.get(ref_kw).and_then(Value::as_str) {
+                let target = resolve_local_ref(root, anchors, subschema_ptrs, target_str)
+                    .ok_or(EvalBudgetExceeded::UnresolvedRef)?;
+                let (child_depth, child_cost) = check_eval_budget(
+                    root,
+                    target,
+                    anchors,
+                    subschema_ptrs,
+                    current_depth + 1,
+                    visiting,
+                    memo,
+                )?;
                 max_tail = max_tail.max(child_depth.saturating_add(1));
                 total_cost = total_cost.saturating_add(child_cost);
                 if total_cost > MAX_EVAL_COST {
@@ -658,61 +793,88 @@ fn check_eval_budget(
             }
         }
 
-        let mut visit_child = |sub: &Value| -> Result<(), EvalBudgetExceeded> {
-            let (child_depth, child_cost) =
-                check_eval_budget(root, sub, anchors, current_depth + 1, visiting, memo)?;
+        let mut visit_edge = |sub: &Value, same_instance: bool| -> Result<(), EvalBudgetExceeded> {
+            let (child_depth, child_cost) = check_eval_budget(
+                root,
+                sub,
+                anchors,
+                subschema_ptrs,
+                current_depth + 1,
+                visiting,
+                memo,
+            )?;
             max_tail = max_tail.max(child_depth.saturating_add(1));
-            total_cost = total_cost.saturating_add(child_cost);
-            if total_cost > MAX_EVAL_COST {
-                return Err(EvalBudgetExceeded::Cost);
+            if same_instance {
+                total_cost = total_cost.saturating_add(child_cost);
+                if total_cost > MAX_EVAL_COST {
+                    return Err(EvalBudgetExceeded::Cost);
+                }
             }
             Ok(())
         };
 
         for (key, child) in map {
             match key.as_str() {
-                "additionalProperties"
-                | "additionalItems"
-                | "contains"
-                | "propertyNames"
-                | "unevaluatedItems"
-                | "unevaluatedProperties"
-                | "not"
-                | "if"
-                | "then"
-                | "else"
-                | "contentSchema" => {
-                    visit_child(child)?;
+                // Same-instance single-subschema combinators.
+                "not" | "if" | "then" | "else" => {
+                    visit_edge(child, true)?;
                 }
-                "items" => match child {
-                    Value::Array(items) => {
-                        for item in items {
-                            visit_child(item)?;
-                        }
-                    }
-                    _ => visit_child(child)?,
-                },
-                "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                // Same-instance array-of-subschemas combinators.
+                "allOf" | "anyOf" | "oneOf" => {
                     if let Some(items) = child.as_array() {
                         for item in items {
-                            visit_child(item)?;
+                            visit_edge(item, true)?;
                         }
                     }
                 }
-                // Note: `$defs` and `definitions` are not evaluated in-place
-                // (only when reached via `$ref`); each definition is still
-                // checked independently as a root in `precheck_schema`.
-                "properties" | "patternProperties" | "dependentSchemas" => {
+                // Same-instance map-of-subschemas combinators.
+                "dependentSchemas" => {
                     if let Some(submap) = child.as_object() {
                         for sub in submap.values() {
-                            visit_child(sub)?;
+                            visit_edge(sub, true)?;
                         }
                     }
                 }
                 "dependencies" => {
                     if let Some(submap) = child.as_object() {
                         for sub in submap.values().filter(|v| !v.is_array()) {
-                            visit_child(sub)?;
+                            visit_edge(sub, true)?;
+                        }
+                    }
+                }
+                // Instance-descending keywords: bound depth and check each
+                // child's own budget, without multiplying cost into the parent.
+                "additionalProperties"
+                | "additionalItems"
+                | "contains"
+                | "propertyNames"
+                | "unevaluatedItems"
+                | "unevaluatedProperties"
+                | "contentSchema" => {
+                    visit_edge(child, false)?;
+                }
+                "items" => match child {
+                    Value::Array(items) => {
+                        for item in items {
+                            visit_edge(item, false)?;
+                        }
+                    }
+                    _ => visit_edge(child, false)?,
+                },
+                "prefixItems" => {
+                    if let Some(items) = child.as_array() {
+                        for item in items {
+                            visit_edge(item, false)?;
+                        }
+                    }
+                }
+                // Note: `$defs` and `definitions` are not evaluated in-place
+                // (only when reached via `$ref`); each definition is still
+                // checked independently as a root in `precheck_schema`.
+                "properties" | "patternProperties" => {
+                    if let Some(submap) = child.as_object() {
+                        for sub in submap.values() {
+                            visit_edge(sub, false)?;
                         }
                     }
                 }
@@ -754,19 +916,24 @@ fn percent_decode_fragment(input: &str) -> Option<String> {
 fn resolve_local_ref<'a>(
     root: &'a Value,
     anchors: &HashMap<&str, &'a Value>,
+    subschema_ptrs: &HashSet<*const Value>,
     ref_str: &str,
 ) -> Option<&'a Value> {
-    if ref_str == "#" {
-        return Some(root);
-    }
-    if let Some(raw_fragment) = ref_str.strip_prefix('#') {
+    let target = if ref_str == "#" {
+        Some(root)
+    } else if let Some(raw_fragment) = ref_str.strip_prefix('#') {
         let decoded = percent_decode_fragment(raw_fragment)?;
         if decoded.starts_with('/') {
-            return root.pointer(&decoded);
+            root.pointer(&decoded)
+        } else {
+            anchors.get(decoded.as_str()).copied()
         }
-        return anchors.get(decoded.as_str()).copied();
-    }
-    None
+    } else {
+        None
+    }?;
+    subschema_ptrs
+        .contains(&std::ptr::from_ref(target))
+        .then_some(target)
 }
 
 #[cfg(feature = "config-schema")]
@@ -1316,5 +1483,153 @@ mod tests {
             validate_schema_definition(&prop_named_id).is_empty(),
             "property named `$id` is data, not a nested subschema `$id`"
         );
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn rejects_refs_into_data_positions() {
+        // 1. Depth attack hidden behind `$ref: "#/default"` + inner `$id`
+        //    (600 hops x 2 `not` pairs).
+        let mut depth_defs = serde_json::Map::new();
+        for i in 0..600usize {
+            let next = format!("#/$defs/a{}", i + 1);
+            depth_defs.insert(format!("a{i}"), json!({"not": {"not": {"$ref": next}}}));
+        }
+        depth_defs.insert("a600".into(), json!({"type": "object"}));
+        let hidden_depth = json!({
+            "$ref": "#/default",
+            "default": {
+                "$id": "http://e.example/x.json",
+                "$ref": "#/$defs/a0",
+                "$defs": depth_defs
+            }
+        });
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || validate_value(&hidden_depth, &json!({})))
+            .expect("spawn 2 MiB stack thread");
+        let errs = handle.join().expect("hidden depth ref must not overflow");
+        assert!(!errs.is_empty(), "$ref into `default` must be rejected");
+        assert!(errs[0].contains("could not be resolved"), "{errs:?}");
+
+        // 2. Exponential DAG hidden behind `$ref: "#/default"` + inner `$id` (N = 28).
+        let mut id_dag_defs = serde_json::Map::new();
+        for i in 0..28usize {
+            let next = format!("#/$defs/d{}", i + 1);
+            id_dag_defs.insert(
+                format!("d{i}"),
+                json!({"allOf": [{"$ref": next}, {"$ref": next}]}),
+            );
+        }
+        id_dag_defs.insert("d28".into(), json!({"type": "object"}));
+        let hidden_id_dag = json!({
+            "$ref": "#/default",
+            "default": {
+                "$id": "http://e.example/dag.json",
+                "$ref": "#/$defs/d0",
+                "$defs": id_dag_defs
+            }
+        });
+        let start = std::time::Instant::now();
+        let errs = validate_value(&hidden_id_dag, &json!({}));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert!(!errs.is_empty(), "hidden $id DAG must be rejected");
+        assert!(errs[0].contains("could not be resolved"), "{errs:?}");
+
+        // 3. Exponential DAG hidden behind `$ref: "#/default"` without `$id`
+        //    using `$anchor` (N = 25).
+        let mut anchor_dag_defs = serde_json::Map::new();
+        for i in 0..25usize {
+            let next = format!("#d{}", i + 1);
+            anchor_dag_defs.insert(
+                format!("d{i}"),
+                json!({"$anchor": format!("d{i}"), "allOf": [{"$ref": next}, {"$ref": next}]}),
+            );
+        }
+        anchor_dag_defs.insert("d25".into(), json!({"$anchor": "d25", "type": "object"}));
+        let hidden_anchor_dag = json!({
+            "$ref": "#/default",
+            "default": {
+                "$ref": "#d0",
+                "$defs": anchor_dag_defs
+            }
+        });
+        let start = std::time::Instant::now();
+        let errs = validate_value(&hidden_anchor_dag, &json!({}));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert!(!errs.is_empty(), "hidden $anchor DAG must be rejected");
+        assert!(errs[0].contains("could not be resolved"), "{errs:?}");
+
+        // 4. `$ref` into `const`, `enum`, `examples`, and unknown keywords must
+        //    also be rejected.
+        for bad in [
+            json!({"$ref": "#/const", "const": {"type": "string"}}),
+            json!({"$ref": "#/enum/0", "enum": [{"type": "string"}]}),
+            json!({"$ref": "#/examples/0", "examples": [{"type": "string"}]}),
+            json!({"$ref": "#/x-hidden", "x-hidden": {"type": "string"}}),
+        ] {
+            let errs = validate_schema_definition(&bad);
+            assert!(
+                !errs.is_empty(),
+                "$ref into data position must be rejected: {bad}"
+            );
+            assert!(errs[0].contains("could not be resolved"), "{errs:?}");
+        }
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn accepts_realistic_nested_struct_schemas_and_boolean_defs() {
+        // Build nested struct schemas where every level has `width` properties
+        // referencing the next `$defs` level — previously misclassified as
+        // exceeding `MAX_EVAL_COST` because `properties` multiplied cost.
+        for (levels, width) in [(5usize, 10usize), (6, 6), (4, 20)] {
+            let mut defs = serde_json::Map::new();
+            for lvl in 0..levels {
+                let mut props = serde_json::Map::new();
+                for p in 0..width {
+                    props.insert(
+                        format!("field_{p}"),
+                        json!({"$ref": format!("#/$defs/Level{}", lvl + 1)}),
+                    );
+                }
+                defs.insert(
+                    format!("Level{lvl}"),
+                    json!({
+                        "type": "object",
+                        "properties": props,
+                        "additionalProperties": false
+                    }),
+                );
+            }
+            defs.insert(
+                format!("Level{levels}"),
+                json!({"type": "integer", "minimum": 0}),
+            );
+            let nested_struct = json!({
+                "$defs": defs,
+                "$ref": "#/$defs/Level0"
+            });
+
+            let errs = validate_schema_definition(&nested_struct);
+            assert!(
+                errs.is_empty(),
+                "nested struct ({levels} levels x {width} properties) must be accepted, got: {errs:?}"
+            );
+            assert!(
+                validate_value(&nested_struct, &json!({})).is_empty(),
+                "empty object must validate against optional nested struct ({levels}x{width})"
+            );
+        }
+
+        // Boolean subschema in `$defs` referenced by `$ref` remains valid.
+        let bool_def = json!({
+            "$defs": { "never": false },
+            "type": "object",
+            "properties": { "forbidden": { "$ref": "#/$defs/never" } }
+        });
+        assert!(validate_schema_definition(&bool_def).is_empty());
+        assert!(validate_value(&bool_def, &json!({})).is_empty());
+        assert!(!validate_value(&bool_def, &json!({"forbidden": 1})).is_empty());
     }
 }
