@@ -5109,10 +5109,7 @@ mod operator_boundary_tests {
             crate::integration_testing::TestingInput::Input(
                 crate::integration_testing::IntegrationTestInput::new(
                     "test-node".parse().unwrap(),
-                    vec![crate::integration_testing::TimedIncomingEvent {
-                        time_offset_secs: 0.1,
-                        event: crate::integration_testing::IncomingEvent::Stop,
-                    }],
+                    vec![],
                 ),
             ),
             crate::integration_testing::TestingOutput::ToChannel(tx),
@@ -5121,6 +5118,7 @@ mod operator_boundary_tests {
             },
         )
         .unwrap();
+        node.node_config.outputs.insert(output_id.clone());
         let mut publishers = HashMap::new();
         publishers.insert(output_id.clone(), DirectOutput { publisher, ready });
         node.zenoh_publishers = Arc::new(publishers);
@@ -5152,7 +5150,7 @@ mod operator_boundary_tests {
             "output must be taken off the direct path after SHM publish failure"
         );
         assert!(
-            rx.try_recv().is_err(),
+            crate::integration_testing::drain_outputs(&mut rx).is_empty(),
             "failed SHM publish must not report a delivered output to the testing channel"
         );
 
@@ -5165,8 +5163,10 @@ mod operator_boundary_tests {
         );
 
         // Subsequent sends now fall back to the daemon/testing path cleanly.
-        node.send_output_raw(output_id, Default::default(), &[1, 2, 3])
-            .expect("subsequent send must succeed via daemon fallback");
-        assert!(rx.try_recv().is_ok());
+        node.send_output_raw(output_id, Default::default(), 3, |buf| {
+            buf.copy_from_slice(&[1, 2, 3]);
+        })
+        .expect("subsequent send must succeed via daemon fallback");
+        assert_eq!(crate::integration_testing::drain_outputs(&mut rx).len(), 1);
     }
 }
