@@ -180,6 +180,7 @@ pub mod node_to_daemon;
 pub mod cli_to_coordinator;
 pub mod coordinator_to_cli;
 
+mod wire_fields;
 pub mod ws_protocol;
 pub mod zenoh;
 

@@ -216,10 +216,10 @@ impl WsSession {
         )?;
         let raw_json: serde_json::Value = serde_json::from_slice(&raw_reply)
             .map_err(|e| eyre!("failed to parse Hello reply JSON: {e}"))?;
-        let supports_node_config = raw_json
-            .get("HelloOk")
-            .and_then(|v| v.get("supports_node_config"))
-            .and_then(serde_json::Value::as_bool)
+        // A malformed capability set reads as none: the handshake itself
+        // still succeeds, and the CLI then refuses node `config:` blocks.
+        let supports_node_config = ControlRequestReply::hello_ok_capabilities(&raw_json)
+            .map(|caps| caps.supports_node_config)
             .unwrap_or(false);
         let reply: ControlRequestReply = serde_json::from_value(raw_json)
             .map_err(|e| eyre!("failed to parse Hello reply: {e}"))?;
