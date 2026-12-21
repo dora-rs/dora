@@ -1959,9 +1959,9 @@ impl DoraNode {
                                 .ready
                                 .store(false, std::sync::atomic::Ordering::Relaxed);
                         }
-                        return Err(e
-                            .wrap_err(format!("failed to publish output `{output_id}` via zenoh"))
-                            .into());
+                        return Err(NodeError::Output(format!(
+                            "failed to publish output `{output_id}` via zenoh: {e:#}"
+                        )));
                     }
                 }
             }
