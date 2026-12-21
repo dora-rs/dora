@@ -33,7 +33,7 @@ fn create(dataflow: std::path::PathBuf, mermaid: bool, open: bool) -> eyre::Resu
     if mermaid {
         let visualized = visualize_as_mermaid(&dataflow)?;
         println!("{visualized}");
-        println!(
+        eprintln!(
             "Paste the above output on https://mermaid.live/ or in a \
             ```mermaid code block on GitHub to display it."
         );
