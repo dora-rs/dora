@@ -235,7 +235,33 @@ enum ShmState {
     Inaccessible(std::io::Error),
     NotADirectory,
     WrongMode { actual: u32, expected: u32 },
-    Ok,
+    LowSpace { available: u64, required: u64 },
+    Ok { available: Option<u64> },
+}
+
+/// The default per-node shared-memory pool: `apis/rust/node/src/node/mod.rs`
+/// falls back to 8 MiB when `DORA_NODE_SHM_POOL_SIZE` and the YAML key are unset.
+#[cfg(target_os = "linux")]
+const DEFAULT_SHM_POOL_SIZE: u64 = 8 * 1024 * 1024;
+
+/// Free bytes on the filesystem at `path`, if it can be measured.
+#[cfg(target_os = "linux")]
+fn available_space(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs only writes through the pointer it is given, and both the
+    // C string and the struct are valid for the call.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+/// The available bytes when they cannot fit one default pool.
+#[cfg(target_os = "linux")]
+fn low_shm_space(available: Option<u64>) -> Option<u64> {
+    available.filter(|bytes| *bytes < DEFAULT_SHM_POOL_SIZE)
 }
 
 #[cfg(target_os = "linux")]
@@ -253,7 +279,14 @@ fn evaluate_shm(path: &std::path::Path) -> ShmState {
     if actual != expected {
         return ShmState::WrongMode { actual, expected };
     }
-    ShmState::Ok
+    let available = available_space(path);
+    if let Some(available) = low_shm_space(available) {
+        return ShmState::LowSpace {
+            available,
+            required: DEFAULT_SHM_POOL_SIZE,
+        };
+    }
+    ShmState::Ok { available }
 }
 
 /// Check `/dev/shm` is a directory with mode `1777` (sticky, world-rwx).
@@ -291,7 +324,29 @@ fn check_shared_memory(stdout: &mut termcolor::StandardStream) -> eyre::Result<(
                  for the zero-copy fast path run `sudo chmod 1777 /dev/shm`"
             ),
         )?,
-        ShmState::Ok => pass(stdout, "Shared memory: /dev/shm mode is 1777")?,
+        ShmState::LowSpace {
+            available,
+            required,
+        } => warn(
+            stdout,
+            &format!(
+                "Shared memory: /dev/shm has {} MiB free, less than the {} MiB pool of one node \
+                 (Docker defaults to 64 MiB) — large nodes may fail to allocate; \
+                 in a container raise it with `--shm-size=...` or mount a bigger tmpfs",
+                available / (1024 * 1024),
+                required / (1024 * 1024)
+            ),
+        )?,
+        ShmState::Ok { available } => match available {
+            Some(available) => pass(
+                stdout,
+                &format!(
+                    "Shared memory: /dev/shm mode is 1777, {} MiB free",
+                    available / (1024 * 1024)
+                ),
+            )?,
+            None => pass(stdout, "Shared memory: /dev/shm mode is 1777")?,
+        },
     }
     Ok(())
 }
@@ -486,7 +541,7 @@ mod shm_tests {
         let shm = dir.path().join("shm");
         fs::create_dir(&shm).unwrap();
         fs::set_permissions(&shm, fs::Permissions::from_mode(0o1777)).unwrap();
-        assert!(matches!(evaluate_shm(&shm), ShmState::Ok));
+        assert!(matches!(evaluate_shm(&shm), ShmState::Ok { .. }));
     }
 }
 
@@ -657,4 +712,31 @@ fn validate_dataflow(path: &std::path::Path) -> eyre::Result<()> {
     let working_dir = crate::common::canonicalize_working_dir(None, path)?;
     Descriptor::blocking_read(path)?.check(&working_dir)?;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_less_than_one_pool_is_low() {
+        assert_eq!(low_shm_space(None), None);
+        assert_eq!(low_shm_space(Some(0)), Some(0));
+        assert_eq!(
+            low_shm_space(Some(DEFAULT_SHM_POOL_SIZE - 1)),
+            Some(DEFAULT_SHM_POOL_SIZE - 1)
+        );
+        assert_eq!(low_shm_space(Some(DEFAULT_SHM_POOL_SIZE)), None);
+        assert_eq!(low_shm_space(Some(64 * 1024 * 1024)), None);
+    }
+
+    #[test]
+    fn evaluate_shm_reports_the_free_space() {
+        let dir = std::env::temp_dir();
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o1777)).ok();
+        match evaluate_shm(&dir) {
+            ShmState::Ok { available } => assert!(available.is_some()),
+            other => panic!("unexpected state: {other:?}"),
+        }
+    }
 }
