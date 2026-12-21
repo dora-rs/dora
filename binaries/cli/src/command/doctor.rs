@@ -58,8 +58,8 @@ fn doctor(args: Doctor) -> eyre::Result<()> {
         &format!("CLI version: {}", env!("CARGO_PKG_VERSION")),
     )?;
 
-    // Shared memory permissions (Linux only). dora uses /dev/shm for the
-    // zero-copy SHM fast path on large payloads, but the node runtime
+    // Shared memory permissions and free space (Linux only). dora uses
+    // /dev/shm for the zero-copy SHM fast path on large payloads, but the node runtime
     // gracefully falls back to heap-buffered zenoh publishes when SHM is
     // unavailable, so a misconfigured /dev/shm is a perf concern, not a
     // correctness one — surface it as a WARN.
@@ -291,9 +291,74 @@ fn check_shared_memory(stdout: &mut termcolor::StandardStream) -> eyre::Result<(
                  for the zero-copy fast path run `sudo chmod 1777 /dev/shm`"
             ),
         )?,
-        ShmState::Ok => pass(stdout, "Shared memory: /dev/shm mode is 1777")?,
+        ShmState::Ok => match available_bytes(Path::new("/dev/shm")) {
+            Ok(available) => match small_shm_warning(available) {
+                Some(warning) => warn(stdout, &warning)?,
+                None => pass(
+                    stdout,
+                    &format!(
+                        "Shared memory: /dev/shm mode is 1777, {} MiB free",
+                        available / MIB
+                    ),
+                )?,
+            },
+            Err(e) => warn(
+                stdout,
+                &format!(
+                    "Shared memory: /dev/shm mode is 1777, but its free space is unknown ({e})"
+                ),
+            )?,
+        },
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+const MIB: u64 = 1024 * 1024;
+
+/// Default size of the pool each node allocates in `/dev/shm`, see
+/// `shm_pool_size` in `apis/rust/node/src/node/mod.rs`.
+#[cfg(target_os = "linux")]
+const DEFAULT_NODE_SHM_POOL: u64 = 8 * MIB;
+
+/// Free space at or below this is reported. Docker and Kubernetes give a
+/// container 64 MiB unless told otherwise.
+#[cfg(target_os = "linux")]
+const SMALL_SHM: u64 = 64 * MIB;
+
+/// Space that an unprivileged process can still use on the filesystem of `path`.
+#[cfg(target_os = "linux")]
+fn available_bytes(path: &std::path::Path) -> std::io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a NUL-terminated string and `stats` is a valid pointer
+    // to write a `statvfs` to. Both outlive the call.
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `statvfs` returned 0, so it initialized `stats`.
+    let stats = unsafe { stats.assume_init() };
+    // These fields are 32 bits wide on some 32-bit targets.
+    #[allow(clippy::unnecessary_cast)]
+    let available = (stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64);
+    Ok(available)
+}
+
+/// The warning for a `/dev/shm` that only fits the pools of a few nodes.
+#[cfg(target_os = "linux")]
+fn small_shm_warning(available: u64) -> Option<String> {
+    (available <= SMALL_SHM).then(|| {
+        format!(
+            "Shared memory: /dev/shm has only {} MiB free, enough for {} node(s) at the default \
+             pool size of {} MiB each — nodes beyond that can fail to deliver large outputs; \
+             make it larger (in a container, pass `--shm-size=...`) or shrink the pools with \
+             `shared_memory_pool_size` or `DORA_NODE_SHM_POOL_SIZE`",
+            available / MIB,
+            available / DEFAULT_NODE_SHM_POOL,
+            DEFAULT_NODE_SHM_POOL / MIB,
+        )
+    })
 }
 
 /// Check that `uv` is on PATH.
@@ -445,7 +510,7 @@ mod node_health_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod shm_tests {
-    use super::{ShmState, evaluate_shm};
+    use super::{MIB, ShmState, available_bytes, evaluate_shm, small_shm_warning};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
@@ -487,6 +552,26 @@ mod shm_tests {
         fs::create_dir(&shm).unwrap();
         fs::set_permissions(&shm, fs::Permissions::from_mode(0o1777)).unwrap();
         assert!(matches!(evaluate_shm(&shm), ShmState::Ok));
+    }
+
+    #[test]
+    fn container_default_shm_size_is_reported() {
+        let warning = small_shm_warning(64 * MIB).expect("64 MiB should be reported");
+        assert!(warning.contains("64 MiB free, enough for 8 node(s)"));
+        assert!(warning.contains("--shm-size"));
+        assert!(
+            small_shm_warning(0)
+                .unwrap()
+                .contains("enough for 0 node(s)")
+        );
+        assert_eq!(small_shm_warning(65 * MIB), None);
+    }
+
+    #[test]
+    fn available_bytes_reads_the_filesystem() {
+        let dir = tempdir().unwrap();
+        assert!(available_bytes(dir.path()).unwrap() > 0);
+        assert!(available_bytes(&dir.path().join("nope")).is_err());
     }
 }
 

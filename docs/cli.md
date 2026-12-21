@@ -1142,6 +1142,7 @@ Checks performed:
 2. Daemon connectivity
 3. Active dataflow status
 4. Dataflow YAML validation (if `--dataflow` provided)
+5. Shared memory (Linux only): `/dev/shm` permissions, and a warning when 64 MiB or less is free, which is what containers get by default
 
 **Examples:**
 

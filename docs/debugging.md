@@ -497,7 +497,7 @@ dora doctor --dataflow dataflow.yml
 ```
 
 Checks performed:
-1. Shared memory permissions (Linux only — verifies `/dev/shm` has mode `1777` for zero-copy IPC)
+1. Shared memory permissions and free space (Linux only — verifies `/dev/shm` has mode `1777` for zero-copy IPC, and warns when 64 MiB or less is free)
 2. `uv` availability (required for `dora build --uv` and the managed Python env flow)
 3. Coordinator reachability (a failed connection prints the underlying error, e.g. an `--auth` token rejection or a CLI/coordinator version mismatch)
 4. Connected daemon status
