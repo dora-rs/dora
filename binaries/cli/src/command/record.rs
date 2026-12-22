@@ -422,9 +422,21 @@ fn yaml_without_node_configs(
 }
 
 /// The size of the largest `DORA_NODE_CONFIG` the daemon builds for
-/// `descriptor`: the descriptor with every `config:` removed, which all nodes
-/// share, plus the one node config that is largest as YAML text.
+/// `descriptor`, without the small fields that differ per node (see
+/// [`NODE_CONFIG_HEADROOM`]).
+///
+/// Every node gets the descriptor with all `config:` blocks removed, as
+/// `dataflow_descriptor`, and its own config, as YAML text in the string
+/// `user_config`. Both are measured inside their field, because nesting them
+/// indents every line.
 fn node_config_len(descriptor: &serde_yaml::Value) -> eyre::Result<usize> {
+    let field_len = |name: &str, value: serde_yaml::Value| -> eyre::Result<usize> {
+        let field = serde_yaml::Mapping::from_iter([(name.into(), value)]);
+        let yaml = serde_yaml::to_string(&field)
+            .wrap_err_with(|| format!("failed to serialize `{name}` for recording"))?;
+        Ok(yaml.len())
+    };
+
     let mut shared = descriptor.clone();
     let mut largest_config = 0;
     if let Some(nodes) = shared.get_mut("nodes").and_then(|v| v.as_sequence_mut()) {
@@ -435,13 +447,11 @@ fn node_config_len(descriptor: &serde_yaml::Value) -> eyre::Result<usize> {
             {
                 let text = serde_yaml::to_string(&config)
                     .wrap_err("failed to serialize a node `config:` for recording")?;
-                largest_config = largest_config.max(text.len());
+                largest_config = largest_config.max(field_len("user_config", text.into())?);
             }
         }
     }
-    let shared = serde_yaml::to_string(&shared)
-        .wrap_err("failed to serialize descriptor without node configs")?;
-    Ok(shared.len() + largest_config)
+    Ok(field_len("dataflow_descriptor", shared)? + largest_config)
 }
 
 /// `descriptor` with `record_node` appended, as YAML, with the
@@ -487,9 +497,9 @@ fn descriptor_with_record_node(
     if cfg!(target_os = "linux") && node_config > MAX_ENV_ENTRY_LEN {
         eyre::bail!(
             "the dataflow is too large for `dora record`: with the record node \
-             added, a node's config from the daemon is {node_config} bytes \
-             (the descriptor without `config:` blocks, plus the node's own \
-             `config:`), and it goes to the node in one environment variable, \
+             added, a node's config from the daemon is at least {node_config} \
+             bytes (the descriptor without `config:` blocks, plus the node's \
+             own `config:`), and it goes to the node in one environment variable, \
              which Linux limits to {MAX_ENV_ENTRY_LEN} bytes",
         );
     }
@@ -1328,19 +1338,36 @@ mod tests {
         assert!(node_config_len(&descriptor).unwrap() < 64 * 1024);
     }
 
-    /// A node's own config counts on top of the shared descriptor.
+    /// The estimate matches the `NodeConfig` the daemon serializes, up to its
+    /// small per-node fields. A config with many short lines grows by a lot
+    /// when it is embedded as an indented YAML string.
     #[test]
-    fn node_config_len_adds_the_largest_config_to_the_shared_descriptor() {
-        let descriptor = configured_nodes(&[10 * 1024, 30 * 1024]);
+    fn node_config_len_matches_the_config_the_daemon_serializes() {
+        let many_lines =
+            serde_yaml::Value::Sequence((0..20_000).map(|i| (i % 10).into()).collect());
+        let mut descriptor = configured_nodes(&[10 * 1024, 30 * 1024]);
+        descriptor["nodes"][0]["config"] = many_lines.clone();
+        let text = serde_yaml::to_string(&many_lines).unwrap();
+
         let mut shared = descriptor.clone();
         for node in shared["nodes"].as_sequence_mut().unwrap() {
             node.as_mapping_mut().unwrap().remove("config");
         }
-        let shared_len = serde_yaml::to_string(&shared).unwrap().len();
-        let largest = serde_yaml::to_string(&descriptor["nodes"][1]["config"])
-            .unwrap()
-            .len();
-        assert_eq!(node_config_len(&descriptor).unwrap(), shared_len + largest);
+        let mut node_config = dora_message::node_config::NodeConfigV2::new(
+            uuid::Uuid::nil(),
+            "node0".parse().unwrap(),
+            serde_yaml::from_str("{}").unwrap(),
+            None,
+            shared,
+            false,
+        );
+        node_config.user_config = Some(text.clone());
+        let actual = serde_yaml::to_string(&node_config).unwrap().len();
+
+        let estimate = node_config_len(&descriptor).unwrap();
+        assert!(estimate <= actual, "{estimate} > {actual}");
+        assert!(actual - estimate < 512, "{estimate} vs {actual}");
+        assert!(estimate > text.len() + text.len() / 3);
     }
 
     /// One that cannot fit even so is refused with a clear error, not left to
