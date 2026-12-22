@@ -30,7 +30,7 @@ use dora_message::{
     daemon_to_coordinator::{
         CoordinatorRequest, DaemonCoordinatorReply, DaemonEvent, DataflowDaemonResult,
     },
-    daemon_to_node::NodeEvent,
+    daemon_to_node::{NodeEvent, OutputRouting},
     descriptor::NodeSource,
     node_to_daemon::Timestamped,
 };
@@ -2670,6 +2670,26 @@ fn runtime_node_outputs(n: &RuntimeNode) -> BTreeSet<DataId> {
                 .outputs
                 .iter()
                 .map(|output_id| DataId::from(format!("{}/{output_id}", operator.id)))
+        })
+        .collect()
+}
+
+/// The `run_config` and `output_routing` each of `nodes` gets in its node config
+/// when one daemon runs all of them, as `dora run` does.
+///
+/// Internal to dora: lets `dora record` size the node configs before it starts
+/// a dataflow.
+#[doc(hidden)]
+pub fn single_daemon_node_io(
+    nodes: &BTreeMap<NodeId, dora_core::descriptor::ResolvedNode>,
+) -> BTreeMap<NodeId, (NodeRunConfig, BTreeMap<DataId, OutputRouting>)> {
+    let local_nodes = nodes.keys().cloned().collect();
+    let mut routing = output_routing::compute_output_routing(nodes, &local_nodes, &BTreeSet::new());
+    nodes
+        .iter()
+        .map(|(id, node)| {
+            let routing = routing.remove(id).unwrap_or_default();
+            (id.clone(), (node.kind.run_config(), routing))
         })
         .collect()
 }
