@@ -4093,6 +4093,126 @@ fn finished_but_still_running_receiver_does_not_warn() {
     });
 }
 
+// A `dora node replace` of a node whose only data input is circuit-broken
+// must keep that input recoverable: the replacement is not told it finished,
+// and a producer that resumes re-opens the input for it.
+#[tokio::test]
+async fn replaced_node_keeps_circuit_broken_input() {
+    let mut df = test_dataflow();
+    let clock = test_clock();
+    let sender: NodeId = "sender".to_string().into();
+    let receiver: NodeId = "receiver".to_string().into();
+    let output: DataId = "output".to_string().into();
+    let input: DataId = "input".to_string().into();
+    let timeout = Duration::from_secs(5);
+
+    df.open_inputs
+        .entry(receiver.clone())
+        .or_default()
+        .insert(input.clone());
+    df.data_inputs
+        .entry(receiver.clone())
+        .or_default()
+        .insert(input.clone());
+    df.mappings
+        .entry(OutputId(sender.clone(), output.clone()))
+        .or_default()
+        .insert((receiver.clone(), input.clone()));
+    df.running_nodes
+        .insert(receiver.clone(), test_running_node());
+    let (tx, _old_rx) = mpsc::channel(NODE_EVENT_CHANNEL_CAPACITY);
+    df.subscribe_channels.insert(receiver.clone(), tx);
+
+    // The producer goes quiet past `input_timeout`: the breaker trips.
+    df.broken_inputs
+        .insert((receiver.clone(), input.clone()), timeout);
+    break_input(&mut df, &receiver, &input, &clock);
+
+    // `ReplaceNode` commit: the per-incarnation state is reset and a fresh
+    // incarnation is installed under the same id.
+    // The replacement sets a different `input_timeout`.
+    let mut new_input = user_input("sender", "output", None);
+    new_input.input_timeout = Some(60.0);
+    let new_inputs = BTreeMap::from([(input.clone(), new_input)]);
+    df.subscribe_channels.remove(&receiver);
+    df.forget_replaced_node_bookkeeping(&receiver, &new_inputs);
+    df.running_nodes
+        .insert(receiver.clone(), test_running_node());
+    assert_eq!(
+        df.broken_inputs.get(&(receiver.clone(), input.clone())),
+        Some(&Duration::from_secs(60)),
+        "replacing a node must keep its circuit-broken inputs recoverable, \
+         under the replacement's timeout"
+    );
+
+    // The replacement subscribes. Its input is still closed, but it must not
+    // be told that it finished: the producer is alive.
+    let (tx, mut rx) = mpsc::channel(NODE_EVENT_CHANNEL_CAPACITY);
+    Daemon::subscribe(&mut df, receiver.clone(), tx, &clock).await;
+    let events = drain_events(&mut rx);
+    assert!(
+        !events.iter().any(|e| matches_event(e, "AllInputsClosed")),
+        "replacement with a recoverable input was told it finished"
+    );
+
+    // The producer resumes: the input re-opens for the replacement.
+    let metadata = metadata::Metadata::new(clock.new_timestamp());
+    send_output_to_local_receivers(
+        &OutputId(sender, output),
+        &mut df,
+        &metadata,
+        None,
+        &clock,
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(df.open_inputs(&receiver).contains(&input));
+    assert_eq!(
+        df.input_deadlines
+            .get(&(receiver.clone(), input.clone()))
+            .map(|deadline| deadline.timeout),
+        Some(Duration::from_secs(60))
+    );
+    let events = drain_events(&mut rx);
+    assert!(
+        events.iter().any(|e| matches_event(e, "InputRecovered")),
+        "replacement never saw its input recover: {} events",
+        events.len()
+    );
+}
+
+// A replacement that drops the `input_timeout` of a circuit-broken input has
+// no breaker on it any more, and its producer never finished: the input is
+// open again.
+#[test]
+fn replacement_without_input_timeout_reopens_a_broken_input() {
+    let mut df = test_dataflow();
+    let clock = test_clock();
+    let receiver: NodeId = "receiver".to_string().into();
+    let input: DataId = "input".to_string().into();
+    df.open_inputs
+        .entry(receiver.clone())
+        .or_default()
+        .insert(input.clone());
+    df.broken_inputs
+        .insert((receiver.clone(), input.clone()), Duration::from_secs(5));
+    break_input(&mut df, &receiver, &input, &clock);
+    assert!(!df.open_inputs(&receiver).contains(&input));
+
+    let new_inputs = BTreeMap::from([(input.clone(), user_input("sender", "output", None))]);
+    df.forget_replaced_node_bookkeeping(&receiver, &new_inputs);
+
+    assert!(df.open_inputs(&receiver).contains(&input));
+    assert!(!df.has_broken_input(&receiver));
+    assert!(
+        !df.input_deadlines
+            .contains_key(&(receiver.clone(), input.clone()))
+    );
+}
+
 // -- Test 8: Full circuit breaker cycle: open -> break -> recover --
 
 #[tokio::test]

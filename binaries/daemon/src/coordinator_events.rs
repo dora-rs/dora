@@ -1297,9 +1297,12 @@ impl Daemon {
                     // Also drops the cascading-error cause and the id's
                     // `OutputId`-keyed remote publishers (re-declared on the
                     // replacement's next remote send); `debug_topic_watchers`
-                    // is left intact on every path. See the method's doc
-                    // comment for the full rationale.
-                    dataflow.forget_node_bookkeeping(&node_id);
+                    // is left intact on every path. Circuit-broken inputs
+                    // are kept, like `open_inputs`, so a producer that
+                    // resumes still re-opens them, under the replacement's
+                    // `input_timeout`. See the methods' doc comments for the
+                    // full rationale.
+                    dataflow.forget_replaced_node_bookkeeping(&node_id, &new_inputs);
                     dataflow
                         .node_stderr_most_recent
                         .insert(node_id.clone(), node_stderr);
