@@ -3,7 +3,7 @@ name = "__node-name__"
 version = "0.0.0"
 authors = [{ name = "Your Name", email = "email@email.com" }]
 description = "Node Name"
-license = { text = "MIT" }
+license = "MIT"
 readme = "README.md"
 requires-python = ">=3.11"
 
