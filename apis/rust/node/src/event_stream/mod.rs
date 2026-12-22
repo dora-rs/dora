@@ -1280,9 +1280,11 @@ impl EventStream {
     /// Zenoh inputs that their arrival bound released are never delivered, so
     /// they don't count: a stream that holds only those is empty.
     pub fn is_empty(&self) -> bool {
+        // Load the count before the lengths: a message is queued before it
+        // releases an older one, so the lengths then include that message.
+        let released = self.released_waiting.load(Ordering::Acquire);
         self.pending_passthrough.is_empty()
-            && self.scheduler.len() + self.receiver.len()
-                <= self.released_waiting.load(Ordering::Acquire)
+            && self.scheduler.len() + self.receiver.len() <= released
     }
 
     /// Returns and resets the accumulated drop counts per input ID.
