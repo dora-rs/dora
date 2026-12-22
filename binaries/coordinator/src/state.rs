@@ -135,6 +135,12 @@ impl DaemonConnections {
         self.daemons.get(id).is_some_and(|c| c.supports_hub_sources)
     }
 
+    /// Whether the given daemon advertised support for per-node `config:`
+    /// delivery from `ResolvedNode::config`. Unknown daemon → `false`.
+    pub(crate) fn supports_node_config(&self, id: &DaemonId) -> bool {
+        self.daemons.get(id).is_some_and(|c| c.supports_node_config)
+    }
+
     pub(crate) fn drain(&mut self) -> impl Iterator<Item = (DaemonId, DaemonConnection)> {
         self.peer_addrs_mut().clear();
         std::mem::take(&mut self.daemons).into_iter()
@@ -347,6 +353,11 @@ pub(crate) struct DaemonConnection {
     /// for a daemon too old to advertise it, so the coordinator can refuse to
     /// route a hub node to it with a clear error.
     pub(crate) supports_hub_sources: bool,
+    /// Whether this daemon delivers per-node `config:` blocks from
+    /// `ResolvedNode::config`. Reported at registration; defaults `false`
+    /// for a daemon too old to advertise it, so the coordinator can refuse to
+    /// route a configured node to it with a clear error.
+    pub(crate) supports_node_config: bool,
     /// Unique ID for this connection instance. Used to distinguish a stale
     /// connection's `DaemonExit` from a freshly re-registered connection
     /// that reused the same `DaemonId` (daemon reconnect race, #2392).
@@ -499,6 +510,7 @@ impl DaemonConnection {
             // set from the register request at the real registration site;
             // conservative default keeps non-registration constructors safe
             supports_hub_sources: false,
+            supports_node_config: false,
             connection_id: Uuid::new_v4(),
             zenoh_listen_endpoint: None,
             consecutive_heartbeat_send_timeouts: 0,
@@ -736,10 +748,7 @@ pub(crate) fn resolve_param_target(
         );
     };
 
-    let descriptor: dora_message::descriptor::Descriptor =
-        serde_json::from_str(&record.descriptor_json).map_err(|e| {
-            eyre::eyre!("failed to parse persisted descriptor for `{dataflow_id}`: {e}")
-        })?;
+    let descriptor = restore_persisted_descriptor(&record)?;
     let node_exists = descriptor.nodes.iter().any(|n| n.id == *node_id);
     if !node_exists {
         eyre::bail!("node `{node_id}` not found in dataflow `{dataflow_id}`");
@@ -755,8 +764,54 @@ pub(crate) fn now_millis() -> u64 {
         .as_millis() as u64
 }
 
+/// Reconstruct a [`dora_message::descriptor::Descriptor`] from a persisted
+/// [`DataflowRecord`], reattaching any out-of-band per-node `config:` YAML
+/// blocks stored in `user_configs_yaml`.
+pub(crate) fn restore_persisted_descriptor(
+    record: &DataflowRecord,
+) -> eyre::Result<dora_message::descriptor::Descriptor> {
+    let mut descriptor: dora_message::descriptor::Descriptor =
+        serde_json::from_str(&record.descriptor_json).map_err(|e| {
+            eyre::eyre!(
+                "failed to parse persisted descriptor for `{}`: {e}",
+                record.uuid
+            )
+        })?;
+    for (node_id, yaml) in &record.user_configs_yaml {
+        let Ok(parsed_id) = node_id.parse::<NodeId>() else {
+            tracing::warn!(
+                uuid = %record.uuid,
+                node_id = %node_id,
+                "ignoring orphaned `dataflow_user_configs` entry with invalid node id"
+            );
+            continue;
+        };
+        let Some(node) = descriptor.nodes.iter_mut().find(|n| n.id == parsed_id) else {
+            // Older 1.x coordinators do not know about `dataflow_user_configs`
+            // and leave its rows untouched when editing or removing nodes in
+            // `DATAFLOWS`. Tolerate orphaned side-table rows so a downgrade
+            // followed by an upgrade never makes a dataflow unrecoverable.
+            tracing::warn!(
+                uuid = %record.uuid,
+                node_id = %node_id,
+                "ignoring orphaned `dataflow_user_configs` entry for node absent from persisted descriptor"
+            );
+            continue;
+        };
+        let config =
+            dora_message::descriptor::NodeUserConfig::from_yaml_text(yaml).map_err(|e| {
+                eyre::eyre!(
+                    "failed to parse persisted `config:` for node `{node_id}` in `{}`: {e}",
+                    record.uuid
+                )
+            })?;
+        node.config = Some(config);
+    }
+    Ok(descriptor)
+}
+
 /// Maximum bytes for error strings persisted in `DataflowStatus::Failed`.
-const MAX_ERROR_BYTES: usize = 4096;
+pub(crate) const MAX_ERROR_BYTES: usize = 4096;
 
 /// Truncate `s` to at most `max_bytes` bytes on a UTF-8 char boundary.
 pub(crate) fn truncate_str(s: &str, max_bytes: usize) -> &str {
@@ -1047,7 +1102,18 @@ impl RunningDataflow {
     /// Increments `store_generation` on each call.
     pub(crate) fn make_record(&mut self, status: DataflowStatus) -> eyre::Result<DataflowRecord> {
         self.store_generation += 1;
-        let descriptor_json = serde_json::to_string(&self.descriptor)
+        let user_configs_yaml = self
+            .descriptor
+            .user_configs_yaml()
+            .map_err(|e| eyre::eyre!("failed to serialize node user configs: {e}"))?
+            .into_iter()
+            .map(|(id, yaml)| (id.to_string(), yaml))
+            .collect();
+        let mut stripped_descriptor = self.descriptor.clone();
+        for node in &mut stripped_descriptor.nodes {
+            node.config = None;
+        }
+        let descriptor_json = serde_json::to_string(&stripped_descriptor)
             .map_err(|e| eyre::eyre!("failed to serialize descriptor: {e}"))?;
         let status = match status {
             DataflowStatus::Failed { error, terminal } => DataflowStatus::Failed {
@@ -1060,6 +1126,7 @@ impl RunningDataflow {
             uuid: self.uuid,
             name: self.name.clone(),
             descriptor_json,
+            user_configs_yaml,
             status,
             daemon_ids: self.daemons.iter().cloned().collect(),
             node_to_daemon: self
@@ -1228,6 +1295,21 @@ mod hub_capability_tests {
         assert!(!conns.supports_hub_sources(&legacy));
         // unknown daemon → false (fail-closed: refuse to route a hub node)
         assert!(!conns.supports_hub_sources(&DaemonId::new(Some("ghost".into()))));
+    }
+
+    #[test]
+    fn supports_node_config_reflects_registration_and_unknown_is_false() {
+        let mut conns = DaemonConnections::default();
+        let aware = DaemonId::new(Some("new".into()));
+        let legacy = DaemonId::new(Some("old".into()));
+        let mut c_aware = conn(false);
+        c_aware.supports_node_config = true;
+        conns.add(aware.clone(), c_aware);
+        conns.add(legacy.clone(), conn(false));
+
+        assert!(conns.supports_node_config(&aware));
+        assert!(!conns.supports_node_config(&legacy));
+        assert!(!conns.supports_node_config(&DaemonId::new(Some("ghost".into()))));
     }
 }
 
@@ -1554,5 +1636,40 @@ mod zenoh_endpoint_registry_tests {
 
         assert_eq!(connections.zenoh_endpoint_for(&a, true), None);
         assert_eq!(connections.zenoh_endpoint_for(&daemon("ghost"), true), None);
+    }
+
+    #[test]
+    fn restore_persisted_descriptor_skips_orphaned_user_config_rows() {
+        let descriptor: dora_message::descriptor::Descriptor =
+            serde_json::from_str(r#"{"nodes":[{"id":"active","path":"./active"}]}"#).unwrap();
+        let record = DataflowRecord {
+            uuid: Uuid::new_v4(),
+            name: Some("downgrade-upgrade".into()),
+            descriptor_json: serde_json::to_string(&descriptor).unwrap(),
+            user_configs_yaml: BTreeMap::from([
+                ("active".into(), "rate_hz: 50\n".into()),
+                // Orphan left behind after an older coordinator removed `removed_node`.
+                ("removed_node".into(), "stale: true\n".into()),
+                ("invalid/node/id".into(), "bad: true\n".into()),
+            ]),
+            status: dora_coordinator_store::DataflowStatus::Running,
+            daemon_ids: Vec::new(),
+            node_to_daemon: BTreeMap::new(),
+            uv: false,
+            ready_barrier_released: false,
+            barrier_exited_before_subscribe: Vec::new(),
+            generation: 1,
+            created_at: 100,
+            updated_at: 200,
+        };
+
+        let restored = restore_persisted_descriptor(&record)
+            .expect("orphaned user_configs_yaml rows must not fail recovery");
+        assert_eq!(restored.nodes.len(), 1);
+        let cfg = restored.nodes[0]
+            .config
+            .as_ref()
+            .expect("active node config must still be restored");
+        assert_eq!(cfg.to_yaml_text().unwrap(), "rate_hz: 50\n");
     }
 }

@@ -729,6 +729,7 @@ fn reconcile_reestablishes_running_dataflow_after_reconnect() {
             "nodes": [{ "id": "sender", "path": "sleep", "outputs": ["message"] }]
         })
         .to_string(),
+        user_configs_yaml: BTreeMap::new(),
         status: StoreDataflowStatus::Recovering,
         daemon_ids: vec![daemon_id.clone()],
         node_to_daemon: BTreeMap::new(),
@@ -800,6 +801,7 @@ fn reconnecting_daemon_is_owed_a_barrier_replay_only_after_release() {
             "nodes": [{ "id": "sender", "path": "sleep", "outputs": ["message"] }]
         })
         .to_string(),
+        user_configs_yaml: BTreeMap::new(),
         status: StoreDataflowStatus::Running,
         daemon_ids: vec![daemon_id.clone()],
         node_to_daemon: BTreeMap::new(),
@@ -924,6 +926,7 @@ fn a_reconstructed_dataflow_still_owes_the_replay() {
             "nodes": [{ "id": "sender", "path": "sleep", "outputs": ["message"] }]
         })
         .to_string(),
+        user_configs_yaml: BTreeMap::new(),
         status: StoreDataflowStatus::Recovering,
         daemon_ids: vec![daemon_id.clone()],
         node_to_daemon: BTreeMap::new(),
@@ -982,6 +985,7 @@ fn a_reconstructed_dataflow_keeps_the_failed_barrier_verdict() {
             "nodes": [{ "id": "sender", "path": "sleep", "outputs": ["message"] }]
         })
         .to_string(),
+        user_configs_yaml: BTreeMap::new(),
         status: StoreDataflowStatus::Recovering,
         daemon_ids: vec![daemon_id.clone()],
         node_to_daemon: BTreeMap::new(),
@@ -2125,6 +2129,7 @@ fn resolve_param_target_returns_persisted_only_for_known_stopped_dataflow() {
             ]
         })
         .to_string(),
+        user_configs_yaml: BTreeMap::new(),
         status: dora_coordinator_store::DataflowStatus::Succeeded,
         daemon_ids: Vec::new(),
         node_to_daemon: BTreeMap::new(),
@@ -7867,6 +7872,7 @@ fn recovering_record_with_nodes(
         uuid: dataflow_id,
         name: Some("recovering".to_string()),
         descriptor_json: serde_json::json!({ "nodes": descriptor_nodes }).to_string(),
+        user_configs_yaml: BTreeMap::new(),
         status: StoreDataflowStatus::Recovering,
         daemon_ids: Vec::new(),
         node_to_daemon: node_to_daemon
@@ -7937,6 +7943,61 @@ async fn resent_finish_report_finalizes_a_recovering_dataflow() {
         coordinator.dataflow_results.contains_key(&dataflow_id),
         "the daemon's per-node results must be kept"
     );
+}
+
+/// A resent finish report that finalizes a recovered dataflow as `Failed`
+/// must cap the persisted error like every other `Failed` write
+/// (`RunningDataflow::make_record`). Each node's stderr can be up to 16 KiB,
+/// so without the cap the record grows with the number of failed nodes.
+#[tokio::test]
+async fn resent_failed_finish_report_caps_the_persisted_error() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let daemon_id = DaemonId::new(Some("machine".to_string()));
+    let node_id: NodeId = "sender".to_string().into();
+    store
+        .put_dataflow(&recovering_record(
+            dataflow_id,
+            BTreeMap::from([(node_id.clone(), daemon_id.clone())]),
+        ))
+        .expect("seed recovering record");
+    let mut coordinator = coordinator_with_store(store.clone());
+    let clock = coordinator.clock.clone();
+
+    let error = NodeError {
+        timestamp: clock.new_timestamp(),
+        cause: NodeErrorCause::Other {
+            stderr: "x".repeat(10_000),
+        },
+        exit_status: NodeExitStatus::Unknown,
+    };
+    coordinator
+        .handle_dataflow_event(
+            dataflow_id,
+            DataflowEvent::DataflowFinishedOnDaemon {
+                daemon_id: daemon_id.clone(),
+                result: finish_result(&clock, BTreeMap::from([(node_id, Err(error))])),
+            },
+        )
+        .await
+        .expect("handle the resent finish report");
+
+    let record = store
+        .get_dataflow(&dataflow_id)
+        .expect("store lookup")
+        .expect("record present");
+    match record.status {
+        StoreDataflowStatus::Failed { error, .. } => {
+            assert!(
+                error.len() <= crate::state::MAX_ERROR_BYTES,
+                "the persisted error must be capped at MAX_ERROR_BYTES, got {}",
+                error.len()
+            );
+            // The cap keeps the prefix, which names the failing node.
+            assert!(error.starts_with("sender: "), "got {error:?}");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
 }
 
 /// `Recovering` can also mean every daemon dropped while some were still
@@ -9184,6 +9245,81 @@ async fn dataflow_info_leaves_out_path_fallback() {
         serde_json::to_value(&descriptor).unwrap(),
         serde_json::to_value(&without).unwrap()
     );
+}
+
+#[tokio::test]
+async fn dataflow_info_leaves_out_user_config() {
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let daemon_id = DaemonId::new(Some("m1".to_string()));
+    let mut df = test_running_dataflow(dataflow_id, daemon_id, "sender".to_string().into());
+    let without: Descriptor = serde_json::from_str(
+        r#"{"nodes": [{"id": "sender", "path": "./sender", "outputs": ["message"]}]}"#,
+    )
+    .expect("valid descriptor");
+    let rich_cfg = dora_message::descriptor::NodeUserConfig::from_yaml_text(
+        "{ limit: .inf, tagged: !secret abc, [1, 2]: x }",
+    )
+    .expect("valid yaml config");
+    df.descriptor = without.clone();
+    df.descriptor.nodes[0].config = Some(rich_cfg);
+
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        DaemonConnections::default(),
+        Arc::new(InMemoryStore::new()),
+    );
+
+    let (reply_sender, reply) = tokio::sync::oneshot::channel();
+    coordinator
+        .handle_control_event(ControlEvent::IncomingRequest {
+            request: Box::new(dora_message::cli_to_coordinator::ControlRequest::Info {
+                dataflow_uuid: dataflow_id,
+            }),
+            reply_sender,
+        })
+        .await
+        .unwrap();
+    let ControlRequestReply::DataflowInfo { descriptor, .. } = reply.await.unwrap().unwrap() else {
+        panic!("expected a DataflowInfo reply");
+    };
+    assert!(descriptor.nodes[0].config.is_none());
+    assert_eq!(
+        serde_json::to_value(&descriptor).unwrap(),
+        serde_json::to_value(&without).unwrap()
+    );
+}
+
+#[test]
+fn persisted_record_preserves_yaml_only_user_config_losslessly() {
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let daemon_id = DaemonId::new(Some("m1".to_string()));
+    let mut df = test_running_dataflow(dataflow_id, daemon_id, "sender".to_string().into());
+    let rich_cfg = dora_message::descriptor::NodeUserConfig::from_yaml_text(
+        "{ limit: .inf, tagged: !secret abc, [1, 2]: x }",
+    )
+    .expect("valid yaml config");
+    df.descriptor = serde_json::from_str(
+        r#"{"nodes": [{"id": "sender", "path": "./sender", "outputs": ["message"]}]}"#,
+    )
+    .expect("valid descriptor");
+    df.descriptor.nodes[0].config = Some(rich_cfg.clone());
+
+    let record = df
+        .make_record(StoreDataflowStatus::Running)
+        .expect("make_record must succeed for YAML-only config values");
+    assert!(
+        !record.descriptor_json.contains("\"config\""),
+        "descriptor_json must strip node.config: {}",
+        record.descriptor_json
+    );
+    assert!(record.user_configs_yaml.contains_key("sender"));
+
+    let wire = serde_json::to_string(&record).expect("DataflowRecord must serialize to JSON");
+    let decoded: dora_coordinator_store::DataflowRecord =
+        serde_json::from_str(&wire).expect("DataflowRecord must deserialize from JSON");
+    let restored = crate::state::restore_persisted_descriptor(&decoded)
+        .expect("restore_persisted_descriptor must restore YAML-only config");
+    assert_eq!(restored.nodes[0].config.as_ref(), Some(&rich_cfg));
 }
 
 /// A coordinator whose dataflow runs on machine-a (accepting every
@@ -10899,5 +11035,86 @@ fn direct_topic_sources_are_grouped_by_daemon() {
                 vec![topic("camera", "image"), topic("camera", "depth")],
             ),
         ]
+    );
+}
+
+/// Auto-recovery onto a legacy daemon that does not advertise
+/// `supports_node_config` must NOT mark exited nodes as running or retry
+/// forever: it must fail the dataflow terminally, tear down its live entry,
+/// and never send a `Spawn` without `config:` support.
+#[tokio::test]
+async fn auto_recovery_on_legacy_daemon_fails_dataflow_terminally() {
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let node: NodeId = "sender".to_string().into();
+    let mut daemon_connections = DaemonConnections::default();
+    // `DaemonConnection::new` starts with `supports_node_config = false` (legacy 1.2 daemon).
+    let (daemon_id, mut rx) = connected_test_daemon(&mut daemon_connections, "legacy-m1");
+    assert!(!daemon_connections.supports_node_config(&daemon_id));
+
+    let mut df = test_running_dataflow(dataflow_id, daemon_id.clone(), node.clone());
+    df.nodes.get_mut(&node).expect("sender node").config = Some(
+        dora_message::descriptor::NodeUserConfig::from_yaml_text("device: /dev/rpmsg0\n").unwrap(),
+    );
+    df.exited_nodes.insert(node.clone());
+
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let initial_record = df.make_record(StoreDataflowStatus::Running).unwrap();
+    store.put_dataflow(&initial_record).unwrap();
+
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        daemon_connections,
+        store.clone(),
+    );
+
+    // Daemon reports no running dataflows, triggering the auto-recovery path.
+    coordinator
+        .handle_daemon_status_report(daemon_id.clone(), vec![])
+        .await
+        .expect("handle_daemon_status_report");
+
+    // 1. No Spawn command was sent to the legacy daemon.
+    let events = received_daemon_events(&mut rx);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, DaemonCoordinatorEvent::Spawn(_))),
+        "legacy daemon must never receive a Spawn for a node with config:; got {events:?}"
+    );
+
+    // 2. The dataflow is removed from `running_dataflows` (so it does not keep
+    //    retrying on every heartbeat or affect `dora node add` placement).
+    assert!(
+        !coordinator.running_dataflows.contains_key(&dataflow_id),
+        "incompatible auto-recovery must tear down the live running_dataflows entry"
+    );
+
+    // 3. The store records a terminal Failed verdict with the capability reason.
+    let stored = store
+        .get_dataflow(&dataflow_id)
+        .unwrap()
+        .expect("record present");
+    match stored.status {
+        StoreDataflowStatus::Failed { error, terminal } => {
+            assert!(
+                terminal,
+                "auto-recovery capability failure must be terminal"
+            );
+            assert!(
+                error.contains("config:"),
+                "failure reason should explain missing config: support, got: {error}"
+            );
+        }
+        other => panic!("expected terminal Failed status, got: {other:?}"),
+    }
+
+    // 4. Synthesized results mark the dataflow as Failed for `dora list`.
+    let results = coordinator
+        .dataflow_results
+        .get(&dataflow_id)
+        .expect("synthesized dataflow_results present");
+    assert!(
+        !results.values().all(|r| r.is_ok()),
+        "synthesized dataflow_results must report Failed"
     );
 }

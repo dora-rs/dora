@@ -283,6 +283,267 @@ class JsonVariantBodyTest(unittest.TestCase):
         )
         self.assertEqual(findings[0].level, BREAK)
 
+    def test_node_config_is_named_on_the_wire(self):
+        # NodeConfigV2 travels as YAML/JSON, so appending a field that may be
+        # missing only warns, while the same addition in the postcard
+        # `daemon_to_node` breaks.
+        struct = "#[derive(Serialize)] pub struct NodeConfigV2 {{ a: u8{extra} }}"
+        added = ", #[serde(default)] b: u8"
+        for module, level in [("node_config.rs", WARN), ("daemon_to_node.rs", BREAK)]:
+            findings = diff_wire_types(
+                parse_wire_types({module: struct.format(extra="")}),
+                parse_wire_types({module: struct.format(extra=added)}),
+            )
+            levels = {f.level for f in findings}
+            self.assertIn(level, levels, (module, findings))
+            self.assertEqual(BREAK in levels, level == BREAK, (module, findings))
+
+    def test_node_config_field_must_be_optional_on_decode(self):
+        # A newer node decodes an older daemon's config, so a node_config
+        # field without a default breaks; serde(default), default = "path",
+        # a container default, or an Option do not.
+        struct = "#[derive(Deserialize)]{container} pub struct NodeConfigV2 {{ a: u8{extra} }}"
+        for container, extra, breaks in [
+            ("", ", b: u8", True),
+            ("", ", #[serde(default)] b: u8", False),
+            ("", ', #[serde(default = "two")] b: u8', False),
+            ("", ", #[serde(rename = \"c\")] b: u8", True),
+            ("", ", b: Option<u8>", False),
+            (" #[serde(default)]", ", b: u8", False),
+        ]:
+            findings = diff_wire_types(
+                parse_wire_types({"node_config.rs": struct.format(container=container, extra="")}),
+                parse_wire_types({"node_config.rs": struct.format(container=container, extra=extra)}),
+            )
+            self.assertEqual(
+                any(f.level == BREAK for f in findings), breaks, (container, extra, findings)
+            )
+
+    def test_new_v2_type_is_checked_against_its_predecessor(self):
+        # Before a release carries NodeConfigV2, the baseline only has the
+        # legacy NodeConfig, which older daemons still send.
+        old = parse_wire_types(
+            {"daemon_to_node.rs": "#[derive(Serialize)] pub struct NodeConfig { a: u8 }"}
+        )
+        v2 = "#[derive(Serialize)] #[non_exhaustive] pub struct NodeConfigV2 {{ {fields} }}"
+        for fields, breaks in [
+            ("a: u8", False),
+            ("a: u8, #[serde(default)] b: u8", False),
+            ("a: u8, b: Option<u8>", False),
+            ("a: u8, b: u8", True),
+            ("#[serde(default)] b: u8", True),
+            ("a: String", True),
+            ('#[serde(rename = "c")] a: u8', True),
+        ]:
+            new = parse_wire_types(
+                {
+                    "daemon_to_node.rs": "#[derive(Serialize)] pub struct NodeConfig { a: u8 }",
+                    "node_config.rs": v2.format(fields=fields),
+                }
+            )
+            findings = diff_wire_types(old, new)
+            self.assertEqual(any(f.level == BREAK for f in findings), breaks, (fields, findings))
+
+    def test_new_v2_container_matches_its_predecessor(self):
+        # RuntimeConfigV2 holds a NodeConfigV2 where RuntimeConfig holds a
+        # NodeConfig: same shape, so no finding.
+        legacy = (
+            "#[derive(Serialize)] pub struct NodeConfig { a: u8 }"
+            " #[derive(Serialize)] pub struct RuntimeConfig { node: NodeConfig }"
+        )
+        v2 = (
+            "#[derive(Serialize)] pub struct NodeConfigV2 { a: u8 }"
+            " #[derive(Serialize)] pub struct RuntimeConfigV2 { node: NodeConfigV2 }"
+        )
+        findings = diff_wire_types(
+            parse_wire_types({"daemon_to_node.rs": legacy}),
+            parse_wire_types({"daemon_to_node.rs": legacy, "node_config.rs": v2}),
+        )
+        self.assertEqual(findings, [])
+
+    def test_new_v2_reply_is_checked_against_its_predecessor(self):
+        legacy = (
+            "#[derive(Serialize)] pub enum DynamicNodeConfigReply"
+            " { NodeConfig { result: Result<NodeConfig, String> } }"
+        )
+        v2 = (
+            "#[derive(Serialize)] #[non_exhaustive] pub enum DynamicNodeConfigReplyV2"
+            " {{ #[non_exhaustive] NodeConfig {{ {attr} result: Result<NodeConfigV2, String> }} }}"
+        )
+        for attr, breaks in [("", False), ('#[serde(rename = "res")]', True)]:
+            findings = diff_wire_types(
+                parse_wire_types({"dynamic_node.rs": legacy}),
+                parse_wire_types({"dynamic_node.rs": legacy + " " + v2.format(attr=attr)}),
+            )
+            self.assertEqual(any(f.level == BREAK for f in findings), breaks, (attr, findings))
+
+    def test_v2_reply_variant_field_must_be_optional_on_decode(self):
+        legacy = (
+            "#[derive(Serialize)] pub enum DynamicNodeConfigReply"
+            " { NodeConfig { result: Result<NodeConfig, String> } }"
+        )
+        v2 = (
+            "#[derive(Serialize)] #[non_exhaustive] pub enum DynamicNodeConfigReplyV2"
+            " {{ #[non_exhaustive] NodeConfig {{ result: Result<NodeConfigV2, String>{extra} }} }}"
+        )
+        for extra, breaks in [
+            (", #[serde(default, skip_serializing_if = \"Option::is_none\")] zenoh: Option<u8>", False),
+            (", zenoh: Option<u8>", False),
+            (", #[serde(default)] extra: u8", False),
+            (", extra: u8", True),
+        ]:
+            findings = diff_wire_types(
+                parse_wire_types({"dynamic_node.rs": legacy}),
+                parse_wire_types({"dynamic_node.rs": legacy + " " + v2.format(extra=extra)}),
+            )
+            self.assertEqual(any(f.level == BREAK for f in findings), breaks, (extra, findings))
+
+    def test_node_config_decode_rules(self):
+        # Edits to a node_config struct that a separately built peer cannot
+        # decode, and compatible ones.
+        base = "#[derive(Deserialize)]{container} pub struct NodeConfigV2 {{ {fields} }}"
+        old_fields = "a: u8, #[serde(default)] b: u8"
+        for container, fields, breaks in [
+            ("", old_fields, False),
+            (" #[serde(deny_unknown_fields)]", old_fields, True),
+            ("", '#[serde(skip_serializing_if = "is_zero")] a: u8, #[serde(default)] b: u8', True),
+            ("", "#[serde(skip_serializing)] a: u8, #[serde(default)] b: u8", True),
+            ("", '#[serde(deserialize_with = "de")] a: u8, #[serde(default)] b: u8', True),
+            # `default` removed from an existing field
+            ("", "a: u8, b: u8", True),
+            ("", old_fields + ", c: Option<u8>", False),
+            ("", old_fields + ', #[serde(deserialize_with = "de")] c: Option<u8>', True),
+            ("", old_fields + ', #[serde(default, with = "w")] c: Option<u8>', False),
+            # leaving out a field the older reader has a default for is fine
+            ("", 'a: u8, #[serde(default, skip_serializing_if = "is_zero")] b: u8', False),
+            ("", 'a: u8, #[serde(rename(serialize = "c"), default)] b: u8', True),
+            (' #[serde(rename_all = "camelCase")]', old_fields, True),
+        ]:
+            findings = diff_wire_types(
+                parse_wire_types({"node_config.rs": base.format(container="", fields=old_fields)}),
+                parse_wire_types(
+                    {"node_config.rs": base.format(container=container, fields=fields)}
+                ),
+            )
+            self.assertEqual(
+                any(f.level == BREAK for f in findings), breaks, (container, fields, findings)
+            )
+
+    def test_v2_reply_decode_rules(self):
+        reply = (
+            "#[derive(Serialize)] #[non_exhaustive] pub enum DynamicNodeConfigReplyV2"
+            " {{ #[non_exhaustive] NodeConfig {{ result: u8, #[serde(default)] z: u8{extra} }}{more} }}"
+        )
+        for extra, more, breaks in [
+            (', #[serde(default, with = "w")] d: u8', "", False),
+            (', #[serde(rename = "e")] d: Option<u8>', "", False),
+            ("", ", Other { x: u8 }", True),
+            ("", ", Unit", True),
+        ]:
+            findings = diff_wire_types(
+                parse_wire_types({"dynamic_node.rs": reply.format(extra="", more="")}),
+                parse_wire_types({"dynamic_node.rs": reply.format(extra=extra, more=more)}),
+            )
+            self.assertEqual(
+                any(f.level == BREAK for f in findings), breaks, (extra, more, findings)
+            )
+        # `default` removed from an existing variant field
+        findings = diff_wire_types(
+            parse_wire_types({"dynamic_node.rs": reply.format(extra="", more="")}),
+            parse_wire_types(
+                {"dynamic_node.rs": reply.format(extra="", more="").replace("#[serde(default)] z", "z")}
+            ),
+        )
+        self.assertTrue(any(f.level == BREAK for f in findings), findings)
+
+    def test_skip_serializing_if_on_an_optional_field_is_compatible(self):
+        # A common touch-up in the descriptor: no finding at all.
+        old = "#[derive(Serialize)] pub struct D { #[serde(default)] a: Option<u8> }"
+        new = (
+            "#[derive(Serialize)] pub struct D { #[serde(default)]"
+            ' #[serde(skip_serializing_if = "Option::is_none")] a: Option<u8> }'
+        )
+        findings = diff_wire_types(
+            parse_wire_types({"descriptor.rs": old}), parse_wire_types({"descriptor.rs": new})
+        )
+        self.assertEqual(findings, [])
+
+    def test_skip_serializing_if_breaks_postcard(self):
+        # A skipped field shifts every later byte of a positional message.
+        old = "#[derive(Serialize)] pub struct R { a: u16, b: u8 }"
+        new = '#[derive(Serialize)] pub struct R { #[serde(skip_serializing_if = "z")] a: u16, b: u8 }'
+        findings = diff_wire_types(
+            parse_wire_types({"node_to_daemon.rs": old}),
+            parse_wire_types({"node_to_daemon.rs": new}),
+        )
+        self.assertTrue(any(f.level == BREAK for f in findings), findings)
+
+    def test_serde_key_with_nested_arguments(self):
+        # `rename(serialize = ..)` and `rename_all_fields` move bytes.
+        enum = "#[derive(Serialize)]{attr} pub enum E {{ V {{ a: u8 }} }}"
+        for attr in [' #[serde(rename_all_fields = "camelCase")]', ' #[serde(rename(serialize = "F"))]']:
+            findings = diff_wire_types(
+                parse_wire_types({"dynamic_node.rs": enum.format(attr="")}),
+                parse_wire_types({"dynamic_node.rs": enum.format(attr=attr)}),
+            )
+            self.assertTrue(any(f.level == BREAK for f in findings), (attr, findings))
+
+    def test_v2_is_also_checked_against_its_frozen_predecessor(self):
+        # 1.3 made `a` optional (fine against 1.2); 1.4 lets writers leave it
+        # out, which is fine against 1.3 but not for the 1.0-1.2 readers that
+        # the frozen NodeConfig still describes.
+        legacy = "#[derive(Serialize)] pub struct NodeConfig { a: u8 }"
+        v13 = "#[derive(Serialize)] #[non_exhaustive] pub struct NodeConfigV2 { #[serde(default)] a: u8 }"
+        v14 = (
+            "#[derive(Serialize)] #[non_exhaustive] pub struct NodeConfigV2"
+            ' { #[serde(default, skip_serializing_if = "z")] a: u8 }'
+        )
+        findings = diff_wire_types(
+            parse_wire_types({"daemon_to_node.rs": legacy, "node_config.rs": v13}),
+            parse_wire_types({"daemon_to_node.rs": legacy, "node_config.rs": v14}),
+        )
+        self.assertTrue(any(f.level == BREAK for f in findings), findings)
+        # Loosening the frozen predecessor doesn't hide it.
+        loosened = legacy.replace("{ a", "{ #[serde(default)] a")
+        findings = diff_wire_types(
+            parse_wire_types({"daemon_to_node.rs": legacy, "node_config.rs": v13}),
+            parse_wire_types({"daemon_to_node.rs": loosened, "node_config.rs": v14}),
+        )
+        self.assertGreaterEqual(sum(f.level == BREAK for f in findings), 2, findings)
+        # A required field added to V2 is reported once, not once per reference.
+        findings = diff_wire_types(
+            parse_wire_types({"daemon_to_node.rs": legacy, "node_config.rs": v13}),
+            parse_wire_types(
+                {"daemon_to_node.rs": legacy, "node_config.rs": v13.replace("u8 }", "u8, b: u8 }")}
+            ),
+        )
+        self.assertEqual(sum(f.level == BREAK for f in findings), 1, findings)
+        # Unchanged trees stay clean, and a new defaulted field is only a note.
+        for new in [v13, v13.replace("u8 }", "u8, #[serde(default)] b: u8 }")]:
+            findings = diff_wire_types(
+                parse_wire_types({"daemon_to_node.rs": legacy, "node_config.rs": v13}),
+                parse_wire_types({"daemon_to_node.rs": legacy, "node_config.rs": new}),
+            )
+            self.assertFalse(any(f.level == BREAK for f in findings), findings)
+
+    def test_v2_reply_is_also_checked_against_its_frozen_predecessor(self):
+        legacy = "#[derive(Serialize)] pub enum DynamicNodeConfigReply { NodeConfig { r: u8 } }"
+        v2 = (
+            "#[derive(Serialize)] #[non_exhaustive] pub enum DynamicNodeConfigReplyV2"
+            " {{ #[non_exhaustive] NodeConfig {{ {attr} r: u8 }} }}"
+        )
+        findings = diff_wire_types(
+            parse_wire_types({"dynamic_node.rs": legacy + " " + v2.format(attr="#[serde(default)]")}),
+            parse_wire_types(
+                {
+                    "dynamic_node.rs": legacy
+                    + " "
+                    + v2.format(attr='#[serde(default, skip_serializing_if = "z")]')
+                }
+            ),
+        )
+        self.assertTrue(any(f.level == BREAK for f in findings), findings)
+
     def test_dispatch_is_keyed_on_the_module(self):
         # Through the real differ: the same struct-variant field addition is
         # a WARN in a JSON-framed module and a BREAK in a postcard one.

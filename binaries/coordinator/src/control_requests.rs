@@ -303,10 +303,14 @@ impl Coordinator {
                     }
                     ControlRequest::Info { dataflow_uuid } => {
                         if let Some(dataflow) = self.running_dataflows.get(&dataflow_uuid) {
+                            let mut descriptor = without_path_fallback(&dataflow.descriptor);
+                            for node in &mut descriptor.nodes {
+                                node.config = None;
+                            }
                             let _ = reply_sender.send(Ok(ControlRequestReply::DataflowInfo {
                                 uuid: dataflow.uuid,
                                 name: dataflow.name.clone(),
-                                descriptor: without_path_fallback(&dataflow.descriptor),
+                                descriptor,
                             }));
                         } else {
                             let _ = reply_sender.send(Err(eyre!(

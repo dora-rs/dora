@@ -16,7 +16,7 @@ use dora_message::{
     common::DaemonId,
     coordinator_to_cli::{ControlRequestReply, DataflowResult, LogLevel, LogMessage},
     daemon_to_coordinator::DataflowDaemonResult,
-    descriptor::{CoreNodeKind, DYNAMIC_SOURCE, Descriptor, NodeSource, ResolvedNode},
+    descriptor::{CoreNodeKind, DYNAMIC_SOURCE, NodeSource, ResolvedNode},
     id::NodeId,
 };
 use eyre::eyre;
@@ -607,8 +607,12 @@ fn dataflow_store_status<'a>(
     } else {
         // Normal end-of-life failure: not flagged terminal because there is no
         // concurrent path that could resurrect a properly-finished dataflow.
+        // Capped here, not only in `RunningDataflow::make_record`: a resent
+        // finish report for a recovered dataflow persists this status
+        // directly, and each node's stderr can be up to 16 KiB.
+        let error = errors.join("; ");
         StoreDataflowStatus::Failed {
-            error: errors.join("; "),
+            error: crate::state::truncate_str(&error, crate::state::MAX_ERROR_BYTES).to_owned(),
             terminal: false,
         }
     }
@@ -618,13 +622,10 @@ fn dataflow_store_status<'a>(
 /// `descriptor_json` — the same resolution `reestablish_running_dataflow`
 /// does. `None` when the descriptor cannot be parsed or resolved.
 fn resolve_record_nodes(record: &DataflowRecord) -> Option<BTreeMap<NodeId, ResolvedNode>> {
-    let descriptor: Descriptor = match serde_json::from_str(&record.descriptor_json) {
+    let descriptor = match crate::state::restore_persisted_descriptor(record) {
         Ok(descriptor) => descriptor,
         Err(e) => {
-            tracing::warn!(
-                "failed to parse persisted descriptor for dataflow {}: {e}",
-                record.uuid
-            );
+            tracing::warn!("{e}");
             return None;
         }
     };

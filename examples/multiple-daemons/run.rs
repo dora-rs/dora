@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
-    TracingBuilder::new("multiple-daemon-runner")
+    let _no_otlp_guard = TracingBuilder::new("multiple-daemon-runner")
         .with_stdout("debug", false)
         .build()?;
 

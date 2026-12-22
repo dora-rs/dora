@@ -1,11 +1,18 @@
 //! Adapter for the existing `ros2-client`/RustDDS implementation.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use dora_ros2_bridge_msg_gen::type_description::InterfaceKind;
 
 use super::{
     Durability, History, Liveliness, Reliability, Ros2Qos, TransportError,
     diagnostics::DdsDiagnostics,
     interfaces::{self, INTERFACES_ENV},
+    zenoh::compatibility::{TypeDescriptionResolver, rihs01},
 };
 use crate::rustdds;
 
@@ -42,10 +49,102 @@ pub fn detect_service_mapping() -> ros2_client::ServiceMapping {
     }
 }
 
+/// How long a DDS client waits for its server before its first request: up
+/// to [`SERVER_WAIT_TRIES`] periods of [`SERVER_WAIT_PERIOD`], logging each
+/// retry.
+pub const SERVER_WAIT_TRIES: u32 = 10;
+/// See [`SERVER_WAIT_TRIES`].
+pub const SERVER_WAIT_PERIOD: Duration = Duration::from_secs(2);
+
+/// Waits up to `tries` periods of `period` for `ready()` to resolve, building
+/// a fresh future for each try. Returns whether it resolved.
+pub async fn wait_until_ready<F: std::future::Future<Output = ()>>(
+    tries: u32,
+    period: Duration,
+    mut ready: impl FnMut() -> F,
+) -> bool {
+    for attempt in 1..=tries {
+        let wait = ready();
+        futures::pin_mut!(wait);
+        let timeout = futures_timer::Delay::new(period);
+        if let futures::future::Either::Left(_) = futures::future::select(wait, timeout).await {
+            return true;
+        }
+        tracing::info!("still waiting for the ROS 2 server ({attempt}/{tries})");
+    }
+    false
+}
+
 /// Existing DDS ROS2 context.
+/// The REP-2016 type hashes that the DDS endpoints of dora's nodes announce.
+///
+/// From Iron on, rmw puts `typehash=RIHS01_<hash>;` in the USER_DATA of every
+/// DDS reader and writer, with the hash of the type on its DDS topic. The
+/// hashes come from the type descriptions that ROS 2 installs
+/// (`share/<package>/<msg|srv|action>/<Name>.json`). Humble installs none, so
+/// on Humble no endpoint announces a hash, as rmw does there.
+pub(crate) struct TypeHashes {
+    resolver: TypeDescriptionResolver,
+    resolved: Mutex<HashMap<String, Option<String>>>,
+}
+
+impl TypeHashes {
+    pub(crate) fn new(resolver: TypeDescriptionResolver) -> Self {
+        Self {
+            resolver,
+            resolved: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The hash (`RIHS01_…`) of the DDS type `dds_type_name`
+    /// (`<package>::<msg|srv|action>::dds_::<Name>_`), or `None` if it has no
+    /// type description.
+    pub(crate) fn get(&self, dds_type_name: &str) -> Option<String> {
+        let mut resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
+        resolved
+            .entry(dds_type_name.to_owned())
+            .or_insert_with(|| {
+                let (package, kind, name) = ros_type(dds_type_name)?;
+                match self.resolver.resolve(package, kind, name) {
+                    Ok(description) => Some(rihs01(&description.hash)),
+                    Err(error) => {
+                        tracing::debug!(
+                            "no REP-2016 type hash for DDS type `{dds_type_name}`: {error}"
+                        );
+                        None
+                    }
+                }
+            })
+            .clone()
+    }
+}
+
+/// The ROS 2 type of the DDS type `<package>::<msg|srv|action>::dds_::<Name>_`.
+fn ros_type(dds_type_name: &str) -> Option<(&str, InterfaceKind, &str)> {
+    let mut parts = dds_type_name.split("::");
+    let (Some(package), Some(kind), Some("dds_"), Some(name), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    let kind = match kind {
+        "msg" => InterfaceKind::Message,
+        "srv" => InterfaceKind::Service,
+        "action" => InterfaceKind::Action,
+        _ => return None,
+    };
+    let name = name.strip_suffix('_').filter(|name| !name.is_empty())?;
+    Some((package, kind, name))
+}
+
 pub struct Context {
     inner: ros2_client::Context,
     diagnostics: Arc<DdsDiagnostics>,
+    type_hashes: Arc<TypeHashes>,
 }
 
 impl Context {
@@ -99,7 +198,13 @@ impl Context {
             detect_service_mapping(),
             unrestricted,
         ));
-        Ok(Self { inner, diagnostics })
+        Ok(Self {
+            inner,
+            diagnostics,
+            type_hashes: Arc::new(TypeHashes::new(
+                TypeDescriptionResolver::from_ament_prefix_path(),
+            )),
+        })
     }
 
     /// Create an existing DDS ROS2 node.
@@ -108,6 +213,9 @@ impl Context {
         node_name: ros2_client::NodeName,
         options: ros2_client::NodeOptions,
     ) -> Result<Node, TransportError> {
+        let type_hashes = self.type_hashes.clone();
+        let options =
+            options.type_hash_resolver(move |dds_type_name| type_hashes.get(dds_type_name));
         self.inner
             .new_node(node_name.clone(), options)
             .map(|inner| Node {
@@ -306,6 +414,67 @@ mod tests {
     /// A domain no other test in this crate uses.
     const DOMAIN_ID: u16 = 89;
 
+    fn fixture_type_hashes() -> TypeHashes {
+        TypeHashes::new(TypeDescriptionResolver::from_prefixes([
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("msg-gen/test_type_descriptions"),
+        ]))
+    }
+
+    /// Each DDS endpoint carries the hash of the type on its DDS topic, as
+    /// rmw announces it: a service request endpoint the hash of the request,
+    /// an action feedback endpoint the hash of the feedback message.
+    #[test]
+    fn a_dds_type_name_resolves_to_the_hash_of_its_ros_type() {
+        let hashes = fixture_type_hashes();
+        for (dds_type_name, hash) in [
+            (
+                "std_msgs::msg::dds_::String_",
+                "RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18",
+            ),
+            (
+                "example_interfaces::srv::dds_::AddTwoInts_Request_",
+                "RIHS01_000c5fd92d6b2e1a05949348f584d6d652adea1e92d691792011ac2273508302",
+            ),
+            (
+                "example_interfaces::srv::dds_::AddTwoInts_Response_",
+                "RIHS01_de5c030d4af33cba2749310b249737b631594703f9300495f48bffb2b44dcc2f",
+            ),
+            (
+                "example_interfaces::action::dds_::Fibonacci_SendGoal_Request_",
+                "RIHS01_3d088942b413247db536576f0286768c6be8fcd5d0c9a5d544f359fba090a238",
+            ),
+            (
+                "example_interfaces::action::dds_::Fibonacci_FeedbackMessage_",
+                "RIHS01_c1de71afd52e49a89c53d8262366884185bc0a02f78ce051c4e46b0a7fe59bb2",
+            ),
+            (
+                "action_msgs::srv::dds_::CancelGoal_Request_",
+                "RIHS01_3d3c84653c1f96918086887e1dcb236faec88b81a5b14fd4cf4840065bcdf8af",
+            ),
+            (
+                "action_msgs::msg::dds_::GoalStatusArray_",
+                "RIHS01_6c1684b00f177d37438febe6e709fc4e2b0d4248dca4854946f9ed8b30cda83e",
+            ),
+        ] {
+            assert_eq!(
+                hashes.get(dds_type_name).as_deref(),
+                Some(hash),
+                "{dds_type_name}"
+            );
+        }
+    }
+
+    /// Without a type description (as on Humble, which has none) an endpoint
+    /// announces no hash.
+    #[test]
+    fn a_type_without_description_has_no_hash() {
+        let hashes = fixture_type_hashes();
+        assert_eq!(hashes.get("missing_pkg::msg::dds_::Missing_"), None);
+        assert_eq!(hashes.get("std_msgs::msg::String"), None);
+        assert_eq!(hashes.get("rmw_dds_common::msg::dds_::"), None);
+    }
+
     #[derive(serde::Deserialize)]
     struct Probe {}
 
@@ -373,5 +542,29 @@ mod tests {
             ips.iter().all(|ip| *ip == IpAddr::V4(Ipv4Addr::LOCALHOST)),
             "{ips:?}"
         );
+    }
+
+    #[test]
+    fn a_ready_server_needs_no_retry() {
+        let mut tries = 0;
+        let ready =
+            futures::executor::block_on(wait_until_ready(3, Duration::from_millis(10), || {
+                tries += 1;
+                std::future::ready(())
+            }));
+        assert!(ready);
+        assert_eq!(tries, 1);
+    }
+
+    #[test]
+    fn an_absent_server_is_given_up_after_the_tries() {
+        let mut tries = 0;
+        let ready =
+            futures::executor::block_on(wait_until_ready(2, Duration::from_millis(10), || {
+                tries += 1;
+                std::future::pending::<()>()
+            }));
+        assert!(!ready);
+        assert_eq!(tries, 2);
     }
 }

@@ -26,7 +26,7 @@ use eyre::{Context, ContextCompat};
 use crate::{
     arrow_utils::encode_arrow_ipc,
     daemon_connection::json_to_arrow::read_json_value_as_arrow,
-    event_stream::data_to_arrow_array,
+    event_stream::shared_data_to_arrow_array,
     integration_testing::{TestingInput, TestingOptions, TestingOutput},
 };
 
@@ -205,9 +205,16 @@ impl IntegrationTestingEvents {
         )?;
         match &mut self.output_writer {
             OutputWriter::Writer(writer) => {
-                serde_json::to_writer(writer.as_mut(), &output)
-                    .context("failed to write output as JSON")?;
-                writeln!(writer.as_mut()).context("failed to write newline to output file")?;
+                // Serialize the line first and hand it over in one write:
+                // `serde_json` writes token by token, which on the unbuffered
+                // output file was one syscall per token of every output. The
+                // writer sees the line before the reply, as before.
+                let mut line =
+                    serde_json::to_vec(&output).context("failed to write output as JSON")?;
+                line.push(b'\n');
+                writer
+                    .write_all(&line)
+                    .context("failed to write output to output file")?;
             }
             OutputWriter::Channel(sender) => {
                 // Must not block: the node is waiting for this request's reply.
@@ -310,8 +317,8 @@ pub fn convert_output_to_json(
         start_timestamp,
         skip_output_time_offsets,
     );
-    if data.is_some() {
-        let data_array = data_to_arrow_array(data.clone().map(std::sync::Arc::unwrap_or_clone))
+    if let Some(data) = data {
+        let data_array = shared_data_to_arrow_array(Some(data))
             .context("failed to convert output to arrow array")?;
         append_arrow_array_json(&mut output, data_array)?;
     }

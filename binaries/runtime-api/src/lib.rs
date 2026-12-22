@@ -8,13 +8,16 @@
 //! Depend on it directly at your own risk. See the "Stability scope at 1.0"
 //! section of `docs/api-rust.md`.
 //!
-#![warn(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use dora_core::{
     config::{DataId, OperatorId},
     descriptor::OperatorConfig,
 };
-use dora_message::daemon_to_node::{NodeConfig, RuntimeConfig};
+use dora_message::node_config::{
+    NodeConfigV2 as NodeConfig, RuntimeConfigV2 as RuntimeConfig,
+    RuntimeConfigV2Parts as RuntimeConfigParts,
+};
 use dora_node_api::{DoraNode, Event, StopCause};
 use eyre::{Context, Result, bail};
 use futures::{Stream, StreamExt};
@@ -50,14 +53,15 @@ pub fn main(runner: impl OperatorRunner) -> eyre::Result<()> {
             .wrap_err("env variable DORA_RUNTIME_CONFIG must be set")?;
         serde_yaml::from_str(&raw).context("failed to deserialize runtime config")?
     };
-    let RuntimeConfig {
+    let RuntimeConfigParts {
         node: config,
         operators,
-    } = config;
+    } = config.into_parts();
     let node_id = config.node_id.clone();
     #[cfg(feature = "tracing")]
     {
-        dora_tracing::TracingBuilder::new(node_id.as_ref())
+        // No OTLP layer, so there is no guard to keep.
+        let _no_otlp_guard = dora_tracing::TracingBuilder::new(node_id.as_ref())
             .with_stdout("warn", false)
             .build()
             .wrap_err("failed to set up tracing subscriber")?;
@@ -131,7 +135,7 @@ pub fn main(runner: impl OperatorRunner) -> eyre::Result<()> {
             &node_id,
             operator_definition,
             incoming_events,
-            RuntimeHandle::new(operator_events_tx, allocator),
+            RuntimeHandle::new(operator_id.clone(), operator_events_tx, allocator),
             init_done_tx,
             &dataflow_descriptor,
         )
@@ -321,7 +325,8 @@ async fn run(
                     parameters,
                     encoded,
                 } => {
-                    let output_id = operator_output_id(&operator_id, &output_id);
+                    // already `{operator}/{output}`: `RuntimeHandle::send_output`
+                    // qualified it to pick the sample's delivery path
                     let mut send = tokio::task::spawn_blocking(move || {
                         let result = node.send_output_encoded(output_id, parameters, encoded);
                         (node, result)

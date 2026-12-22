@@ -34,3 +34,6 @@ tracing = { workspace = true }
 
 [build-dependencies]
 pyo3-build-config = { workspace = true }
+
+[lints]
+workspace = true

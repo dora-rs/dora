@@ -40,3 +40,6 @@ tracing = { workspace = true }
 half = "2.7.1"
 num = "0.4.3"
 chrono = "0.4.45"
+
+[lints]
+workspace = true

@@ -21,3 +21,6 @@ pyo3 = { workspace = true }
 serde_json = { workspace = true }
 shared_memory_extended = "0.13.0"
 tracing = { workspace = true }
+
+[lints]
+workspace = true

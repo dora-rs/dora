@@ -136,6 +136,7 @@ pub mod dora_core {
 }
 pub use dora_message::{
     DataflowId,
+    descriptor::{NodeUserConfig, NodeUserConfigError},
     metadata::{
         self, FIN, FLUSH, GOAL_ID, GOAL_STATUS, GOAL_STATUS_ABORTED, GOAL_STATUS_CANCELED,
         GOAL_STATUS_SUCCEEDED, Metadata, MetadataParameters, OPEN_TELEMETRY_CONTEXT, Parameter,
@@ -165,6 +166,9 @@ pub use uuid;
 pub use serde_json;
 use tokio::sync::oneshot;
 
+/// Plumbing for the dora Python bindings; not part of the 1.x API guarantee.
+#[doc(hidden)]
+pub mod blocking_hook;
 mod daemon_connection;
 mod error;
 /// Asynchronous event stream and daemon communication.

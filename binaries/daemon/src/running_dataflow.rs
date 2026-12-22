@@ -12,9 +12,10 @@ use dora_core::{
     uhlc::HLC,
 };
 use dora_message::{
-    daemon_to_node::{NodeConfig, NodeEvent},
+    daemon_to_node::NodeEvent,
     descriptor::RestartPolicy,
     metadata::{self},
+    node_config::NodeConfigV2 as NodeConfig,
     node_to_daemon::Timestamped,
 };
 /// Default grace period before force-killing a stopped node. A stopped node is
@@ -136,6 +137,20 @@ impl RunningNode {
     pub(crate) fn mark_registered(&mut self) {
         if let Some(start) = self.restart_loop_start.take() {
             let _ = start.send(());
+        }
+    }
+
+    /// Whether `output` is pinned to daemon-only routing.
+    ///
+    /// Returns `None` if the node has a routing table and `output` is not in it
+    /// (the output does not exist on this node).
+    /// Returns `Some(true)` if the node has no routing table (legacy/unconfigured,
+    /// daemon delivers all outputs) or if the output is explicitly flagged `daemon_only`.
+    /// Returns `Some(false)` if the output exists but may publish directly over Zenoh.
+    pub(crate) fn output_daemon_only(&self, output: &DataId) -> Option<bool> {
+        match &self.node_config.output_routing {
+            None => Some(true),
+            Some(routing) => routing.get(output).map(|r| r.daemon_only),
         }
     }
 
@@ -605,7 +620,13 @@ impl RunningDataflow {
     /// grows while a user holds a `dora topic` subscription, and
     /// `StopTopicDebugStream` already reaps its entries on unsubscribe, so it is
     /// bounded by live subscriptions rather than by add/remove churn.
+    ///
+    /// The node's `dynamic_nodes` marker goes too: it describes the removed
+    /// incarnation, not the id. Left behind, a later static re-add under the
+    /// same id was still treated as dynamic — `dora node replace` refused it,
+    /// and producers added afterwards skipped it as a required startup acker.
     pub(crate) fn forget_node_bookkeeping(&mut self, node_id: &NodeId) {
+        self.dynamic_nodes.remove(node_id);
         self.input_deadlines.retain(|(n, _), _| n != node_id);
         self.broken_inputs.retain(|(n, _), _| n != node_id);
         self.node_stderr_most_recent.remove(node_id);
@@ -1211,6 +1232,70 @@ impl RunningDataflow {
         self.open_inputs.get(node_id).unwrap_or(&self.empty_set)
     }
 
+    /// Check whether a runtime mapping (`dora node connect`) can safely deliver
+    /// payloads before mutating any dataflow state.
+    ///
+    /// An output running on direct Zenoh cannot deliver to a newly added consumer
+    /// because the consumer started without that input mapping and therefore did not
+    /// establish a Zenoh subscription for the output. Neither `AddMapping` nor the
+    /// running producer can re-negotiate transport dynamically in 1.x without risking
+    /// in-flight message reordering or exceeding daemon transport limits.
+    ///
+    /// Thus, an edge is admitted only if:
+    /// 1. It is already present in `mappings` (idempotent retry).
+    /// 2. The source node is running locally and its output is pinned to `daemon_only`
+    ///    (or legacy unconfigured routing, which stays on the daemon path).
+    ///
+    /// Edges from non-running local nodes and cross-daemon edges are refused with
+    /// clear, actionable errors.
+    pub(crate) fn check_add_mapping(
+        &self,
+        source_node: &NodeId,
+        source_output: &DataId,
+        target_node: &NodeId,
+        target_input: &DataId,
+    ) -> Result<(), String> {
+        let output_id = OutputId(source_node.clone(), source_output.clone());
+        if let Some(receivers) = self.mappings.get(&output_id)
+            && receivers.contains(&(target_node.clone(), target_input.clone()))
+        {
+            return Ok(());
+        }
+        if source_node.as_ref() == "dora" {
+            return Err(format!(
+                "Cannot connect {source_node}/{source_output} to {target_node}/{target_input}: \
+                 built-in timer inputs cannot be connected at runtime; declare the input in the \
+                 node YAML when adding {target_node}."
+            ));
+        }
+        let Some(producer) = self.running_nodes.get(source_node) else {
+            return Err(format!(
+                "Cannot connect {source_node}/{source_output} to {target_node}/{target_input}: \
+                 source node `{source_node}` is not running on this daemon (it has not started, has exited, \
+                 or runs on another machine, where runtime connect is not supported; declare the input in the \
+                 node YAML when adding {target_node})."
+            ));
+        };
+
+        match producer.output_daemon_only(source_output) {
+            None => {
+                return Err(format!(
+                    "Cannot connect {source_node}/{source_output} to {target_node}/{target_input}: \
+                     node `{source_node}` has no output `{source_output}`."
+                ));
+            }
+            Some(false) => {
+                return Err(format!(
+                    "Cannot connect {source_node}/{source_output} to {target_node}/{target_input} because \
+                     {source_node}/{source_output} may publish directly over Zenoh. \
+                     Declare input: {source_node}/{source_output} in the node YAML when adding {target_node}."
+                ));
+            }
+            Some(true) => {}
+        }
+        Ok(())
+    }
+
     /// Wire up a node-to-node edge added at runtime (`dora node connect`).
     ///
     /// Kept here, rather than inline in the `AddMapping` handler, so the
@@ -1382,12 +1467,9 @@ impl RunningDataflow {
                 return None;
             }
             let producer = self.running_nodes.get(&mapping.source)?;
-            let pinned = match &producer.node_config.output_routing {
-                None => true,
-                Some(routing) => routing
-                    .get(&mapping.output)
-                    .is_some_and(|routing| routing.daemon_only),
-            };
+            let pinned = producer
+                .output_daemon_only(&mapping.output)
+                .unwrap_or(false);
             (!pinned).then(|| {
                 (
                     input_id.clone(),
@@ -1888,17 +1970,14 @@ mod tests {
             _listener_shutdown: None,
             generation: 7,
             generation_counter: Arc::new(AtomicU64::new(7)),
-            node_config: NodeConfig {
-                dataflow_id: uuid::Uuid::nil(),
-                node_id: node_id.clone(),
-                run_config: dora_core::config::NodeRunConfig::default(),
-                daemon_communication: None,
-                dataflow_descriptor: serde_yaml::Value::Null,
-                dynamic: false,
-                write_events_to: None,
-                restart_count: 0,
-                output_routing: None,
-            },
+            node_config: NodeConfig::new(
+                uuid::Uuid::nil(),
+                node_id.clone(),
+                dora_core::config::NodeRunConfig::default(),
+                None,
+                serde_yaml::Value::Null,
+                false,
+            ),
             pid: None,
             restart_count: Arc::new(AtomicU32::new(0)),
             restart_policy: RestartPolicy::Never,

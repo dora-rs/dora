@@ -9,3 +9,6 @@ publish = false
 dora-node-api = { workspace = true  }
 dora-log-utils = { workspace = true }
 eyre = { workspace = true }
+
+[lints]
+workspace = true

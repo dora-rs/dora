@@ -246,6 +246,9 @@ Construct an input where the mutated version produces a different output from th
 **Fix**:
 - If unintentional: revert the breaking change.
 - If intentional: it needs a 2.0. Inside 1.x there is no version bump that makes it acceptable — that is what the 1.0 guarantee says (`docs/api-rust.md`).
+- If the item is in a covered crate but outside the 1.x guarantee (`docs/api-rust.md`, "Stability scope at 1.0"), for example a `dora-message` control-plane type or the `ros2:` descriptor structs, add it to `ACCEPTED_SEMVER` in `scripts/qa/semver_accept.py`. An entry names the lint, the item as the report prints it (`struct Ros2QosConfig`) and the file relative to the repo root, under the baseline tag, with a one-line reason. A maintainer has to agree in review. This is a different bar from `ACCEPTED_FINDINGS` in 3.13: the change does break user code that names the item, and is accepted because the guarantee never covered it.
+
+`cargo-semver-checks` can only switch a lint off for a whole crate, which would hide every other instance of that lint as well, so `semver.sh` pipes a failing run through `semver_accept.py` instead. The run passes only if every failure is listed for the current baseline and the output contains no `error` line: a crate whose rustdoc did not build reports an error and no lint failure, and is then not checked at all. Entries for any other baseline are ignored without a warning, so once the change has shipped and that release is the baseline, delete the old key.
 
 Soft during 0.x, hard from 1.0 on. It runs as a step of the `breaking-changes` gate below, which passes `--release-type minor` so the lints run whatever the version numbers say.
 
@@ -258,7 +261,7 @@ Soft during 0.x, hard from 1.0 on. It runs as a step of the `breaking-changes` g
 1. **Unintentional** (the common case): revert that part. The report quotes the old and new form, so the diff to undo is usually one line.
 2. **You added something, and the gate is complaining that a generated snapshot is stale.** Run `make qa-breaking-update` and commit the result. Additions are fine; the snapshot diff is how they get reviewed.
 3. **The change is genuinely needed and genuinely breaking.** Keep the old surface working alongside the new one — a deprecated alias, an added variant rather than a changed one, a new optional field rather than a required one. Removing the old form waits for 2.0.
-4. **The finding cannot affect anything that works today.** Some removals only take away something that never worked: #3707 drops object forms of `InputMapping` from the schema that dora's string-only `Deserialize` has rejected since 1.0, so no dataflow that loads can depend on them. Add the exact finding text to `ACCEPTED_FINDINGS` in `scripts/qa/breaking_changes.py`, under the baseline tag it was reported against, with the surface name and a one-line reason. The gate then prints it as `accept` with the reason and does not fail on it. The bar is that no dataflow, peer or user code that works today can notice the change, and a maintainer has to agree in review; anything short of that belongs under (3). Entries are keyed by baseline, so they stop applying once a newer release becomes the baseline, and an entry that matches nothing is listed at the end of the report so a stale one stays visible. A baseline given as a commit hash matches no entry.
+4. **The finding cannot affect anything that works today.** Some removals only take away something that never worked: #3707 drops object forms of `InputMapping` from the schema that dora's string-only `Deserialize` has rejected since 1.0, so no dataflow that loads can depend on them. Add the exact finding text to `ACCEPTED_FINDINGS` in `scripts/qa/breaking_changes.py`, under the baseline tag it was reported against, with the surface name and a one-line reason. The gate then prints it as `accept` with the reason and does not fail on it. The bar is that no dataflow, peer or user code that works today can notice the change, and a maintainer has to agree in review; anything short of that belongs under (3). Entries are keyed by baseline, so they stop applying once a newer release becomes the baseline, and an entry that matches nothing is listed at the end of the report so a stale one stays visible. A baseline given as a commit hash matches no entry. A failure from the `cargo-semver-checks` step goes in `scripts/qa/semver_accept.py` instead (3.12).
 
 Two failures that read oddly:
 
@@ -332,16 +335,17 @@ rustup component add miri --toolchain nightly
 **Run**:
 
 ```bash
-# No miri-runnable target at present. The former one — dora-core's
-# `metadata::tests`, exercising the unsafe pointer arithmetic in
-# `ArrowTypeInfoExt::from_array` — was removed when the `ArrowTypeInfo`
-# sidecar was dropped for Arrow-IPC framing; dora-core now has zero unsafe.
-# The miri-worthy unsafe moved to dora-node-api's IPC encode/decode paths
-# (`arrow_utils/ipc_encode.rs`, `event_stream`), but that crate links zenoh +
-# shared-memory-server (`shm_open`), which miri cannot run wholesale. Add a
-# tightly-scoped, FFI-free filter here once it has been verified to run clean:
-# cargo +nightly miri test -p dora-node-api <ffi-free-ipc-test-filter>
+make qa-miri   # = scripts/qa/miri.sh
 ```
+
+The script runs a curated set of tests that exercise `unsafe` code and are
+known to run clean under Miri: the C node API's unit tests (`dora-node-api-c`,
+with `-Zmiri-disable-isolation` because the testing node reads the clock) and
+`dora-arrow-convert`'s `ffi_bridge` tests (`--features arrow-v58`). `qa-nightly`
+runs it as its miri step, and the nightly CI `miri` job runs it on a pinned
+nightly. Crates that link zenoh or shared-memory-server (e.g. `dora-node-api`)
+can't run under Miri wholesale; add a new target to the script only after a
+verified clean run.
 
 **Do NOT** run miri on `shared-memory-server` — its tests call libc's `shm_open` which miri does not support. Every test aborts with "unsupported operation". See `plan-agentic-qa-strategy.md` Section T2.3 for the explanation and the long-term fix (Zenoh SHM migration).
 

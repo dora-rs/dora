@@ -9,3 +9,6 @@ publish = false
 dora-node-api = { workspace = true , features = ["arrow-v59"] }
 eyre = { workspace = true }
 arrow = { workspace = true }
+
+[lints]
+workspace = true

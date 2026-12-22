@@ -14,10 +14,11 @@ use crossbeam::queue::ArrayQueue;
 use dora_core::config::InputMapping;
 use dora_message::{
     coordinator_to_daemon::{StateCatchUpEntry, StateCatchUpOperation},
-    daemon_to_node::{NodeConfig, NodeEvent},
+    daemon_to_node::NodeEvent,
     descriptor::{Descriptor, RestartPolicy},
     id::OperatorId,
     metadata,
+    node_config::NodeConfigV2 as NodeConfig,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -497,6 +498,7 @@ pub(super) async fn daemon_and_events_rx(
         ZenohBind::Derived(LOCALHOST),
         false,
         false,
+        Default::default(),
     )
     .await
     .expect("daemon should build")
@@ -1100,17 +1102,14 @@ fn test_running_node() -> RunningNode {
         _listener_shutdown: None,
         generation: 7,
         generation_counter: Arc::new(AtomicU64::new(7)),
-        node_config: NodeConfig {
-            dataflow_id: Uuid::nil(),
-            node_id: NodeId::from("test".to_string()),
-            run_config: NodeRunConfig::default(),
-            daemon_communication: None,
-            dataflow_descriptor: serde_yaml::Value::Null,
-            dynamic: false,
-            write_events_to: None,
-            restart_count: 0,
-            output_routing: None,
-        },
+        node_config: NodeConfig::new(
+            Uuid::nil(),
+            NodeId::from("test".to_string()),
+            NodeRunConfig::default(),
+            None,
+            serde_yaml::Value::Null,
+            false,
+        ),
         pid: None,
         restart_count: Arc::new(AtomicU32::new(0)),
         restart_policy: RestartPolicy::Never,
@@ -1452,6 +1451,155 @@ fn backpressure_consumer_is_refused_only_for_an_unpinned_running_producer() {
         None,
         "a self-loop is the entering node's own routing"
     );
+}
+
+/// Runtime edge wiring (`dora node connect`) refuses edges whose producer
+/// can publish directly over Zenoh because dynamically added consumers
+/// do not have corresponding Zenoh subscriptions established (issue #4063).
+#[test]
+fn check_add_mapping_refuses_direct_zenoh_and_non_running_sources() {
+    use dora_message::daemon_to_node::OutputRouting;
+    let mut df = test_dataflow();
+    let src = NodeId::from("src".to_string());
+    let sink = NodeId::from("sink".to_string());
+    let val = DataId::from("val".to_string());
+    let inp = DataId::from("inp".to_string());
+
+    // 1. Source not running on this daemon (pending/exited/cross-daemon) -> Err
+    let err = df.check_add_mapping(&src, &val, &sink, &inp).unwrap_err();
+    assert!(err.contains("is not running on this daemon"), "{err}");
+
+    // 2. Source running but output does not exist on producer -> Err
+    let missing_out = DataId::from("missing".to_string());
+    let direct = BTreeMap::from([(val.clone(), OutputRouting::default())]);
+    df.running_nodes.insert(
+        src.clone(),
+        running_node_with(BTreeMap::new(), Some(direct)),
+    );
+    let err = df
+        .check_add_mapping(&src, &missing_out, &sink, &inp)
+        .unwrap_err();
+    assert!(err.contains("node `src` has no output `missing`"), "{err}");
+
+    // 3. Source running with unpinned output (may publish directly over Zenoh) -> Err
+    let err = df.check_add_mapping(&src, &val, &sink, &inp).unwrap_err();
+    assert!(err.contains("may publish directly over Zenoh"), "{err}");
+
+    // 4. Source running with pinned daemon_only output -> Ok
+    let pinned = BTreeMap::from([(
+        val.clone(),
+        OutputRouting {
+            daemon_only: true,
+            ..Default::default()
+        },
+    )]);
+    df.running_nodes.insert(
+        src.clone(),
+        running_node_with(BTreeMap::new(), Some(pinned)),
+    );
+    assert!(df.check_add_mapping(&src, &val, &sink, &inp).is_ok());
+
+    // 5. Source running with no routing table (legacy unconfigured) -> Ok
+    df.running_nodes
+        .insert(src.clone(), running_node_with(BTreeMap::new(), None));
+    assert!(df.check_add_mapping(&src, &val, &sink, &inp).is_ok());
+
+    // 6. Edge already in mappings (idempotent retry) -> Ok even if unpinned
+    let direct = BTreeMap::from([(val.clone(), OutputRouting::default())]);
+    df.running_nodes.insert(
+        src.clone(),
+        running_node_with(BTreeMap::new(), Some(direct)),
+    );
+    df.mappings
+        .entry(OutputId(src.clone(), val.clone()))
+        .or_default()
+        .insert((sink.clone(), inp.clone()));
+    assert!(df.check_add_mapping(&src, &val, &sink, &inp).is_ok());
+}
+
+/// Covers the `DaemonCoordinatorEvent::AddMapping` handler wiring on the daemon event loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn add_mapping_coordinator_event_wiring() {
+    use dora_message::{
+        coordinator_to_daemon::DaemonCoordinatorEvent,
+        daemon_to_coordinator::DaemonCoordinatorReply, daemon_to_node::OutputRouting,
+    };
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = daemon_reporting_to(coordinator_sender, Arc::new(HLC::default())).await;
+    let dataflow_id = Uuid::new_v4();
+    let mut df = test_dataflow();
+
+    let src = NodeId::from("src".to_string());
+    let sink = NodeId::from("sink".to_string());
+    let val = DataId::from("val".to_string());
+    let inp = DataId::from("inp".to_string());
+
+    // Producer with unpinned direct-capable output
+    let direct = BTreeMap::from([(val.clone(), OutputRouting::default())]);
+    df.running_nodes.insert(
+        src.clone(),
+        running_node_with(BTreeMap::new(), Some(direct)),
+    );
+    daemon.running.insert(dataflow_id, df);
+
+    // 1. Should reject unpinned output via AddMappingResult(Err(...))
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let _ = daemon
+        .handle_coordinator_event(
+            DaemonCoordinatorEvent::AddMapping {
+                dataflow_id,
+                source_node: src.clone(),
+                source_output: val.clone(),
+                target_node: sink.clone(),
+                target_input: inp.clone(),
+            },
+            reply_tx,
+        )
+        .await
+        .expect("AddMapping must not fail the daemon loop");
+    match reply_rx.await.expect("a reply must be sent") {
+        Some(DaemonCoordinatorReply::AddMappingResult(Err(err))) => {
+            assert!(err.contains("may publish directly over Zenoh"), "{err}");
+        }
+        other => panic!("expected AddMapping error for direct output, got {other:?}"),
+    }
+
+    // 2. Repin output to daemon_only -> Should succeed with AddMappingResult(Ok(()))
+    let pinned = BTreeMap::from([(
+        val.clone(),
+        OutputRouting {
+            daemon_only: true,
+            ..Default::default()
+        },
+    )]);
+    daemon
+        .running
+        .get_mut(&dataflow_id)
+        .unwrap()
+        .running_nodes
+        .insert(
+            src.clone(),
+            running_node_with(BTreeMap::new(), Some(pinned)),
+        );
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let _ = daemon
+        .handle_coordinator_event(
+            DaemonCoordinatorEvent::AddMapping {
+                dataflow_id,
+                source_node: src.clone(),
+                source_output: val.clone(),
+                target_node: sink.clone(),
+                target_input: inp.clone(),
+            },
+            reply_tx,
+        )
+        .await
+        .expect("AddMapping must not fail the daemon loop");
+    match reply_rx.await.expect("a reply must be sent") {
+        Some(DaemonCoordinatorReply::AddMappingResult(Ok(()))) => {}
+        other => panic!("expected AddMapping success for pinned output, got {other:?}"),
+    }
 }
 
 /// dora-rs/dora#2988 review, finding 1 (still upheld) and dora-rs/dora#2997:
@@ -2379,6 +2527,7 @@ fn forget_node_bookkeeping_purges_only_that_node() {
             OutputId(node.clone(), output_m.clone()),
             BTreeSet::from([uuid::Uuid::new_v4()]),
         );
+        df.dynamic_nodes.insert(node.clone());
     }
 
     df.forget_node_bookkeeping(&node_a);
@@ -2397,6 +2546,10 @@ fn forget_node_bookkeeping_purges_only_that_node() {
     // `node_a` incarnation is classified by its own failure, not a stale
     // upstream cause (dora-rs/dora#2927).
     assert_eq!(df.cascading_error_causes.error_caused_by(&node_a), None);
+    // … and its dynamic-node marker, so a static re-add under the same id
+    // is not still treated as dynamic (refused by `dora node replace`,
+    // skipped as a required startup acker).
+    assert!(!df.dynamic_nodes.contains(&node_a));
     // … but NOT its debug-topic watchers. This cleanup runs on both the
     // `RemoveNode` and `ReplaceNode` paths, and neither re-registers a
     // watcher afterwards (only a fresh `StartTopicDebugStream` does). Since
@@ -2422,6 +2575,7 @@ fn forget_node_bookkeeping_purges_only_that_node() {
             .contains_key(&(node_b.clone(), input_x.clone()))
     );
     assert!(df.node_stderr_most_recent.contains_key(&node_b));
+    assert!(df.dynamic_nodes.contains(&node_b));
     assert_eq!(
         df.cascading_error_causes.error_caused_by(&node_b),
         Some(&upstream)
@@ -4701,4 +4855,114 @@ async fn reload_for_an_unknown_dataflow_still_errors() {
         message.contains(&dataflow_id.to_string()),
         "the error must name the dataflow: {message}"
     );
+}
+
+/// An `OutputClosed` for a remote consumer must survive a full inter-daemon
+/// publish queue. Nothing re-sends it, so dropping it like a data message
+/// left the remote consumer's input open until `dora stop`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn output_closed_waits_for_a_full_publish_queue() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let clock = Arc::new(HLC::default());
+    let mut daemon = daemon_reporting_to(coordinator_sender, clock.clone()).await;
+
+    // A one-slot queue that nothing drains, already full.
+    let (publish_tx, mut publish_rx) = mpsc::channel(1);
+    daemon.zenoh_publish_tx = publish_tx;
+    let dataflow_id = Uuid::new_v4();
+    let node_id = NodeId::from("producer".to_string());
+    let output_id = OutputId(node_id.clone(), DataId::from("out".to_string()));
+    let mut dataflow = test_dataflow();
+    dataflow.open_external_mappings.insert(output_id.clone());
+    daemon.running.insert(dataflow_id, dataflow);
+    daemon
+        .send_to_remote_receivers(
+            dataflow_id,
+            &output_id,
+            b"filler".to_vec(),
+            crate::node_events::RemoteDelivery::BestEffort,
+        )
+        .await
+        .unwrap();
+
+    daemon
+        .send_output_closed_events(dataflow_id, node_id, vec![output_id.1.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        daemon
+            .ft_stats
+            .dropped_messages
+            .load(atomic::Ordering::Relaxed),
+        0,
+        "a control event is not a dropped data message"
+    );
+
+    let filler = publish_rx.recv().await.unwrap();
+    assert_eq!(filler.serialized, b"filler");
+    let closed = tokio::time::timeout(Duration::from_secs(5), publish_rx.recv())
+        .await
+        .expect("OutputClosed must be queued once a slot frees")
+        .unwrap();
+    let event = Timestamped::<InterDaemonEvent>::deserialize_inter_daemon_event(&closed.serialized)
+        .unwrap();
+    assert!(
+        matches!(event.inner, InterDaemonEvent::OutputClosed { output_id: ref o, .. } if *o == output_id.1),
+        "unexpected event"
+    );
+}
+
+/// Dynamic nodes receive only their own `config:` block as YAML text in
+/// `DynamicNodeConfigReplyV2` (`NodeConfigV2::user_config`), so YAML-native
+/// constructs (`.inf`, `.nan`, tags, numeric keys) survive the JSON handshake
+/// untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn dynamic_node_handshake_delivers_per_node_user_config_yaml() {
+    use crate::local_listener::DynamicNodeEventWrapper;
+    use dora_message::descriptor::NodeUserConfig;
+    use dora_message::dynamic_node::DynamicNodeConfigReplyV2;
+    use dora_message::node_to_daemon::DynamicNodeEvent;
+
+    let (sender, _sent) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = daemon_reporting_to(sender, Arc::new(HLC::default())).await;
+    let df_id = Uuid::new_v4();
+    let node_id = NodeId::from("dyn_bridge".to_string());
+    let rich =
+        NodeUserConfig::from_yaml_text("{ gain: .nan, limit: -.inf, tagged: !secret abc, 1: k }")
+            .unwrap();
+    let yaml_text = rich.to_yaml_text().unwrap();
+
+    let mut running = test_running_node();
+    running.node_config.node_id = node_id.clone();
+    running.node_config.dynamic = true;
+    running.node_config.user_config = Some(yaml_text);
+
+    let mut dataflow = test_dataflow();
+    dataflow.running_nodes.insert(node_id.clone(), running);
+    daemon.running.insert(df_id, dataflow);
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    daemon
+        .handle_dynamic_node_event(DynamicNodeEventWrapper {
+            event: DynamicNodeEvent::NodeConfig {
+                node_id: node_id.clone(),
+            },
+            reply_tx,
+        })
+        .await
+        .unwrap();
+
+    let reply = reply_rx.await.unwrap().expect("reply");
+    let raw = serde_json::to_vec(&reply).unwrap();
+    let decoded: DynamicNodeConfigReplyV2 = serde_json::from_slice(&raw).unwrap();
+    let DynamicNodeConfigReplyV2::NodeConfig {
+        result: Ok(node_config),
+        ..
+    } = decoded
+    else {
+        panic!("expected Ok v2 reply, got {decoded:?}");
+    };
+    let parsed =
+        NodeUserConfig::from_yaml_text(node_config.user_config.as_deref().unwrap()).unwrap();
+    assert_eq!(parsed, rich);
 }

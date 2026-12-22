@@ -690,6 +690,23 @@ impl Node {
         Ok(pythonize::pythonize(py, &config).map(|x| x.unbind())?)
     }
 
+    /// Returns the arbitrary `config:` block declared on this node in the
+    /// dataflow YAML, or `None` if the node has no `config:` key.
+    ///
+    /// :rtype: Any
+    pub fn user_config(&self, py: Python) -> eyre::Result<Py<PyAny>> {
+        let config = self
+            .node
+            .run(py, |node| node.user_config().map(|cfg| cfg.cloned()))?;
+        match config {
+            Some(config) => {
+                config.check_python_compatible()?;
+                Ok(pythonize::pythonize(py, &config).map(|x| x.unbind())?)
+            }
+            None => Ok(py.None()),
+        }
+    }
+
     /// Returns the dataflow id.
     ///
     /// :rtype: str
@@ -1325,9 +1342,9 @@ impl Node {
 ///
 /// A payload of at least `ZERO_COPY_THRESHOLD` bytes is sent without the GIL,
 /// so other Python threads keep running while it is copied. A smaller send
-/// takes microseconds and keeps the GIL unless it has to wait for the node
-/// (see `DelayedCleanup::run`): getting the GIL back can take a switch
-/// interval (5 ms) per busy Python thread.
+/// takes microseconds and keeps the GIL unless it has to wait for the node or
+/// for a daemon that stops reading (see `DelayedCleanup::run`): getting the
+/// GIL back can take a switch interval (5 ms) per busy Python thread.
 pub(crate) fn send_on<R: Send>(
     node: &DelayedCleanup<DoraNode>,
     py: Python<'_>,
@@ -1531,6 +1548,92 @@ mod tests {
             // The node is still usable after the rejected sends.
             drop(node.node.get_mut());
         });
+    }
+
+    #[test]
+    fn user_config_returns_none_by_default_and_pythonizes_when_set() {
+        use dora_node_api::integration_testing::{
+            IntegrationTestInput, TestingInput, TestingOptions,
+            integration_testing_format::{IncomingEvent, TimedIncomingEvent},
+        };
+
+        let plain = testing_node();
+        Python::attach(|py| {
+            let val = plain.user_config(py).expect("user_config should succeed");
+            assert!(val.is_none(py), "unset user_config should return None");
+        });
+
+        let cfg: dora_node_api::NodeUserConfig =
+            serde_yaml::from_str("{ rate_hz: .inf, ports: [16, 17], nested: { ok: true } }")
+                .unwrap();
+        let (tx, _rx) = dora_node_api::integration_testing::output_channel();
+        let inputs = TestingInput::Input(IntegrationTestInput::new(
+            "cfg-node".parse().unwrap(),
+            vec![TimedIncomingEvent {
+                time_offset_secs: 0.0,
+                event: IncomingEvent::Stop,
+            }],
+        ));
+        let (dora_node, events) = DoraNode::init_testing_with_config(
+            inputs,
+            TestingOutput::ToChannel(tx),
+            TestingOptions::default(),
+            Some(cfg),
+        )
+        .expect("init_testing_with_config");
+        let configured = Node::from_parts(dora_node, events);
+
+        Python::attach(|py| {
+            let val = configured
+                .user_config(py)
+                .expect("user_config should pythonize");
+            let dict = val.bind(py);
+            let rate: f64 = dict.get_item("rate_hz").unwrap().extract().unwrap();
+            assert!(rate.is_infinite() && rate.is_sign_positive());
+            let ports: Vec<i64> = dict.get_item("ports").unwrap().extract().unwrap();
+            assert_eq!(ports, vec![16, 17]);
+            let ok: bool = dict
+                .get_item("nested")
+                .unwrap()
+                .get_item("ok")
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(ok);
+        });
+
+        // YAML tags and unhashable sequence keys must raise with the path and
+        // without leaking the tagged secret value.
+        for (yaml, expected_path) in [
+            ("{ token: !secret hunter2 }", "/token"),
+            ("{ outer: { [1, 2]: x } }", "/outer"),
+        ] {
+            let bad_cfg: dora_node_api::NodeUserConfig = serde_yaml::from_str(yaml).unwrap();
+            let (tx, _rx) = dora_node_api::integration_testing::output_channel();
+            let inputs = TestingInput::Input(IntegrationTestInput::new(
+                "bad-cfg-node".parse().unwrap(),
+                vec![TimedIncomingEvent {
+                    time_offset_secs: 0.0,
+                    event: IncomingEvent::Stop,
+                }],
+            ));
+            let (dora_node, events) = DoraNode::init_testing_with_config(
+                inputs,
+                TestingOutput::ToChannel(tx),
+                TestingOptions::default(),
+                Some(bad_cfg),
+            )
+            .expect("init_testing_with_config");
+            let bad = Node::from_parts(dora_node, events);
+            Python::attach(|py| {
+                let err = bad
+                    .user_config(py)
+                    .expect_err("tags and unhashable keys must fail")
+                    .to_string();
+                assert!(err.contains(expected_path), "{yaml}: {err}");
+                assert!(!err.contains("hunter2"), "{err}");
+            });
+        }
     }
 
     // A large custom level (> 255) must be accepted, not rejected with
@@ -2029,6 +2132,43 @@ mod tests {
                 let thread_ran = gate.run_with_python_thread(|py| send(py, &node));
                 assert!(!thread_ran, "a small {name} send released the GIL");
             }
+        }
+
+        /// dora-rs/dora#4378: a call on the node keeps the GIL only while the
+        /// daemon reads. A write that has to wait for a daemon that stopped
+        /// reading must let the other Python threads (a signal handler, say)
+        /// run meanwhile.
+        #[test]
+        fn a_call_blocked_on_the_daemon_lets_other_python_threads_run() {
+            let _serial = one_at_a_time();
+            let gate = Gate::new();
+            let node = Python::attach(|py| Py::new(py, testing_node()).unwrap());
+            let thread_ran = gate.run_with_python_thread(|py| {
+                let gate = gate.clone();
+                // What `tcp_send` does with the rest of a write once the
+                // daemon's socket buffer is full.
+                node.borrow(py).node.run(py, move |_node| {
+                    // SAFETY: `wait` only waits on a channel.
+                    unsafe { dora_node_api::blocking_hook::run_blocking(|| gate.wait()) }
+                });
+            });
+            assert!(thread_ran);
+        }
+
+        /// The hook must only release a GIL this thread holds: a call that
+        /// already released it and then blocks on the daemon must not abort.
+        #[test]
+        fn a_blocked_write_after_the_call_released_the_gil_does_not_abort() {
+            let _serial = one_at_a_time();
+            Python::attach(|py| {
+                let node = Py::new(py, testing_node()).unwrap();
+                node.borrow(py).node.run(py, |_node| {
+                    Python::attach(|py| {
+                        // SAFETY: the closure does nothing.
+                        py.detach(|| unsafe { dora_node_api::blocking_hook::run_blocking(|| ()) })
+                    })
+                });
+            });
         }
 
         /// A send runs without the GIL while it holds a shared borrow of the

@@ -11,3 +11,6 @@ dora-node-api = { workspace = true , features = ["arrow-v59"] }
 arrow = { workspace = true }
 eyre = { workspace = true }
 tracing = { workspace = true }
+
+[lints]
+workspace = true

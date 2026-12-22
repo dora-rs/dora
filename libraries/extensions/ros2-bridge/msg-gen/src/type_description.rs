@@ -73,7 +73,9 @@ impl TypeDescriptionResolver {
     ) -> Result<ResolvedTypeDescription, TypeDescriptionError> {
         let expected = format!("{package}/{}/{name}", kind.directory());
         let mut artifact_names = vec![name];
-        if kind == InterfaceKind::Action {
+        // The parts of a service or action (`AddTwoInts_Request`,
+        // `Fibonacci_SendGoal_Request`) are described in its artifact.
+        if kind != InterfaceKind::Message {
             artifact_names.extend(name.match_indices('_').map(|(index, _)| &name[..index]));
         }
         let candidates = self.prefixes.iter().flat_map(|prefix| {
@@ -245,6 +247,33 @@ mod tests {
         assert_eq!(
             description.type_name,
             "example_interfaces/action/Fibonacci_Goal"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A DDS service endpoint carries the request or response type, whose
+    /// hash is in the artifact of the service.
+    #[test]
+    fn type_description_resolves_service_request_from_parent_artifact() {
+        let root = scratch("service-component");
+        let service_dir = root.join("share/example_interfaces/srv");
+        fs::create_dir_all(&service_dir).unwrap();
+        fs::copy(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("test_type_descriptions/example_interfaces__srv__AddTwoInts.json"),
+            service_dir.join("AddTwoInts.json"),
+        )
+        .unwrap();
+        let description = TypeDescriptionResolver::from_prefixes([root.clone()])
+            .resolve(
+                "example_interfaces",
+                InterfaceKind::Service,
+                "AddTwoInts_Request",
+            )
+            .unwrap();
+        assert_eq!(
+            description.type_name,
+            "example_interfaces/srv/AddTwoInts_Request"
         );
         fs::remove_dir_all(root).unwrap();
     }

@@ -24,6 +24,7 @@ use dora_ros2_bridge::transport::action::zenoh::{
     CancelableGoal, goal_accept_stamp, process_cancel_request,
 };
 use dora_ros2_bridge::transport::action::{ConcurrentGoalLimit, GoalSlots, MAX_CONCURRENT_GOALS};
+use dora_ros2_bridge::transport::dds;
 use dora_ros2_bridge::transport::diagnostics::{DdsDiagnostics, Role};
 use dora_ros2_bridge::transport::zenoh::{
     Context as ZenohContext, ContextOptions as ZenohContextOptions,
@@ -1918,13 +1919,16 @@ fn run_action_mode(
             let _watch =
                 diagnostics.watch_action_client(&node_name, &action_ros2_name, &action_qos());
 
-            // NOTE: ros2_client does not provide a wait_for_action_server API.
-            // The first goal send will time out (ACTION_GOAL_TIMEOUT) if the
-            // action server is not yet available. Start the action server
-            // before this dataflow for reliable operation.
             tracing::info!("action client created, waiting for goals from Dora inputs");
 
-            run_action_client(client, goal_type_info, result_type_info, feedback_type_info)
+            run_action_client(
+                client,
+                &ros_node,
+                &action_ros2_name,
+                goal_type_info,
+                result_type_info,
+                feedback_type_info,
+            )
         }
         Ros2Role::Server => {
             // Not `Clone`: built once for ros2-client and once for the diagnostics.
@@ -1962,6 +1966,8 @@ fn run_action_mode(
 
 fn run_action_client(
     client: ros2_client::action::ActionClient<BridgeMessage, BridgeMessage, BridgeMessage>,
+    ros_node: &ros2_client::Node,
+    action_name: &ros2_client::Name,
     goal_type_info: TypeInfo<'static>,
     result_type_info: TypeInfo<'static>,
     feedback_type_info: TypeInfo<'static>,
@@ -1979,6 +1985,7 @@ fn run_action_client(
 
     let rx_stream = rx.into_stream();
     let merged = dora_events.merge_external(Box::pin(rx_stream));
+    let mut waited_for_server = false;
 
     for event in futures::executor::block_on_stream(merged) {
         match event {
@@ -1987,6 +1994,27 @@ fn run_action_client(
                 metadata: _,
                 data,
             }) => {
+                // Before the first goal, wait for the server, on both sides of
+                // every match, so the goal is neither dropped nor its response
+                // lost (#4213). The node is registered by now, so the dataflow
+                // is not held up. Without a server the client still runs, as
+                // before: each goal then times out (ACTION_GOAL_TIMEOUT).
+                if !waited_for_server {
+                    waited_for_server = true;
+                    let ready = futures::executor::block_on(dds::wait_until_ready(
+                        dds::SERVER_WAIT_TRIES,
+                        dds::SERVER_WAIT_PERIOD,
+                        || client.wait_for_action_server(ros_node),
+                    ));
+                    if !ready {
+                        tracing::warn!(
+                            "action server `{action_name}` not available after {} s; goals \
+                             will time out until it is",
+                            dds::SERVER_WAIT_TRIES as u64 * dds::SERVER_WAIT_PERIOD.as_secs()
+                        );
+                    }
+                }
+
                 // Cap concurrent in-flight goals
                 let permit = match goal_limit.try_acquire() {
                     Ok(permit) => permit,
@@ -2832,7 +2860,6 @@ fn create_ros_node(
         dora_ros2_bridge::transport::dds::Context::new(domain_id).map_err(|e| eyre!("{e}"))?;
     // Reports QoS and RMW-mapping mismatches of the endpoints registered with it.
     let diagnostics = context.diagnostics().clone();
-    let ros_context = context.into_inner();
     let node_name = config
         .node_name
         .clone()
@@ -2840,12 +2867,14 @@ fn create_ros_node(
     let namespace = &config.namespace;
     let node_name = ros2_client::NodeName::new(namespace, &node_name)
         .map_err(|e| eyre!("failed to create ROS2 node name: {e}"))?;
-    let mut ros_node = ros_context
+    // Through the adapter, so the node's endpoints announce their type hash.
+    let mut ros_node = context
         .new_node(
             node_name.clone(),
             ros2_client::NodeOptions::new().enable_rosout(true),
         )
-        .map_err(|e| eyre!("failed to create ROS2 node: {e:?}"))?;
+        .map_err(|e| eyre!("failed to create ROS2 node: {e}"))?
+        .into_inner();
 
     let pool = futures::executor::ThreadPool::new()?;
     let spinner = ros_node
@@ -2902,24 +2931,19 @@ fn wait_for_service(
     client: &ros2_client::Client<BridgeMessage, BridgeMessage>,
     ros_node: &ros2_client::Node,
 ) -> eyre::Result<()> {
-    let service_ready = async {
-        for _ in 0..10 {
-            let ready = client.wait_for_service(ros_node);
-            futures::pin_mut!(ready);
-            let timeout = futures_timer::Delay::new(Duration::from_secs(2));
-            match futures::future::select(ready, timeout).await {
-                futures::future::Either::Left(((), _)) => {
-                    tracing::info!("service is ready");
-                    return Ok(());
-                }
-                futures::future::Either::Right(_) => {
-                    tracing::info!("timeout waiting for service, retrying");
-                }
-            }
-        }
-        eyre::bail!("service not available after 10 retries");
-    };
-    futures::executor::block_on(service_ready)
+    let ready = futures::executor::block_on(dds::wait_until_ready(
+        dds::SERVER_WAIT_TRIES,
+        dds::SERVER_WAIT_PERIOD,
+        || client.wait_for_service(ros_node),
+    ));
+    if !ready {
+        eyre::bail!(
+            "service not available after {} s",
+            dds::SERVER_WAIT_TRIES as u64 * dds::SERVER_WAIT_PERIOD.as_secs()
+        );
+    }
+    tracing::info!("service is ready");
+    Ok(())
 }
 
 fn load_messages() -> eyre::Result<Arc<HashMap<String, HashMap<String, Message>>>> {
@@ -3003,14 +3027,9 @@ fn resolve_topics(config: &Ros2BridgeConfig) -> eyre::Result<Vec<Ros2TopicConfig
                 .message_type
                 .clone()
                 .context("message_type required with single topic")?;
-            Ok(vec![Ros2TopicConfig {
-                topic: topic.clone(),
-                message_type,
-                direction: config.direction.clone(),
-                output: None,
-                input: None,
-                qos: None,
-            }])
+            let mut resolved = Ros2TopicConfig::new(topic.clone(), message_type);
+            resolved.direction = config.direction.clone();
+            Ok(vec![resolved])
         }
         (None, Some(topics)) => Ok(topics.clone()),
         _ => eyre::bail!("topic mode requires exactly one of `topic` or `topics` to be set"),
@@ -3029,11 +3048,10 @@ fn service_or_action_qos(config: &Ros2QosConfig) -> ros2_client::QosProfile {
 /// `config` as a service or action endpoint applies it: reliable, with a
 /// history of 10 unless configured.
 fn service_qos_config(config: &Ros2QosConfig) -> Ros2QosConfig {
-    Ros2QosConfig {
-        reliable: true,
-        keep_last: config.keep_last.or(Some(10)),
-        ..config.clone()
-    }
+    let mut qos = config.clone();
+    qos.reliable = true;
+    qos.keep_last = config.keep_last.or(Some(10));
+    qos
 }
 
 /// How many requests a YAML service client with `config` keeps in flight.
@@ -3052,13 +3070,11 @@ fn bridge_endpoint_qos(config: &Ros2BridgeConfig) -> ros2_client::QosProfile {
 /// durability, so the status publisher and subscription always use reliable,
 /// transient-local delivery regardless of the configured topic QoS.
 fn action_status_qos(config: &Ros2QosConfig) -> ros2_client::QosProfile {
-    Ros2QosConfig {
-        reliable: true,
-        keep_last: config.keep_last.or(Some(10)),
-        durability: Some("transient_local".to_string()),
-        ..config.clone()
-    }
-    .to_dds_qos()
+    let mut qos = config.clone();
+    qos.reliable = true;
+    qos.keep_last = config.keep_last.or(Some(10));
+    qos.durability = Some("transient_local".to_string());
+    qos.to_dds_qos()
 }
 
 trait ToNeutralQos {
@@ -4031,10 +4047,9 @@ mod domain_and_qos_tests {
 
     #[test]
     fn service_endpoint_qos_forces_reliable_even_when_config_is_best_effort() {
-        let config = Ros2QosConfig {
-            reliable: false,
-            ..Ros2QosConfig::default()
-        };
+        let mut config = Ros2QosConfig::default();
+        config.reliable = false;
+
         let qos = neutral(&service_or_action_qos(&config));
 
         assert!(matches!(qos.reliability, Reliability::Reliable { .. }));
@@ -4042,10 +4057,9 @@ mod domain_and_qos_tests {
 
     #[test]
     fn service_endpoint_qos_keeps_explicit_history_depth() {
-        let config = Ros2QosConfig {
-            keep_last: Some(20),
-            ..Ros2QosConfig::default()
-        };
+        let mut config = Ros2QosConfig::default();
+        config.keep_last = Some(20);
+
         let qos = neutral(&service_or_action_qos(&config));
 
         assert_eq!(qos.history, History::KeepLast { depth: 20 });
@@ -4053,10 +4067,9 @@ mod domain_and_qos_tests {
 
     #[test]
     fn service_endpoint_qos_keeps_keep_all() {
-        let config = Ros2QosConfig {
-            keep_all: true,
-            ..Ros2QosConfig::default()
-        };
+        let mut config = Ros2QosConfig::default();
+        config.keep_all = true;
+
         let qos = neutral(&service_or_action_qos(&config));
 
         assert_eq!(qos.history, History::KeepAll);
@@ -4064,13 +4077,12 @@ mod domain_and_qos_tests {
 
     #[test]
     fn service_endpoint_qos_preserves_durability_liveliness_and_blocking_time() {
-        let config = Ros2QosConfig {
-            durability: Some("transient_local".to_string()),
-            liveliness: Some("manual_by_topic".to_string()),
-            lease_duration: Some(3.0),
-            max_blocking_time: Some(0.25),
-            ..Ros2QosConfig::default()
-        };
+        let mut config = Ros2QosConfig::default();
+        config.durability = Some("transient_local".to_string());
+        config.liveliness = Some("manual_by_topic".to_string());
+        config.lease_duration = Some(3.0);
+        config.max_blocking_time = Some(0.25);
+
         let qos = neutral(&service_or_action_qos(&config));
 
         assert_eq!(qos.durability, Durability::TransientLocal);
@@ -4090,13 +4102,8 @@ mod domain_and_qos_tests {
 
     #[test]
     fn bridge_endpoint_qos_uses_the_configured_qos() {
-        let config = Ros2BridgeConfig {
-            qos: Ros2QosConfig {
-                keep_last: Some(20),
-                ..Ros2QosConfig::default()
-            },
-            ..Ros2BridgeConfig::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.qos.keep_last = Some(20);
 
         let qos = neutral(&bridge_endpoint_qos(&config));
 
@@ -4117,11 +4124,10 @@ mod domain_and_qos_tests {
 
     #[test]
     fn action_status_qos_overrides_best_effort_volatile_config() {
-        let config = Ros2QosConfig {
-            reliable: false,
-            durability: Some("volatile".to_string()),
-            ..Ros2QosConfig::default()
-        };
+        let mut config = Ros2QosConfig::default();
+        config.reliable = false;
+        config.durability = Some("volatile".to_string());
+
         let qos = neutral(&action_status_qos(&config));
 
         assert!(matches!(qos.reliability, Reliability::Reliable { .. }));
@@ -4130,10 +4136,9 @@ mod domain_and_qos_tests {
 
     #[test]
     fn action_status_qos_keeps_explicit_history_depth() {
-        let config = Ros2QosConfig {
-            keep_last: Some(3),
-            ..Ros2QosConfig::default()
-        };
+        let mut config = Ros2QosConfig::default();
+        config.keep_last = Some(3);
+
         let qos = neutral(&action_status_qos(&config));
 
         assert_eq!(qos.history, History::KeepLast { depth: 3 });

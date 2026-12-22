@@ -12,9 +12,9 @@ use dora_core::{
     config::{Input, InputMapping, NodeId},
     descriptor::{CoreNodeKind, Descriptor, ResolvedNode, without_path_fallback},
     topics::{
-        DORA_RUN_PARENT_PID_ENV, DORA_ZENOH_CONFIG_OVERLAY_ENV, DORA_ZENOH_CONNECT_ENV,
-        DORA_ZENOH_LISTEN_ENV, DORA_ZENOH_LISTEN_EXTRA_ENV, DORA_ZENOH_MULTICAST_ENV,
-        DORA_ZENOH_OPEN_TIMEOUT_MS_ENV, ZENOH_CONFIG_PATH_ENV,
+        DORA_DAEMON_LOCAL_LISTEN_PORT_ENV, DORA_RUN_PARENT_PID_ENV, DORA_ZENOH_CONFIG_OVERLAY_ENV,
+        DORA_ZENOH_CONNECT_ENV, DORA_ZENOH_LISTEN_ENV, DORA_ZENOH_LISTEN_EXTRA_ENV,
+        DORA_ZENOH_MULTICAST_ENV, DORA_ZENOH_OPEN_TIMEOUT_MS_ENV, ZENOH_CONFIG_PATH_ENV,
     },
     uhlc::HLC,
 };
@@ -22,9 +22,10 @@ use dora_message::{
     DataflowId,
     common::LogLevel,
     daemon_to_coordinator::Timestamped,
-    daemon_to_node::{NodeConfig, OutputRouting, RuntimeConfig},
+    daemon_to_node::OutputRouting,
     descriptor::EnvValue,
     id::DataId,
+    node_config::{NodeConfigV2 as NodeConfig, RuntimeConfigV2 as RuntimeConfig},
 };
 use eyre::WrapErr;
 use std::{
@@ -656,6 +657,9 @@ pub struct Spawner {
     /// dataflow; see [`DORA_RUN_PARENT_PID_ENV`] for why the `dora up` +
     /// `dora start` path must not.
     pub bind_nodes_to_parent: bool,
+    /// Settings passed in place of environment variables. The ones nodes
+    /// used to inherit from the daemon's environment are exported to them.
+    pub env_options: crate::EnvOptions,
 }
 
 impl Spawner {
@@ -753,6 +757,15 @@ impl Spawner {
         config_yaml: String,
     ) -> Command {
         command = deny_inherited_env(command);
+        // What nodes used to inherit when the CLI exported these into the
+        // daemon's environment. Set before the descriptor env, which could
+        // override an inherited port too (the overlay it refuses).
+        if let Some(port) = self.env_options.local_listen_port {
+            command = command.env(DORA_DAEMON_LOCAL_LISTEN_PORT_ENV, port.to_string());
+        }
+        if let Some(overlay) = &self.env_options.zenoh_config_overlay {
+            command = command.env(DORA_ZENOH_CONFIG_OVERLAY_ENV, overlay);
+        }
         for envs in descriptor_envs {
             command = apply_descriptor_env(command, *envs);
         }
@@ -768,8 +781,11 @@ impl Spawner {
 
     /// The descriptor a node gets in its `NodeConfig`.
     fn descriptor_for_nodes(&self) -> eyre::Result<serde_yaml::Value> {
-        serde_yaml::to_value(without_path_fallback(&self.dataflow_descriptor))
-            .context("failed to serialize dataflow descriptor to YAML")
+        let mut descriptor = without_path_fallback(&self.dataflow_descriptor);
+        for node in &mut descriptor.nodes {
+            node.config = None;
+        }
+        serde_yaml::to_value(descriptor).context("failed to serialize dataflow descriptor to YAML")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -787,6 +803,13 @@ impl Spawner {
     ) -> eyre::Result<impl Future<Output = eyre::Result<PreparedNode>> + use<>> {
         let dataflow_id = self.dataflow_id;
         let node_id = node.id.clone();
+        dora_core::descriptor::validate::check_node_user_config_size(&node)?;
+        let user_config_yaml = node
+            .config
+            .as_ref()
+            .map(|cfg| cfg.to_yaml_text())
+            .transpose()
+            .with_context(|| format!("failed to serialize `config:` for node `{node_id}`"))?;
         logger
             .log(
                 LogLevel::Debug,
@@ -826,17 +849,17 @@ impl Spawner {
         )
         .await?;
 
-        let node_config = NodeConfig {
+        let mut node_config = NodeConfig::new(
             dataflow_id,
-            node_id: node_id.clone(),
-            run_config: node.kind.run_config(),
-            daemon_communication: Some(daemon_communication),
-            dataflow_descriptor: self.descriptor_for_nodes()?,
-            dynamic: node.kind.dynamic(),
-            write_events_to,
-            restart_count: 0,
-            output_routing: Some(output_routing),
-        };
+            node_id.clone(),
+            node.kind.run_config(),
+            Some(daemon_communication),
+            self.descriptor_for_nodes()?,
+            node.kind.dynamic(),
+        );
+        node_config.write_events_to = write_events_to;
+        node_config.output_routing = Some(output_routing);
+        node_config.user_config = user_config_yaml;
 
         let mut logger = logger
             .try_clone()
@@ -894,6 +917,7 @@ impl Spawner {
                     logger,
                     n,
                     true,
+                    self.env_options.allow_shell_nodes,
                 )
                 .await?;
 
@@ -946,10 +970,7 @@ impl Spawner {
                     python_env_dir.as_deref(),
                 )?;
 
-                let runtime_config = RuntimeConfig {
-                    node: node_config.clone(),
-                    operators: n.operators.clone(),
-                };
+                let runtime_config = RuntimeConfig::new(node_config.clone(), n.operators.clone());
 
                 command = command.current_dir(&node_working_dir);
                 command = self.compose_node_env(
@@ -1034,6 +1055,7 @@ mod tests {
             // The `dora up` shape: a long-lived daemon whose nodes outlive it.
             // The `dora run` shape is covered by its own test below.
             bind_nodes_to_parent: false,
+            env_options: Default::default(),
         }
     }
 
@@ -1211,6 +1233,36 @@ mod tests {
                 .descriptor_for_nodes()
                 .expect("serialize descriptor"),
             serde_yaml::to_value(&without).expect("serialize descriptor")
+        );
+    }
+
+    /// Per-node `config:` blocks must be stripped from the shared descriptor
+    /// embedded in every node's `DORA_NODE_CONFIG`, so one large or sensitive
+    /// config neither inflates nor leaks to sibling nodes, and older node APIs
+    /// with `deny_unknown_fields` still parse the shared descriptor.
+    #[test]
+    fn nodes_get_the_descriptor_without_node_config() {
+        let nodes = "nodes:\n  - id: configured\n    path: ./configured\n  - id: plain\n    path: ./plain\n";
+        let mut spawner = spawner_for(None, false);
+        spawner.dataflow_descriptor = serde_yaml::from_str(&nodes.replace(
+            "path: ./configured\n",
+            "path: ./configured\n    config:\n      secret: hunter2\n",
+        ))
+        .expect("parse descriptor");
+        assert!(spawner.dataflow_descriptor.nodes[0].config.is_some());
+        let without: Descriptor = serde_yaml::from_str(nodes).expect("parse descriptor");
+
+        let rendered = spawner
+            .descriptor_for_nodes()
+            .expect("serialize descriptor");
+        assert_eq!(
+            rendered,
+            serde_yaml::to_value(&without).expect("serialize descriptor")
+        );
+        assert!(
+            !serde_yaml::to_string(&rendered)
+                .unwrap()
+                .contains("hunter2")
         );
     }
 
@@ -1472,6 +1524,51 @@ mod tests {
                  by inheritance"
             );
         }
+    }
+
+    /// The CLI's `--local-listen-port` and `--zenoh-config-overlay` arrive as
+    /// [`crate::EnvOptions`] instead of being `set_var`ed into the daemon's
+    /// environment (unsound off the main thread), so the spawner must hand
+    /// them to nodes under the names they used to inherit. The port stays
+    /// overridable by the descriptor, as an inherited variable was.
+    #[test]
+    fn configured_port_and_overlay_reach_the_node_like_inherited_env() {
+        let mut spawner = spawner_for(None, false);
+        spawner.env_options = crate::EnvOptions::default()
+            .local_listen_port(4242)
+            .zenoh_config_overlay(Some(PathBuf::from("/etc/dora/overlay.json5")));
+        let command = spawner.compose_node_env(
+            Command::new("true"),
+            &node("sink"),
+            &[None],
+            "DORA_NODE_CONFIG",
+            "real-config".into(),
+        );
+        assert_eq!(
+            env_of(&command, DORA_DAEMON_LOCAL_LISTEN_PORT_ENV),
+            Some(Some(OsString::from("4242")))
+        );
+        assert_eq!(
+            env_of(&command, DORA_ZENOH_CONFIG_OVERLAY_ENV),
+            Some(Some(OsString::from("/etc/dora/overlay.json5")))
+        );
+
+        let descriptor_port: BTreeMap<String, EnvValue> = [(
+            DORA_DAEMON_LOCAL_LISTEN_PORT_ENV.to_string(),
+            EnvValue::String("5555".into()),
+        )]
+        .into();
+        let command = spawner.compose_node_env(
+            Command::new("true"),
+            &node("sink"),
+            &[Some(&descriptor_port)],
+            "DORA_NODE_CONFIG",
+            "real-config".into(),
+        );
+        assert_eq!(
+            env_of(&command, DORA_DAEMON_LOCAL_LISTEN_PORT_ENV),
+            Some(Some(OsString::from("5555")))
+        );
     }
 
     /// dora-rs/dora#2856: under `dora run` the daemon *is* the CLI process, so

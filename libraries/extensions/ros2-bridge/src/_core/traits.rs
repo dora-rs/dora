@@ -1,6 +1,3 @@
-use std::convert::TryInto;
-
-use super::string::U16String;
 use array_init::array_init;
 
 // I was going to use `std::default::Default`, however generic arrays do not implement `std::default::Default`.
@@ -45,47 +42,3 @@ impl_trait!(f32);
 impl_trait!(f64);
 impl_trait!(bool);
 impl_trait!(String);
-impl_trait!(U16String);
-
-pub trait FFIToRust {
-    type Target;
-
-    unsafe fn to_rust(&self) -> Self::Target;
-}
-
-impl<T, const N: usize> FFIToRust for [T; N]
-where
-    T: FFIToRust,
-    T::Target: std::fmt::Debug,
-{
-    type Target = [T::Target; N];
-
-    unsafe fn to_rust(&self) -> <Self as FFIToRust>::Target {
-        self.iter()
-            .map(|v| unsafe { v.to_rust() })
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap()
-    }
-}
-
-pub trait FFIFromRust {
-    type From;
-
-    unsafe fn from_rust(from: &Self::From) -> Self;
-}
-
-impl<T, const N: usize> FFIFromRust for [T; N]
-where
-    T: FFIFromRust + std::fmt::Debug,
-{
-    type From = [T::From; N];
-
-    unsafe fn from_rust(from: &Self::From) -> Self {
-        from.iter()
-            .map(|v| unsafe { FFIFromRust::from_rust(v) })
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap()
-    }
-}

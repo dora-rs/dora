@@ -8,12 +8,13 @@ use dora_message::{
     config::{Input, InputMapping, LogSubscriptionFilter, UserInputMapping, parse_byte_count},
     descriptor::{CoreNodeKind, DYNAMIC_SOURCE, OperatorSource, ResolvedNode, SHELL_SOURCE},
     id::{DataId, NodeId, OperatorId},
+    versions_compatible,
 };
 use eyre::{Context, bail, eyre};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
 };
 use tracing::info;
 
@@ -120,6 +121,7 @@ fn check_dataflow_static_resolved(
 ) -> eyre::Result<()> {
     for node in nodes.values() {
         check_node_timing(node)?;
+        check_node_user_config_size(node)?;
     }
     // dataflow-level `health_check_interval` reaches `Duration::from_secs_f64`
     // in the same way (`binaries/daemon/src/lib.rs`). A zero interval must also
@@ -261,6 +263,43 @@ pub fn check_node_timing(node: &ResolvedNode) -> eyre::Result<()> {
         bail!(
             "dynamic node `{}` cannot specify `startup_timeout` (dynamic nodes connect out-of-band and are not managed by the startup watchdog)",
             node.id
+        );
+    }
+    Ok(())
+}
+
+/// Maximum serialized YAML size (in bytes) allowed for a single node's
+/// `config:` block.
+///
+/// Linux caps any single `NAME=value` environment entry at `MAX_ARG_STRLEN`
+/// (128 KiB). Keeping each node's `config:` within 64 KiB leaves room for the
+/// rest of the node's startup envelope and YAML quoting overhead, and fails
+/// fast with a clear message naming the node instead of `E2BIG` at spawn time.
+pub const MAX_NODE_USER_CONFIG_BYTES: usize = 64 * 1024;
+
+/// Reject a node whose `config:` block serializes to more than
+/// [`MAX_NODE_USER_CONFIG_BYTES`] bytes of YAML.
+///
+/// Called both by [`check_dataflow_static_resolved`] (`dora validate`) and by
+/// descriptor resolution (`dora start`, `dora node add/replace`), and again by
+/// the daemon at spawn time.
+pub fn check_node_user_config_size(node: &ResolvedNode) -> eyre::Result<()> {
+    let Some(config) = &node.config else {
+        return Ok(());
+    };
+    let yaml = config.to_yaml_text().with_context(|| {
+        format!(
+            "node `{}` has a `config:` block that could not be serialized to YAML",
+            node.id
+        )
+    })?;
+    if yaml.len() > MAX_NODE_USER_CONFIG_BYTES {
+        bail!(
+            "node `{}` has a `config:` block of {} bytes, exceeding the {}-byte limit; \
+             store large configurations in a file and pass its path instead",
+            node.id,
+            yaml.len(),
+            MAX_NODE_USER_CONFIG_BYTES
         );
     }
     Ok(())
@@ -722,28 +761,49 @@ fn check_input(
 }
 
 fn check_python_runtime() -> eyre::Result<()> {
-    // Check if python dora-rs is installed and match cli version
-    let reinstall_command =
-        format!("Please reinstall it with: `pip install dora-rs=={VERSION} --force`");
     let mut command = Command::new(get_python_path().context("Could not get python binary")?);
-    command.args([
-        "-c",
-        &format!(
-            "
-import dora;
-assert dora.__version__=='{VERSION}',  'Python dora-rs should be {VERSION}, but current version is %s. {reinstall_command}' % (dora.__version__)
-        "
-        ),
-    ]);
-    let mut result = command
-        .spawn()
-        .wrap_err("Could not spawn python dora-rs command.")?;
-    let status = result
-        .wait()
-        .wrap_err("Could not get exit status when checking python dora-rs")?;
+    command
+        .args(["-c", "import dora; print(dora.__version__)"])
+        // Only the version is captured, so that import errors stay visible.
+        .stderr(Stdio::inherit());
+    let output = command
+        .output()
+        .wrap_err("Could not run python dora-rs command.")?;
 
-    if !status.success() {
-        bail!("Something went wrong with Python dora-rs. {reinstall_command}")
+    if !output.status.success() {
+        bail!(
+            "Something went wrong with Python dora-rs. {}",
+            python_reinstall_hint()
+        )
+    }
+
+    check_python_dora_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn python_reinstall_hint() -> String {
+    format!("Please reinstall it with: `pip install dora-rs=={VERSION} --force`")
+}
+
+/// Check the installed Python `dora-rs` version, as printed on the last line of
+/// `stdout`, with the same rule as the version handshakes. An exact match would
+/// reject wheels that the daemon accepts, e.g. a stable wheel with a release
+/// candidate CLI.
+fn check_python_dora_version(stdout: &str) -> eyre::Result<()> {
+    // Importing a package can print to stdout, so only the last line counts.
+    let installed = stdout.trim().lines().last().unwrap_or_default().trim();
+    let installed = semver::Version::parse(installed).wrap_err_with(|| {
+        format!(
+            "Could not read the Python dora-rs version from `{installed}`. {}",
+            python_reinstall_hint()
+        )
+    })?;
+    let own = semver::Version::parse(VERSION).wrap_err("invalid dora version")?;
+
+    if !versions_compatible(&own, &installed).map_err(|error| eyre!(error))? {
+        bail!(
+            "Python dora-rs {installed} is not compatible with dora {VERSION}. {}",
+            python_reinstall_hint()
+        )
     }
 
     Ok(())
@@ -1555,21 +1615,19 @@ mod tests {
     }
 
     fn service_config(role: Ros2Role) -> Ros2BridgeConfig {
-        Ros2BridgeConfig {
-            service: Some("/add_two_ints".into()),
-            service_type: Some("example_interfaces/AddTwoInts".into()),
-            role: Some(role),
-            ..Default::default()
-        }
+        let mut config = Ros2BridgeConfig::default();
+        config.service = Some("/add_two_ints".into());
+        config.service_type = Some("example_interfaces/AddTwoInts".into());
+        config.role = Some(role);
+        config
     }
 
     fn action_config(role: Ros2Role) -> Ros2BridgeConfig {
-        Ros2BridgeConfig {
-            action: Some("/navigate".into()),
-            action_type: Some("nav2_msgs/NavigateToPose".into()),
-            role: Some(role),
-            ..Default::default()
-        }
+        let mut config = Ros2BridgeConfig::default();
+        config.action = Some("/navigate".into());
+        config.action_type = Some("nav2_msgs/NavigateToPose".into());
+        config.role = Some(role);
+        config
     }
 
     fn runtime_node() -> ResolvedNode {
@@ -1651,6 +1709,35 @@ nodes:
     #[test]
     fn runtime_node_with_one_operator_passes_the_operator_count_check() {
         check_runtime_operator_count(&runtime_node()).unwrap();
+    }
+
+    #[test]
+    fn node_user_config_size_accepts_within_limit_and_rejects_oversized() {
+        let small_yaml =
+            "nodes:\n  - id: ok_node\n    path: ./node\n    config:\n      rate_hz: 100\n";
+        let small: Descriptor = serde_yaml::from_str(small_yaml).unwrap();
+        check_dataflow_static(&small).unwrap();
+
+        let big_payload = "x".repeat(MAX_NODE_USER_CONFIG_BYTES + 128);
+        let big_yaml = format!(
+            "nodes:\n  - id: huge_node\n    path: ./node\n    config:\n      blob: {big_payload}\n"
+        );
+        let big: Descriptor = serde_yaml::from_str(&big_yaml).unwrap();
+
+        let resolve_err = big
+            .resolve_aliases_and_set_defaults()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            resolve_err.contains("huge_node") && resolve_err.contains("config:"),
+            "resolve error should name node and config limit: {resolve_err}"
+        );
+
+        let validate_err = check_dataflow_static(&big).unwrap_err().to_string();
+        assert!(
+            validate_err.contains("huge_node") && validate_err.contains("config:"),
+            "validate error should name node and config limit: {validate_err}"
+        );
     }
 
     fn custom_node() -> dora_message::descriptor::CustomNode {
@@ -2195,15 +2282,14 @@ nodes:
 
     #[test]
     fn validate_rejects_empty_ros2_zenoh_config_uri() {
-        let config = Ros2BridgeConfig {
-            transport: Ros2TransportConfig::Zenoh {
-                compatibility: RmwZenohCompatibility::Humble,
-                config_uri: Some(PathBuf::new()),
-            },
-            topic: Some("/t".into()),
-            message_type: Some("a/B".into()),
-            ..Default::default()
+        let mut config = Ros2BridgeConfig::default();
+        config.transport = Ros2TransportConfig::Zenoh {
+            compatibility: RmwZenohCompatibility::Humble,
+            config_uri: Some(PathBuf::new()),
         };
+        config.topic = Some("/t".into());
+        config.message_type = Some("a/B".into());
+
         let err = validate_ros2_config(
             &NodeId::from("n".to_owned()),
             &config,
@@ -2215,12 +2301,11 @@ nodes:
     }
 
     fn single_topic_config(topic: &str, direction: Ros2Direction) -> Ros2BridgeConfig {
-        Ros2BridgeConfig {
-            topic: Some(topic.into()),
-            message_type: Some("turtlesim/Pose".into()),
-            direction,
-            ..Default::default()
-        }
+        let mut config = Ros2BridgeConfig::default();
+        config.topic = Some(topic.into());
+        config.message_type = Some("turtlesim/Pose".into());
+        config.direction = direction;
+        config
     }
 
     /// Single-topic mode binds to the node's declared port, so a name that has
@@ -2267,17 +2352,15 @@ nodes:
         // A subscribe topic mapped to an output the node never declares would
         // pass validation and then silently drop every message at runtime
         // (`DoraNode::send_output` ignores unknown output ids).
-        let config = Ros2BridgeConfig {
-            topics: Some(vec![Ros2TopicConfig {
-                topic: "/scan".into(),
-                message_type: "sensor_msgs/LaserScan".into(),
-                direction: Ros2Direction::Subscribe,
-                output: Some("typo_out".into()),
-                input: None,
-                qos: None,
-            }]),
-            ..Default::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.topics = Some(vec![{
+            let mut topic_config =
+                Ros2TopicConfig::new("/scan".into(), "sensor_msgs/LaserScan".into());
+            topic_config.direction = Ros2Direction::Subscribe;
+            topic_config.output = Some("typo_out".into());
+            topic_config
+        }]);
+
         let err = validate_ros2_config(
             &NodeId::from("n".to_owned()),
             &config,
@@ -2294,17 +2377,15 @@ nodes:
 
     #[test]
     fn validate_multi_topic_rejects_undeclared_publish_input() {
-        let config = Ros2BridgeConfig {
-            topics: Some(vec![Ros2TopicConfig {
-                topic: "/cmd_vel".into(),
-                message_type: "geometry_msgs/Twist".into(),
-                direction: Ros2Direction::Publish,
-                output: None,
-                input: Some("typo_in".into()),
-                qos: None,
-            }]),
-            ..Default::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.topics = Some(vec![{
+            let mut topic_config =
+                Ros2TopicConfig::new("/cmd_vel".into(), "geometry_msgs/Twist".into());
+            topic_config.direction = Ros2Direction::Publish;
+            topic_config.input = Some("typo_in".into());
+            topic_config
+        }]);
+
         let err = validate_ros2_config(
             &NodeId::from("n".to_owned()),
             &config,
@@ -2324,17 +2405,14 @@ nodes:
         // No explicit `output:` — the bridge derives the output id from the
         // topic name (`/scan` -> `scan`). A derived id that is not a declared
         // output silently drops every message, so validation must reject it.
-        let config = Ros2BridgeConfig {
-            topics: Some(vec![Ros2TopicConfig {
-                topic: "/scan".into(),
-                message_type: "sensor_msgs/LaserScan".into(),
-                direction: Ros2Direction::Subscribe,
-                output: None,
-                input: None,
-                qos: None,
-            }]),
-            ..Default::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.topics = Some(vec![{
+            let mut topic_config =
+                Ros2TopicConfig::new("/scan".into(), "sensor_msgs/LaserScan".into());
+            topic_config.direction = Ros2Direction::Subscribe;
+            topic_config
+        }]);
+
         let err = validate_ros2_config(
             &NodeId::from("n".to_owned()),
             &config,
@@ -2352,17 +2430,14 @@ nodes:
     #[test]
     fn validate_multi_topic_accepts_derived_output() {
         // The topic-derived id (`/scan` -> `scan`) matches a declared output.
-        let config = Ros2BridgeConfig {
-            topics: Some(vec![Ros2TopicConfig {
-                topic: "/scan".into(),
-                message_type: "sensor_msgs/LaserScan".into(),
-                direction: Ros2Direction::Subscribe,
-                output: None,
-                input: None,
-                qos: None,
-            }]),
-            ..Default::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.topics = Some(vec![{
+            let mut topic_config =
+                Ros2TopicConfig::new("/scan".into(), "sensor_msgs/LaserScan".into());
+            topic_config.direction = Ros2Direction::Subscribe;
+            topic_config
+        }]);
+
         validate_ros2_config(
             &NodeId::from("n".to_owned()),
             &config,
@@ -2374,27 +2449,24 @@ nodes:
 
     #[test]
     fn validate_multi_topic_accepts_declared_ports() {
-        let config = Ros2BridgeConfig {
-            topics: Some(vec![
-                Ros2TopicConfig {
-                    topic: "/scan".into(),
-                    message_type: "sensor_msgs/LaserScan".into(),
-                    direction: Ros2Direction::Subscribe,
-                    output: Some("scan".into()),
-                    input: None,
-                    qos: None,
-                },
-                Ros2TopicConfig {
-                    topic: "/cmd_vel".into(),
-                    message_type: "geometry_msgs/Twist".into(),
-                    direction: Ros2Direction::Publish,
-                    output: None,
-                    input: Some("cmd".into()),
-                    qos: None,
-                },
-            ]),
-            ..Default::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.topics = Some(vec![
+            {
+                let mut topic_config =
+                    Ros2TopicConfig::new("/scan".into(), "sensor_msgs/LaserScan".into());
+                topic_config.direction = Ros2Direction::Subscribe;
+                topic_config.output = Some("scan".into());
+                topic_config
+            },
+            {
+                let mut topic_config =
+                    Ros2TopicConfig::new("/cmd_vel".into(), "geometry_msgs/Twist".into());
+                topic_config.direction = Ros2Direction::Publish;
+                topic_config.input = Some("cmd".into());
+                topic_config
+            },
+        ]);
+
         validate_ros2_config(
             &NodeId::from("n".to_owned()),
             &config,
@@ -2406,14 +2478,13 @@ nodes:
 
     #[test]
     fn validate_multiple_modes() {
-        let config = Ros2BridgeConfig {
-            topic: Some("/t".into()),
-            service: Some("/s".into()),
-            message_type: Some("a/B".into()),
-            service_type: Some("a/B".into()),
-            role: Some(Ros2Role::Client),
-            ..Default::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.topic = Some("/t".into());
+        config.service = Some("/s".into());
+        config.message_type = Some("a/B".into());
+        config.service_type = Some("a/B".into());
+        config.role = Some(Ros2Role::Client);
+
         let err = validate_ros2_config(
             &NodeId::from("n".to_owned()),
             &config,
@@ -2436,11 +2507,10 @@ nodes:
 
     #[test]
     fn validate_service_client_missing_service_type() {
-        let config = Ros2BridgeConfig {
-            service: Some("/svc".into()),
-            role: Some(Ros2Role::Client),
-            ..Default::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.service = Some("/svc".into());
+        config.role = Some(Ros2Role::Client);
+
         let mut inputs = BTreeMap::new();
         inputs.insert(DataId::from("request".to_owned()), dummy_input());
         let mut outputs = BTreeSet::new();
@@ -2452,11 +2522,10 @@ nodes:
 
     #[test]
     fn validate_service_client_missing_role() {
-        let config = Ros2BridgeConfig {
-            service: Some("/svc".into()),
-            service_type: Some("a/B".into()),
-            ..Default::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.service = Some("/svc".into());
+        config.service_type = Some("a/B".into());
+
         let mut inputs = BTreeMap::new();
         inputs.insert(DataId::from("request".to_owned()), dummy_input());
         let mut outputs = BTreeSet::new();
@@ -2549,11 +2618,10 @@ nodes:
 
     #[test]
     fn validate_action_client_missing_action_type() {
-        let config = Ros2BridgeConfig {
-            action: Some("/nav".into()),
-            role: Some(Ros2Role::Client),
-            ..Default::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.action = Some("/nav".into());
+        config.role = Some(Ros2Role::Client);
+
         let mut inputs = BTreeMap::new();
         inputs.insert(DataId::from("goal".to_owned()), dummy_input());
         let mut outputs = BTreeSet::new();
@@ -2635,12 +2703,11 @@ nodes:
 
     #[test]
     fn validate_bad_type_format() {
-        let config = Ros2BridgeConfig {
-            service: Some("/svc".into()),
-            service_type: Some("invalid_no_slash".into()),
-            role: Some(Ros2Role::Client),
-            ..Default::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.service = Some("/svc".into());
+        config.service_type = Some("invalid_no_slash".into());
+        config.role = Some(Ros2Role::Client);
+
         let mut inputs = BTreeMap::new();
         inputs.insert(DataId::from("request".to_owned()), dummy_input());
         let mut outputs = BTreeSet::new();
@@ -2652,12 +2719,11 @@ nodes:
 
     #[test]
     fn validate_type_rejects_special_chars() {
-        let config = Ros2BridgeConfig {
-            service: Some("/svc".into()),
-            service_type: Some("pkg-bad/Evil".into()),
-            role: Some(Ros2Role::Client),
-            ..Default::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.service = Some("/svc".into());
+        config.service_type = Some("pkg-bad/Evil".into());
+        config.role = Some(Ros2Role::Client);
+
         let mut inputs = BTreeMap::new();
         inputs.insert(DataId::from("request".to_owned()), dummy_input());
         let mut outputs = BTreeSet::new();
@@ -2732,16 +2798,12 @@ nodes:
 
     #[test]
     fn validate_qos_bad_durability() {
-        let config = Ros2BridgeConfig {
-            service: Some("/svc".into()),
-            service_type: Some("a/B".into()),
-            role: Some(Ros2Role::Client),
-            qos: dora_message::descriptor::Ros2QosConfig {
-                durability: Some("persistent".into()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.service = Some("/svc".into());
+        config.service_type = Some("a/B".into());
+        config.role = Some(Ros2Role::Client);
+        config.qos.durability = Some("persistent".into());
+
         let mut inputs = BTreeMap::new();
         inputs.insert(DataId::from("request".to_owned()), dummy_input());
         let mut outputs = BTreeSet::new();
@@ -2753,16 +2815,12 @@ nodes:
 
     #[test]
     fn validate_qos_keep_last_out_of_range() {
-        let config = Ros2BridgeConfig {
-            service: Some("/svc".into()),
-            service_type: Some("a/B".into()),
-            role: Some(Ros2Role::Client),
-            qos: dora_message::descriptor::Ros2QosConfig {
-                keep_last: Some(100_000),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.service = Some("/svc".into());
+        config.service_type = Some("a/B".into());
+        config.role = Some(Ros2Role::Client);
+        config.qos.keep_last = Some(100_000);
+
         let mut inputs = BTreeMap::new();
         inputs.insert(DataId::from("request".to_owned()), dummy_input());
         let mut outputs = BTreeSet::new();
@@ -3178,16 +3236,12 @@ nodes:
 
     #[test]
     fn validate_qos_negative_lease_duration() {
-        let config = Ros2BridgeConfig {
-            service: Some("/svc".into()),
-            service_type: Some("a/B".into()),
-            role: Some(Ros2Role::Client),
-            qos: dora_message::descriptor::Ros2QosConfig {
-                lease_duration: Some(-1.0),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.service = Some("/svc".into());
+        config.service_type = Some("a/B".into());
+        config.role = Some(Ros2Role::Client);
+        config.qos.lease_duration = Some(-1.0);
+
         let mut inputs = BTreeMap::new();
         inputs.insert(DataId::from("request".to_owned()), dummy_input());
         let mut outputs = BTreeSet::new();
@@ -3203,12 +3257,11 @@ nodes:
     /// fields must be rejected at descriptor validation instead.
     #[test]
     fn validate_qos_overflowing_durations_are_rejected() {
-        let base = Ros2BridgeConfig {
-            service: Some("/svc".into()),
-            service_type: Some("a/B".into()),
-            role: Some(Ros2Role::Client),
-            ..Default::default()
-        };
+        let mut base = Ros2BridgeConfig::default();
+        base.service = Some("/svc".into());
+        base.service_type = Some("a/B".into());
+        base.role = Some(Ros2Role::Client);
+
         let mut inputs = BTreeMap::new();
         inputs.insert(DataId::from("request".to_owned()), dummy_input());
         let mut outputs = BTreeSet::new();
@@ -3216,26 +3269,21 @@ nodes:
 
         // `1e300` seconds is finite and positive but far beyond `Duration::MAX`.
         for (field, qos) in [
-            (
-                "lease_duration",
-                dora_message::descriptor::Ros2QosConfig {
-                    lease_duration: Some(1e300),
-                    ..Default::default()
-                },
-            ),
-            (
-                "max_blocking_time",
-                dora_message::descriptor::Ros2QosConfig {
-                    reliable: true,
-                    max_blocking_time: Some(1e300),
-                    ..Default::default()
-                },
-            ),
+            ("lease_duration", {
+                let mut qos = dora_message::descriptor::Ros2QosConfig::default();
+                qos.lease_duration = Some(1e300);
+                qos
+            }),
+            ("max_blocking_time", {
+                let mut qos = dora_message::descriptor::Ros2QosConfig::default();
+                qos.reliable = true;
+                qos.max_blocking_time = Some(1e300);
+                qos
+            }),
         ] {
-            let config = Ros2BridgeConfig {
-                qos,
-                ..base.clone()
-            };
+            let mut config = base.clone();
+            config.qos = qos;
+
             let err =
                 validate_ros2_config(&NodeId::from("n".to_owned()), &config, &inputs, &outputs)
                     .unwrap_err();
@@ -3863,6 +3911,54 @@ nodes:
         // The upper bound is unchanged.
         assert_eq!(node(100).max_rotated_files().unwrap(), Some(100));
         assert!(node(101).max_rotated_files().is_err());
+    }
+}
+
+#[cfg(test)]
+mod python_version_tests {
+    use super::{VERSION, check_python_dora_version};
+
+    fn own() -> semver::Version {
+        semver::Version::parse(VERSION).unwrap()
+    }
+
+    #[test]
+    fn accepts_the_wheels_that_the_handshake_accepts() {
+        let own = own();
+        let stable = format!("{}.{}.{}", own.major, own.minor, own.patch);
+        for wheel in [
+            VERSION.to_string(),
+            stable.clone(),
+            format!("{stable}-rc.99"),
+            format!("{}.0.0", own.major),
+            format!("{}.{}.0", own.major, own.minor + 1),
+        ] {
+            check_python_dora_version(&format!("{wheel}\n"))
+                .unwrap_or_else(|error| panic!("{wheel} must be accepted: {error}"));
+        }
+    }
+
+    #[test]
+    fn rejects_another_major_version() {
+        for wheel in ["0.4.1".to_string(), format!("{}.0.0", own().major + 1)] {
+            let error = check_python_dora_version(&wheel).unwrap_err().to_string();
+            assert!(error.contains("is not compatible"), "{error}");
+            assert!(error.contains("pip install dora-rs=="), "{error}");
+        }
+    }
+
+    #[test]
+    fn reads_the_last_line_of_the_output() {
+        let output = format!("printed while importing\r\n{VERSION}\r\n");
+        check_python_dora_version(&output).unwrap();
+    }
+
+    #[test]
+    fn rejects_output_without_a_version() {
+        for output in ["", "unknown"] {
+            let error = format!("{:#}", check_python_dora_version(output).unwrap_err());
+            assert!(error.contains("Could not read"), "{error}");
+        }
     }
 }
 

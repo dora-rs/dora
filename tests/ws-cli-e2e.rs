@@ -95,6 +95,7 @@ fn seed_dataflow_record(store: &dyn CoordinatorStore, dataflow_id: uuid::Uuid, n
         uuid: dataflow_id,
         name: Some("seeded-dataflow".to_string()),
         descriptor_json,
+        user_configs_yaml: BTreeMap::new(),
         status: DataflowStatus::Succeeded,
         daemon_ids: Vec::new(),
         node_to_daemon: BTreeMap::new(),

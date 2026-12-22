@@ -74,6 +74,8 @@ impl ExtensionTable {
     ///
     /// Overwriting is allowed only by the owner: a second node claiming an
     /// existing key would otherwise be able to redirect every reader of it.
+    /// Ownership lasts as long as the entry: once any node drops the key
+    /// (see [`drop_key`](Self::drop_key)), the name is free again.
     /// Returns `Err` on a foreign overwrite or when the dataflow is at cap.
     pub fn store(
         &mut self,
@@ -133,6 +135,13 @@ impl ExtensionTable {
     }
 
     /// Remove `key`, returning everyone who must be told.
+    ///
+    /// There is no owner check: the documented pattern has the *consumer*
+    /// drop a descriptor once it is done with it, via `ExtensionDrop` or a
+    /// load with `remove`. Restricting this to nodes
+    /// that loaded the key would not help, since any node can load first.
+    /// After a drop the key name is free, and the next node to store it owns
+    /// it (dora-rs/dora#4444).
     ///
     /// `None` if it was not present, so a duplicate drop is distinguishable
     /// from a real one and does not produce a second broadcast.
@@ -453,5 +462,45 @@ mod tests {
         t.reclaim_dataflow("other-df");
         assert_count_invariant(&t);
         assert!(t.per_dataflow_count.is_empty());
+    }
+
+    /// dora-rs/dora#4444: ownership guards a live entry, not the key name.
+    /// Any node may drop a key; afterwards the name is free, the old readers
+    /// were notified, and a different node's store succeeds and owns it.
+    #[test]
+    fn a_dropped_key_can_be_stored_by_another_node() {
+        let mut t = ExtensionTable::new();
+        t.store(key("pool", "a"), b"mine".to_vec(), &node("owner"))
+            .unwrap();
+        t.load(&key("pool", "a"), &node("reader"));
+        assert!(
+            t.store(key("pool", "a"), b"theirs".to_vec(), &node("other"))
+                .is_err()
+        );
+
+        let notified = t.drop_key(&key("pool", "a")).expect("was present");
+        assert_eq!(notified, BTreeSet::from([node("owner"), node("reader")]));
+
+        t.store(key("pool", "a"), b"theirs".to_vec(), &node("other"))
+            .unwrap();
+        assert_eq!(
+            t.load(&key("pool", "a"), &node("reader")),
+            Some(b"theirs".to_vec())
+        );
+        // The new owner now holds it: the previous owner cannot overwrite...
+        assert!(
+            t.store(key("pool", "a"), b"back".to_vec(), &node("owner"))
+                .is_err()
+        );
+        // ...and its exit no longer reclaims the key.
+        assert!(t.reclaim_owner("df", &node("owner")).is_empty());
+        let reclaimed = t.reclaim_owner("df", &node("other"));
+        assert_eq!(reclaimed.len(), 1);
+        // The re-read was tracked on the new entry, not the dropped one.
+        assert_eq!(
+            reclaimed[0].1,
+            BTreeSet::from([node("other"), node("reader")])
+        );
+        assert_count_invariant(&t);
     }
 }

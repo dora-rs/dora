@@ -13,3 +13,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 dora-operator-api = { workspace = true }
+
+[lints]
+workspace = true

@@ -78,10 +78,33 @@ impl IntoArrow for NaiveDate {
     }
 }
 
+/// Clamp a leap second, which chrono stores as a nanosecond field of 1e9 or
+/// more, to the last nanosecond of its minute (`hh:mm:59.999999999`), with a
+/// `tracing::warn!`. Arrow's nanosecond time and timestamp types count plain
+/// nanoseconds and cannot represent a leap second: encoded unchanged, it
+/// lands in the next minute, and a `23:59:60` time lands past the end of the
+/// day, where the receiver rejects it.
+fn clamp_leap_second<T: chrono::Timelike + std::fmt::Display + Copy>(value: T) -> T {
+    if value.nanosecond() < 1_000_000_000 {
+        return value;
+    }
+    // `with_nanosecond` only fails for a value of 2e9 or more.
+    let clamped = value.with_nanosecond(999_999_999).unwrap_or(value);
+    warn!(
+        value = %value,
+        clamped = %clamped,
+        "leap second cannot be represented in Arrow; \
+         clamping to the last nanosecond of its minute"
+    );
+    clamped
+}
+
+/// A leap second is clamped to the last nanosecond of its minute; see
+/// [`clamp_leap_second`].
 impl IntoArrow for NaiveTime {
     fn into_arrow(self) -> DoraArray {
         wrap(arrow::array::Time64NanosecondArray::from(vec![
-            arrow::array::temporal_conversions::time_to_time64ns(self),
+            arrow::array::temporal_conversions::time_to_time64ns(clamp_leap_second(self)),
         ]))
     }
 }
@@ -102,10 +125,14 @@ impl IntoArrow for Vec<String> {
 /// 1677-09-21..2262-04-11. Dates outside that range are saturated to `i64::MIN`
 /// (far-past) or `i64::MAX` (far-future) and a `tracing::warn!` is emitted,
 /// rather than silently mapping to the Unix epoch (the previous behaviour).
+///
+/// A leap second is clamped to the last nanosecond of its minute; see
+/// [`clamp_leap_second`].
 impl IntoArrow for NaiveDateTime {
     fn into_arrow(self) -> DoraArray {
+        let datetime = clamp_leap_second(self);
         let timestamp =
-            match arrow::datatypes::TimestampNanosecondType::from_naive_datetime(self, None) {
+            match arrow::datatypes::TimestampNanosecondType::from_naive_datetime(datetime, None) {
                 Some(ts) => ts,
                 None => {
                     let epoch = chrono::DateTime::UNIX_EPOCH.naive_utc();
@@ -170,6 +197,43 @@ mod tests {
             .unwrap();
         let arr = far_past.into_arrow();
         assert_eq!(timestamp_of(&arr), i64::MIN);
+    }
+
+    #[test]
+    fn naive_time_leap_second_clamps_into_its_minute() {
+        // chrono represents a leap second as a nanosecond field of 1e9 or
+        // more. Encoded unchanged, 23:59:60.5 became 86_400.5 s — past the
+        // end of the day, so the receiver could not decode it at all.
+        let end_of_day = NaiveTime::from_hms_nano_opt(23, 59, 59, 1_500_000_000).unwrap();
+        let decoded = NaiveTime::try_from(&end_of_day.into_arrow()).unwrap();
+        assert_eq!(
+            decoded,
+            NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999).unwrap()
+        );
+
+        // Mid-day, 12:00:60.5 used to decode as 12:01:00.5 — a later minute.
+        let mid_day = NaiveTime::from_hms_nano_opt(12, 0, 59, 1_500_000_000).unwrap();
+        let decoded = NaiveTime::try_from(&mid_day.into_arrow()).unwrap();
+        assert_eq!(
+            decoded,
+            NaiveTime::from_hms_nano_opt(12, 0, 59, 999_999_999).unwrap()
+        );
+
+        // An ordinary time still round-trips exactly.
+        let plain = NaiveTime::from_hms_nano_opt(7, 8, 9, 123_456_789).unwrap();
+        assert_eq!(NaiveTime::try_from(&plain.into_arrow()).unwrap(), plain);
+    }
+
+    #[test]
+    fn naive_datetime_leap_second_stays_on_its_day() {
+        // 2016-12-31T23:59:60.5 used to encode as 2017-01-01T00:00:00.5.
+        let day = NaiveDate::from_ymd_opt(2016, 12, 31).unwrap();
+        let leap = day.and_hms_nano_opt(23, 59, 59, 1_500_000_000).unwrap();
+        let decoded = NaiveDateTime::try_from(&leap.into_arrow()).unwrap();
+        assert_eq!(
+            decoded,
+            day.and_hms_nano_opt(23, 59, 59, 999_999_999).unwrap()
+        );
     }
 }
 

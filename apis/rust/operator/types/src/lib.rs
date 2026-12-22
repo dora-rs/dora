@@ -212,8 +212,22 @@ pub fn dora_free_input_id(_input_id: char_p_boxed) {}
 /// [`dora_free_data`] when it is no longer needed. A `None` result reaches C
 /// as a vector whose `ptr` is `NULL`; passing it to [`dora_free_data`] is a
 /// no-op, so a caller may free every result unconditionally.
+///
+/// # Safety
+///
+/// `input` must be an `Input` handed to the operator by the dora runtime
+/// (e.g. the `input` of a `RawEvent`), not one assembled by the caller.
+/// Its `data_array` and `schema` must form a matching Arrow C Data Interface
+/// pair: arrow imports them without validating the buffers against the
+/// schema, so a mismatched pair (e.g. a `BooleanArray` exported with a
+/// `UInt8` schema) makes this function read out of bounds. `Input`'s fields
+/// are public, so safe Rust code can build such a pair; this precondition is
+/// why the function is `unsafe`.
+///
+/// C and C++ operators only see `Input` as an opaque pointer obtained from
+/// the runtime, so they satisfy this automatically.
 #[ffi_export]
-pub fn dora_read_data(input: &mut Input) -> Option<safer_ffi::Vec<u8>> {
+pub unsafe fn dora_read_data(input: &mut Input) -> Option<safer_ffi::Vec<u8>> {
     // `eprintln!`, not `tracing::error!`: this function is compiled into the
     // user's operator `.so`, which statically links its own copy of the
     // `tracing` crate — a separate `GLOBAL_DISPATCH` from the one the dora
@@ -227,6 +241,9 @@ pub fn dora_read_data(input: &mut Input) -> Option<safer_ffi::Vec<u8>> {
         eprintln!("dora_read_data: input data already taken (double read?)");
         return None;
     };
+    // SAFETY: the caller guarantees (see `# Safety`) that `input` came from
+    // the runtime, which exports `data_array` and `schema` together from one
+    // valid Arrow array, so they describe the same, live buffers.
     let data = match unsafe { arrow::ffi::from_ffi(data_array, &input.schema) } {
         Ok(data) => data,
         Err(err) => {
@@ -354,7 +371,9 @@ mod tests {
         let array: arrow::array::ArrayRef = std::sync::Arc::new(Int32Array::from(vec![1, 2, 3]));
         let mut input = test_input(array);
 
-        assert!(dora_read_data(&mut input).is_none());
+        // SAFETY: `test_input` exports `data_array` and `schema` together
+        // from one array, as the runtime does.
+        assert!(unsafe { dora_read_data(&mut input) }.is_none());
     }
 
     /// A second read on the same `Input` (its `data_array` already taken)
@@ -365,8 +384,10 @@ mod tests {
             std::sync::Arc::new(arrow::array::UInt8Array::from(vec![1u8, 2, 3]));
         let mut input = test_input(array);
 
-        assert!(dora_read_data(&mut input).is_some());
-        assert!(dora_read_data(&mut input).is_none());
+        // SAFETY: as above, `test_input` builds a matching pair.
+        assert!(unsafe { dora_read_data(&mut input) }.is_some());
+        // SAFETY: as above.
+        assert!(unsafe { dora_read_data(&mut input) }.is_none());
     }
     /// C code frees every `dora_read_data` result, including the `None` one
     /// (a `NULL` `ptr`) returned for a timer tick or a non-`UInt8` payload.
@@ -381,11 +402,15 @@ mod tests {
         }
 
         let array: arrow::array::ArrayRef = std::sync::Arc::new(Int32Array::from(vec![1, 2, 3]));
-        let none = dora_read_data(&mut test_input(array));
+        // SAFETY: `test_input` builds a matching pair, as the runtime does.
+        let none = unsafe { dora_read_data(&mut test_input(array)) };
         assert!(none.is_none());
-        let some = dora_read_data(&mut test_input(std::sync::Arc::new(
-            arrow::array::UInt8Array::from(vec![1u8, 2, 3]),
-        )));
+        // SAFETY: as above.
+        let some = unsafe {
+            dora_read_data(&mut test_input(std::sync::Arc::new(
+                arrow::array::UInt8Array::from(vec![1u8, 2, 3]),
+            )))
+        };
         assert!(some.is_some());
 
         unsafe {

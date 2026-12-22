@@ -1,0 +1,84 @@
+name: Release tag
+
+# When a push to `main` changes `[workspace.package].version` and no
+# `v<version>` tag exists yet, tag the pushed commit and dispatch
+# `release.yml` on that tag. It dispatches because a tag pushed with
+# GITHUB_TOKEN does not fire `release.yml`'s `push: tags` trigger, while a
+# `workflow_dispatch` always starts a run. No PAT or GitHub App is needed.
+
+on:
+  push:
+    branches: ["main"]
+    # `[workspace.package].version` lives in the root manifest.
+    paths:
+      - "Cargo.toml"
+
+# Never cancel a run that may already have pushed a tag.
+concurrency:
+  group: release-tag
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    name: Tag and dispatch release
+    # A newly created branch has no previous commit to compare with.
+    if: ${{ !github.event.created }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the tag
+      actions: write # dispatch release.yml
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Only Cargo.toml is read; the tree itself is not needed.
+          filter: blob:none
+          sparse-checkout: /Cargo.toml
+          sparse-checkout-cone-mode: false
+
+      - name: Detect version bump
+        id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          read_version() {
+            git show "$1:Cargo.toml" | python3 -c \
+              'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["workspace"]["package"]["version"])'
+          }
+
+          git fetch --no-tags --depth=1 --filter=blob:none origin "$BEFORE"
+          old=$(read_version "$BEFORE")
+          new=$(read_version HEAD)
+
+          if [ "$old" = "$new" ]; then
+            echo "workspace version unchanged ($new); skipping"
+            exit 0
+          fi
+
+          # Same shapes as `release.yml`'s tag patterns.
+          if ! printf '%s' "$new" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::workspace version '$new' is not a release version"
+            exit 1
+          fi
+
+          if git ls-remote --exit-code --tags origin "refs/tags/v$new" >/dev/null; then
+            echo "tag v$new already exists; skipping"
+            exit 0
+          fi
+
+          echo "workspace version changed: $old -> $new"
+          echo "tag=v$new" >> "$GITHUB_OUTPUT"
+
+      - name: Tag and dispatch release.yml
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"

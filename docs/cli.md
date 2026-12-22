@@ -1015,6 +1015,8 @@ Add a live mapping between two nodes in a running dataflow.
 dora node connect <SOURCE/OUTPUT> <TARGET/INPUT> [OPTIONS]
 ```
 
+> **Note on transport admission:** A node's outputs that were configured for direct Zenoh delivery establish subscriptions at consumer startup. Connecting an existing direct-capable output to a dynamically added node at runtime cannot deliver payloads over Zenoh (the consumer has no subscription), and live transport renegotiation is not supported in 1.x. Declare the input in the node YAML when adding the consumer (`dora node add --from-yaml ...`) instead. Runtime `dora node connect` succeeds for local outputs pinned to the daemon path (such as receiver-less outputs of dynamically added nodes). Connecting across daemons is not supported at runtime; declare the input in the node YAML when adding the node.
+
 ##### `dora node disconnect`
 
 Remove a live mapping between two nodes in a running dataflow.
@@ -1482,7 +1484,7 @@ All environment variables serve as fallbacks. CLI flags always take precedence.
 | `DORA_LOG_LEVEL` | `stdout` | `run`, `logs` | Default minimum log level |
 | `DORA_LOG_FORMAT` | `pretty` | `run`, `logs` | Default output format |
 | `DORA_LOG_FILTER` | | `run`, `logs` | Default per-node level overrides |
-| `DORA_ALLOW_SHELL_NODES` | | `run` | Enable shell node execution |
+| `DORA_ALLOW_SHELL_NODES` | | `run`, `daemon` | Enable shell node execution (same as `--allow-shell-nodes`) |
 | `DORA_RUNTIME_TYPE_CHECK` | | `run`, `start` | Runtime type checking: `warn` (log mismatches) or `error` (fail on mismatch). See [Type Annotations](types.md#runtime-type-checking) |
 
 ```bash

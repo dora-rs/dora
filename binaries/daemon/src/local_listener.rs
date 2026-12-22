@@ -6,7 +6,7 @@ use dora_core::topics::{
 };
 use dora_message::{
     daemon_to_node::DaemonReply,
-    dynamic_node::DynamicNodeConfigReply,
+    dynamic_node::DynamicNodeConfigReplyV2 as DynamicNodeConfigReply,
     node_to_daemon::{DaemonRequest, DynamicNodeEvent, Timestamped},
 };
 use eyre::Context;
