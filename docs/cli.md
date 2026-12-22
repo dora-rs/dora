@@ -988,7 +988,7 @@ dora node remove <NODE> [OPTIONS]
 |------|---------|-------------|
 | `<NODE>` | required | Node ID to remove |
 | `-d <DATAFLOW>`, `--dataflow` | interactive | Dataflow UUID or name |
-| `--grace <SECS>` | | Grace period in seconds before force-killing |
+| `--grace <DURATION>` | | Grace period before force-killing the node (e.g. `30s`, `500ms`) |
 
 ##### `dora node replace`
 

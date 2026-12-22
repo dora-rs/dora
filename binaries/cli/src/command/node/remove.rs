@@ -15,6 +15,7 @@ pub struct Remove {
     /// Dataflow name or UUID to remove the node from
     #[clap(long, short = 'd', value_name = "NAME_OR_UUID")]
     dataflow: Option<String>,
+    /// Node id to remove
     node: String,
     /// Grace period before force-killing the node (e.g. `30s`, `500ms`, `1m`).
     #[clap(long, value_name = "DURATION", value_parser = crate::common::parse_duration)]

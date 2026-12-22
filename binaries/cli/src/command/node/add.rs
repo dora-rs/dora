@@ -14,6 +14,7 @@ pub struct Add {
     /// Dataflow name or UUID to add the node to
     #[clap(long, short = 'd', value_name = "NAME_OR_UUID")]
     dataflow: Option<String>,
+    /// YAML file containing a single node definition
     #[clap(long = "from-yaml")]
     from_yaml: PathBuf,
 }
