@@ -381,20 +381,15 @@ fn descriptor_env(yaml: &[u8], legacy: bool) -> eyre::Result<Vec<(String, String
 
 /// Linux's `MAX_ARG_STRLEN`: the longest single `NAME=value` env entry.
 ///
-/// The daemon hands every node the whole submitted descriptor, this
-/// record node's `env:` included, in one `DORA_NODE_CONFIG` entry, so the
-/// submitted YAML must stay below it.
+/// The daemon hands every node the submitted descriptor, this record node's
+/// `env:` included, in one `DORA_NODE_CONFIG` entry. It strips every node's
+/// `config:` from that shared copy and adds only the node's own config
+/// (see [`node_config_len`]), so that sum must stay below it.
 const MAX_ENV_ENTRY_LEN: usize = 128 * 1024;
 /// Room left in `DORA_NODE_CONFIG` for the node config's other fields before
 /// the raw legacy copy is dropped to make space.
 const NODE_CONFIG_HEADROOM: usize = 16 * 1024;
 
-/// `descriptor` with `record_node` appended, as YAML, with the
-/// descriptor's env entries for the record node (see [`descriptor_env`]).
-///
-/// The raw legacy copy is left out when it would push the result near
-/// [`MAX_ENV_ENTRY_LEN`]. On Linux, a result over that limit is refused,
-/// since every node's spawn would otherwise fail with a bare `E2BIG`.
 /// Strip per-node `config:` blocks from `descriptor` before encoding it into
 /// `__dora_record__`'s environment variables (`DORA_RECORD_DESCRIPTOR*`).
 ///
@@ -426,13 +421,43 @@ fn yaml_without_node_configs(
         .wrap_err("failed to serialize descriptor without node configs for recording")
 }
 
+/// The size of the largest `DORA_NODE_CONFIG` the daemon builds for
+/// `descriptor`: the descriptor with every `config:` removed, which all nodes
+/// share, plus the one node config that is largest as YAML text.
+fn node_config_len(descriptor: &serde_yaml::Value) -> eyre::Result<usize> {
+    let mut shared = descriptor.clone();
+    let mut largest_config = 0;
+    if let Some(nodes) = shared.get_mut("nodes").and_then(|v| v.as_sequence_mut()) {
+        for node in nodes {
+            if let Some(config) = node
+                .as_mapping_mut()
+                .and_then(|map| map.remove(serde_yaml::Value::String("config".to_string())))
+            {
+                let text = serde_yaml::to_string(&config)
+                    .wrap_err("failed to serialize a node `config:` for recording")?;
+                largest_config = largest_config.max(text.len());
+            }
+        }
+    }
+    let shared = serde_yaml::to_string(&shared)
+        .wrap_err("failed to serialize descriptor without node configs")?;
+    Ok(shared.len() + largest_config)
+}
+
+/// `descriptor` with `record_node` appended, as YAML, with the
+/// descriptor's env entries for the record node (see [`descriptor_env`]).
+///
+/// The raw legacy copy is left out when it would push a node's
+/// `DORA_NODE_CONFIG` near [`MAX_ENV_ENTRY_LEN`]. On Linux, a node config over
+/// that limit is refused, since that node's spawn would otherwise fail with a
+/// bare `E2BIG`.
 fn descriptor_with_record_node(
     descriptor: serde_yaml::Value,
     record_node: serde_yaml::Mapping,
     yaml: &[u8],
 ) -> eyre::Result<String> {
     let record_env_yaml = yaml_without_node_configs(&descriptor, yaml)?;
-    let build = |legacy: bool| -> eyre::Result<String> {
+    let build = |legacy: bool| -> eyre::Result<serde_yaml::Value> {
         let mut record_node = record_node.clone();
         let env = record_node
             .entry(serde_yaml::Value::String("env".to_string()))
@@ -451,22 +476,24 @@ fn descriptor_with_record_node(
             .and_then(|v| v.as_sequence_mut())
             .ok_or_else(|| eyre::eyre!("descriptor has no nodes array"))?
             .push(serde_yaml::Value::Mapping(record_node));
-        serde_yaml::to_string(&descriptor).wrap_err("failed to serialize modified descriptor")
+        Ok(descriptor)
     };
     let mut modified = build(true)?;
-    if modified.len() + NODE_CONFIG_HEADROOM > MAX_ENV_ENTRY_LEN {
+    let mut node_config = node_config_len(&modified)?;
+    if node_config + NODE_CONFIG_HEADROOM > MAX_ENV_ENTRY_LEN {
         modified = build(false)?;
+        node_config = node_config_len(&modified)?;
     }
-    if cfg!(target_os = "linux") && modified.len() > MAX_ENV_ENTRY_LEN {
+    if cfg!(target_os = "linux") && node_config > MAX_ENV_ENTRY_LEN {
         eyre::bail!(
             "the dataflow is too large for `dora record`: with the record node \
-             added, its descriptor is {} bytes, and the daemon passes it to \
-             every node in one environment variable, which Linux limits to \
-             {MAX_ENV_ENTRY_LEN} bytes",
-            modified.len(),
+             added, a node's config from the daemon is {node_config} bytes \
+             (the descriptor without `config:` blocks, plus the node's own \
+             `config:`), and it goes to the node in one environment variable, \
+             which Linux limits to {MAX_ENV_ENTRY_LEN} bytes",
         );
     }
-    Ok(modified)
+    serde_yaml::to_string(&modified).wrap_err("failed to serialize modified descriptor")
 }
 
 fn run_record(args: Record) -> eyre::Result<()> {
@@ -1248,6 +1275,72 @@ mod tests {
         let submitted = submitted(&incompressible_yaml(60 * 1024)).unwrap();
         assert!(!has_raw_copy(&submitted));
         assert!(submitted.len() <= MAX_ENV_ENTRY_LEN);
+    }
+
+    /// A descriptor whose nodes have large `config:` blocks, as YAML.
+    fn configured_nodes(config_lens: &[usize]) -> serde_yaml::Value {
+        let nodes = config_lens
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| {
+                let blob = String::from_utf8(incompressible_yaml(len)).unwrap();
+                serde_yaml::Value::Mapping(serde_yaml::Mapping::from_iter([
+                    ("id".into(), format!("node{i}").into()),
+                    ("path".into(), "./node".into()),
+                    (
+                        "config".into(),
+                        serde_yaml::Value::Mapping(serde_yaml::Mapping::from_iter([(
+                            "blob".into(),
+                            blob.into(),
+                        )])),
+                    ),
+                ]))
+            })
+            .collect();
+        serde_yaml::Value::Mapping(serde_yaml::Mapping::from_iter([(
+            "nodes".into(),
+            serde_yaml::Value::Sequence(nodes),
+        )]))
+    }
+
+    fn submitted_with(descriptor: serde_yaml::Value) -> eyre::Result<String> {
+        let yaml = serde_yaml::to_string(&descriptor).unwrap();
+        descriptor_with_record_node(
+            descriptor,
+            serde_yaml::Mapping::from_iter([(
+                serde_yaml::Value::String("id".into()),
+                serde_yaml::Value::String("__dora_record__".into()),
+            )]),
+            yaml.as_bytes(),
+        )
+    }
+
+    /// The daemon gives each node the descriptor without `config:` blocks
+    /// plus only its own config, so three ~50 KiB configs (each under the
+    /// 64 KiB node config limit, together over 128 KiB) still record, and
+    /// keep the raw copy, which no longer carries any config (#4672).
+    #[test]
+    fn configs_of_different_nodes_are_not_added_together() {
+        let submitted = submitted_with(configured_nodes(&[50 * 1024; 3])).unwrap();
+        assert!(submitted.len() > MAX_ENV_ENTRY_LEN);
+        assert!(has_raw_copy(&submitted));
+        let descriptor: serde_yaml::Value = serde_yaml::from_str(&submitted).unwrap();
+        assert!(node_config_len(&descriptor).unwrap() < 64 * 1024);
+    }
+
+    /// A node's own config counts on top of the shared descriptor.
+    #[test]
+    fn node_config_len_adds_the_largest_config_to_the_shared_descriptor() {
+        let descriptor = configured_nodes(&[10 * 1024, 30 * 1024]);
+        let mut shared = descriptor.clone();
+        for node in shared["nodes"].as_sequence_mut().unwrap() {
+            node.as_mapping_mut().unwrap().remove("config");
+        }
+        let shared_len = serde_yaml::to_string(&shared).unwrap().len();
+        let largest = serde_yaml::to_string(&descriptor["nodes"][1]["config"])
+            .unwrap()
+            .len();
+        assert_eq!(node_config_len(&descriptor).unwrap(), shared_len + largest);
     }
 
     /// One that cannot fit even so is refused with a clear error, not left to
