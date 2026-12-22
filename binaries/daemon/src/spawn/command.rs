@@ -3,7 +3,8 @@ use clonable_command::Command;
 use dora_core::{
     build::managed_python_interpreter,
     descriptor::{
-        DYNAMIC_SOURCE, SHELL_SOURCE, resolve_node_path, resolve_path_confined, source_is_url,
+        DYNAMIC_SOURCE, NODE_PATH_DIR_VARS, NODE_PATH_NAME_VARS, SHELL_SOURCE, resolve_node_path,
+        resolve_path_confined, source_is_url,
     },
     get_python_path,
 };
@@ -115,20 +116,18 @@ pub(super) async fn path_spawn_command(
                 downloaded.canonicalize().unwrap_or(downloaded)
             } else {
                 let source = shellexpand::env_with_context_no_errors(source, |var| {
-                    // Only expand a controlled allowlist of safe variables
-                    const ALLOWED_VARS: &[&str] = &[
-                        "HOME",
-                        "USER",
-                        "DORA_WORKSPACE",
-                        "CARGO_MANIFEST_DIR",
-                        "PWD",
-                    ];
-                    if ALLOWED_VARS.contains(&var) {
+                    // Only expand a controlled allowlist of safe variables.
+                    // Module expansion reads the same lists to tell which
+                    // paths are rooted in a directory.
+                    if NODE_PATH_DIR_VARS.contains(&var) || NODE_PATH_NAME_VARS.contains(&var) {
                         std::env::var(var).ok()
                     } else {
                         tracing::warn!(
                             "skipping env expansion for '${var}' in node path \
-                             (only HOME, USER, DORA_WORKSPACE, CARGO_MANIFEST_DIR, PWD are allowed)"
+                             (only {} are allowed)",
+                            [NODE_PATH_DIR_VARS, NODE_PATH_NAME_VARS]
+                                .concat()
+                                .join(", ")
                         );
                         None
                     }
