@@ -193,7 +193,7 @@ pyo3-build-config = "0.29"
 # git2 0.21 dropped `https`/`ssh` from its default features (0.20 had
 # `default = ["ssh", "https"]`), so request them explicitly — otherwise
 # libgit2 ships without a TLS transport ("no TLS stream available").
-git2 = { version = "0.21", features = ["vendored-openssl", "https", "ssh"] }
+git2 = { version = "0.22", features = ["vendored-openssl", "https", "ssh"] }
 serde_yaml = "0.9.34"
 zenoh = { version = "~1.10", default-features = false, features = ["shared-memory", "unstable", "transport_tcp", "transport_udp", "transport_unixsock-stream"] }
 # Endpoint grammar shared by the control-plane senders and receivers. Use the
