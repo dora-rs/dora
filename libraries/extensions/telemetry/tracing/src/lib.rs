@@ -319,18 +319,29 @@ impl TracingBuilder {
         self.guard = Some(guard);
         self.layers.push(MetricsLayer::new(meter_provider).boxed());
         let env_log = std::env::var("RUST_LOG").unwrap_or_default();
-        let filter_otel = with_target_default(
+        let mut filter_otel = with_target_default(
             with_noisy_crates_off(EnvFilter::new("trace")),
             &env_log,
             "dora_daemon",
             "dora_daemon=debug",
-        )
+        );
+        // Timer root `"tick"` spans in `dora_daemon::running_dataflow` are
+        // emitted at `TRACE`; without this directive the `dora_daemon=debug`
+        // default disables them and strips `OPEN_TELEMETRY_CONTEXT` from every
+        // timer-triggered message. Respect explicit `RUST_LOG` overrides for
+        // `dora_daemon` or broader prefixes.
+        if !env_configures_target(&env_log, "dora_daemon")
+            && broader_directive_for(&env_log, "dora_daemon").is_none()
+        {
+            filter_otel =
+                filter_otel.add_directive(directive("dora_daemon::running_dataflow=trace"));
+        }
         // Keep zenoh's trace-level logs out of the OTLP export: they carry each
         // message Debug-formatted, payload included, and formatting every payload
         // on the hot path is prohibitive for large messages. Unconditional:
         // unlike `dora_daemon` above, a `RUST_LOG` zenoh directive is
         // deliberately not honoured on this layer.
-        .add_directive(directive("zenoh=warn"));
+        filter_otel = filter_otel.add_directive(directive("zenoh=warn"));
         self.layers.push(
             OpenTelemetryLayer::new(tracer)
                 .with_filter(filter_otel)

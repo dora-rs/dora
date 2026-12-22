@@ -207,10 +207,12 @@ impl SharedLibraryOperator<'_> {
                         .unwrap_or_default();
                     let cx = span.context();
                     let string_cx = serialize_context(&cx);
-                    metadata.parameters.insert(
-                        dora_node_api::metadata::OPEN_TELEMETRY_CONTEXT.to_string(),
-                        Parameter::String(string_cx),
-                    );
+                    if !string_cx.is_empty() {
+                        metadata.parameters.insert(
+                            dora_node_api::metadata::OPEN_TELEMETRY_CONTEXT.to_string(),
+                            Parameter::String(string_cx),
+                        );
+                    }
                 }
             }
 

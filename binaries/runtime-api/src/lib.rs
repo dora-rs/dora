@@ -58,14 +58,6 @@ pub fn main(runner: impl OperatorRunner) -> eyre::Result<()> {
         operators,
     } = config.into_parts();
     let node_id = config.node_id.clone();
-    #[cfg(feature = "tracing")]
-    {
-        // No OTLP layer, so there is no guard to keep.
-        let _no_otlp_guard = dora_tracing::TracingBuilder::new(node_id.as_ref())
-            .with_stdout("warn", false)
-            .build()
-            .wrap_err("failed to set up tracing subscriber")?;
-    }
 
     let dataflow_descriptor = serde_yaml::from_value(config.dataflow_descriptor.clone())
         .context("failed to parse dataflow descriptor")?;
@@ -94,6 +86,22 @@ pub fn main(runner: impl OperatorRunner) -> eyre::Result<()> {
         .enable_all()
         .build()
         .wrap_err("Could not build a tokio runtime.")?;
+
+    // Set up tracing after creating the tokio runtime so OTLP export (when
+    // `DORA_OTLP_ENDPOINT` or `DORA_JAEGER_TRACING` is set) has a runtime
+    // context. Declared after `tokio_runtime` so `_otel_guard` drops before it
+    // and can flush OTLP telemetry through it.
+    #[cfg(feature = "tracing")]
+    let _otel_guard = {
+        let _enter = tokio_runtime.enter();
+        dora_tracing::init_tracing_subscriber(
+            node_id.as_ref(),
+            Some("warn"),
+            None,
+            tracing::metadata::LevelFilter::WARN,
+        )
+        .wrap_err("failed to set up tracing subscriber")?
+    };
 
     let mut operator_channels = HashMap::new();
     let queue_sizes = queue_sizes(&operator_definition.config);
