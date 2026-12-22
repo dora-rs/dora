@@ -34,6 +34,18 @@ const NODE_PARAM_TOMBSTONES: TableDefinition<&str, u128> =
 /// [`SCHEMA_VERSION`] bump (same pattern as [`NODE_PARAM_TOMBSTONES`]).
 const DATAFLOW_USER_CONFIGS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("dataflow_user_configs");
+/// Launch context of each dataflow (build, session, working directory,
+/// events directory), keyed by the dataflow UUID bytes
+/// ([`StoredLaunchContext`] encoded with postcard).
+///
+/// Read back after a coordinator restart so `dora restart` and auto-recovery
+/// relaunch with the original paths (dora-rs/dora#3709). Kept outside
+/// [`DATAFLOWS`] for the same reason as [`DATAFLOW_USER_CONFIGS`]: no
+/// [`SCHEMA_VERSION`] bump, so existing 1.x stores keep opening. A dataflow
+/// recorded before this table existed has no row and recovers with no launch
+/// context, which is what every recovery did before.
+const DATAFLOW_LAUNCH_CONTEXTS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("dataflow_launch_contexts");
 
 /// Bump this when the serialization format of any stored record changes.
 ///
@@ -83,10 +95,53 @@ struct StoredDataflowRecordV5 {
     updated_at: u64,
 }
 
+/// Row layout of [`DATAFLOW_LAUNCH_CONTEXTS`]. Positional postcard: append
+/// fields only together with a new table or a [`SCHEMA_VERSION`] bump.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct StoredLaunchContext {
+    build_id: Option<dora_message::BuildId>,
+    session_id: Option<dora_message::SessionId>,
+    local_working_dir: Option<std::path::PathBuf>,
+    write_events_to: Option<std::path::PathBuf>,
+}
+
+impl StoredLaunchContext {
+    fn from_record(record: &DataflowRecord) -> Self {
+        Self {
+            build_id: record.build_id,
+            session_id: record.session_id,
+            local_working_dir: record.local_working_dir.clone(),
+            write_events_to: record.write_events_to.clone(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.build_id.is_none()
+            && self.session_id.is_none()
+            && self.local_working_dir.is_none()
+            && self.write_events_to.is_none()
+    }
+}
+
+/// Decode a [`DATAFLOW_LAUNCH_CONTEXTS`] row. A corrupt row only costs the
+/// launch context (recovery then starts a fresh session), so it is logged and
+/// treated as absent instead of hiding the whole dataflow.
+fn decode_launch_context(bytes: Option<&[u8]>) -> StoredLaunchContext {
+    match bytes.map(decode::<StoredLaunchContext>) {
+        Some(Ok(launch)) => launch,
+        Some(Err(e)) => {
+            tracing::warn!("ignoring corrupt dataflow launch context record: {e}");
+            StoredLaunchContext::default()
+        }
+        None => StoredLaunchContext::default(),
+    }
+}
+
 impl StoredDataflowRecordV5 {
     fn into_record(
         self,
         user_configs_yaml: std::collections::BTreeMap<String, String>,
+        launch: StoredLaunchContext,
     ) -> DataflowRecord {
         DataflowRecord {
             uuid: self.uuid,
@@ -102,6 +157,10 @@ impl StoredDataflowRecordV5 {
             generation: self.generation,
             created_at: self.created_at,
             updated_at: self.updated_at,
+            build_id: launch.build_id,
+            session_id: launch.session_id,
+            local_working_dir: launch.local_working_dir,
+            write_events_to: launch.write_events_to,
         }
     }
 }
@@ -210,6 +269,8 @@ impl RedbStore {
             .wrap_err("failed to create node_param_tombstones table")?;
         txn.open_table(DATAFLOW_USER_CONFIGS)
             .wrap_err("failed to create dataflow_user_configs table")?;
+        txn.open_table(DATAFLOW_LAUNCH_CONTEXTS)
+            .wrap_err("failed to create dataflow_launch_contexts table")?;
         txn.commit().wrap_err("failed to commit table creation")?;
 
         Ok(Self { db })
@@ -427,6 +488,12 @@ impl CoordinatorStore for RedbStore {
         } else {
             Some(encode(&record.user_configs_yaml)?)
         };
+        let launch = StoredLaunchContext::from_record(record);
+        let launch_bytes = if launch.is_empty() {
+            None
+        } else {
+            Some(encode(&launch)?)
+        };
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(DATAFLOWS)?;
@@ -438,6 +505,15 @@ impl CoordinatorStore for RedbStore {
                 }
                 None => {
                     configs.remove(key)?;
+                }
+            }
+            let mut launches = txn.open_table(DATAFLOW_LAUNCH_CONTEXTS)?;
+            match &launch_bytes {
+                Some(bytes) => {
+                    launches.insert(key, bytes.as_slice())?;
+                }
+                None => {
+                    launches.remove(key)?;
                 }
             }
         }
@@ -457,7 +533,11 @@ impl CoordinatorStore for RedbStore {
                     Some(bytes) => decode(bytes.value())?,
                     None => Default::default(),
                 };
-                Ok(Some(row.into_record(user_configs_yaml)))
+                let launch_table = txn.open_table(DATAFLOW_LAUNCH_CONTEXTS)?;
+                let launch = decode_launch_context(
+                    launch_table.get(key)?.as_ref().map(|bytes| bytes.value()),
+                );
+                Ok(Some(row.into_record(user_configs_yaml, launch)))
             }
             None => Ok(None),
         }
@@ -467,6 +547,7 @@ impl CoordinatorStore for RedbStore {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(DATAFLOWS)?;
         let configs_table = txn.open_table(DATAFLOW_USER_CONFIGS)?;
+        let launch_table = txn.open_table(DATAFLOW_LAUNCH_CONTEXTS)?;
         let mut result = Vec::new();
         for entry in table.iter()? {
             let (key, value) = entry?;
@@ -487,7 +568,13 @@ impl CoordinatorStore for RedbStore {
                         },
                         None => Default::default(),
                     };
-                    result.push(row.into_record(user_configs_yaml));
+                    let launch = decode_launch_context(
+                        launch_table
+                            .get(key.value())?
+                            .as_ref()
+                            .map(|bytes| bytes.value()),
+                    );
+                    result.push(row.into_record(user_configs_yaml, launch));
                 }
                 Err(e) => tracing::warn!("skipping corrupt dataflow record: {e}"),
             }
@@ -509,6 +596,8 @@ impl CoordinatorStore for RedbStore {
             table.remove(key)?;
             let mut configs = txn.open_table(DATAFLOW_USER_CONFIGS)?;
             configs.remove(key)?;
+            let mut launches = txn.open_table(DATAFLOW_LAUNCH_CONTEXTS)?;
+            launches.remove(key)?;
         }
         {
             let mut params = txn.open_table(NODE_PARAMS)?;
@@ -826,6 +915,10 @@ mod tests {
             uv: false,
             ready_barrier_released: false,
             barrier_exited_before_subscribe: Vec::new(),
+            build_id: None,
+            session_id: None,
+            local_working_dir: None,
+            write_events_to: None,
         };
 
         store.put_dataflow(&record).unwrap();
@@ -884,6 +977,10 @@ mod tests {
                 uv: false,
                 ready_barrier_released: false,
                 barrier_exited_before_subscribe: Vec::new(),
+                build_id: None,
+                session_id: None,
+                local_working_dir: None,
+                write_events_to: None,
             })
             .unwrap();
 
@@ -1021,6 +1118,10 @@ mod tests {
             uv: false,
             ready_barrier_released: false,
             barrier_exited_before_subscribe: Vec::new(),
+            build_id: None,
+            session_id: None,
+            local_working_dir: None,
+            write_events_to: None,
         };
 
         store.put_dataflow(&record).unwrap();
@@ -1057,6 +1158,10 @@ mod tests {
                 uv: false,
                 ready_barrier_released: false,
                 barrier_exited_before_subscribe: Vec::new(),
+                build_id: None,
+                session_id: None,
+                local_working_dir: None,
+                write_events_to: None,
             };
             store.put_dataflow(&record).unwrap();
         }
@@ -1069,6 +1174,134 @@ mod tests {
             assert_eq!(loaded.status, crate::DataflowStatus::Running);
             assert!(loaded.user_configs_yaml.is_empty());
         }
+    }
+
+    /// The launch context lives in `DATAFLOW_LAUNCH_CONTEXTS`, so it survives
+    /// the reopen a coordinator restart performs (dora-rs/dora#3709), is
+    /// cleared when a record without one overwrites it, and is removed with
+    /// the dataflow.
+    #[test]
+    fn launch_context_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("launch.redb");
+        let uuid = Uuid::new_v4();
+        let session_id = dora_message::SessionId::generate();
+        let build_id = dora_message::BuildId::generate();
+        let working_dir = std::path::PathBuf::from("/home/user/project");
+        let events_dir = std::path::PathBuf::from("/home/user/events");
+        let record = DataflowRecord {
+            uuid,
+            name: None,
+            descriptor_json: "nodes: []".into(),
+            user_configs_yaml: Default::default(),
+            status: crate::DataflowStatus::Running,
+            daemon_ids: vec![],
+            generation: 1,
+            created_at: 1,
+            updated_at: 2,
+            node_to_daemon: Default::default(),
+            uv: false,
+            ready_barrier_released: false,
+            barrier_exited_before_subscribe: Vec::new(),
+            build_id: Some(build_id),
+            session_id: Some(session_id),
+            local_working_dir: Some(working_dir.clone()),
+            write_events_to: Some(events_dir.clone()),
+        };
+
+        {
+            let store = RedbStore::open(&db_path).unwrap();
+            store.put_dataflow(&record).unwrap();
+        }
+
+        let store = RedbStore::open(&db_path).unwrap();
+        for loaded in [
+            store.get_dataflow(&uuid).unwrap().unwrap(),
+            store.list_dataflows().unwrap().remove(0),
+        ] {
+            assert_eq!(loaded.build_id, Some(build_id));
+            assert_eq!(loaded.session_id, Some(session_id));
+            assert_eq!(
+                loaded.local_working_dir.as_deref(),
+                Some(working_dir.as_path())
+            );
+            assert_eq!(
+                loaded.write_events_to.as_deref(),
+                Some(events_dir.as_path())
+            );
+        }
+
+        let launch_row_exists = |store: &RedbStore| {
+            let txn = store.db.begin_read().unwrap();
+            let table = txn.open_table(DATAFLOW_LAUNCH_CONTEXTS).unwrap();
+            table.get(uuid.as_bytes().as_slice()).unwrap().is_some()
+        };
+
+        // A record with no launch context drops the stale row.
+        let cleared = DataflowRecord {
+            build_id: None,
+            session_id: None,
+            local_working_dir: None,
+            write_events_to: None,
+            ..record
+        };
+        store.put_dataflow(&cleared).unwrap();
+        assert!(!launch_row_exists(&store));
+        assert_eq!(store.get_dataflow(&uuid).unwrap().unwrap().session_id, None);
+
+        // Deleting the dataflow removes its launch row too.
+        store
+            .put_dataflow(&DataflowRecord {
+                session_id: Some(session_id),
+                ..cleared
+            })
+            .unwrap();
+        assert!(launch_row_exists(&store));
+        store.delete_dataflow(&uuid).unwrap();
+        assert!(!launch_row_exists(&store));
+    }
+
+    /// A corrupt launch row costs only the launch context, not the dataflow.
+    #[test]
+    fn corrupt_launch_context_falls_back_to_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(&dir.path().join("corrupt-launch.redb")).unwrap();
+        let uuid = Uuid::new_v4();
+        store
+            .put_dataflow(&DataflowRecord {
+                uuid,
+                name: None,
+                descriptor_json: "nodes: []".into(),
+                user_configs_yaml: Default::default(),
+                status: crate::DataflowStatus::Running,
+                daemon_ids: vec![],
+                generation: 1,
+                created_at: 1,
+                updated_at: 1,
+                node_to_daemon: Default::default(),
+                uv: false,
+                ready_barrier_released: false,
+                barrier_exited_before_subscribe: Vec::new(),
+                build_id: None,
+                session_id: None,
+                local_working_dir: None,
+                write_events_to: None,
+            })
+            .unwrap();
+        {
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(DATAFLOW_LAUNCH_CONTEXTS).unwrap();
+                table
+                    .insert(uuid.as_bytes().as_slice(), [0xffu8; 3].as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        let loaded = store.get_dataflow(&uuid).unwrap().unwrap();
+        assert_eq!(loaded.session_id, None);
+        assert_eq!(store.list_dataflows().unwrap().len(), 1);
     }
 
     #[test]
@@ -1086,6 +1319,10 @@ mod tests {
                 name: Some("no-config".into()),
                 descriptor_json: r#"{"nodes":[]}"#.into(),
                 user_configs_yaml: Default::default(),
+                build_id: None,
+                session_id: None,
+                local_working_dir: None,
+                write_events_to: None,
                 status: crate::DataflowStatus::Running,
                 daemon_ids: vec![],
                 generation: 1,
@@ -1113,6 +1350,10 @@ mod tests {
                 uv: false,
                 ready_barrier_released: false,
                 barrier_exited_before_subscribe: Vec::new(),
+                build_id: None,
+                session_id: None,
+                local_working_dir: None,
+                write_events_to: None,
             };
             store.put_dataflow(&empty_record).unwrap();
             store.put_dataflow(&rich_record).unwrap();
@@ -1265,6 +1506,12 @@ mod tests {
         assert_eq!(loaded.created_at, 100);
         assert_eq!(loaded.updated_at, 200);
         assert!(loaded.user_configs_yaml.is_empty());
+        // No launch-context row in a v5 store: recovery falls back to a
+        // fresh session, as before dora-rs/dora#3709.
+        assert_eq!(loaded.build_id, None);
+        assert_eq!(loaded.session_id, None);
+        assert_eq!(loaded.local_working_dir, None);
+        assert_eq!(loaded.write_events_to, None);
         assert_eq!(store.list_dataflows().unwrap().len(), 1);
     }
 
@@ -1500,6 +1747,10 @@ mod tests {
                     uv: false,
                     ready_barrier_released: true,
                     barrier_exited_before_subscribe: Vec::new(),
+                    build_id: None,
+                    session_id: None,
+                    local_working_dir: None,
+                    write_events_to: None,
                 })
                 .unwrap();
             store
@@ -2175,6 +2426,10 @@ mod tests {
             uv: false,
             ready_barrier_released: false,
             barrier_exited_before_subscribe: Vec::new(),
+            build_id: None,
+            session_id: None,
+            local_working_dir: None,
+            write_events_to: None,
             generation: 1,
             created_at: 1,
             updated_at: 1,
