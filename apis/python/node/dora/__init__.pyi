@@ -152,6 +152,10 @@ class Node:
     def node_config(self) -> dict:
         """Returns the node configuration."""
 
+    def user_config(self) -> typing.Any:
+        """Returns the arbitrary `config:` block declared on this node in the
+        dataflow YAML, or `None` if the node has no `config:` key."""
+
     def recv_async(self, timeout: float = None) -> dict:
         """`.recv_async()` gives you the next input that the node has received asynchronously.
         It does not blocks until the next event becomes available.

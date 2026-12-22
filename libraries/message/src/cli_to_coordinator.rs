@@ -399,71 +399,200 @@ mod tests {
 }
 
 impl ControlRequest {
-    /// Encode a JSON control request, keeping fallback commands beside the
-    /// strict descriptor. Use this at the WebSocket boundary to preserve the
-    /// stable Rust enum and its ordinary serde representation.
+    /// Encode a JSON control request, keeping fallback commands and per-node
+    /// `config:` blocks (as YAML text) beside the strict descriptor/node. Use
+    /// this at the WebSocket boundary to preserve the stable Rust enum and its
+    /// ordinary serde representation.
     pub fn to_wire_value(&self) -> Result<serde_json::Value, serde_json::Error> {
-        let mut value = serde_json::to_value(self)?;
-        let (kind, dataflow) = match self {
-            Self::Build { dataflow, .. } => ("Build", dataflow),
-            Self::Start { dataflow, .. } => ("Start", dataflow),
-            _ => return Ok(value),
-        };
-        let fallbacks = dataflow.path_fallbacks();
-        if !fallbacks.is_empty() {
-            let payload = value
-                .get_mut(kind)
-                .and_then(serde_json::Value::as_object_mut)
-                .ok_or_else(|| {
-                    <serde_json::Error as serde::ser::Error>::custom(
-                        "invalid control request shape",
-                    )
+        match self {
+            Self::Build { dataflow, .. } | Self::Start { dataflow, .. } => {
+                let mut value = serde_json::to_value(self)?;
+                let kind = match self {
+                    Self::Build { .. } => "Build",
+                    Self::Start { .. } => "Start",
+                    _ => unreachable!(),
+                };
+                let fallbacks = dataflow.path_fallbacks();
+                let user_configs = dataflow
+                    .user_configs_yaml()
+                    .map_err(serde::ser::Error::custom)?;
+                if !fallbacks.is_empty() || !user_configs.is_empty() {
+                    let payload = value
+                        .get_mut(kind)
+                        .and_then(serde_json::Value::as_object_mut)
+                        .ok_or_else(|| {
+                            <serde_json::Error as serde::ser::Error>::custom(
+                                "invalid control request shape",
+                            )
+                        })?;
+                    if !fallbacks.is_empty() {
+                        payload.insert("path_fallbacks".into(), serde_json::to_value(fallbacks)?);
+                    }
+                    if !user_configs.is_empty() {
+                        payload.insert("user_configs".into(), serde_json::to_value(user_configs)?);
+                    }
+                }
+                Ok(value)
+            }
+            Self::AddNode { dataflow_id, node } => {
+                let yaml = node
+                    .config
+                    .as_ref()
+                    .map(|c| c.to_yaml_text().map_err(serde::ser::Error::custom))
+                    .transpose()?;
+                let mut stripped_node = node.clone();
+                stripped_node.path_fallback = None;
+                stripped_node.config = None;
+                let mut value = serde_json::to_value(&Self::AddNode {
+                    dataflow_id: *dataflow_id,
+                    node: stripped_node,
                 })?;
-            payload.insert("path_fallbacks".into(), serde_json::to_value(fallbacks)?);
+                if let Some(yaml) = yaml {
+                    let payload = value
+                        .get_mut("AddNode")
+                        .and_then(serde_json::Value::as_object_mut)
+                        .ok_or_else(|| {
+                            <serde_json::Error as serde::ser::Error>::custom(
+                                "invalid control request shape",
+                            )
+                        })?;
+                    payload.insert("user_config".into(), serde_json::Value::String(yaml));
+                }
+                Ok(value)
+            }
+            Self::ReplaceNode {
+                dataflow_id,
+                node,
+                grace_duration,
+            } => {
+                let yaml = node
+                    .config
+                    .as_ref()
+                    .map(|c| c.to_yaml_text().map_err(serde::ser::Error::custom))
+                    .transpose()?;
+                let mut stripped_node = node.clone();
+                stripped_node.path_fallback = None;
+                stripped_node.config = None;
+                let mut value = serde_json::to_value(&Self::ReplaceNode {
+                    dataflow_id: *dataflow_id,
+                    node: stripped_node,
+                    grace_duration: *grace_duration,
+                })?;
+                if let Some(yaml) = yaml {
+                    let payload = value
+                        .get_mut("ReplaceNode")
+                        .and_then(serde_json::Value::as_object_mut)
+                        .ok_or_else(|| {
+                            <serde_json::Error as serde::ser::Error>::custom(
+                                "invalid control request shape",
+                            )
+                        })?;
+                    payload.insert("user_config".into(), serde_json::Value::String(yaml));
+                }
+                Ok(value)
+            }
+            _ => serde_json::to_value(self),
         }
-        Ok(value)
     }
 
-    /// Decode a JSON control request and restore its optional fallback map.
-    /// Unknown node ids, malformed maps and conflicting values are request
-    /// errors; the coordinator's normal descriptor validation checks the names
-    /// and node kinds before building or starting anything.
+    /// Decode a JSON control request and restore its optional fallback map and
+    /// per-node `config:` YAML blocks. Unknown node ids, malformed maps and
+    /// conflicting values are request errors; the coordinator's normal
+    /// descriptor validation checks the names and node kinds before building or
+    /// starting anything.
     pub fn from_wire_value(mut value: serde_json::Value) -> Result<Self, serde_json::Error> {
-        let metadata = value
-            .as_object_mut()
-            .and_then(|map| match map.iter_mut().next() {
-                Some((kind, payload)) if kind == "Build" || kind == "Start" => payload
-                    .as_object_mut()
-                    .and_then(|payload| payload.remove("path_fallbacks")),
-                _ => None,
-            });
-        let fallbacks: BTreeMap<NodeId, String> = match metadata {
+        let mut path_fallbacks_raw = None;
+        let mut user_configs_raw = None;
+        let mut single_user_config_raw = None;
+        if let Some(map) = value.as_object_mut()
+            && let Some((kind, payload)) = map.iter_mut().next()
+            && let Some(payload) = payload.as_object_mut()
+        {
+            if kind == "Build" || kind == "Start" {
+                path_fallbacks_raw = payload.remove("path_fallbacks");
+                user_configs_raw = payload.remove("user_configs");
+            } else if kind == "AddNode" || kind == "ReplaceNode" {
+                single_user_config_raw = payload.remove("user_config");
+            }
+        }
+        let fallbacks: BTreeMap<NodeId, String> = match path_fallbacks_raw {
             Some(metadata) => serde_json::from_value(metadata)?,
             None => BTreeMap::new(),
         };
+        let user_configs: BTreeMap<NodeId, String> = match user_configs_raw {
+            Some(metadata) => serde_json::from_value(metadata)?,
+            None => BTreeMap::new(),
+        };
+        let single_user_config: Option<String> = match single_user_config_raw {
+            Some(metadata) => Some(serde_json::from_value(metadata)?),
+            None => None,
+        };
         let mut request: Self = serde_json::from_value(value)?;
-        if let Self::Build { dataflow, .. } | Self::Start { dataflow, .. } = &mut request {
-            for (id, fallback) in fallbacks {
-                let node = dataflow
-                    .nodes
-                    .iter_mut()
-                    .find(|node| node.id == id)
-                    .ok_or_else(|| {
-                        <serde_json::Error as serde::de::Error>::custom(format!(
-                            "path fallback refers to unknown node `{id}`"
-                        ))
-                    })?;
-                if node
-                    .path_fallback
-                    .as_ref()
-                    .is_some_and(|existing| existing != &fallback)
-                {
-                    return Err(<serde_json::Error as serde::de::Error>::custom(format!(
-                        "conflicting path fallbacks for node `{id}`"
-                    )));
+        match &mut request {
+            Self::Build { dataflow, .. } | Self::Start { dataflow, .. } => {
+                for (id, fallback) in fallbacks {
+                    let node = dataflow
+                        .nodes
+                        .iter_mut()
+                        .find(|node| node.id == id)
+                        .ok_or_else(|| {
+                            <serde_json::Error as serde::de::Error>::custom(format!(
+                                "path fallback refers to unknown node `{id}`"
+                            ))
+                        })?;
+                    if node
+                        .path_fallback
+                        .as_ref()
+                        .is_some_and(|existing| existing != &fallback)
+                    {
+                        return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+                            "conflicting path fallbacks for node `{id}`"
+                        )));
+                    }
+                    node.path_fallback = Some(fallback);
                 }
-                node.path_fallback = Some(fallback);
+                for (id, yaml) in user_configs {
+                    let config = crate::descriptor::NodeUserConfig::from_yaml_text(&yaml)
+                        .map_err(serde::de::Error::custom)?;
+                    let node = dataflow
+                        .nodes
+                        .iter_mut()
+                        .find(|node| node.id == id)
+                        .ok_or_else(|| {
+                            <serde_json::Error as serde::de::Error>::custom(format!(
+                                "user config refers to unknown node `{id}`"
+                            ))
+                        })?;
+                    if node
+                        .config
+                        .as_ref()
+                        .is_some_and(|existing| existing != &config)
+                    {
+                        return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+                            "conflicting user configs for node `{id}`"
+                        )));
+                    }
+                    node.config = Some(config);
+                }
             }
+            Self::AddNode { node, .. } | Self::ReplaceNode { node, .. } => {
+                if let Some(yaml) = single_user_config {
+                    let config = crate::descriptor::NodeUserConfig::from_yaml_text(&yaml)
+                        .map_err(serde::de::Error::custom)?;
+                    if node
+                        .config
+                        .as_ref()
+                        .is_some_and(|existing| existing != &config)
+                    {
+                        return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+                            "conflicting user configs for node `{}`",
+                            node.id
+                        )));
+                    }
+                    node.config = Some(config);
+                }
+            }
+            _ => {}
         }
         Ok(request)
     }
@@ -622,5 +751,120 @@ mod path_fallback_tests {
                 .unwrap()["dataflow"]["nodes"][0]["path_fallback"] = "other".into();
             assert!(ControlRequest::from_wire_value(conflicting).is_err());
         }
+    }
+
+    #[test]
+    fn user_configs_are_outside_control_request_descriptor_and_keep_yaml_fidelity() {
+        let rich_yaml = "{ gain: .nan, limit: -.inf, tagged: !secret abc, 1: numeric-key }";
+        let config = crate::descriptor::NodeUserConfig::from_yaml_text(rich_yaml).unwrap();
+        let mut node = Node::new("worker".parse().unwrap());
+        node.path = Some("./worker".into());
+        node.config = Some(config.clone());
+        let dataflow = Descriptor::new(vec![node.clone()]);
+
+        for request in [
+            ControlRequest::Build {
+                session_id: SessionId::generate(),
+                dataflow: dataflow.clone(),
+                git_sources: BTreeMap::new(),
+                prev_git_sources: BTreeMap::new(),
+                local_working_dir: None,
+                uv: false,
+            },
+            ControlRequest::Start {
+                build_id: None,
+                session_id: SessionId::generate(),
+                dataflow: dataflow.clone(),
+                name: None,
+                local_working_dir: None,
+                uv: false,
+                write_events_to: None,
+            },
+        ] {
+            let value = request.to_wire_value().unwrap();
+            let payload = value.as_object().unwrap().values().next().unwrap();
+            assert!(
+                payload["dataflow"]["nodes"][0].get("config").is_none(),
+                "config must be stripped from wire dataflow: {payload}"
+            );
+            assert!(payload["user_configs"]["worker"].is_string());
+
+            let wire = serde_json::to_vec(&value).unwrap();
+            let decoded =
+                ControlRequest::from_wire_value(serde_json::from_slice(&wire).unwrap()).unwrap();
+            let (ControlRequest::Build { dataflow, .. } | ControlRequest::Start { dataflow, .. }) =
+                decoded
+            else {
+                unreachable!()
+            };
+            assert_eq!(dataflow.nodes[0].config.as_ref(), Some(&config));
+        }
+
+        for request in [
+            ControlRequest::AddNode {
+                dataflow_id: Uuid::new_v4(),
+                node: node.clone(),
+            },
+            ControlRequest::ReplaceNode {
+                dataflow_id: Uuid::new_v4(),
+                node: node.clone(),
+                grace_duration: None,
+            },
+        ] {
+            let value = request.to_wire_value().unwrap();
+            let payload = value.as_object().unwrap().values().next().unwrap();
+            assert!(
+                payload["node"].get("config").is_none(),
+                "config must be stripped from wire node: {payload}"
+            );
+            assert!(payload["user_config"].is_string());
+
+            let wire = serde_json::to_vec(&value).unwrap();
+            let decoded =
+                ControlRequest::from_wire_value(serde_json::from_slice(&wire).unwrap()).unwrap();
+            let (ControlRequest::AddNode { node, .. } | ControlRequest::ReplaceNode { node, .. }) =
+                decoded
+            else {
+                unreachable!()
+            };
+            assert_eq!(node.config.as_ref(), Some(&config));
+        }
+    }
+
+    #[test]
+    fn malformed_user_config_metadata_is_a_decode_error() {
+        let mut node = Node::new("worker".parse().unwrap());
+        node.path = Some("./worker".into());
+        node.config = Some(crate::descriptor::NodeUserConfig::from_yaml_text("rate: 10").unwrap());
+        let start = ControlRequest::Start {
+            build_id: None,
+            session_id: SessionId::generate(),
+            dataflow: Descriptor::new(vec![node.clone()]),
+            name: None,
+            local_working_dir: None,
+            uv: false,
+            write_events_to: None,
+        };
+        let original = start.to_wire_value().unwrap();
+        for metadata in [
+            serde_json::json!({"missing": "rate: 10"}),
+            serde_json::json!({"worker": 42}),
+            serde_json::Value::Null,
+        ] {
+            let mut value = original.clone();
+            value["Start"]["user_configs"] = metadata;
+            assert!(ControlRequest::from_wire_value(value).is_err());
+        }
+        let mut conflicting = original;
+        conflicting["Start"]["dataflow"]["nodes"][0]["config"] = serde_json::json!({"rate": 20});
+        assert!(ControlRequest::from_wire_value(conflicting).is_err());
+
+        let add = ControlRequest::AddNode {
+            dataflow_id: Uuid::new_v4(),
+            node,
+        };
+        let mut add_conflict = add.to_wire_value().unwrap();
+        add_conflict["AddNode"]["node"]["config"] = serde_json::json!({"rate": 20});
+        assert!(ControlRequest::from_wire_value(add_conflict).is_err());
     }
 }

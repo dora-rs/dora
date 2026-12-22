@@ -687,10 +687,10 @@ pub(crate) async fn build_dataflow(
             nodes_on_machine: nodes_on_daemon.iter().cloned().collect(),
             uv,
         };
-        let message = serde_json::to_vec(&Timestamped {
-            inner: DaemonCoordinatorEvent::Build(build_command),
-            timestamp: clock.new_timestamp(),
-        })?;
+        let include_user_configs = daemon_connections.supports_node_config(daemon_id);
+        let message = build_command
+            .encode_timestamped_event(clock.new_timestamp(), include_user_configs)
+            .wrap_err("failed to encode build command")?;
 
         let daemon_connection = daemon_connections
             .get_mut(daemon_id)

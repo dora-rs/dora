@@ -295,6 +295,170 @@ pub struct BuildDataflowNodes {
     pub uv: bool,
 }
 
+impl BuildDataflowNodes {
+    /// Encode a `Timestamped<DaemonCoordinatorEvent::Build(self)>` JSON payload.
+    ///
+    /// When `include_user_configs` is `true`, per-node `config:` blocks for
+    /// nodes in `self.nodes_on_machine` are attached as a YAML map alongside
+    /// the stripped `dataflow_descriptor` so the target daemon can validate
+    /// cloned `git:` manifests without exposing configs to other daemons or
+    /// sending unknown `Node::config` fields to older 1.2 daemons.
+    ///
+    /// Serializes directly via `serde_json::to_vec` (never through
+    /// `serde_json::Value`) to preserve `u128` fidelity for `uhlc::ID`.
+    #[doc(hidden)]
+    pub fn encode_timestamped_event(
+        &self,
+        timestamp: uhlc::Timestamp,
+        include_user_configs: bool,
+    ) -> Result<Vec<u8>, serde_json::Error> {
+        let mut user_configs: BTreeMap<NodeId, String> = BTreeMap::new();
+        if include_user_configs {
+            for node in &self.dataflow_descriptor.nodes {
+                if self.nodes_on_machine.contains(&node.id)
+                    && let Some(config) = &node.config
+                {
+                    let yaml = config.to_yaml_text().map_err(serde::ser::Error::custom)?;
+                    user_configs.insert(node.id.clone(), yaml);
+                }
+            }
+        }
+        if user_configs.is_empty() {
+            #[derive(serde::Serialize)]
+            enum PlainBuild<'a> {
+                Build(&'a BuildDataflowNodes),
+            }
+            return serde_json::to_vec(&Timestamped {
+                inner: PlainBuild::Build(self),
+                timestamp,
+            });
+        }
+
+        #[derive(serde::Serialize)]
+        struct WireBuild<'a> {
+            build_id: BuildId,
+            session_id: SessionId,
+            local_working_dir: &'a Option<PathBuf>,
+            git_sources: &'a BTreeMap<NodeId, GitSource>,
+            prev_git_sources: &'a BTreeMap<NodeId, GitSource>,
+            #[serde(serialize_with = "crate::descriptor::serialize_without_path_fallback")]
+            dataflow_descriptor: &'a Descriptor,
+            nodes_on_machine: &'a BTreeSet<NodeId>,
+            uv: bool,
+            user_configs: BTreeMap<NodeId, String>,
+        }
+        #[derive(serde::Serialize)]
+        enum WireBuildEvent<'a> {
+            Build(WireBuild<'a>),
+        }
+        serde_json::to_vec(&Timestamped {
+            inner: WireBuildEvent::Build(WireBuild {
+                build_id: self.build_id,
+                session_id: self.session_id,
+                local_working_dir: &self.local_working_dir,
+                git_sources: &self.git_sources,
+                prev_git_sources: &self.prev_git_sources,
+                dataflow_descriptor: &self.dataflow_descriptor,
+                nodes_on_machine: &self.nodes_on_machine,
+                uv: self.uv,
+                user_configs,
+            }),
+            timestamp,
+        })
+    }
+
+    /// Restore optional per-node `user_configs` sent alongside a `Build`
+    /// command inside a raw coordinator WS envelope (`{"params": {"inner": {"Build": {"user_configs": ...}}}}`).
+    ///
+    /// Parses only the `user_configs` overlay so `u128` timestamps in the outer
+    /// envelope are untouched.
+    #[doc(hidden)]
+    pub fn restore_user_configs_from_ws_json(&mut self, ws_json: &str) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        struct BuildOverlay {
+            #[serde(default)]
+            user_configs: BTreeMap<NodeId, String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct InnerOverlay {
+            #[serde(rename = "Build", default)]
+            build: Option<BuildOverlay>,
+        }
+        #[derive(serde::Deserialize)]
+        struct ParamsOverlay {
+            inner: InnerOverlay,
+        }
+        #[derive(serde::Deserialize)]
+        struct EnvelopeOverlay {
+            params: ParamsOverlay,
+        }
+
+        let overlay: EnvelopeOverlay = serde_json::from_str(ws_json)
+            .map_err(|err| format!("failed to parse build user_configs overlay: {err}"))?;
+        let Some(build_overlay) = overlay.params.inner.build else {
+            return Ok(());
+        };
+        self.apply_user_configs_yaml(&build_overlay.user_configs)
+    }
+
+    /// Decode a bare `Timestamped<DaemonCoordinatorEvent::Build(_)>` JSON
+    /// payload produced by [`Self::encode_timestamped_event`], restoring any
+    /// attached `user_configs` onto `dataflow_descriptor.nodes`.
+    #[doc(hidden)]
+    pub fn decode_timestamped_event(
+        bytes: &[u8],
+    ) -> Result<Timestamped<DaemonCoordinatorEvent>, serde_json::Error> {
+        let mut event: Timestamped<DaemonCoordinatorEvent> = serde_json::from_slice(bytes)?;
+        if let DaemonCoordinatorEvent::Build(ref mut build) = event.inner {
+            #[derive(serde::Deserialize)]
+            struct BuildOverlay {
+                #[serde(default)]
+                user_configs: BTreeMap<NodeId, String>,
+            }
+            #[derive(serde::Deserialize)]
+            struct InnerOverlay {
+                #[serde(rename = "Build", default)]
+                build: Option<BuildOverlay>,
+            }
+            #[derive(serde::Deserialize)]
+            struct TimestampedOverlay {
+                inner: InnerOverlay,
+            }
+            let overlay: TimestampedOverlay = serde_json::from_slice(bytes)?;
+            if let Some(build_overlay) = overlay.inner.build {
+                build
+                    .apply_user_configs_yaml(&build_overlay.user_configs)
+                    .map_err(serde::de::Error::custom)?;
+            }
+        }
+        Ok(event)
+    }
+
+    fn apply_user_configs_yaml(
+        &mut self,
+        user_configs: &BTreeMap<NodeId, String>,
+    ) -> Result<(), String> {
+        for (node_id, yaml) in user_configs {
+            if !self.nodes_on_machine.contains(node_id) {
+                continue;
+            }
+            if let Some(node) = self
+                .dataflow_descriptor
+                .nodes
+                .iter_mut()
+                .find(|n| &n.id == node_id)
+            {
+                let parsed =
+                    crate::descriptor::NodeUserConfig::from_yaml_text(yaml).map_err(|err| {
+                        format!("invalid user_config YAML for node `{node_id}`: {err}")
+                    })?;
+                node.config = Some(parsed);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct SpawnDataflowNodes {
     pub build_id: Option<BuildId>,
@@ -406,5 +570,164 @@ mod path_fallback_tests {
             panic!("expected a custom node");
         };
         assert_eq!(custom.path_fallback.as_deref(), Some("worker"));
+    }
+
+    #[test]
+    fn daemon_wire_descriptor_strips_config_while_resolved_node_preserves_yaml() {
+        let id: NodeId = "worker".parse().unwrap();
+        let rich = crate::descriptor::NodeUserConfig::from_yaml_text(
+            "{ gain: .nan, limit: -.inf, tagged: !secret abc, 1: numeric-key }",
+        )
+        .unwrap();
+        let mut node = Node::new(id.clone());
+        node.path = Some("./worker".into());
+        node.config = Some(rich.clone());
+        let descriptor = Descriptor::new(vec![node.clone()]);
+
+        let custom = CustomNode::new("./worker".into());
+        let mut resolved = ResolvedNode::new(id.clone(), CoreNodeKind::Custom(custom));
+        resolved.config = Some(rich.clone());
+
+        let spawn = SpawnDataflowNodes {
+            build_id: None,
+            session_id: SessionId::generate(),
+            dataflow_id: DataflowId::from(uuid::Uuid::new_v4()),
+            local_working_dir: None,
+            nodes: BTreeMap::from([(id.clone(), resolved.clone())]),
+            dataflow_descriptor: descriptor.clone(),
+            spawn_nodes: BTreeSet::from([id.clone()]),
+            uv: false,
+            write_events_to: None,
+            artifact_base_url: None,
+        };
+        let build = BuildDataflowNodes {
+            build_id: BuildId::generate(),
+            session_id: SessionId::generate(),
+            local_working_dir: None,
+            git_sources: BTreeMap::new(),
+            prev_git_sources: BTreeMap::new(),
+            dataflow_descriptor: descriptor.clone(),
+            nodes_on_machine: BTreeSet::new(),
+            uv: false,
+        };
+        let mut wire_unresolved_node = node;
+        wire_unresolved_node.config = None;
+        let replace = DaemonCoordinatorEvent::ReplaceNode {
+            dataflow_id: DataflowId::from(uuid::Uuid::new_v4()),
+            node: resolved.clone(),
+            unresolved_node: wire_unresolved_node,
+            uv: false,
+            grace_duration: None,
+        };
+
+        let spawn_json = serde_json::to_value(&spawn).unwrap();
+        let build_json = serde_json::to_value(&build).unwrap();
+        let replace_json = serde_json::to_value(&replace).unwrap();
+
+        assert!(
+            spawn_json["dataflow_descriptor"]["nodes"][0]
+                .get("config")
+                .is_none()
+        );
+        assert!(
+            build_json["dataflow_descriptor"]["nodes"][0]
+                .get("config")
+                .is_none()
+        );
+        assert!(
+            replace_json["ReplaceNode"]["unresolved_node"]
+                .get("config")
+                .is_none()
+        );
+
+        let decoded_spawn: SpawnDataflowNodes = serde_json::from_value(spawn_json).unwrap();
+        assert_eq!(decoded_spawn.nodes[&id].config.as_ref(), Some(&rich));
+
+        let decoded_replace: DaemonCoordinatorEvent = serde_json::from_value(replace_json).unwrap();
+        let DaemonCoordinatorEvent::ReplaceNode {
+            node: decoded_node,
+            unresolved_node,
+            ..
+        } = decoded_replace
+        else {
+            panic!("expected ReplaceNode");
+        };
+        assert_eq!(decoded_node.config.as_ref(), Some(&rich));
+        assert_eq!(unresolved_node.config, None);
+    }
+
+    #[test]
+    fn build_event_carries_local_machine_user_configs_and_preserves_u128_hlc() {
+        let rich = crate::descriptor::NodeUserConfig::from_yaml_text(
+            "{ rate_hz: 100, timeout_s: .inf, secret: !tag abc }",
+        )
+        .unwrap();
+        let other_cfg =
+            crate::descriptor::NodeUserConfig::from_yaml_text("{ secret: other-machine }").unwrap();
+        let local_id: NodeId = "local_git".to_string().into();
+
+        let mut descriptor: Descriptor = serde_yaml::from_str(
+            "nodes:\n  - id: local_git\n    path: ./a\n  - id: remote_git\n    path: ./b\n",
+        )
+        .unwrap();
+        descriptor.nodes[0].config = Some(rich.clone());
+        descriptor.nodes[1].config = Some(other_cfg);
+
+        let build = BuildDataflowNodes {
+            build_id: BuildId::generate(),
+            session_id: SessionId::generate(),
+            local_working_dir: None,
+            git_sources: BTreeMap::new(),
+            prev_git_sources: BTreeMap::new(),
+            dataflow_descriptor: descriptor,
+            nodes_on_machine: BTreeSet::from([local_id.clone()]),
+            uv: false,
+        };
+
+        let ts = uhlc::HLC::default().new_timestamp();
+
+        // Legacy daemon (`include_user_configs = false`): no `user_configs` on wire.
+        let legacy_bytes = build.encode_timestamped_event(ts, false).unwrap();
+        let legacy_str = String::from_utf8(legacy_bytes).unwrap();
+        assert!(!legacy_str.contains("user_configs"));
+        assert!(!legacy_str.contains("other-machine"));
+
+        // Capable daemon (`include_user_configs = true`): carries ONLY local
+        // machine's node configs, keeps `dataflow_descriptor` stripped, and
+        // preserves `uhlc::Timestamp`.
+        let wire_bytes = build.encode_timestamped_event(ts, true).unwrap();
+        let wire_str = String::from_utf8(wire_bytes.clone()).unwrap();
+        assert!(wire_str.contains("user_configs"));
+        assert!(!wire_str.contains("other-machine"));
+
+        let decoded = BuildDataflowNodes::decode_timestamped_event(&wire_bytes).unwrap();
+        assert_eq!(decoded.timestamp, ts);
+        let DaemonCoordinatorEvent::Build(decoded_build) = decoded.inner else {
+            panic!("expected Build event");
+        };
+        assert_eq!(
+            decoded_build.dataflow_descriptor.nodes[0].config.as_ref(),
+            Some(&rich)
+        );
+        assert_eq!(decoded_build.dataflow_descriptor.nodes[1].config, None);
+
+        // WS envelope overlay path used by `binaries/daemon/src/coordinator.rs`.
+        let ws_envelope = format!(
+            r#"{{"id":"00000000-0000-0000-0000-000000000001","method":"daemon_command","params":{wire_str}}}"#
+        );
+        let mut plain: Timestamped<DaemonCoordinatorEvent> =
+            serde_json::from_slice(&wire_bytes).unwrap();
+        let DaemonCoordinatorEvent::Build(ref mut plain_build) = plain.inner else {
+            panic!("expected Build");
+        };
+        assert_eq!(plain_build.dataflow_descriptor.nodes[0].config, None);
+        plain_build
+            .restore_user_configs_from_ws_json(&ws_envelope)
+            .unwrap();
+        assert_eq!(
+            plain_build.dataflow_descriptor.nodes[0].config.as_ref(),
+            Some(&rich)
+        );
+        assert_eq!(plain_build.dataflow_descriptor.nodes[1].config, None);
     }
 }
