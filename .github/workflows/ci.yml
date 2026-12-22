@@ -423,6 +423,10 @@ jobs:
             echo "$out" | grep -q "$id" \
               || { echo "ERROR: graph output missing node '$id'"; exit 1; }
           done
+          # The paste hint belongs on stderr, so `> graph.mmd` stays valid Mermaid.
+          if grep -q 'mermaid.live' <<<"$out"; then
+            echo "ERROR: dora graph --mermaid printed its hint to stdout"; exit 1
+          fi
       # Offline shell-completion generation must emit a non-empty script.
       # Guards against clap_complete wiring regressions (#1800 A2).
       # Use a here-string instead of `echo "$out" | grep -q`: under
