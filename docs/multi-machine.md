@@ -244,7 +244,12 @@ dora daemon --coordinator-addr 203.0.113.10 --machine-id robot --zenoh-config-ov
 
 The overlay file is JSON5, the format of zenoh's own configuration. The `connect.endpoints` and `listen.endpoints` lists in the overlay are *added* to the endpoints that dora computes. Every other key, such as `region_name`, replaces dora's value. The overlay applies to the daemon and to all nodes that the daemon starts. (Setting `DORA_ZENOH_CONFIG_OVERLAY` in the daemon's environment has the same effect.) This is what puts the nodes of a network into the same region as their daemon. All daemons of one network use the same overlay file, and every region name used in an overlay must be listed in the router config. Do not use `ZENOH_CONFIG` for this. It replaces dora's whole configuration, including the direct connections between nodes on the same machine, so even local data would go through the router. Setting both is an error.
 
-`dora topic echo`, `hz` and `info` read node outputs straight from the daemons' zenoh sessions (see [the topic data channel](websocket-topic-data-channel.md#direct-subscriptions)). The CLI applies only its *own* `ZENOH_CONFIG` or `DORA_ZENOH_CONFIG_OVERLAY`. It cannot see an overlay that a daemon got through `--zenoh-config-overlay`. If that overlay sets a zenoh `namespace`, authentication or access control, set `DORA_ZENOH_CONFIG_OVERLAY` to the same file where you run `dora topic`. Otherwise the CLI connects but receives nothing, and it does not fall back to the coordinator relay: `topic echo` waits with a hint that names `DORA_TOPIC_DIRECT=off`, and `hz` and `info` show no messages. `DORA_TOPIC_DIRECT=off` makes these commands use the relay.
+`dora topic echo`, `hz` and `info` read node outputs straight from the daemons' zenoh sessions (see [the topic data channel](websocket-topic-data-channel.md#direct-subscriptions)). The CLI applies only its *own* `ZENOH_CONFIG` or `DORA_ZENOH_CONFIG_OVERLAY`. It cannot see an overlay that a daemon got through `--zenoh-config-overlay`. If that overlay sets anything the CLI needs to reach the daemons, set `DORA_ZENOH_CONFIG_OVERLAY` to the same file where you run `dora topic`. What happens otherwise depends on the setting:
+
+- **Authentication or TLS:** the CLI's connection to the daemon fails, and the CLI falls back to the coordinator relay. The commands work, but the data goes through the coordinator.
+- **A `namespace` or access control:** the CLI connects but receives nothing, and it does not fall back. The commands end with a hint that names `DORA_TOPIC_DIRECT=off` (`topic echo` shows it after a few seconds without data).
+
+`DORA_TOPIC_DIRECT=off` makes these commands use the relay.
 
 Dataflows are started as usual, from any machine that can reach the coordinator:
 

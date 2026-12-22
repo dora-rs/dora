@@ -170,17 +170,7 @@ fn inspect(
                     break;
                 }
                 if !hint_shown {
-                    eprintln!(
-                        "{}: no topic data received during the wait window. Ensure `debug.enable_debug_inspection: true` is enabled on the dataflow.",
-                        "hint".yellow().bold(),
-                    );
-                    // A nil id: the data is read straight from zenoh.
-                    if subscription_id.is_nil() {
-                        eprintln!(
-                            "{}: if it is, set `DORA_TOPIC_DIRECT=off` to read the topic through the coordinator instead.",
-                            "hint".yellow().bold(),
-                        );
-                    }
+                    super::print_no_data_hint(subscription_id);
                     hint_shown = true;
                 }
                 continue;

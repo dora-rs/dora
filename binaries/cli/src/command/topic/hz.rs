@@ -86,7 +86,7 @@ impl Executable for Hz {
             .map(|t| (t.node_id.clone(), t.data_id.clone()))
             .collect();
 
-        let (_subscription_id, data_rx) = session.subscribe_topics_direct(
+        let (subscription_id, data_rx) = session.subscribe_topics_direct(
             dataflow_id,
             ws_topics,
             crate::ws_client::TopicBufferLimits::LIVE,
@@ -97,6 +97,7 @@ impl Executable for Hz {
         if let Some(secs) = self.duration {
             let result = run_hz_oneshot(self.window, topics, &descriptor, data_rx, secs);
             dropped.report();
+            super::hint_if_no_data(&dropped, subscription_id);
             return result;
         }
 
@@ -111,6 +112,7 @@ impl Executable for Hz {
         let result = run_hz(terminal, self.window, topics, &descriptor, data_rx);
         ratatui::restore();
         dropped.report();
+        super::hint_if_no_data(&dropped, subscription_id);
         result
     }
 }

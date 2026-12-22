@@ -189,10 +189,12 @@ zenoh, so their data doesn't pass through the coordinator. Their request sets
   do: the file named by `ZENOH_CONFIG`, or the `DORA_ZENOH_CONFIG_OVERLAY`
   overlay. TLS, authentication or a `namespace` set there therefore apply to the
   CLI too, when it runs with the same variables. An overlay a daemon was given
-  with `--zenoh-config-overlay` is not visible to the CLI: if it sets a
-  `namespace`, authentication or access control, the CLI needs
-  `DORA_ZENOH_CONFIG_OVERLAY` set to the same file, or it connects and receives
-  nothing, with no fallback to the relay. Client mode, the one endpoint,
+  with `--zenoh-config-overlay` is not visible to the CLI, which then needs
+  `DORA_ZENOH_CONFIG_OVERLAY` set to the same file. Without it, authentication
+  or TLS the CLI lacks makes its connection fail, and the CLI falls back to
+  the relay. A `namespace` or access control lets it connect but
+  receive nothing, with no fallback; the topic commands then hint at
+  `DORA_TOPIC_DIRECT=off`. Client mode, the one endpoint,
   no listener and no multicast are set on top of them, and the overlay's
   endpoint lists are left out.
 - It also subscribes to each output's control key. A message that takes the

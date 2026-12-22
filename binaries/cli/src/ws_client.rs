@@ -467,6 +467,8 @@ struct TopicBacklog {
     bytes: AtomicUsize,
     /// Frames dropped because the backlog was full.
     dropped: AtomicU64,
+    /// Frames handed to the receiver.
+    delivered: AtomicU64,
 }
 
 /// The session's end of a topic subscription.
@@ -497,7 +499,10 @@ impl TopicSubscriber {
             // Counted before the send, so the receiver never subtracts first.
             backlog.bytes.fetch_add(payload.len(), Ordering::Relaxed);
             match self.tx.try_send(Ok(payload.to_vec())) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    backlog.delivered.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
                 Err(std_mpsc::TrySendError::Full(_)) => {
                     backlog.bytes.fetch_sub(payload.len(), Ordering::Relaxed);
                 }
@@ -513,8 +518,8 @@ impl TopicSubscriber {
     }
 }
 
-/// A handle to a [`TopicReceiver`]'s drop count that outlives the receiver,
-/// e.g. after it was moved into a worker thread.
+/// A handle to a [`TopicReceiver`]'s drop and delivery counts that outlives
+/// the receiver, e.g. after it was moved into a worker thread.
 #[derive(Clone)]
 pub struct DroppedFrames(Arc<TopicBacklog>);
 
@@ -522,6 +527,11 @@ impl DroppedFrames {
     /// How many frames were dropped so far because the receiver fell behind.
     pub fn get(&self) -> u64 {
         self.0.dropped.load(Ordering::Relaxed)
+    }
+
+    /// How many frames were handed to the receiver so far.
+    pub fn delivered(&self) -> u64 {
+        self.0.delivered.load(Ordering::Relaxed)
     }
 
     /// Tell the user, on stderr, how many frames were dropped, if any.
@@ -1244,6 +1254,10 @@ mod tests {
             (0..TopicBufferLimits::LIVE.frames as u64).collect::<Vec<_>>()
         );
         assert_eq!(rx.dropped(), total - TopicBufferLimits::LIVE.frames as u64);
+        assert_eq!(
+            rx.dropped_frames().delivered(),
+            TopicBufferLimits::LIVE.frames as u64
+        );
 
         // Once the consumer catches up, frames flow again.
         dispatch_topic_frame(&mut subscribers, &topic_frame(sub_id, b"next"));

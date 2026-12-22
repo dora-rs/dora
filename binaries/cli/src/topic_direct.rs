@@ -361,9 +361,15 @@ mod tests {
         assert!(!on_coordinator_host(addr("192.168.1.5:6013"), local));
     }
 
-    /// End to end over a real zenoh link: a peer session stands in for the
-    /// daemon and publishes what a daemon and its node do, and the frames
-    /// that come out are the ones the relay would send.
+    /// End to end over real zenoh links: one peer session stands in for the
+    /// daemon and another for its node, linked to it as a node's session is,
+    /// and the frames that come out are the ones the relay would send.
+    ///
+    /// The node publishes its data and schema on its own session, and the
+    /// CLI's client session links only to the daemon's. So the daemon's
+    /// session has to forward the CLI's subscriptions and history queries to
+    /// the node and the node's samples back, which is what the direct path
+    /// relies on in a deployment.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn direct_frames_match_what_the_relay_sends() {
         use dora_message::metadata::{Parameter, SCHEMA_HASH, fnv1a};
@@ -392,9 +398,24 @@ mod tests {
             .unwrap();
         let daemon = zenoh::open(config).await.unwrap();
 
+        // A peer that dials the daemon's endpoint and listens on none, so its
+        // samples can reach the CLI only through the daemon's session.
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5(
+                "connect/endpoints",
+                &serde_json::to_string(&[&endpoint]).unwrap(),
+            )
+            .unwrap();
+        config.insert_json5("listen/endpoints", "[]").unwrap();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let node = zenoh::open(config).await.unwrap();
+
         // Published before the CLI subscribes: it must come from the history.
         let schema = b"SCHEMA-BLOCK".to_vec();
-        let schema_publisher = daemon
+        let schema_publisher = node
             .declare_publisher(zenoh_output_schema_topic(dataflow_id, &node_id, &output_id))
             .sample_miss_detection(MissDetectionConfig::default())
             .cache(CacheConfig::default())
@@ -438,8 +459,7 @@ mod tests {
                 "node frame: {from_node}, daemon-routed frame: {from_daemon}"
             );
             // What a node publishes: a startup marker and a schema-once batch.
-            daemon
-                .put(&data_topic, Vec::<u8>::new())
+            node.put(&data_topic, Vec::<u8>::new())
                 .attachment(attachment(&Metadata::startup_marker(clock.new_timestamp())))
                 .await
                 .unwrap();
@@ -448,8 +468,7 @@ mod tests {
                 SCHEMA_HASH.to_string(),
                 Parameter::Integer(fnv1a(&schema) as i64),
             );
-            daemon
-                .put(&data_topic, batch.clone())
+            node.put(&data_topic, batch.clone())
                 .attachment(attachment(&metadata))
                 .await
                 .unwrap();
