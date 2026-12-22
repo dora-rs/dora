@@ -18,7 +18,27 @@ impl Executable for Install {
              hint: reference the package in your dataflow YAML:\n\n    \
              - id: my-node\n      hub: <name>@<version-req>\n\n  \
              then `dora build dataflow.yml` fetches and builds it.\n  \
-             To pre-populate caches for offline use, see `dora hub fetch` (planned)."
+             To pre-populate caches for offline use, run `dora hub fetch dataflow.yml`."
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Install;
+    use crate::command::Executable;
+    use clap::CommandFactory;
+
+    #[test]
+    fn hint_points_at_the_existing_fetch_command() {
+        let error = Install { _args: Vec::new() }
+            .execute()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`dora hub fetch "), "{error}");
+        assert!(!error.contains("planned"), "{error}");
+        let cli = crate::Args::command();
+        let hub = cli.find_subcommand("hub").expect("dora hub");
+        assert!(hub.find_subcommand("fetch").is_some());
     }
 }
