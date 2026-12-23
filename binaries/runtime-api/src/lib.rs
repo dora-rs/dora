@@ -120,8 +120,9 @@ pub fn main(runner: impl OperatorRunner) -> eyre::Result<()> {
     // through it (see `SharedAllocator`, dora-rs/dora#2742).
     let allocator: SharedAllocator = Arc::new(OnceLock::new());
     let run_allocator = allocator.clone();
+    let tokio_handle = tokio_runtime.handle().clone();
     let main_task = std::thread::spawn(move || -> Result<()> {
-        tokio_runtime.block_on(run(
+        tokio_handle.block_on(run(
             operator_config,
             config,
             operator_events,

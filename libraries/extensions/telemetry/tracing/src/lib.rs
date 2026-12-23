@@ -153,6 +153,32 @@ fn with_target_default(
     filter
 }
 
+/// The `EnvFilter` for [`TracingBuilder::with_otlp_tracing`].
+fn otel_filter(env_log: &str) -> EnvFilter {
+    let mut filter_otel = with_target_default(
+        with_noisy_crates_off(EnvFilter::new("trace")),
+        env_log,
+        "dora_daemon",
+        "dora_daemon=debug",
+    );
+    // Timer root `"tick"` spans in `dora_daemon::running_dataflow` are emitted
+    // at `TRACE`; without this directive the `dora_daemon=debug` default
+    // disables them and strips `OPEN_TELEMETRY_CONTEXT` from every
+    // timer-triggered message. Respect explicit `RUST_LOG` overrides for
+    // `dora_daemon` or broader prefixes.
+    if !env_configures_target(env_log, "dora_daemon")
+        && broader_directive_for(env_log, "dora_daemon").is_none()
+    {
+        filter_otel = filter_otel.add_directive(directive("dora_daemon::running_dataflow=trace"));
+    }
+    // Keep zenoh's trace-level logs out of the OTLP export: they carry each
+    // message Debug-formatted, payload included, and formatting every payload
+    // on the hot path is prohibitive for large messages. Unconditional:
+    // unlike `dora_daemon` above, a `RUST_LOG` zenoh directive is
+    // deliberately not honoured on this layer.
+    filter_otel.add_directive(directive("zenoh=warn"))
+}
+
 /// The non-`RUST_LOG` side of [`TracingBuilder::with_stdout`]'s filter.
 fn stdout_filter(filter: &str, env_log: &str) -> EnvFilter {
     let parsed = with_noisy_crates_off(EnvFilter::builder().parse_lossy(filter));
@@ -319,29 +345,7 @@ impl TracingBuilder {
         self.guard = Some(guard);
         self.layers.push(MetricsLayer::new(meter_provider).boxed());
         let env_log = std::env::var("RUST_LOG").unwrap_or_default();
-        let mut filter_otel = with_target_default(
-            with_noisy_crates_off(EnvFilter::new("trace")),
-            &env_log,
-            "dora_daemon",
-            "dora_daemon=debug",
-        );
-        // Timer root `"tick"` spans in `dora_daemon::running_dataflow` are
-        // emitted at `TRACE`; without this directive the `dora_daemon=debug`
-        // default disables them and strips `OPEN_TELEMETRY_CONTEXT` from every
-        // timer-triggered message. Respect explicit `RUST_LOG` overrides for
-        // `dora_daemon` or broader prefixes.
-        if !env_configures_target(&env_log, "dora_daemon")
-            && broader_directive_for(&env_log, "dora_daemon").is_none()
-        {
-            filter_otel =
-                filter_otel.add_directive(directive("dora_daemon::running_dataflow=trace"));
-        }
-        // Keep zenoh's trace-level logs out of the OTLP export: they carry each
-        // message Debug-formatted, payload included, and formatting every payload
-        // on the hot path is prohibitive for large messages. Unconditional:
-        // unlike `dora_daemon` above, a `RUST_LOG` zenoh directive is
-        // deliberately not honoured on this layer.
-        filter_otel = filter_otel.add_directive(directive("zenoh=warn"));
+        let filter_otel = otel_filter(&env_log);
         self.layers.push(
             OpenTelemetryLayer::new(tracer)
                 .with_filter(filter_otel)
@@ -689,5 +693,31 @@ mod tests {
         ] {
             assert_eq!(broader(env_log), None, "{env_log}");
         }
+    }
+
+    #[test]
+    fn otel_filter_enables_daemon_running_dataflow_trace_by_default() {
+        let is_enabled = |env_log: &str, target: &'static str, level: Level| {
+            let filter = super::otel_filter(env_log);
+            let subscriber = tracing_subscriber::Registry::default()
+                .with(tracing_subscriber::layer::Identity::new().with_filter(filter));
+            tracing::subscriber::with_default(
+                subscriber,
+                || tracing::enabled!(target: target, level),
+            )
+        };
+
+        assert!(is_enabled(
+            "",
+            "dora_daemon::running_dataflow",
+            Level::TRACE
+        ));
+        assert!(!is_enabled("", "dora_daemon::log", Level::TRACE));
+        assert!(is_enabled("", "dora_daemon::log", Level::DEBUG));
+        assert!(!is_enabled(
+            "dora_daemon=info",
+            "dora_daemon::running_dataflow",
+            Level::TRACE
+        ));
     }
 }
