@@ -254,6 +254,8 @@ impl ProcessOperation {
                 }
 
                 #[cfg(windows)]
+                // SAFETY: `GenerateConsoleCtrlEvent` takes two integers and accesses
+                // no memory of ours.
                 unsafe {
                     let Some(pid) = child.id() else {
                         warn!("failed to get child process id");

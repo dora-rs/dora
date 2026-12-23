@@ -15,6 +15,17 @@ struct DoraContext {
     events: EventStream,
 }
 
+// The C header lets a context or an event move between threads (used by one
+// thread at a time), and lets several threads read the same event. The SAFETY
+// comments below rely on these bounds for that.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    const fn assert_sync<T: Sync>() {}
+    assert_send::<DoraContext>();
+    assert_send::<Event>();
+    assert_sync::<Event>();
+};
+
 /// Initializes a dora context from the environment variables that were set by
 /// the dora-coordinator.
 ///
@@ -68,7 +79,7 @@ pub unsafe extern "C" fn free_dora_context(context: *mut c_void) {
 /// Waits for the next incoming event for the node.
 ///
 /// Returns a pointer to the event on success. This pointer must not be used
-/// directly. Instead, use the `read_dora_event_*` functions to read out the
+/// directly. Instead, use the `read_dora_*` functions to read out the
 /// type and payload of the event. When the event is not needed anymore, use
 /// [`free_dora_event`] to free it again.
 ///
@@ -141,7 +152,8 @@ pub enum EventType {
 ///   [`dora_next_event`]. The event must be still valid, i.e., not
 ///   freed yet. The returned `out_ptr` must not be used after
 ///   freeing the `event`, since it points directly into the event's
-///   memory.
+///   memory. The bytes must not be modified: other threads may be reading
+///   the event.
 ///
 /// - `out_ptr` and `out_len` must be non-null, properly aligned, and valid
 ///   for writes of one `*const u8` and one `usize` respectively. They are
@@ -204,7 +216,8 @@ pub unsafe extern "C" fn read_dora_input_id(
 ///   [`dora_next_event`]. The event must be still valid, i.e., not
 ///   freed yet. The returned `out_ptr` must not be used after
 ///   freeing the `event`, since it points directly into the event's
-///   memory.
+///   memory. The bytes must not be modified: they may be shared memory that
+///   other nodes read too.
 ///
 /// - `out_ptr` and `out_len` must be non-null, properly aligned, and valid
 ///   for writes of one `*const u8` and one `usize` respectively. They are
@@ -319,7 +332,7 @@ pub unsafe extern "C" fn read_dora_input_timestamp(event: *const ()) -> core::ff
 /// as arguments. Each event pointer must be freed exactly once, and no other
 /// thread may be reading the event while it is freed. After
 /// freeing, the pointer and all derived pointers must not be used anymore.
-/// This also applies to the `read_dora_event_*` functions, which return
+/// This also applies to the `read_dora_input_*` functions, which return
 /// pointers into the original event structure.
 ///
 /// Like `free(NULL)`, passing a null pointer is a no-op.

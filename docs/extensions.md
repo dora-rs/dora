@@ -153,6 +153,6 @@ the capability implementations and the lifecycle call sites, and nothing else.
 That is the shape this seam exists to produce: an extension is a package that
 uses these operations, not a fork of the framework. The test for whether it is
 holding is mechanical — a default `cargo tree -p dora-daemon` contains no
-extension crate, and `dora-daemon` contains no `unsafe` beyond the seven
-platform sites in `shutdown.rs`, `running_dataflow.rs` and
+extension crate, and outside its tests `dora-daemon` contains no `unsafe` beyond the
+platform calls in `shutdown.rs`, `running_dataflow.rs` and
 `spawn/prepared.rs`.

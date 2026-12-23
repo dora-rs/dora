@@ -656,7 +656,7 @@ cargo install typos-cli
 - **Coverage** -- `cargo-llvm-cov` with diff-coverage gate (70% on PR-touched lines)
 - **Mutation testing** -- `cargo-mutants` against critical crates (library crates at package scope, binary crates with `test_workspace = true`)
 - **Property testing** -- `proptest` on wire-protocol types; catches edge cases unit tests miss
-- **Miri** -- UB detection on pure-Rust unsafe hotspots (e.g., `dora-core::metadata`)
+- **Miri** -- UB detection on pure-Rust unsafe hotspots (curated list in `scripts/qa/miri.sh`)
 - **SemVer check** -- `cargo-semver-checks` against the last git tag
 - **Breaking-change gate** -- every surface dora 1.x freezes, diffed against the last release tag: the C header, the cxx bridge, the dataflow YAML schema, the postcard wire format, the `dora` command, the Python floor, and the Rust API of the covered crates. Runs on every PR; the surface half needs no build (`make qa-breaking`)
 - **Adversarial LLM review** -- `scripts/qa/adversarial.sh` runs a *different* model on your diff to catch single-model blind spots (local today; CI pending API secret)

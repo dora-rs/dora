@@ -436,10 +436,9 @@ mod ffi {
 
         /// Send raw bytes on a named output from any thread.
         ///
-        /// Blocks until the node lock is free. If a previous send panicked
-        /// while holding the lock, the node is poisoned and every later call
-        /// fails with an error rather than reusing a possibly torn daemon
-        /// connection.
+        /// Blocks until the node lock is free. A panic inside a send aborts
+        /// the process, because cxx does not let panics unwind into C++, so a
+        /// possibly torn daemon connection is never reused.
         fn safe_send_output(
             sender: &SafeOutputSender,
             id: String,
@@ -1317,7 +1316,8 @@ fn clone_output_sender(sender: &Box<OutputSender>) -> Box<SafeOutputSender> {
     Box::new(SafeOutputSender(Arc::clone(&sender.0)))
 }
 
-/// The error a poisoned node lock reports to C++.
+/// The error returned for a poisoned node lock. C++ never sees it, because cxx
+/// aborts the process on a panic; it guards callers inside this crate.
 ///
 /// A panic while the lock was held can leave the daemon control channel
 /// mid-frame — a request written but its reply not yet consumed. Handing that

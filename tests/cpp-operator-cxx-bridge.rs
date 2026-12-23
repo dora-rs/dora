@@ -15,7 +15,7 @@
 //!   exported and loadable (catches link-time symbol regressions).
 //! * Passing a structurally-valid `FFI_ArrowArray` for Int32 (n_buffers = 2,
 //!   non-null buffers pointer, length = 1) with a null values slot causes
-//!   `arrow::ffi::from_ffi` to return `Err("null buffer at position 1")`,
+//!   `arrow::ffi::from_ffi` to return an error about the null buffer at position 1,
 //!   which `raw::dora_on_event` converts to `Event::InputParseError` and
 //!   dispatches to `OperatorWrapper::on_event` → `ffi::on_input_parse_error`
 //!   (the cxx-bridge call site added in #1879).
@@ -75,6 +75,7 @@ fn cxx_bridge_dispatches_input_parse_error() {
     let DoraInitResult {
         result: init_result,
         operator_context,
+        // SAFETY: `dora_init_operator` has no precondition.
     } = unsafe { init() };
     assert!(
         init_result.error.is_none(),
@@ -140,6 +141,8 @@ fn cxx_bridge_dispatches_input_parse_error() {
         "expected Continue after InputParseError, got {status:?}"
     );
 
+    // SAFETY: `operator_context` came from this library's `init` and is dropped
+    // exactly once.
     let drop_result = unsafe { drop_op(operator_context) };
     assert!(
         drop_result.error.is_none(),

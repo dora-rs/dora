@@ -15,7 +15,7 @@
 //! ```
 //!
 
-#![allow(clippy::missing_safety_doc)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use dora_arrow_convert::internal::array_ref;
 pub use dora_arrow_convert::{DoraArray, IntoArrow, into_vec};
@@ -373,6 +373,8 @@ mod tests {
             error: Some("fatal event stream error".to_string().into()),
         };
 
+        // SAFETY: `ctx` points to `op`, a live operator of this type that only
+        // this call uses, and the event carries no Arrow input.
         let result =
             unsafe { crate::raw::dora_on_event::<RecordingOperator>(&mut event, &sender, ctx) };
 
@@ -402,6 +404,8 @@ mod tests {
             error: None,
         };
 
+        // SAFETY: `ctx` points to `op`, a live operator of this type that only
+        // this call uses, and the event carries no Arrow input.
         let result =
             unsafe { crate::raw::dora_on_event::<RecordingOperator>(&mut event, &sender, ctx) };
 
@@ -451,6 +455,8 @@ mod tests {
             error: None,
         };
 
+        // SAFETY: `ctx` points to `op`, a live operator of this type that only
+        // this call uses, and the event carries no Arrow input.
         let result =
             unsafe { crate::raw::dora_on_event::<PanicOperator>(&mut event, &sender, ctx) };
 
@@ -486,6 +492,7 @@ mod tests {
     /// error, not unwind out of the `extern "C"` shim and abort the runtime.
     #[test]
     fn init_panic_is_reported_as_error() {
+        // SAFETY: `dora_init_operator` has no precondition.
         let result = unsafe { raw::dora_init_operator::<PanicInDefault>() };
         let error = result.result.error.expect("init panic must be an error");
         assert!(error.contains("operator init panicked: missing MODEL env var"));
@@ -504,6 +511,7 @@ mod tests {
     #[test]
     fn drop_panic_is_reported_as_error() {
         let ptr: *mut PanicInDrop = Box::leak(Box::new(PanicInDrop));
+        // SAFETY: `ptr` was just leaked from a `Box<PanicInDrop>` and is dropped once.
         let result = unsafe { raw::dora_drop_operator::<PanicInDrop>(ptr.cast()) };
         let error = result.error.expect("drop panic must be an error");
         assert!(error.contains("operator drop panicked: teardown failed"));
@@ -511,9 +519,12 @@ mod tests {
 
     #[test]
     fn init_and_drop_succeed_without_panic() {
+        // SAFETY: `dora_init_operator` has no precondition.
         let result = unsafe { raw::dora_init_operator::<RecordingOperator>() };
         assert!(result.result.error.is_none());
         assert!(!result.operator_context.is_null());
+        // SAFETY: the context was just returned by `dora_init_operator` for the same type and
+        // is dropped once.
         let dropped =
             unsafe { raw::dora_drop_operator::<RecordingOperator>(result.operator_context) };
         assert!(dropped.error.is_none());

@@ -127,10 +127,12 @@ pub struct SampleBuffer {
     /// Raw pointer into the `DataSample` owned by `state.sample`.
     ///
     /// # Safety
-    /// Valid iff `state.valid == true`. `SampleBuffer` holds an `Arc` to
-    /// `state`, so the `DataSample` (inside `state.sample`) cannot be
-    /// dropped while any `SampleBuffer` (and therefore any memoryview
-    /// derived from it via `Py_buffer.obj`) is alive.
+    /// Valid while `state.sample` is `Some`. `send()` takes the sample out, so
+    /// this pointer can dangle while the `SampleBuffer` is still alive. It is only
+    /// used through views: `__getbuffer__` hands out new ones only while
+    /// `state.valid == true`, and `send()` refuses to take the sample while
+    /// `view_count > 0`. A view keeps this `SampleBuffer`, and through its `Arc`
+    /// the `state`, alive via `Py_buffer.obj`.
     ptr: *mut u8,
     len: usize,
     state: Arc<SampleBufferState>,
@@ -145,10 +147,9 @@ pub struct SampleBuffer {
 //   both, statically via the `Python<'_>` token threaded through every
 //   `#[pymethods]` entry point.
 // - The data the pointer references lives in a `DataSample` owned by
-//   `state.sample` (an `Arc<SampleBufferState>`). The `SampleBuffer` holds
-//   that same `Arc`, so the `DataSample` cannot be dropped while the
-//   `SampleBuffer` is alive. `send()` won't take the `DataSample` until
-//   `state.view_count == 0`, and `__getbuffer__` won't hand out a view once
+//   `state.sample` (an `Arc<SampleBufferState>`). The `Arc` keeps `state` alive,
+//   and only `send()` takes the `DataSample` out of it. `send()` won't do so
+//   until `state.view_count == 0`, and `__getbuffer__` won't hand out a view once
 //   `state.valid == false`. So whenever the pointer is actually dereferenced
 //   (by CPython, through the `Py_buffer`), the allocation is guaranteed live.
 //
@@ -157,6 +158,7 @@ pub struct SampleBuffer {
 // don't enforce the GIL-holding contract above — PyO3's API does.
 #[cfg(Py_3_11)]
 unsafe impl Send for SampleBuffer {}
+// SAFETY: same reasoning as for `Send` above.
 #[cfg(Py_3_11)]
 unsafe impl Sync for SampleBuffer {}
 
@@ -178,6 +180,14 @@ impl SampleBuffer {
         view: *mut ffi::Py_buffer,
         flags: c_int,
     ) -> PyResult<()> {
+        if view.is_null() {
+            return Err(PyBufferError::new_err("View pointer is null"));
+        }
+        // CPython requires `view->obj` to be NULL whenever this function fails.
+        // SAFETY: `view` is non-null, and CPython gives us exclusive write access
+        // to it for the duration of this call.
+        unsafe { (*view).obj = ptr::null_mut() };
+
         let this = slf.borrow();
 
         if !this.state.valid.load(Ordering::Acquire) {
@@ -187,13 +197,12 @@ impl SampleBuffer {
             ));
         }
 
-        if view.is_null() {
-            return Err(PyBufferError::new_err("View pointer is null"));
-        }
-
-        // SAFETY: `view` is a valid, non-null `Py_buffer *` provided by
-        // CPython. We own the pointed-to memory for the duration of this
-        // call and the returned view.
+        // SAFETY: `view` is non-null, and CPython gives us exclusive write access
+        // to it for the duration of this call. `buf` stays valid while the view
+        // exists: `obj` holds a reference to `slf`, whose `state` owns the sample,
+        // and `send()` refuses to take the sample while `view_count > 0`. `shape`
+        // and `strides` point into `*view` itself, like in CPython's own
+        // `PyBuffer_FillInfo`.
         unsafe {
             // A new strong reference keeps `slf` alive for the view's lifetime.
             (*view).obj = slf.into_any().into_ptr();
@@ -621,6 +630,39 @@ mod tests {
         assert!(state.valid.load(Ordering::Acquire));
         state.valid.store(false, Ordering::Release);
         assert!(!state.valid.load(Ordering::Acquire));
+    }
+
+    /// CPython requires `view->obj` to be NULL after a failed `bf_getbuffer`,
+    /// whatever the consumer left in the struct.
+    #[cfg(Py_3_11)]
+    #[test]
+    fn failed_getbuffer_clears_view_obj() {
+        use pyo3::{Py, Python, ffi};
+
+        Python::initialize();
+        Python::attach(|py| {
+            let state = fresh_state();
+            state.valid.store(false, Ordering::Release);
+            let buffer = Py::new(
+                py,
+                super::SampleBuffer {
+                    ptr: std::ptr::NonNull::dangling().as_ptr(),
+                    len: 0,
+                    state,
+                },
+            )
+            .unwrap();
+
+            let mut view = ffi::Py_buffer::new();
+            view.obj = std::ptr::NonNull::dangling().as_ptr();
+            // SAFETY: we hold the GIL, `buffer` is a live object and `view` is a
+            // writable `Py_buffer`.
+            let result =
+                unsafe { ffi::PyObject_GetBuffer(buffer.as_ptr(), &mut view, ffi::PyBUF_SIMPLE) };
+            assert_eq!(result, -1);
+            assert!(pyo3::PyErr::take(py).is_some());
+            assert!(view.obj.is_null());
+        });
     }
 
     #[test]

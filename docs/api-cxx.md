@@ -130,7 +130,8 @@ Arrow data into two Arrow C Data Interface structs supplied by the caller:
 - On success (empty `error`), the caller owns both exported structs and must
   eventually release them, for example by handing them to
   `arrow::ImportArray`, or by calling their `release` callbacks. The exported
-  buffers stay valid after the event is gone.
+  buffers stay valid after the event is gone. They must not be modified: they
+  may be shared memory that other nodes read too.
 - On failure (not an input event, a NULL pointer, or an export error) the
   storage is left untouched and nothing needs to be released.
 - In every case the `rust::Box<DoraEvent>` is consumed.
@@ -355,7 +356,7 @@ DoraResult safe_send_output(
 
 Blocks until the shared node lock is free, so concurrent callers serialize rather than race. Since the whole send happens under the lock, a send is as long as the underlying publish — do the expensive work *before* calling this, not while holding it.
 
-**Fail-stop on poison.** If a previous operation panicked while holding the lock, the daemon control channel may be mid-frame (a request written, its reply not yet consumed). Reusing it would desynchronize the framing and silently corrupt every later send, so instead the node is left poisoned and *every* subsequent operation — through either handle — returns a `DoraResult` whose `error` mentions `poisoned`. There is no recovery; the node must be restarted.
+**Panics abort.** If an operation panics while holding the lock, the daemon control channel may be mid-frame (a request written, its reply not yet consumed), and reusing it would silently corrupt every later send. This cannot happen from C++: cxx does not let Rust panics unwind into C++, so a panic in any of these functions aborts the process.
 
 ### Metadata
 
@@ -569,6 +570,10 @@ DoraOnInputResult on_input_closed(Operator& op, rust::Str id, OutputSender& outp
 DoraOnInputResult on_stop(Operator& op, OutputSender& output_sender);
 DoraOnInputResult on_input_parse_error(Operator& op, rust::Str id, rust::Str error, OutputSender& output_sender);
 ```
+
+The `rust::Str`, `rust::Slice` and `OutputSender&` arguments are valid only until the callback returns. Copy the data if you need it later. Keeping a reference to it, or passing one to another thread that outlives the callback, is undefined behavior. So is using `output_sender` from two threads at the same time.
+
+Threads that the operator started must have finished before the `Operator` destructor returns, because the library is unloaded afterwards.
 
 - `new_operator()` -- called once at startup; returns the operator instance.
 - `on_input()` -- called for every input event; process data and optionally send outputs. `data` is empty for metadata-only inputs such as `dora/timer/...` ticks or outputs sent as `()`, so check `data.empty()` / `data.size()` before indexing it.

@@ -158,7 +158,7 @@ For example: `{"timestamp":7389450938482194432,"parameters":{"count":{"Integer":
 ### Sending Outputs
 
 Nodes can send outputs using the `send_output` output function and the `dora_node.send_output` field.
-Note that all outputs need to be listed in the dataflow YAML declaration file, otherwise an error will occur.
+Note that all outputs need to be listed in the dataflow YAML declaration file. Data sent on a valid output id that is not listed is dropped, and the call still reports success. A malformed id returns an error.
 
 **Example:**
 
@@ -217,7 +217,10 @@ const std::string request_id(request.request_id);
 ```
 
 On failure `request_id` is empty, so a caller that ignores `error` cannot
-end up waiting for a correlation that was never sent. Use
+end up waiting for a request that failed to send. This does not cover an
+`output_id` that is not listed in the dataflow YAML: such a request is
+dropped but still returns a `request_id`
+([#4705](https://github.com/dora-rs/dora/issues/4705)). Use
 `send_arrow_service_request` for Arrow payloads.
 
 `recv_service_response` then blocks for that specific reply, with a timeout

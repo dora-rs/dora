@@ -46,7 +46,9 @@
 //!   daemon spawns from a tokio worker thread, so past `init` — where a healthy
 //!   node may live for hours — the poll guard below is the safer owner. This
 //!   module therefore clears the signal (see [`clear_parent_death_signal`]) the
-//!   moment that guard is running, bounding the fragile window to startup.
+//!   moment that guard is running, bounding the fragile window to startup. This
+//!   only works if `init` runs on the main thread. Otherwise, as for operators,
+//!   the signal stays armed (dora-rs/dora#4703).
 //! - It is Linux-only; on macOS the pre-`init` window remains a gap.
 //!
 //! # Why `SIGKILL` rather than a `SIGTERM` grace period first
@@ -156,8 +158,9 @@ fn arm(parent: libc::pid_t) {
             // `PR_SET_PDEATHSIG` is not: it tracks the parent *process* rather
             // than the spawning thread, and re-derives its decision every
             // interval. Drop that pre-`init` signal now so a healthy, long-lived
-            // node can never be SIGKILLed early were the daemon's spawning thread
-            // to exit (dora-rs/dora#3473). A no-op when it was never set: a
+            // node isn't SIGKILLed early were the daemon's spawning thread to exit
+            // (dora-rs/dora#3473). This works only on the main thread, see
+            // `clear_parent_death_signal`. A no-op when it was never set: a
             // wrapped node (`uv run python`) is a fork of the daemon's direct
             // child, and `PDEATHSIG` is cleared across `fork`.
             clear_parent_death_signal();
@@ -182,10 +185,15 @@ fn arm(parent: libc::pid_t) {
 /// poll guard is running that signal is not merely redundant but a liability —
 /// it fires on the death of the daemon *thread* that spawned this node, not the
 /// daemon process — so the guard drops it and contains the node alone.
+///
+/// The kernel stores this signal per *thread*, and the daemon sets it before
+/// `exec`, so it belongs to the main thread. Called on any other thread, this
+/// has no effect and the signal stays armed. That is the case for operators and
+/// for nodes that initialize on a spawned thread (dora-rs/dora#4703).
 #[cfg(target_os = "linux")]
 fn clear_parent_death_signal() {
-    // SAFETY: `prctl` is async-signal-safe and this only clears this process's
-    // own parent-death setting.
+    // SAFETY: `PR_SET_PDEATHSIG` takes an integer argument and accesses no memory
+    // of ours. It only changes the calling thread's own setting.
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, 0 as libc::c_ulong);
     }
@@ -226,8 +234,9 @@ impl ContainmentPlan {
     /// A node under a wrapper (`uv run python ...`) has the wrapper as its
     /// parent, not the CLI, so it has to ask about the pid directly. That check
     /// is one-sided: it can only be fooled by the OS handing the CLI's pid to
-    /// an unrelated process within a poll interval, which reports the parent as
-    /// alive and leaves the node running — today's behavior, never a wrong kill.
+    /// an unrelated process within a poll interval, or by a dead CLI that its own
+    /// parent has not reaped yet. Both report the parent as
+    /// alive and leave the node running — today's behavior, never a wrong kill.
     fn parent_is_gone(&self) -> bool {
         if self.direct_child {
             // SAFETY: reads this process's own parent id.
@@ -326,8 +335,8 @@ mod tests {
     /// this module and killing healthy nodes twice a second.
     ///
     /// Asserted on both shapes: this process is its runner's direct child, so
-    /// the exact `getppid` branch applies, while a plan built for the runner's
-    /// *own* parent exercises the `kill(pid, 0)` branch a wrapped node takes.
+    /// the exact `getppid` branch applies, while a plan built for the
+    /// leader of the runner's process group exercises the `kill(pid, 0)` branch a wrapped node takes.
     #[cfg(unix)]
     #[test]
     fn a_live_parent_is_never_reported_gone() {
@@ -343,14 +352,14 @@ mod tests {
             "the test runner is alive while it waits for this test"
         );
 
-        // SAFETY: reads the runner's parent id; a failure yields -1, handled
+        // SAFETY: reads the runner's process group id; a failure yields -1, handled
         // by the `is_positive` guard below.
-        let grandparent = unsafe { libc::getpgid(runner) };
-        if grandparent.is_positive() && grandparent != runner {
-            let wrapped = ContainmentPlan::new(grandparent);
+        let group_leader = unsafe { libc::getpgid(runner) };
+        if group_leader.is_positive() && group_leader != runner {
+            let wrapped = ContainmentPlan::new(group_leader);
             assert!(
                 !wrapped.direct_child,
-                "the runner's own parent is not this process's parent"
+                "the runner's group leader is not this process's parent"
             );
             assert!(
                 !wrapped.parent_is_gone(),

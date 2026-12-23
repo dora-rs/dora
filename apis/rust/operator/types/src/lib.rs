@@ -1,6 +1,6 @@
 #![deny(elided_lifetimes_in_paths)] // required for safer-ffi
 #![allow(improper_ctypes_definitions)]
-#![allow(clippy::missing_safety_doc)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub use arrow;
 use dora_arrow_convert::{IntoArrow, internal::array_ref};
@@ -45,6 +45,12 @@ pub struct DoraDropOperator {
 #[repr(C)]
 #[derive(Debug)]
 pub struct DoraResult {
+    /// The error message, or `None` (`NULL` in C) on success.
+    ///
+    /// The runtime frees it with the Rust allocator. From C, it must therefore be
+    /// `NULL` or an error received from [`dora_send_operator_output`], which may
+    /// be returned at most once. It must never point to memory that the operator
+    /// allocated itself.
     pub error: Option<safer_ffi::boxed::Box<safer_ffi::String>>,
 }
 
@@ -175,11 +181,20 @@ pub enum DoraStatus {
     StopAll = 2,
 }
 
+/// Returns the id of `input` as a newly allocated NUL-terminated string.
+///
+/// From C: `input` must be the non-`NULL` `event->input` of the current
+/// `dora_on_event` call. Free the result with [`dora_free_input_id`].
 #[ffi_export]
 pub fn dora_read_input_id(input: &Input) -> char_p_boxed {
     char_p::new(&*input.id)
 }
 
+/// Frees a string returned by [`dora_read_input_id`].
+///
+/// From C: pass exactly the non-`NULL` pointer that [`dora_read_input_id`]
+/// returned, once. Do not write to the string before that: its allocation size
+/// is recomputed from the position of the terminating NUL.
 #[ffi_export]
 pub fn dora_free_input_id(_input_id: char_p_boxed) {}
 
@@ -187,22 +202,22 @@ pub fn dora_free_input_id(_input_id: char_p_boxed) {}
 ///
 /// # Consume-on-read
 ///
-/// This **mutates** `input`: the first successful call moves the payload out of
-/// `input`, so a second call on the same `input` returns `None` (and logs a
-/// "double read?" note to stderr) rather than the same bytes again. Read the
-/// data at most once per event.
+/// This **mutates** `input`: the first call moves the payload out of `input`,
+/// even if it then returns `None`. A second call on the same `input` returns
+/// `None` (and logs a "double read?" note to stderr) rather than the same bytes
+/// again. Read the data at most once per event.
 ///
 /// # `None` cases
 ///
 /// `None` is returned — never an error type — in every non-success case:
 /// - the data was already taken by a previous call (see above);
 /// - the Arrow FFI import of the payload failed;
-/// - the payload's Arrow type is unsupported by this raw-byte API, which reads
-///   only `UInt8` payloads (a zero-length `UInt8` array reads back as an empty
-///   vector). A payload of any other Arrow type — including a metadata-only
-///   `()` payload, which is a null array, and an `Int32`/`Float` array from
-///   another node — yields `None`, so a `None` result is not by itself proof
-///   that the message carried no data.
+/// - the payload is not supported by this raw-byte API, which reads only `UInt8`
+///   payloads without null slots (a zero-length `UInt8` array reads back as an
+///   empty vector with a non-null `ptr`). A payload of any other Arrow type —
+///   including a metadata-only `()` payload, which is a null array, and an
+///   `Int32`/`Float` array from another node — yields `None`, so a `None` result
+///   is not by itself proof that the message carried no data.
 ///
 /// Each of these logs a diagnostic to stderr.
 ///
@@ -224,8 +239,10 @@ pub fn dora_free_input_id(_input_id: char_p_boxed) {}
 /// are public, so safe Rust code can build such a pair; this precondition is
 /// why the function is `unsafe`.
 ///
-/// C and C++ operators only see `Input` as an opaque pointer obtained from
-/// the runtime, so they satisfy this automatically.
+/// From C and C++, `input` must be the non-`NULL` `event->input` of the current
+/// `dora_on_event` call (it is `NULL` for every event that is not an input). It
+/// must not be used after that call returns, nor by two threads at the same
+/// time. The runtime guarantees that such an input is a matching Arrow pair.
 #[ffi_export]
 pub unsafe fn dora_read_data(input: &mut Input) -> Option<safer_ffi::Vec<u8>> {
     // `eprintln!`, not `tracing::error!`: this function is compiled into the
@@ -262,7 +279,7 @@ pub unsafe fn dora_read_data(input: &mut Input) -> Option<safer_ffi::Vec<u8>> {
     Some(bytes.to_owned().into())
 }
 
-/// Free a vector returned by [`dora_read_data`].
+/// Free a vector returned by [`dora_read_data`], exactly once.
 ///
 /// Like `free(NULL)`, a vector whose `ptr` is `NULL` (the `None` result of
 /// [`dora_read_data`]) is accepted and ignored.
@@ -278,8 +295,10 @@ pub fn dora_free_data(_data: Option<safer_ffi::Vec<u8>>) {}
 ///
 /// # Safety
 ///
-/// - `send_output` must be a valid reference.
-/// - `id` must be a valid null-terminated UTF-8 string.
+/// - `send_output` must be the non-null pointer passed to the current
+///   `dora_on_event` call, and must not be used after that call returns.
+/// - `id` must be a non-null pointer to a null-terminated string. An `id` that
+///   is not valid UTF-8 is rejected with an error.
 /// - If `data_len > 0`, then `data_ptr` must be a non-null, well-aligned
 ///   pointer to `data_len` bytes of initialized memory, and that memory
 ///   must not be mutated for the duration of this call.
@@ -310,11 +329,13 @@ pub unsafe fn dora_send_operator_output(
                 "dora_send_operator_output: data_ptr is null with non-zero data_len".to_string(),
             );
         } else {
-            // SAFETY: caller-provided per the function's #[safety] contract above.
+            // SAFETY: `data_ptr` is non-null (checked above) and, per the
+            // `# Safety` contract, readable for `data_len` bytes that nobody
+            // mutates during this call. The slice is copied before we return.
             unsafe { slice::from_raw_parts(data_ptr, data_len) }
         };
         // `char_p_ref::to_str` skips UTF-8 validation (`from_utf8_unchecked`),
-        // and the `ffi_export` shim only checks for null, so a non-UTF-8 id
+        // and the `ffi_export` shim does not check for it either, so a non-UTF-8 id
         // from C would build an invalid `str`. Validate it like the C node
         // API's `dora_send_output` does.
         let id = std::str::from_utf8(id.to_bytes())
@@ -413,6 +434,8 @@ mod tests {
         };
         assert!(some.is_some());
 
+        // SAFETY: both values come from `dora_read_data` and are freed once. The
+        // declared signature matches the `ffi_export` of `dora_free_data`.
         unsafe {
             c_dora_free_data(safer_ffi::layout::into_raw(none));
             c_dora_free_data(safer_ffi::layout::into_raw(some));
@@ -440,10 +463,13 @@ mod tests {
                 }
             })),
         };
+        // SAFETY: every `bytes` passed below is a `'static` NUL-terminated string.
         let id_of = |bytes: &'static [u8]| unsafe {
             char_p_ref::from_ptr_unchecked(std::ptr::NonNull::from(&bytes[0]))
         };
 
+        // SAFETY: `send_output` outlives the call, and the pointer/length pair
+        // describes a live one-byte array.
         let result = unsafe {
             dora_send_operator_output(&send_output, id_of(b"\xffout\0"), [1u8].as_ptr(), 1)
         };
@@ -451,6 +477,7 @@ mod tests {
         assert!(error.contains("not valid UTF-8"), "{}", &**error);
         assert_eq!(sent.load(Ordering::SeqCst), 0, "nothing may be sent");
 
+        // SAFETY: as above.
         let result =
             unsafe { dora_send_operator_output(&send_output, id_of(b"out\0"), [1u8].as_ptr(), 1) };
         assert!(result.error.is_none());

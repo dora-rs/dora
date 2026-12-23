@@ -114,11 +114,13 @@ pub trait OperatorRunner {
 /// The shared-library backend returns its loaded `libloading::Library` here.
 /// Since dora-rs/dora#2742 the main loop no longer holds Arrow arrays exported
 /// by the operator — outputs are encoded into dora-owned samples on the operator
-/// thread (see [`RuntimeHandle::send_output`]) — but other values can still
-/// carry `.so`-resident vtables across the channel, most notably an
-/// [`OperatorEvent::Panic`] payload. Unloading the library while the loop may
-/// still hold one dangles those, so [`crate::main`] binds the guard for the
-/// whole run and drops it last.
+/// thread (see [`RuntimeHandle::send_output`]), and operator panics arrive as
+/// error strings, because they cannot unwind out of the library's `extern "C"`
+/// functions. As a precaution against events that do point into the library,
+/// [`crate::main`] still binds the guard for the whole run and drops it last.
+///
+/// The guard does not wait for threads that the operator spawned itself. They
+/// must have stopped before the library is unloaded.
 ///
 /// It is deliberately opaque (`Box<dyn Any>`) so `dora-runtime-api` stays
 /// language-neutral — it never needs to name `libloading` or any other

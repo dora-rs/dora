@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use colored::Colorize;
 use std::{
     net::{IpAddr, Ipv4Addr},

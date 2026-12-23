@@ -86,6 +86,7 @@
 //! Dora provides built-in support for integration testing of nodes. See the [integration_testing]
 //! module for details.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
 #![warn(missing_docs)]
 
 /// Apache Arrow 59, dora's current **internal** major.

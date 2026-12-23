@@ -4,6 +4,7 @@
 // bridge stays unconditional (cxx rejects `cfg(test)` there), so its unused
 // C++ functions are allowed in test builds.
 #![cfg_attr(test, allow(dead_code))]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use dora_operator_api::{DoraArray, DoraOutputSender, IntoArrow};
 #[cfg(not(test))]
@@ -27,6 +28,13 @@ mod ffi {
         fn send_output(sender: &mut OutputSender, id: &str, data: &[u8]) -> DoraSendOutputResult;
     }
 
+    // SAFETY: cxx checks the signatures against `operator.h`, but not what the
+    // user's C++ code does with its arguments. The callbacks must not keep `id`,
+    // `data`, `error` or `output_sender` past their return: the first three borrow
+    // from the current event, and `output_sender` is a local of the calling
+    // function. They must also not use `output_sender` from two threads at once,
+    // because `send_output` takes it as `&mut`. `docs/api-cxx.md` tells operator
+    // authors so.
     unsafe extern "C++" {
         include!("operator.h");
 

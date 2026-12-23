@@ -318,7 +318,9 @@ impl Detached {
 
 impl Drop for Detached {
     fn drop(&mut self) {
-        // SAFETY: the thread state comes from `PyEval_SaveThread` in `new`.
+        // SAFETY: the thread state comes from `PyEval_SaveThread` in `new`, on this
+        // same thread (`Detached` is `!Send`), which has not taken the GIL back
+        // since. For interpreter shutdown, see the type's docs.
         unsafe { pyo3::ffi::PyEval_RestoreThread(self.0) };
     }
 }

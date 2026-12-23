@@ -37,10 +37,9 @@ Both handles point at the same node behind the same lock, so a worker's
 send and a main-thread send serialize instead of racing. Workers are
 joined before `safe_sender` is dropped, since they borrow it.
 
-If a send ever panics while holding the lock, the node is left poisoned
-and every later operation through *either* handle fails with an error
-mentioning `poisoned`, rather than reusing a daemon connection that may
-be mid-frame. There is no recovery: the node has to be restarted.
+If a send ever panics while holding the lock, the whole process aborts,
+because cxx does not let Rust panics unwind into C++. A daemon connection
+that may be mid-frame is therefore never reused.
 
 ## Run
 

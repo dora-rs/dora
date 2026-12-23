@@ -788,8 +788,11 @@ impl PreparedNode {
                     use std::os::unix::process::CommandExt;
                     check_cpu_affinity(&self.node.id, cores)?;
                     let cores = cores.clone();
-                    // SAFETY: apply_cpu_affinity does not allocate and only
-                    // calls async-signal-safe functions.
+                    // SAFETY: `apply_cpu_affinity` does not allocate, lock or panic
+                    // (it checks each core before `CPU_SET`). It only calls
+                    // `sched_setaffinity`/`sched_getaffinity`, which are not on
+                    // POSIX's async-signal-safe list but are plain system call
+                    // wrappers on Linux.
                     unsafe {
                         std_command.pre_exec(move || apply_cpu_affinity(&cores));
                     }
@@ -816,8 +819,9 @@ impl PreparedNode {
                 // Bounded on purpose: `PR_SET_PDEATHSIG` keys off the parent
                 // *thread*, and reaches only the direct child (under `--uv` that
                 // is the `uv` wrapper, not the interpreter). It is a complement
-                // for the startup window, never the post-`init` mechanism — the
-                // node clears it and hands over to the poll guard at `init`.
+                // for the startup window: the node clears it and hands over to the
+                // poll guard at `init`. If `init` runs off the main thread, as for
+                // operators, it stays armed (dora-rs/dora#4703).
                 #[cfg(target_os = "linux")]
                 {
                     use std::os::unix::process::CommandExt as _;
@@ -827,10 +831,10 @@ impl PreparedNode {
                         .and_then(|value| value.trim().parse::<libc::pid_t>().ok());
 
                     if let Some(parent) = run_parent_pid {
-                        // SAFETY: `prctl`, `getppid` and `_exit` are all
-                        // async-signal-safe, so they are sound to call in the
-                        // forked child before `exec`; the closure allocates
-                        // nothing and captures only a `Copy` pid.
+                        // SAFETY: `getppid` and `_exit` are async-signal-safe, and
+                        // `prctl` is a plain system call wrapper, so they are sound
+                        // to call in the forked child before `exec`; the closure
+                        // allocates nothing and captures only a `Copy` pid.
                         unsafe {
                             std_command.pre_exec(move || {
                                 let ret = libc::prctl(
