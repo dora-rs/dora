@@ -9,7 +9,6 @@ use dora_message::{
     daemon_to_coordinator::{CoordinatorRequest, DaemonEvent, LogLevel, Timestamped},
     daemon_to_node::DaemonReply,
 };
-use eyre::{Context, bail};
 use tokio::sync::oneshot;
 
 use crate::{CascadingErrorCauses, coordinator::CoordinatorSender, log::DataflowLogger};
@@ -280,9 +279,11 @@ impl PendingNodes {
                 // and returning early from the latch below without reporting
                 // would leave this daemon in the coordinator's
                 // `pending_daemons` forever.
-                if !self.reported_init_to_coordinator {
-                    self.report_nodes_ready(coordinator_sender, clock.new_timestamp(), logger)
-                        .await?;
+                if !self.reported_init_to_coordinator
+                    && self
+                        .report_nodes_ready(coordinator_sender, clock.new_timestamp(), logger)
+                        .await?
+                {
                     self.reported_init_to_coordinator = true;
                 }
                 if let Some(exited_before_subscribe) = self.external_ready.clone() {
@@ -372,14 +373,57 @@ impl PendingNodes {
         }
     }
 
+    /// Whether this daemon still owes the coordinator an `AllNodesReady` that
+    /// was never sent.
+    ///
+    /// True for a multi-daemon dataflow whose local cohort has finished but
+    /// whose barrier has not been released locally yet, and whose report no
+    /// connection has accepted. A report that `send_event` accepted is not
+    /// retried. `send_event` returns `Ok` as soon as a frame is queued, so an
+    /// accepted report can still be dropped by a dead writer, but re-sending it
+    /// is worse: a restarted coordinator rebuilds the barrier from the reports
+    /// it receives and releases it on the first one, so re-sending a report
+    /// that already arrived would let this daemon start the dataflow before the
+    /// other daemons are ready (dora-rs/dora#4123 review).
+    pub fn needs_all_nodes_ready_report(&self) -> bool {
+        !self.reported_init_to_coordinator
+            && self.local_nodes.is_empty()
+            && self.external_nodes
+            && self.external_ready.is_none()
+    }
+
+    /// Send a start-barrier report that was deferred while disconnected.
+    pub async fn report_deferred_nodes_ready(
+        &mut self,
+        coordinator_sender: &mut Option<CoordinatorSender>,
+        timestamp: Timestamp,
+        logger: &mut DataflowLogger<'_>,
+    ) -> eyre::Result<()> {
+        if !self.needs_all_nodes_ready_report() {
+            return Ok(());
+        }
+        if self
+            .report_nodes_ready(coordinator_sender, timestamp, logger)
+            .await?
+        {
+            self.reported_init_to_coordinator = true;
+        }
+        Ok(())
+    }
+
+    /// Report this daemon's local cohort as ready, returning whether a report
+    /// was actually sent.
+    ///
+    /// `false` means there was no connection and the report is deferred; the
+    /// caller must not latch `reported_init_to_coordinator` in that case.
     async fn report_nodes_ready(
         &self,
         coordinator_sender: &mut Option<CoordinatorSender>,
         timestamp: Timestamp,
         logger: &mut DataflowLogger<'_>,
-    ) -> eyre::Result<()> {
-        let Some(sender) = coordinator_sender else {
-            bail!("no coordinator sender to send AllNodesReady");
+    ) -> eyre::Result<bool> {
+        let Some(sender) = coordinator_sender.as_ref() else {
+            return Ok(false);
         };
 
         logger
@@ -408,11 +452,27 @@ impl PendingNodes {
             },
             timestamp,
         })?;
-        sender
-            .send_event(&msg)
-            .await
-            .wrap_err("failed to send AllNodesReady message to dora-coordinator")?;
-        Ok(())
+        if let Err(err) = sender.send_event(&msg).await {
+            // A send failure means the connection is gone, not that the
+            // barrier failed. Treat it like the `None` case: defer the report
+            // and let the heartbeat start the reconnect, because returning an
+            // error here skips the rest of `update_dataflow_status` (late
+            // subscribers stay parked) and `handle_node_stop` (the exiting
+            // node is never removed from `running_nodes`) for a connection
+            // that is already being replaced (dora-rs/dora#4123 review).
+            logger
+                .log(
+                    LogLevel::Warn,
+                    None,
+                    Some("daemon".into()),
+                    format!(
+                        "failed to report all local nodes as ready, deferring until reconnected: {err}"
+                    ),
+                )
+                .await;
+            return Ok(false);
+        }
+        Ok(true)
     }
 }
 
@@ -842,35 +902,147 @@ mod tests {
     }
 
     /// With external (multi-daemon) nodes the barrier is resolved by the
-    /// coordinator, so a local removal that empties `local_nodes`
-    /// reports readiness upward instead of answering waiters, and does
-    /// so at most once.
+    /// coordinator, so a local removal that empties `local_nodes` reports
+    /// readiness upward at most once. While disconnected the report is
+    /// deferred instead of failing the event loop, and it is sent once a
+    /// connection exists (dora-rs/dora#4123 review).
     #[tokio::test]
-    async fn external_dataflows_report_ready_upward_at_most_once() {
+    async fn external_dataflows_defer_ready_report_until_connected() {
         let member = node("member");
         let mut p = pending();
         p.insert(member.clone());
         p.set_external_nodes(true);
         let mut daemon_logger = test_logger();
+        let mut logger = daemon_logger.for_dataflow(uuid::Uuid::nil());
 
-        // No coordinator sender wired up, so reporting fails loudly
-        // rather than silently claiming the cohort is ready.
         let status = p
             .handle_node_removal(
                 &member,
                 &mut None,
                 &HLC::default(),
                 &mut CascadingErrorCauses::default(),
-                &mut daemon_logger.for_dataflow(uuid::Uuid::nil()),
+                &mut logger,
             )
-            .await;
+            .await
+            .expect("a report with no connection is deferred, not an error");
         assert!(
-            status.is_err(),
-            "reporting readiness with no coordinator sender must surface an error"
+            matches!(status, DataflowStatus::Pending),
+            "the barrier must stay pending until the coordinator is reachable"
         );
         assert!(
             !p.reported_init_to_coordinator,
-            "a failed report must not latch, or the retry is lost"
+            "a deferred report must not latch, or the retry is lost"
+        );
+        assert!(p.needs_all_nodes_ready_report());
+
+        let (sender, mut rx) = CoordinatorSender::for_test();
+        p.report_deferred_nodes_ready(
+            &mut Some(sender),
+            HLC::default().new_timestamp(),
+            &mut logger,
+        )
+        .await
+        .expect("the deferred report is sent on the new connection");
+        assert!(
+            rx.try_recv().is_ok(),
+            "the coordinator must receive AllNodesReady"
+        );
+        assert!(p.reported_init_to_coordinator);
+        assert!(
+            !p.needs_all_nodes_ready_report(),
+            "a report a connection accepted is not retried: a restarted \
+             coordinator would release the barrier on it before the other \
+             daemons report"
+        );
+
+        p.handle_external_all_nodes_ready(Vec::new(), &mut CascadingErrorCauses::default())
+            .await
+            .expect("release the barrier");
+        assert!(!p.needs_all_nodes_ready_report());
+    }
+
+    /// A send that fails because the connection is gone but not yet detected
+    /// must be treated like a missing connection, not as a barrier failure:
+    /// the rest of `update_dataflow_status` still runs, so a subscriber
+    /// waiting on an already released barrier is answered, and the report is
+    /// retried on the next connection (dora-rs/dora#4123 review).
+    #[tokio::test]
+    async fn dead_connection_defers_ready_report_and_answers_late_subscribers() {
+        let (dead_sender, dead_rx) = CoordinatorSender::for_test();
+        drop(dead_rx);
+
+        let mut p = pending();
+        p.set_external_nodes(true);
+        p.external_ready = Some(Vec::new());
+
+        let latecomer = node("latecomer");
+        let mut rx = park(&mut p, &latecomer);
+        let mut daemon_logger = test_logger();
+        let mut logger = daemon_logger.for_dataflow(uuid::Uuid::nil());
+        let status = p
+            .update_dataflow_status(
+                &mut Some(dead_sender),
+                &HLC::default(),
+                &mut CascadingErrorCauses::default(),
+                &mut logger,
+            )
+            .await
+            .expect("a dead connection must defer the report, not fail the update");
+
+        assert!(
+            matches!(status, DataflowStatus::AllNodesReady),
+            "the released barrier must still report ready, got {status:?}"
+        );
+        reply_of(&mut rx).expect("a dead connection must not strand the subscriber");
+        assert!(
+            !p.reported_init_to_coordinator,
+            "a deferred report must not latch, or the retry is lost"
+        );
+        assert!(
+            !p.needs_all_nodes_ready_report(),
+            "a barrier that was already released locally owes no report"
+        );
+    }
+
+    /// A report that a connection accepted is not re-sent on the next one.
+    /// `send_event` returns `Ok` as soon as the frame is queued, so an accepted
+    /// report can still be lost, but a restarted coordinator rebuilds the
+    /// barrier from the reports it receives: re-sending one that already
+    /// arrived would release the barrier before the other daemons are ready
+    /// (dora-rs/dora#4123 review).
+    #[tokio::test]
+    async fn an_accepted_ready_report_is_not_resent_after_reconnect() {
+        let mut p = pending();
+        p.set_external_nodes(true);
+        // The old connection queued the report before it died, so it latched.
+        p.reported_init_to_coordinator = true;
+        let mut daemon_logger = test_logger();
+        let mut logger = daemon_logger.for_dataflow(uuid::Uuid::nil());
+
+        let (sender, mut sent) = CoordinatorSender::for_test();
+        p.report_deferred_nodes_ready(
+            &mut Some(sender),
+            HLC::default().new_timestamp(),
+            &mut logger,
+        )
+        .await
+        .expect("an accepted report is a no-op on the new connection");
+        assert!(
+            sent.try_recv().is_err(),
+            "an accepted report must not be re-sent: a restarted coordinator \
+             would release the barrier before the other daemons are ready"
+        );
+        assert!(
+            !p.needs_all_nodes_ready_report(),
+            "a report a connection accepted is no longer owed"
+        );
+
+        p.handle_external_all_nodes_ready(Vec::new(), &mut CascadingErrorCauses::default())
+            .await
+            .expect("release the barrier");
+        assert!(
+            !p.needs_all_nodes_ready_report(),
+            "a released barrier no longer owes a report"
         );
     }
 

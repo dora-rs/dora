@@ -14,11 +14,10 @@ use dora_message::{
     common::{DaemonId, LogLevel, LogMessage, Timestamped},
     daemon_to_coordinator::{CoordinatorRequest, DaemonEvent},
 };
-use eyre::Context;
 use flume::Sender;
 use uuid::Uuid;
 
-use crate::coordinator::{CoordinatorSender, MAX_COORDINATOR_MESSAGE_BYTES};
+use crate::coordinator::{CoordinatorSender, MAX_COORDINATOR_MESSAGE_BYTES, TrySendEventError};
 
 pub fn log_path(working_dir: &Path, dataflow_id: &Uuid, node_id: &NodeId) -> PathBuf {
     let dataflow_dir = working_dir.join("out").join(dataflow_id.to_string());
@@ -333,8 +332,35 @@ impl DaemonLogger {
         if let LogDestination::Coordinator { target } = &self.logger.destination
             && let Ok(mut guard) = target.lock()
         {
-            guard.sender = sender;
+            guard.sender = Some(sender);
             guard.daemon_id = daemon_id;
+        }
+    }
+
+    /// Stop forwarding logs over the connection that is being dropped for a
+    /// reconnect. A send into the dead writer can wait forever on a half-open
+    /// link, and log forwarding happens on the daemon's event loop as well as
+    /// in per-node tasks, so during the outage logs fall back to `tracing`
+    /// until a new connection is adopted (`update_coordinator_target`)
+    /// (dora-rs/dora#4123 review).
+    pub(crate) fn detach_coordinator_target(&self) {
+        if let LogDestination::Coordinator { target } = &self.logger.destination
+            && let Ok(mut guard) = target.lock()
+        {
+            guard.sender = None;
+        }
+    }
+
+    /// Whether log forwarding has been detached from its coordinator
+    /// connection, that is, whether it would fall back to `tracing`.
+    #[cfg(test)]
+    pub(crate) fn coordinator_target_is_detached(&self) -> bool {
+        match &self.logger.destination {
+            LogDestination::Coordinator { target } => target
+                .lock()
+                .map(|guard| guard.sender.is_none())
+                .unwrap_or(false),
+            _ => false,
         }
     }
 
@@ -378,10 +404,14 @@ impl Logger {
                 // live connection with the freshly-assigned id (#2029). The guard
                 // is confined to this block — it must not span the await below
                 // (`MutexGuard` is `!Send`).
-                let Some((sender, daemon_id)) = (match target.lock() {
-                    Ok(t) => Some((t.sender.clone(), t.daemon_id.clone())),
+                let current = match target.lock() {
+                    Ok(t) => t.sender.clone().map(|sender| (sender, t.daemon_id.clone())),
                     Err(_) => None,
-                }) else {
+                };
+                let Some((sender, daemon_id)) = current else {
+                    // Detached while reconnecting: don't wait on a writer that
+                    // nobody is draining (dora-rs/dora#4123 review).
+                    Self::log_to_tracing(message);
                     return;
                 };
                 let message = Timestamped {
@@ -391,103 +421,105 @@ impl Logger {
                     },
                     timestamp: self.clock.new_timestamp(),
                 };
-                Self::log_to_coordinator(message, &sender).await
+                Self::log_to_coordinator(message, &sender)
             }
             LogDestination::Channel { sender } => {
                 let _ = sender.send_async(message).await;
             }
-            LogDestination::Tracing => {
-                // log message using tracing if reporting to coordinator is not possible
-                match message.level {
-                    LogLevelOrStdout::Stdout => {
-                        tracing::info!(
-                            build_id = ?message.build_id.map(|id| id.to_string()),
-                            dataflow_id = ?message.dataflow_id.map(|id| id.to_string()),
-                            node_id = ?message.node_id.map(|id| id.to_string()),
-                            target = message.target,
-                            module_path = message.module_path,
-                            file = message.file,
-                            line = message.line,
-                            "{}",
-                            Indent(&message.message)
-                        )
-                    }
-                    LogLevelOrStdout::LogLevel(level) => match level {
-                        LogLevel::Error => {
-                            tracing::error!(
-                                build_id = ?message.build_id.map(|id| id.to_string()),
-                                dataflow_id = ?message.dataflow_id.map(|id| id.to_string()),
-                                node_id = ?message.node_id.map(|id| id.to_string()),
-                                target = message.target,
-                                module_path = message.module_path,
-                                file = message.file,
-                                line = message.line,
-                                "{}",
-                                Indent(&message.message)
-                            );
-                        }
-                        LogLevel::Warn => {
-                            tracing::warn!(
-                                build_id = ?message.build_id.map(|id| id.to_string()),
-                                dataflow_id = ?message.dataflow_id.map(|id| id.to_string()),
-                                node_id = ?message.node_id.map(|id| id.to_string()),
-                                target = message.target,
-                                module_path = message.module_path,
-                                file = message.file,
-                                line = message.line,
-                                "{}",
-                                Indent(&message.message)
-                            );
-                        }
-                        LogLevel::Info => {
-                            tracing::info!(
-                                build_id = ?message.build_id.map(|id| id.to_string()),
-                                dataflow_id = ?message.dataflow_id.map(|id| id.to_string()),
-                                node_id = ?message.node_id.map(|id| id.to_string()),
-                                target = message.target,
-                                module_path = message.module_path,
-                                file = message.file,
-                                line = message.line,
-                                "{}",
-                                Indent(&message.message)
-                            );
-                        }
-                        LogLevel::Debug => {
-                            tracing::debug!(
-                                build_id = ?message.build_id.map(|id| id.to_string()),
-                                dataflow_id = ?message.dataflow_id.map(|id| id.to_string()),
-                                node_id = ?message.node_id.map(|id| id.to_string()),
-                                target = message.target,
-                                module_path = message.module_path,
-                                file = message.file,
-                                line = message.line,
-                                "{}",
-                                Indent(&message.message)
-                            );
-                        }
-                        // Exhaustive on purpose: without an explicit `Trace` arm
-                        // these messages fell through a `_ => {}` and were
-                        // silently dropped, while every other level (including
-                        // `Debug`) was forwarded (#3348). Keeping the match
-                        // exhaustive also turns any future `log::Level` addition
-                        // into a compile error here rather than another silent
-                        // drop.
-                        LogLevel::Trace => {
-                            tracing::trace!(
-                                build_id = ?message.build_id.map(|id| id.to_string()),
-                                dataflow_id = ?message.dataflow_id.map(|id| id.to_string()),
-                                node_id = ?message.node_id.map(|id| id.to_string()),
-                                target = message.target,
-                                module_path = message.module_path,
-                                file = message.file,
-                                line = message.line,
-                                "{}",
-                                Indent(&message.message)
-                            );
-                        }
-                    },
-                }
+            LogDestination::Tracing => Self::log_to_tracing(message),
+        }
+    }
+
+    /// Emit a log line locally when it cannot be forwarded to the coordinator.
+    fn log_to_tracing(message: LogMessage) {
+        match message.level {
+            LogLevelOrStdout::Stdout => {
+                tracing::info!(
+                    build_id = ?message.build_id.map(|id| id.to_string()),
+                    dataflow_id = ?message.dataflow_id.map(|id| id.to_string()),
+                    node_id = ?message.node_id.map(|id| id.to_string()),
+                    target = message.target,
+                    module_path = message.module_path,
+                    file = message.file,
+                    line = message.line,
+                    "{}",
+                    Indent(&message.message)
+                )
             }
+            LogLevelOrStdout::LogLevel(level) => match level {
+                LogLevel::Error => {
+                    tracing::error!(
+                        build_id = ?message.build_id.map(|id| id.to_string()),
+                        dataflow_id = ?message.dataflow_id.map(|id| id.to_string()),
+                        node_id = ?message.node_id.map(|id| id.to_string()),
+                        target = message.target,
+                        module_path = message.module_path,
+                        file = message.file,
+                        line = message.line,
+                        "{}",
+                        Indent(&message.message)
+                    );
+                }
+                LogLevel::Warn => {
+                    tracing::warn!(
+                        build_id = ?message.build_id.map(|id| id.to_string()),
+                        dataflow_id = ?message.dataflow_id.map(|id| id.to_string()),
+                        node_id = ?message.node_id.map(|id| id.to_string()),
+                        target = message.target,
+                        module_path = message.module_path,
+                        file = message.file,
+                        line = message.line,
+                        "{}",
+                        Indent(&message.message)
+                    );
+                }
+                LogLevel::Info => {
+                    tracing::info!(
+                        build_id = ?message.build_id.map(|id| id.to_string()),
+                        dataflow_id = ?message.dataflow_id.map(|id| id.to_string()),
+                        node_id = ?message.node_id.map(|id| id.to_string()),
+                        target = message.target,
+                        module_path = message.module_path,
+                        file = message.file,
+                        line = message.line,
+                        "{}",
+                        Indent(&message.message)
+                    );
+                }
+                LogLevel::Debug => {
+                    tracing::debug!(
+                        build_id = ?message.build_id.map(|id| id.to_string()),
+                        dataflow_id = ?message.dataflow_id.map(|id| id.to_string()),
+                        node_id = ?message.node_id.map(|id| id.to_string()),
+                        target = message.target,
+                        module_path = message.module_path,
+                        file = message.file,
+                        line = message.line,
+                        "{}",
+                        Indent(&message.message)
+                    );
+                }
+                // Exhaustive on purpose: without an explicit `Trace` arm
+                // these messages fell through a `_ => {}` and were
+                // silently dropped, while every other level (including
+                // `Debug`) was forwarded (#3348). Keeping the match
+                // exhaustive also turns any future `log::Level` addition
+                // into a compile error here rather than another silent
+                // drop.
+                LogLevel::Trace => {
+                    tracing::trace!(
+                        build_id = ?message.build_id.map(|id| id.to_string()),
+                        dataflow_id = ?message.dataflow_id.map(|id| id.to_string()),
+                        node_id = ?message.node_id.map(|id| id.to_string()),
+                        target = message.target,
+                        module_path = message.module_path,
+                        file = message.file,
+                        line = message.line,
+                        "{}",
+                        Indent(&message.message)
+                    );
+                }
+            },
         }
     }
 
@@ -511,7 +543,7 @@ impl Logger {
         })
     }
 
-    async fn log_to_coordinator(
+    fn log_to_coordinator(
         mut message: Timestamped<CoordinatorRequest>,
         sender: &CoordinatorSender,
     ) {
@@ -532,13 +564,29 @@ impl Logger {
             );
             return;
         }
-        match sender
-            .send_event(&msg)
-            .await
-            .wrap_err("failed to send log message to dora-coordinator")
-        {
+        match sender.try_send_event(&msg) {
             Ok(()) => (),
-            Err(err) => tracing::warn!("{err:?}"),
+            Err(err) => {
+                if matches!(err, TrySendEventError::Full) {
+                    // The writer is not draining, which is what a half-open
+                    // link looks like before the heartbeat notices.
+                    tracing::warn!(
+                        "not forwarding a log message to dora-coordinator: WS send channel full"
+                    );
+                } else {
+                    tracing::warn!("failed to send log message to dora-coordinator: {err}");
+                }
+                // Either way the line cannot go out now. Waiting for room
+                // would pin the event loop (or a node's log task) on a stalled
+                // link, so it stays local instead (dora-rs/dora#4123 review).
+                if let CoordinatorRequest::Event {
+                    event: DaemonEvent::Log(log),
+                    ..
+                } = message.inner
+                {
+                    Self::log_to_tracing(log);
+                }
+            }
         }
     }
 }
@@ -617,13 +665,18 @@ pub enum LogDestination {
 /// freshly-assigned daemon id — the coordinator validates that id and would
 /// reject a stale one (dora-rs/dora#2029).
 pub struct CoordinatorLogTarget {
-    pub sender: CoordinatorSender,
+    /// `None` while the connection is being re-established; log forwarding then
+    /// falls back to `tracing` instead of waiting on a dead writer.
+    pub sender: Option<CoordinatorSender>,
     pub daemon_id: DaemonId,
 }
 
 impl CoordinatorLogTarget {
     pub fn shared(sender: CoordinatorSender, daemon_id: DaemonId) -> Arc<Mutex<Self>> {
-        Arc::new(Mutex::new(Self { sender, daemon_id }))
+        Arc::new(Mutex::new(Self {
+            sender: Some(sender),
+            daemon_id,
+        }))
     }
 }
 
@@ -714,6 +767,114 @@ mod tests {
         );
     }
 
+    /// While reconnecting, a log line must not wait for room in a writer
+    /// channel that nobody drains: that is what a half-open coordinator link
+    /// looks like, and the daemon's event loop would stall behind it
+    /// (dora-rs/dora#4123 review).
+    #[tokio::test]
+    async fn a_detached_coordinator_target_does_not_block_log_forwarding() {
+        let clock = Arc::new(uhlc::HLC::default());
+        let daemon_id = DaemonId::new(None);
+        let (sender, mut rx) = CoordinatorSender::for_test();
+        // Fill the writer channel and leave it undrained, so an `await`-based
+        // send would have no room left.
+        let filler = sender.clone();
+        for _ in 0..8 {
+            filler.send_event(b"{}").await.expect("room for the fill");
+        }
+
+        let mut logger = Logger {
+            destination: LogDestination::Coordinator {
+                target: CoordinatorLogTarget::shared(sender, daemon_id.clone()),
+            },
+            daemon_id: daemon_id.clone(),
+            clock,
+        }
+        .for_daemon(daemon_id);
+
+        logger.detach_coordinator_target();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            logger.log(LogLevel::Info, None, None, None, "hello"),
+        )
+        .await
+        .expect("log forwarding must not wait for room in the writer channel");
+
+        assert_eq!(
+            std::iter::from_fn(|| rx.try_recv().ok()).count(),
+            8,
+            "a detached connection must not queue anything new"
+        );
+    }
+
+    /// A stalled writer fills the channel while the connection still looks
+    /// alive, before the heartbeat notices. A log line must then be dropped to
+    /// `tracing` rather than wait for room that only reconnecting can make:
+    /// the send happens on the daemon's event loop, and blocking there stops
+    /// the heartbeat from ever reaching its timeout check
+    /// (dora-rs/dora#4123 review).
+    #[tokio::test]
+    async fn a_full_writer_channel_does_not_block_log_forwarding() {
+        let clock = Arc::new(uhlc::HLC::default());
+        let daemon_id = DaemonId::new(None);
+        let (sender, mut rx) = CoordinatorSender::for_test();
+        // Fill the writer channel and leave it undrained, as a half-open link
+        // does once the coordinator stops reading.
+        let filler = sender.clone();
+        for _ in 0..8 {
+            filler.send_event(b"{}").await.expect("room for the fill");
+        }
+
+        let mut logger = Logger {
+            destination: LogDestination::Coordinator {
+                target: CoordinatorLogTarget::shared(sender, daemon_id.clone()),
+            },
+            daemon_id: daemon_id.clone(),
+            clock,
+        }
+        .for_daemon(daemon_id);
+
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            logger.log(LogLevel::Info, None, None, None, "hello"),
+        )
+        .await
+        .expect("log forwarding must not wait for room in the writer channel");
+
+        assert_eq!(
+            std::iter::from_fn(|| rx.try_recv().ok()).count(),
+            8,
+            "a full channel must drop the line instead of queueing it"
+        );
+    }
+
+    /// Adopting the next connection points forwarding back at it, so log lines
+    /// resume after the outage.
+    #[tokio::test]
+    async fn adopting_a_connection_after_a_detach_resumes_log_forwarding() {
+        let clock = Arc::new(uhlc::HLC::default());
+        let daemon_id = DaemonId::new(None);
+        let (sender_a, _rx_a) = CoordinatorSender::for_test();
+        let mut logger = Logger {
+            destination: LogDestination::Coordinator {
+                target: CoordinatorLogTarget::shared(sender_a, daemon_id.clone()),
+            },
+            daemon_id: daemon_id.clone(),
+            clock,
+        }
+        .for_daemon(daemon_id.clone());
+
+        logger.detach_coordinator_target();
+        let (sender_b, mut rx_b) = CoordinatorSender::for_test();
+        logger.update_coordinator_target(sender_b, daemon_id);
+
+        logger
+            .log(LogLevel::Info, None, None, None, "hello after reconnect")
+            .await;
+        let sent = rx_b.try_recv().expect("the log line must be forwarded");
+        assert!(sent.contains("hello after reconnect"), "{sent}");
+    }
+
     fn log_event(text: String) -> Timestamped<CoordinatorRequest> {
         let clock = uhlc::HLC::default();
         Timestamped {
@@ -760,7 +921,7 @@ mod tests {
             "é".repeat(512 * 1024),
         ] {
             let (sender, mut rx) = CoordinatorSender::for_test();
-            Logger::log_to_coordinator(log_event(text.clone()), &sender).await;
+            Logger::log_to_coordinator(log_event(text.clone()), &sender);
             let sent = rx.try_recv().expect("the log line must still be forwarded");
             assert!(
                 sent.len() <= MAX_COORDINATOR_MESSAGE_BYTES,
