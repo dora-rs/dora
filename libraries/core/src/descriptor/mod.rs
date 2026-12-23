@@ -140,6 +140,20 @@ pub trait DescriptorExt {
 
 pub const SINGLE_OPERATOR_DEFAULT_ID: &str = "op";
 
+/// Environment variables that the daemon expands in a custom node's `path`
+/// at spawn time and that name a directory, so a `path` starting with one of
+/// them is absolute once expanded. Module expansion keeps such a path as
+/// written instead of putting it under the module's directory.
+///
+/// The daemon also expands [`NODE_PATH_NAME_VARS`]; no other variable is
+/// expanded in `path`.
+pub const NODE_PATH_DIR_VARS: &[&str] = &["HOME", "PWD", "DORA_WORKSPACE", "CARGO_MANIFEST_DIR"];
+
+/// Environment variables that the daemon expands in a custom node's `path`
+/// at spawn time and that hold a name rather than a directory (see
+/// [`NODE_PATH_DIR_VARS`]).
+pub const NODE_PATH_NAME_VARS: &[&str] = &["USER"];
+
 /// Prefixes a single-operator node's output id with the operator id
 /// (e.g. `result` -> `op/result`) so downstream references resolve to the
 /// operator-qualified output.

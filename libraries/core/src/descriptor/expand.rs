@@ -22,6 +22,24 @@ fn is_absolute_any_platform(path: &str) -> bool {
     Path::new(path).is_absolute() || path.starts_with('/')
 }
 
+/// Whether a node `path` starts with one of [`super::NODE_PATH_DIR_VARS`], as
+/// `$VAR` or `${VAR}`, followed by a path separator or the end. Module
+/// expansion must leave such a path alone: put under the module directory,
+/// `$HOME/bin/tool` became `modules/$HOME/bin/tool`, which the daemon then
+/// expanded to a path under the working directory that does not exist.
+fn starts_with_rooted_path_var(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('$') else {
+        return false;
+    };
+    super::NODE_PATH_DIR_VARS.iter().any(|var| {
+        let after = rest
+            .strip_prefix('{')
+            .and_then(|braced| braced.strip_prefix(var)?.strip_prefix('}'))
+            .or_else(|| rest.strip_prefix(var));
+        after.is_some_and(|after| after.is_empty() || after.starts_with(['/', '\\']))
+    })
+}
+
 /// Maximum nesting depth for recursive module expansion. Prevents unbounded
 /// recursion from deeply nested or circular module graphs that evade the
 /// path-based cycle check. 8 levels covers realistic robotics pipelines
@@ -1013,6 +1031,7 @@ fn resolve_inner_node_paths(
     // at build and spawn), not to the module file, so leave it untouched.
     if node.git.is_none()
         && let Some(ref mut path) = node.path
+        && !starts_with_rooted_path_var(path)
     {
         let as_written = path.clone();
         resolve_module_relative_path(path, module_dir, project_root, &owner)?;
@@ -4417,6 +4436,75 @@ nodes:
             Path::new(&path_of("m.sibling")),
             Path::new("modules").join("worker.py")
         );
+    }
+
+    /// A module node's `path:` that starts with a variable the daemon expands
+    /// to a directory (`$HOME`, `${DORA_WORKSPACE}`, ...) is absolute at spawn,
+    /// so it is not put under the module directory. Any other variable keeps
+    /// the module-relative meaning (see `rooted_path_var_needs_the_whole_name`
+    /// for the full set of cases).
+    #[test]
+    fn expand_keeps_a_variable_rooted_inner_node_path() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path();
+        write_file(
+            &base.join("modules"),
+            "m.yml",
+            r#"
+module:
+  name: m
+nodes:
+  - id: home
+    path: $HOME/bin/tool
+  - id: workspace
+    path: ${DORA_WORKSPACE}/bin/tool
+  - id: longer
+    path: $HOMEDIR/tool
+"#,
+        );
+        let desc = parse_descriptor("nodes:\n  - id: m\n    module: modules/m.yml\n");
+
+        let expanded = expand_modules(&desc, base).unwrap();
+        let node = |id: &str| {
+            let node = expanded
+                .nodes
+                .iter()
+                .find(|n| n.id.to_string() == id)
+                .unwrap();
+            (node.path.clone().unwrap(), node.path_fallback.clone())
+        };
+        assert_eq!(node("m.home"), ("$HOME/bin/tool".to_string(), None));
+        assert_eq!(
+            node("m.workspace"),
+            ("${DORA_WORKSPACE}/bin/tool".to_string(), None)
+        );
+        assert_eq!(
+            Path::new(&node("m.longer").0),
+            Path::new("modules").join("$HOMEDIR/tool")
+        );
+    }
+
+    #[test]
+    fn rooted_path_var_needs_the_whole_name() {
+        for rooted in [
+            "$HOME",
+            "$HOME/x",
+            "${HOME}/x",
+            "$PWD\\x",
+            "$CARGO_MANIFEST_DIR/a",
+        ] {
+            assert!(starts_with_rooted_path_var(rooted), "{rooted}");
+        }
+        for other in [
+            "HOME/x",
+            "$HOMEDIR/x",
+            "${HOME/x",
+            "$USER/x",
+            "x/$HOME",
+            "$",
+        ] {
+            assert!(!starts_with_rooted_path_var(other), "{other}");
+        }
     }
 
     /// #3826: a module node's `path:` that is a single extensionless name
