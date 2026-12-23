@@ -22,6 +22,9 @@
 //!   to bind a TCP server with this builder; the autopilot must be
 //!   the listener. Callers needing `tcpin:` (acting as a TCP server)
 //!   must drop down to `mavlink::connect` directly.
+//! * **`tcp://` tries every address the host resolves to**, in order, and
+//!   keeps the first that accepts the connection (mavlink itself would
+//!   only try the first).
 //! * **`udp://` is always `udpin:` (server mode — bind + listen).**
 //!   The typical use case is receiving Pixhawk telemetry on a fixed
 //!   local port, so we hard-wire that. `udpout:` (client) and
@@ -48,6 +51,7 @@ use mavlink::{
     Connectable, ConnectionAddress, MavConnection, MavlinkVersion, SerialConfig, TcpConfig,
     TcpMode, UdpConfig, UdpMode, dialects::common::MavMessage,
 };
+use std::net::{SocketAddr, ToSocketAddrs};
 use url::Url;
 
 /// Default MAVLink TCP port used when the URL omits one.
@@ -64,7 +68,37 @@ pub const DEFAULT_SERIAL_BAUD: u32 = 115_200;
 /// reader and writer threads may share an `Arc<_>` without an extra mutex.
 pub fn connect(url: &Url) -> BridgeResult<Box<dyn MavConnection<MavMessage> + Send + Sync>> {
     let (address, version) = resolve(url)?;
+    if url.scheme() == "tcp" {
+        // mavlink's `tcpout` connects to only the first address a host name
+        // resolves to. Try each one in turn, as `TcpStream::connect` does,
+        // so `tcp://localhost:5760` still reaches an IPv4-only autopilot on
+        // a host where `localhost` resolves to `::1` first.
+        let host_port = host_port(url, DEFAULT_TCP_PORT)?;
+        let addrs = host_port
+            .to_socket_addrs()
+            .map_err(|e| BridgeError::Config(format!("failed to resolve '{host_port}': {e}")))?;
+        return connect_tcp_first_reachable(addrs, version)?
+            .ok_or_else(|| BridgeError::Config(format!("'{host_port}' resolved to no address")));
+    }
     open_mavlink_versioned(&address, version)
+}
+
+/// Open a `tcpout` connection to the first of `addrs` that accepts it.
+///
+/// Returns `Ok(None)` when `addrs` is empty, and the last connect error when
+/// every address refuses.
+fn connect_tcp_first_reachable(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    version: MavlinkVersion,
+) -> BridgeResult<Option<Box<dyn MavConnection<MavMessage> + Send + Sync>>> {
+    let mut last_err = None;
+    for addr in addrs {
+        match open_mavlink_versioned(&TcpConfig::new(addr.to_string(), TcpMode::TcpOut), version) {
+            Ok(conn) => return Ok(Some(conn)),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    last_err.map_or(Ok(None), Err)
 }
 
 /// Check that `url` names a well-formed endpoint without opening it.
@@ -214,6 +248,38 @@ fn parse_proto_query(url: &Url) -> BridgeResult<MavlinkVersion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_connect_skips_a_refusing_address() {
+        // A host name that resolves to a refusing address first (`::1` for
+        // `localhost` against an IPv4-only autopilot) must still reach the
+        // listening one behind it.
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let conn =
+            connect_tcp_first_reachable([refused, live.local_addr().unwrap()], MavlinkVersion::V2)
+                .unwrap();
+        assert!(conn.is_some());
+    }
+
+    #[test]
+    fn tcp_connect_reports_last_error_or_none() {
+        let refused = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        assert!(matches!(
+            connect_tcp_first_reachable([refused], MavlinkVersion::V2),
+            Err(BridgeError::Config(_))
+        ));
+        assert!(matches!(
+            connect_tcp_first_reachable([], MavlinkVersion::V2),
+            Ok(None)
+        ));
+    }
 
     #[test]
     fn parses_baud_query() {
