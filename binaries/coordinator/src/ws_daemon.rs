@@ -44,7 +44,7 @@ pub(crate) async fn handle_daemon_ws(
     // Track daemon_id and connection_id from incoming events for cleanup on disconnect
     let mut tracked_daemon_id: Option<DaemonId> = None;
     let mut tracked_connection_id: Option<Uuid> = None;
-    let mut dropped_debug_frames = DroppedEvents::default();
+    let mut dropped_debug_frames = DroppedEvents::new(DROPPED_DEBUG_FRAMES_WHAT);
     // Events read from this daemon that the main loop has not taken yet. They
     // are queued here rather than awaited at the read: awaiting would stop
     // this connection from reading the socket — and so from routing the
@@ -54,6 +54,14 @@ pub(crate) async fn handle_daemon_ws(
     let mut backlog = EventBacklog::default();
 
     loop {
+        let next_flush = [
+            dropped_debug_frames.next_flush_at(),
+            backlog.dropped_logs.next_flush_at(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+
         tokio::select! {
             // Incoming messages from daemon. Paused while the backlog is at
             // its hard cap, which leaves the daemon to TCP backpressure as
@@ -131,8 +139,22 @@ pub(crate) async fn handle_daemon_ws(
                     }
                 }
             }
+            // Flush rate-limited drop warnings once their cooldown expires, even
+            // if no further drops arrive after a burst.
+            // `select!` evaluates this even when the branch is disabled, so don't `unwrap()`.
+            () = tokio::time::sleep_until(next_flush.unwrap_or_else(tokio::time::Instant::now)),
+                if next_flush.is_some() =>
+            {
+                let now = tokio::time::Instant::now();
+                dropped_debug_frames.flush_if_due(now);
+                backlog.dropped_logs.flush_if_due(now);
+            }
         }
     }
+
+    // Report any remaining drops from the last burst before tearing down.
+    dropped_debug_frames.flush();
+    backlog.dropped_logs.flush();
 
     // Deliver what the daemon reported before it went away — a finish
     // report, say — ahead of the `DaemonExit` below. Nothing waits on this
@@ -175,8 +197,7 @@ fn queue_daemon_event(
     match event {
         Event::TopicDebugData { .. } => match topic_debug_tx.try_send(event) {
             Err(mpsc::error::TrySendError::Full(_)) => {
-                dropped_debug_frames
-                    .record("topic debug frame(s): the coordinator's topic debug queue is full");
+                dropped_debug_frames.record();
                 true
             }
             result => result.is_ok(),
@@ -207,13 +228,27 @@ const MAX_BACKLOG_BYTES_BEFORE_DROPPING_LOGS: usize = 8 * 1024 * 1024;
 /// while the main loop waits on one of its replies.
 const MAX_BACKLOG_BYTES: usize = 32 * 1024 * 1024;
 
+const DROP_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const DROPPED_LOGS_WHAT: &str = "daemon log message(s): the coordinator is not keeping up";
+const DROPPED_DEBUG_FRAMES_WHAT: &str =
+    "topic debug frame(s): the coordinator's topic debug queue is full";
+
 /// Daemon events read off one connection and not yet taken by the main loop,
 /// each with the size of the message it arrived in.
-#[derive(Default)]
 struct EventBacklog {
     events: VecDeque<(Event, usize)>,
     bytes: usize,
     dropped_logs: DroppedEvents,
+}
+
+impl Default for EventBacklog {
+    fn default() -> Self {
+        Self {
+            events: VecDeque::new(),
+            bytes: 0,
+            dropped_logs: DroppedEvents::new(DROPPED_LOGS_WHAT),
+        }
+    }
 }
 
 impl EventBacklog {
@@ -221,8 +256,7 @@ impl EventBacklog {
         if matches!(event, Event::Log(_))
             && self.bytes + size > MAX_BACKLOG_BYTES_BEFORE_DROPPING_LOGS
         {
-            self.dropped_logs
-                .record("daemon log message(s): the coordinator is not keeping up");
+            self.dropped_logs.record();
             return;
         }
         let was_full = self.is_full();
@@ -254,24 +288,65 @@ impl EventBacklog {
 
 /// Events a daemon connection had to drop, warned about at most once per
 /// interval with the count since the last warning.
-#[derive(Default)]
 struct DroppedEvents {
+    what: &'static str,
     count: u64,
-    last_log: Option<std::time::Instant>,
+    last_log: Option<tokio::time::Instant>,
 }
 
 impl DroppedEvents {
-    fn record(&mut self, what: &str) {
+    fn new(what: &'static str) -> Self {
+        Self {
+            what,
+            count: 0,
+            last_log: None,
+        }
+    }
+
+    fn record(&mut self) {
+        self.record_at(tokio::time::Instant::now());
+    }
+
+    fn record_at(&mut self, now: tokio::time::Instant) {
         self.count += 1;
-        let now = std::time::Instant::now();
         if self
             .last_log
-            .is_none_or(|last| now - last >= std::time::Duration::from_secs(5))
+            .is_none_or(|last| now.saturating_duration_since(last) >= DROP_WARN_INTERVAL)
         {
-            tracing::warn!("dropped {} {what}", self.count);
-            self.count = 0;
-            self.last_log = Some(now);
+            self.emit_warning(now);
         }
+    }
+
+    /// When a pending drop count becomes eligible for a trailing-edge warning.
+    fn next_flush_at(&self) -> Option<tokio::time::Instant> {
+        if self.count == 0 {
+            return None;
+        }
+        self.last_log.map(|last| last + DROP_WARN_INTERVAL)
+    }
+
+    fn flush_if_due(&mut self, now: tokio::time::Instant) {
+        if self.next_flush_at().is_some_and(|due| now >= due) {
+            self.emit_warning(now);
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.count > 0 {
+            self.emit_warning(tokio::time::Instant::now());
+        }
+    }
+
+    fn emit_warning(&mut self, now: tokio::time::Instant) {
+        tracing::warn!("dropped {} {}", self.count, self.what);
+        self.count = 0;
+        self.last_log = Some(now);
+    }
+}
+
+impl Drop for DroppedEvents {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -674,6 +749,69 @@ async fn handle_daemon_response(
 }
 
 #[cfg(test)]
+mod warn_capture {
+    use std::sync::{Arc, Mutex};
+
+    struct WarnCapture(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for WarnCapture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() != tracing::Level::WARN {
+                return;
+            }
+            struct MessageVisitor<'a>(&'a mut Vec<String>);
+
+            impl tracing::field::Visit for MessageVisitor<'_> {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0.push(format!("{value:?}"));
+                    }
+                }
+
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "message" {
+                        self.0.push(value.to_string());
+                    }
+                }
+            }
+
+            event.record(&mut MessageVisitor(&mut self.0.lock().unwrap()));
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    pub(super) fn install() -> (Arc<Mutex<Vec<String>>>, tracing::subscriber::DefaultGuard) {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(WarnCapture(Arc::clone(&messages)));
+        (messages, guard)
+    }
+
+    pub(super) fn capture(f: impl FnOnce()) -> Vec<String> {
+        let (messages, _guard) = install();
+        f();
+        messages.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
 mod topic_debug_tests {
     use super::*;
 
@@ -692,7 +830,7 @@ mod topic_debug_tests {
         let (event_tx, mut event_rx) = mpsc::channel(1);
         let (topic_debug_tx, mut topic_debug_rx) = mpsc::channel(1);
         let mut backlog = EventBacklog::default();
-        let mut dropped = DroppedEvents::default();
+        let mut dropped = DroppedEvents::new(DROPPED_DEBUG_FRAMES_WHAT);
         let mut queue = |event, backlog: &mut EventBacklog| {
             queue_daemon_event(event, 1, &event_tx, backlog, &topic_debug_tx, &mut dropped)
         };
@@ -764,6 +902,133 @@ mod topic_debug_tests {
         while backlog.pop_front().is_some() {}
         assert_eq!(backlog.bytes, 0);
         assert!(!backlog.is_full());
+    }
+
+    #[test]
+    fn dropped_events_flushes_pending_count_when_interval_elapses() {
+        let t0 = tokio::time::Instant::now();
+        let warnings = warn_capture::capture(|| {
+            let mut dropped = DroppedEvents::new(DROPPED_DEBUG_FRAMES_WHAT);
+
+            // Drop #1 reports immediately; Drop #2 within 5s is buffered.
+            dropped.record_at(t0);
+            dropped.record_at(t0 + std::time::Duration::from_secs(1));
+            assert_eq!(dropped.count, 1);
+            assert_eq!(dropped.next_flush_at(), Some(t0 + DROP_WARN_INTERVAL));
+
+            // Still inside the 5s cooldown: flush_if_due must not spam early.
+            dropped.flush_if_due(t0 + std::time::Duration::from_secs(4));
+            assert_eq!(dropped.count, 1);
+
+            // Cooldown expires with no further drops: trailing-edge flush fires.
+            dropped.flush_if_due(t0 + DROP_WARN_INTERVAL);
+            assert_eq!(dropped.count, 0);
+            assert_eq!(dropped.next_flush_at(), None);
+        });
+
+        // Total reported across the burst is 2 (1 leading + 1 trailing), and
+        // Drop at scope exit emits nothing extra.
+        assert_eq!(
+            warnings,
+            vec![
+                format!("dropped 1 {DROPPED_DEBUG_FRAMES_WHAT}"),
+                format!("dropped 1 {DROPPED_DEBUG_FRAMES_WHAT}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn dropped_events_flushes_burst_on_drop_and_does_not_leak_into_later_burst() {
+        let t0 = tokio::time::Instant::now();
+
+        // Case 1: burst of 1 + 10,000 drops, then connection closes (Drop) before 5s.
+        let on_drop_warnings = warn_capture::capture(|| {
+            let mut dropped = DroppedEvents::new(DROPPED_LOGS_WHAT);
+            dropped.record_at(t0);
+            for _ in 0..10_000 {
+                dropped.record_at(t0 + std::time::Duration::from_secs(1));
+            }
+        });
+        assert_eq!(
+            on_drop_warnings,
+            vec![
+                format!("dropped 1 {DROPPED_LOGS_WHAT}"),
+                format!("dropped 10000 {DROPPED_LOGS_WHAT}"),
+            ]
+        );
+
+        // Case 2: after trailing-edge flush, a single drop hours later reports 1 (not 10,001).
+        let later_burst_warnings = warn_capture::capture(|| {
+            let mut dropped = DroppedEvents::new(DROPPED_LOGS_WHAT);
+            dropped.record_at(t0);
+            for _ in 0..10_000 {
+                dropped.record_at(t0 + std::time::Duration::from_secs(2));
+            }
+            dropped.flush_if_due(t0 + DROP_WARN_INTERVAL);
+
+            dropped.record_at(t0 + std::time::Duration::from_secs(3600));
+            dropped.flush();
+        });
+        assert_eq!(
+            later_burst_warnings,
+            vec![
+                format!("dropped 1 {DROPPED_LOGS_WHAT}"),
+                format!("dropped 10000 {DROPPED_LOGS_WHAT}"),
+                format!("dropped 1 {DROPPED_LOGS_WHAT}"),
+            ]
+        );
+
+        // Case 3: explicit flush before scope exit is not double-reported by Drop.
+        let explicit_flush_warnings = warn_capture::capture(|| {
+            let mut dropped = DroppedEvents::new(DROPPED_LOGS_WHAT);
+            dropped.record_at(t0);
+            dropped.record_at(t0 + std::time::Duration::from_secs(1));
+            dropped.flush();
+        });
+        assert_eq!(
+            explicit_flush_warnings,
+            vec![
+                format!("dropped 1 {DROPPED_LOGS_WHAT}"),
+                format!("dropped 1 {DROPPED_LOGS_WHAT}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn event_backlog_reports_remaining_dropped_logs_on_drop() {
+        let log = || {
+            Event::Log(dora_message::common::LogMessage {
+                build_id: None,
+                dataflow_id: None,
+                node_id: None,
+                daemon_id: None,
+                level: dora_message::common::LogLevelOrStdout::Stdout,
+                target: None,
+                module_path: None,
+                file: None,
+                line: None,
+                message: "dropped".into(),
+                timestamp: Default::default(),
+                fields: None,
+            })
+        };
+
+        let warnings = warn_capture::capture(|| {
+            let mut backlog = EventBacklog::default();
+            backlog.push(heartbeat(), MAX_BACKLOG_BYTES_BEFORE_DROPPING_LOGS);
+            backlog.push(log(), 1);
+            backlog.push(log(), 1);
+            backlog.push(log(), 1);
+            while backlog.pop_front().is_some() {}
+        });
+
+        assert_eq!(
+            warnings,
+            vec![
+                format!("dropped 1 {DROPPED_LOGS_WHAT}"),
+                format!("dropped 2 {DROPPED_LOGS_WHAT}"),
+            ]
+        );
     }
 }
 
@@ -944,6 +1209,70 @@ mod reply_routing_tests {
                 Some(Event::DaemonHeartbeat { .. })
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn pending_drop_warning_is_flushed_by_the_connection_timer() {
+        let (warns, _guard) = warn_capture::install();
+        let debug_drops = || {
+            let warns = warns.lock().unwrap();
+            warns.iter().filter(|w| w.contains("topic debug")).count()
+        };
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let port = serve(event_tx).await;
+        let (mut client, _): (Client, _) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/api/daemon"))
+                .await
+                .unwrap();
+        client
+            .send(daemon_request(CoordinatorRequest::Register(
+                dora_message::daemon_to_coordinator::DaemonRegisterRequest::with_zenoh_endpoint(
+                    Some("A".into()),
+                    Default::default(),
+                    None,
+                ),
+            )))
+            .await
+            .unwrap();
+        let Some(Event::Daemon(DaemonRequest::Register { daemon_id_tx, .. })) =
+            event_rx.recv().await
+        else {
+            panic!("expected the register request");
+        };
+        let daemon_id = DaemonId::new(Some("A".into()));
+        daemon_id_tx.send(daemon_id.clone()).unwrap();
+
+        // The test server's debug queue holds one frame: 1 queued, 2 dropped.
+        for _ in 0..3 {
+            client
+                .send(daemon_request(CoordinatorRequest::Event {
+                    daemon_id: daemon_id.clone(),
+                    event: DaemonEvent::TopicDebugData {
+                        dataflow_id: Uuid::new_v4(),
+                        subscription_ids: Vec::new(),
+                        payload: Vec::new(),
+                    },
+                }))
+                .await
+                .unwrap();
+        }
+        client
+            .send(daemon_request(CoordinatorRequest::Event {
+                daemon_id,
+                event: DaemonEvent::Heartbeat { ft_stats: None },
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(Event::DaemonHeartbeat { .. })
+        ));
+        assert_eq!(debug_drops(), 1);
+
+        // Connection stays open, nothing else arrives: only the timer can flush.
+        tokio::time::pause();
+        tokio::time::sleep(DROP_WARN_INTERVAL + std::time::Duration::from_secs(1)).await;
+        assert_eq!(debug_drops(), 2);
     }
 }
 
