@@ -105,10 +105,15 @@ pub fn expand_modules_with_boundaries(
         });
     }
 
-    let dataflow_dir = normalize_path(dunce::simplified(
-        &std::path::absolute(base_dir)
-            .with_context(|| format!("failed to make base_dir absolute: {}", base_dir.display()))?,
-    ));
+    // Physical, like the daemon's working dir: a `..` in a `module:` path then
+    // leaves the directory the OS would, even when the dataflow's directory
+    // is reached through a symlink.
+    let dataflow_dir = dunce::canonicalize(base_dir).with_context(|| {
+        format!(
+            "failed to resolve dataflow directory: {}",
+            base_dir.display()
+        )
+    })?;
     let mut seen = HashSet::new();
     let mut flat_nodes = Vec::new();
     let mut output_maps: BTreeMap<String, ModuleOutputMap> = BTreeMap::new();
@@ -119,7 +124,7 @@ pub fn expand_modules_with_boundaries(
             // Field validation happens inside `expand_module_node`, so top-level
             // and nested module nodes go through the same whitelist.
             let (mut expanded, omap) =
-                expand_module_node(node, base_dir, &dataflow_dir, 0, &mut seen)?;
+                expand_module_node(node, &dataflow_dir, &dataflow_dir, 0, &mut seen)?;
             // Propagate the module node's own `build` to each expanded leaf node,
             // mirroring how a nested module node's build is propagated in Phase 2
             // of `expand_module_node`. `check_module` accepts `build` for exactly
@@ -4065,6 +4070,38 @@ nodes:
 
         let local_path = expanded.nodes[1].path.as_ref().unwrap();
         assert_eq!(Path::new(local_path), Path::new("../../modules/worker.py"));
+    }
+
+    /// A dataflow directory reached through a symlink: `..` in `module:`
+    /// leaves the directory the OS would, and inner paths stay relative.
+    #[test]
+    fn expand_modules_through_symlinked_dataflow_dir() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let modules = repo.join("modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        write_file(
+            &modules,
+            "m.yml",
+            "module:\n  name: m\nnodes:\n  - id: worker\n    path: worker.py\n",
+        );
+        let dataflow_dir = repo.join("dataflows").join("prog");
+        std::fs::create_dir_all(&dataflow_dir).unwrap();
+        let link = tmp.path().join("df");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dataflow_dir, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_dir(&dataflow_dir, &link) {
+            eprintln!("skipping symlink test: {e}");
+            return;
+        }
+
+        let desc = parse_descriptor("nodes:\n  - id: m\n    module: ../../modules/m.yml\n");
+        let expanded = expand_modules(&desc, &link).unwrap();
+        assert_eq!(
+            Path::new(expanded.nodes[0].path.as_ref().unwrap()),
+            Path::new("../../modules/worker.py")
+        );
     }
 
     // This test guards the fix for #3341: a module directory that is a symlink
