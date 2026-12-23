@@ -102,6 +102,8 @@ pub fn setup_logging(py: Python) -> PyResult<()> {
     if logging.hasattr("oldBasicConfig")? {
         return Ok(());
     }
+    let atexit = py.import("atexit")?;
+    atexit.call_method1("register", (wrap_pyfunction!(_shutdown_tracing, py)?,))?;
     logging.setattr("host_log", wrap_pyfunction!(host_log, &logging)?)?;
     py.run(
         cr#"
@@ -149,6 +151,37 @@ fn timeout_to_duration(timeout: Option<f32>) -> PyResult<Option<Duration>> {
         .transpose()
 }
 
+type TracingGuardBox = Box<dyn std::any::Any + Send + Sync>;
+
+static TRACING_GUARD: std::sync::Mutex<Option<TracingGuardBox>> = std::sync::Mutex::new(None);
+
+fn ensure_process_tracing_with<F, T>(
+    guard_slot: &std::sync::Mutex<Option<TracingGuardBox>>,
+    init_fn: F,
+) -> eyre::Result<()>
+where
+    F: FnOnce() -> eyre::Result<T>,
+    T: Send + Sync + 'static,
+{
+    let mut slot = guard_slot.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return Ok(());
+    }
+    *slot = Some(Box::new(init_fn()?));
+    Ok(())
+}
+
+#[pyfunction]
+fn _shutdown_tracing(py: Python<'_>) {
+    let guard = TRACING_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    // OtelGuard::drop runs synchronous OTLP flush/shutdown calls that can wait
+    // on network timeouts; release the GIL while dropping it.
+    py.detach(move || drop(guard));
+}
+
 /// The custom node API lets you integrate `dora` into your application.
 /// It allows you to retrieve input and send output in any fashion you want.
 ///
@@ -194,12 +227,10 @@ impl Node {
         };
         let id = node.id().clone();
         let dataflow_id = *node.dataflow_id();
-        runtime()?.spawn(async move {
-            let _guard = init_tracing(&id, &dataflow_id).unwrap();
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-        });
+        ensure_process_tracing_with(&TRACING_GUARD, || {
+            let _rt = runtime()?.enter();
+            init_tracing(&id, &dataflow_id).context("failed to initialize tracing")
+        })?;
 
         let node = Node::from_parts(node, events);
 
@@ -2364,6 +2395,72 @@ mod tests {
             assert_eq!(
                 result,
                 Err(r#"failed to lock DelayedCleanup: "WouldBlock""#.to_owned())
+            );
+        }
+
+        #[test]
+        fn process_tracing_guard_initializes_once_and_shuts_down_while_node_lives() {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            struct DropFlag(Arc<AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+
+            let _serial = one_at_a_time();
+            // Clear any prior state before running the test.
+            drop(TRACING_GUARD.lock().unwrap().take());
+
+            let init_calls = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+
+            ensure_process_tracing_with(&TRACING_GUARD, || {
+                init_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(DropFlag(dropped.clone()))
+            })
+            .unwrap();
+            ensure_process_tracing_with(&TRACING_GUARD, || {
+                init_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(DropFlag(dropped.clone()))
+            })
+            .unwrap();
+
+            assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+
+            // Simulate a module-level `node = Node()` still alive when CPython
+            // runs `atexit` callbacks before tearing down `__main__`.
+            let _live_node = Python::attach(|py| {
+                let atexit = py.import("atexit").unwrap();
+                let logging = py.import("logging").unwrap();
+                let already_installed = logging.hasattr("oldBasicConfig").unwrap();
+                let before: usize = atexit
+                    .call_method0("_ncallbacks")
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                setup_logging(py).unwrap();
+                let after: usize = atexit
+                    .call_method0("_ncallbacks")
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                if !already_installed {
+                    assert_eq!(
+                        after,
+                        before + 1,
+                        "setup_logging must register _shutdown_tracing with atexit"
+                    );
+                }
+                Py::new(py, testing_node()).unwrap()
+            });
+
+            assert!(!dropped.load(Ordering::SeqCst));
+            Python::attach(_shutdown_tracing);
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "_shutdown_tracing must drop TRACING_GUARD even while a Node is still alive"
             );
         }
     }
