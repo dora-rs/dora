@@ -251,9 +251,9 @@ struct DirectOutput {
     publisher: zenoh::pubsub::Publisher<'static>,
     /// `false` until the startup handshake proves this output's routes — every
     /// required consumer acked one of its markers (see [`StartupHandshake`]).
-    /// Settled by [`wait_for_grace`] before `init` returns and immutable from
-    /// then on, so every send of a given output takes the same path: direct
-    /// zenoh when `true`, the reliable daemon path when `false`.
+    /// Settled by [`wait_for_grace`] before `init` returns; stays constant for
+    /// the run unless a direct zenoh SHM publish fails and freezes the output
+    /// onto the daemon path via [`StartupHandshake::freeze_output`].
     ready: Arc<AtomicBool>,
 }
 
@@ -433,6 +433,15 @@ impl AckState {
         }
         self.frozen.store(true, Ordering::Relaxed);
         true
+    }
+
+    /// Unconditionally pin this output to the daemon path for the rest of the
+    /// run (e.g. after a failed zenoh SHM publish). Acquires `self.received()`
+    /// so a concurrent [`Self::record`] cannot race `ready` back to `true`.
+    fn force_freeze(&self) {
+        let _guard = self.received();
+        self.frozen.store(true, Ordering::Relaxed);
+        self.ready.store(false, Ordering::Relaxed);
     }
 
     /// Whether this output was frozen on the daemon path (marker-thread view;
@@ -653,6 +662,16 @@ impl StartupHandshake {
     /// the tests drive) so the requirement is discoverable from the type.
     fn settle(&self, grace: Duration) {
         wait_for_grace(&self.ack_states, grace);
+    }
+
+    /// Pin `output_id` to the daemon path for the rest of the run, preventing
+    /// any subsequent ack from re-enabling the direct zenoh path.
+    fn freeze_output(&self, output_id: &DataId) {
+        for state in &self.ack_states {
+            if &state.output_id == output_id {
+                state.force_freeze();
+            }
+        }
     }
 
     /// Signal the handshake thread to stop and wait for it to exit, so its
@@ -1931,8 +1950,8 @@ impl DoraNode {
 
         // How a data-plane message should be delivered.
         enum Delivery {
-            /// zenoh delivered the payload (or it was consumed by a failed SHM
-            /// put); only the daemon's control-plane state needs syncing.
+            /// zenoh delivered the payload; only the daemon's control-plane
+            /// state needs syncing.
             Zenoh,
             /// Deliver via the daemon control channel. `None` is a metadata-only
             /// message with no payload.
@@ -1971,11 +1990,22 @@ impl DoraNode {
                         Delivery::Daemon(Some(sample.into_data_message()))
                     }
                     Err(e) => {
-                        tracing::warn!(
-                            "zenoh publish failed ({e}); message dropped \
-                             (SHM payload consumed, no daemon fallback)"
-                        );
-                        Delivery::Zenoh
+                        // Pin this output to the daemon path via `StartupHandshake`
+                        // (and clear `DirectOutput::ready` as a fallback if no
+                        // handshake is present) so subsequent sends allocate heap
+                        // storage and neither a later ack nor another large send
+                        // can re-enter the failed direct path.
+                        if let Some(handshake) = &self.startup_handshake {
+                            handshake.freeze_output(&output_id);
+                        }
+                        if let Some(output) = self.zenoh_publishers.get(&output_id) {
+                            output
+                                .ready
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        return Err(NodeError::Output(format!(
+                            "failed to publish output `{output_id}` via zenoh: {e:#}"
+                        )));
                     }
                 }
             }
@@ -2084,7 +2114,8 @@ impl DoraNode {
     /// (declared at init, not pinned to the daemon path) and the startup
     /// handshake proved its routes — see [`StartupHandshake`].
     ///
-    /// Constant for the node's lifetime — see [`wait_for_grace`].
+    /// Constant for the node's lifetime unless a direct zenoh SHM publish fails
+    /// and freezes the output onto the daemon path.
     fn output_direct_ready(&self, output_id: &DataId) -> bool {
         self.zenoh_publishers
             .get(output_id)
@@ -2117,7 +2148,8 @@ impl DoraNode {
         // Every failure *before* the payload is moved into `put` returns the
         // sample as `NotPublished` so the caller can still deliver it via the
         // daemon. Only a failed `put` of an SHM buffer (which consumes it)
-        // returns `Err` — that is the single non-recoverable case.
+        // returns `Err` so the caller surfaces the failure instead of
+        // reporting a delivery that never happened.
         //
         // No publisher means there is no zenoh session, its declaration failed
         // at init, or the output is pinned to the daemon path: fall back to the
@@ -2155,16 +2187,11 @@ impl DoraNode {
             // buffer straight into `put` — no realloc, no copy. This is the
             // path that eliminates the former heap-to-SHM second copy.
             //
-            // On a put error the buffer has been consumed and cannot be
-            // recovered for the daemon fallback, so this returns an error
-            // (the caller logs and drops the message). This is a deliberate
-            // trade-off for zero-copy on the common matched-subscriber path.
-            // Producer-constructed SHM sample: `put` *moves* (consumes) the SHM
-            // buffer, so — unlike the borrowed-heap `Vec` arm below — there is no
-            // intact payload left to retry on error. A put failure is therefore
-            // best-effort: the message is dropped (the caller logs it). This is
-            // the deliberate, accepted trade-off for the zero-copy large-output
-            // path, not an oversight.
+            // `put` *moves* (consumes) the SHM buffer, so — unlike the
+            // borrowed-heap `Vec` arm below — there is no intact payload left
+            // to retry via the daemon fallback on error. A failed `put`
+            // therefore returns `Err` so the caller propagates the failure
+            // instead of reporting delivery.
             FinalizedSample::Shm(sbuf) => {
                 let Some(metadata_bytes) = encode_metadata(metadata) else {
                     return Ok(PublishOutcome::NotPublished(FinalizedSample::Shm(sbuf)));
@@ -5352,5 +5379,110 @@ mod operator_boundary_tests {
         assert_send::<DataSample>();
         assert_send::<EncodedSample>();
         assert_send_sync_clone::<SampleAllocator>();
+    }
+
+    /// Regression test for dora-rs/dora#4619: when a direct zenoh SHM `put` fails
+    /// (e.g. on a closed session), `send_output_sample_unchecked` must return
+    /// `Err` (not report delivery) and freeze the output onto the daemon path
+    /// so neither a subsequent ack nor later sends re-enter the direct path.
+    #[test]
+    fn zenoh_shm_publish_failure_returns_err_and_freezes_output_to_daemon_path() {
+        use zenoh::Wait;
+        use zenoh::shm::{AllocAlignment, MemoryLayout, ShmProviderBuilder};
+
+        let layout = MemoryLayout::new(
+            1 << 20,
+            AllocAlignment::new(crate::arrow_utils::ARROW_BUFFER_ALIGNMENT_EXPONENT).unwrap(),
+        )
+        .unwrap();
+        let Ok(provider) = ShmProviderBuilder::default_backend(layout).wait() else {
+            eprintln!("skipping: no zenoh SHM provider on this host");
+            return;
+        };
+
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        config.insert_json5("listen/endpoints", "[]").unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+
+        let output_id = DataId::from("out".to_string());
+        let publisher = session
+            .declare_publisher(format!("dora/test/{}/{output_id}", DataflowId::new_v4()))
+            .wait()
+            .unwrap();
+        let ready = Arc::new(AtomicBool::new(true));
+        let mut required = BTreeSet::new();
+        required.insert(dora_message::daemon_to_node::RequiredAcker {
+            node_id: NodeId::from("consumer".to_string()),
+            input_id: DataId::from("in".to_string()),
+        });
+        let ack_state = Arc::new(AckState::new(output_id.clone(), &required, ready.clone()));
+
+        let (tx, mut rx) = crate::integration_testing::output_channel();
+        let (mut node, _events) = DoraNode::init_testing(
+            crate::integration_testing::TestingInput::Input(
+                crate::integration_testing::IntegrationTestInput::new(
+                    "test-node".parse().unwrap(),
+                    vec![],
+                ),
+            ),
+            crate::integration_testing::TestingOutput::ToChannel(tx),
+            crate::integration_testing::TestingOptions {
+                skip_output_time_offsets: true,
+            },
+        )
+        .unwrap();
+        node.node_config.outputs.insert(output_id.clone());
+        let mut publishers = HashMap::new();
+        publishers.insert(output_id.clone(), DirectOutput { publisher, ready });
+        node.zenoh_publishers = Arc::new(publishers);
+        node.startup_handshake = Some(StartupHandshake {
+            stop: Arc::new(AtomicBool::new(false)),
+            ack_states: vec![ack_state.clone()],
+            handle: None,
+            ack_subscribers: Vec::new(),
+        });
+        node.sample_allocator.shm_provider = Some(Arc::new(provider));
+        node.sample_allocator.zero_copy_threshold = 64;
+        node.zenoh_session = Some(session.clone());
+
+        assert!(node.output_direct_ready(&output_id));
+        let sample = node.allocate_data_sample(128).unwrap();
+
+        // Close the zenoh session so `put` fails after consuming the SHM buffer.
+        session.close().wait().unwrap();
+
+        let err = node
+            .send_output_sample_unchecked(output_id.clone(), Default::default(), Some(sample))
+            .expect_err("failed SHM publish must return Err instead of reporting delivery");
+        assert!(
+            format!("{err:#}").contains("failed to publish output `out` via zenoh"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !node.output_direct_ready(&output_id),
+            "output must be taken off the direct path after SHM publish failure"
+        );
+        assert!(
+            crate::integration_testing::drain_outputs(&mut rx).is_empty(),
+            "failed SHM publish must not report a delivered output to the testing channel"
+        );
+
+        // Even if a duplicate/restart ack arrives later, the frozen output must
+        // stay on the daemon path.
+        ack_state.record("consumer", "in");
+        assert!(
+            !node.output_direct_ready(&output_id),
+            "frozen AckState must prevent later acks from re-enabling direct zenoh"
+        );
+
+        // Subsequent sends now fall back to the daemon/testing path cleanly.
+        node.send_output_raw(output_id, Default::default(), 3, |buf| {
+            buf.copy_from_slice(&[1, 2, 3]);
+        })
+        .expect("subsequent send must succeed via daemon fallback");
+        assert_eq!(crate::integration_testing::drain_outputs(&mut rx).len(), 1);
     }
 }
