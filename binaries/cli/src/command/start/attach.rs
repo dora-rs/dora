@@ -212,7 +212,7 @@ fn hot_reload_lookup(
     dataflow: &Descriptor,
     dataflow_path: &Path,
     dataflow_id: Uuid,
-) -> eyre::Result<HashMap<PathBuf, WatchedOperator>> {
+) -> eyre::Result<HashMap<PathBuf, Vec<WatchedOperator>>> {
     let nodes = dataflow.resolve_aliases_and_set_defaults()?;
     let working_dir = crate::common::canonicalize_working_dir(None, dataflow_path)?;
     Ok(hot_reload_watch_paths(
@@ -222,11 +222,11 @@ fn hot_reload_lookup(
     ))
 }
 
-/// Watch every path in `node_path_lookup` and send a `Reload` for the
-/// matching operator when one is modified. `None` if no watcher could be
+/// Watch every path in `node_path_lookup` and send a `Reload` for each
+/// operator using it when one is modified. `None` if no watcher could be
 /// created; a path that cannot be watched is skipped with a warning.
 fn start_hot_reload_watcher(
-    node_path_lookup: HashMap<PathBuf, WatchedOperator>,
+    node_path_lookup: HashMap<PathBuf, Vec<WatchedOperator>>,
     watcher_tx: mpsc::Sender<AttachEvent>,
 ) -> Option<RecommendedWatcher> {
     let paths: Vec<PathBuf> = node_path_lookup.keys().cloned().collect();
@@ -238,7 +238,9 @@ fn start_hot_reload_watcher(
         }) = event
         {
             for path in paths {
-                if let Some((dataflow_id, node_id, operator_id)) = node_path_lookup.get(&path) {
+                for (dataflow_id, node_id, operator_id) in
+                    node_path_lookup.get(&path).into_iter().flatten()
+                {
                     // A filesystem event can arrive on the watcher thread
                     // after the control loop has stopped and dropped `rx`
                     // (the dataflow finished or errored out). A closed
@@ -278,18 +280,19 @@ fn start_hot_reload_watcher(
 type WatchedOperator = (Uuid, NodeId, Option<OperatorId>);
 
 /// The local Python operator files `--hot-reload` watches, mapped to the
-/// operator to reload when one changes. A source is looked up relative to
-/// the node's working directory — the dataflow directory, or its
-/// `deploy.working_dir` under it — which is the runtime's cwd (no `$PATH`
-/// or uv lookup). One that cannot be watched — a URL, or a file that only
-/// exists on the machine the node is deployed to — is skipped with a
-/// warning, since the dataflow runs fine without it.
+/// operators to reload when one changes: every operator that shares the
+/// file, since one source is often reused with different inputs. A source is
+/// looked up relative to the node's working directory — the dataflow
+/// directory, or its `deploy.working_dir` under it — which is the runtime's
+/// cwd (no `$PATH` or uv lookup). One that cannot be watched — a URL, or a
+/// file that only exists on the machine the node is deployed to — is skipped
+/// with a warning, since the dataflow runs fine without it.
 fn hot_reload_watch_paths(
     nodes: impl IntoIterator<Item = ResolvedNode>,
     working_dir: &Path,
     dataflow_id: Uuid,
-) -> HashMap<PathBuf, WatchedOperator> {
-    let mut lookup = HashMap::new();
+) -> HashMap<PathBuf, Vec<WatchedOperator>> {
+    let mut lookup: HashMap<PathBuf, Vec<WatchedOperator>> = HashMap::new();
     for node in nodes {
         // Reloading custom nodes and non-Python operators is not supported.
         // See: https://github.com/dora-rs/adora/pull/239#discussion_r1154313139
@@ -322,7 +325,10 @@ fn hot_reload_watch_paths(
                 );
                 continue;
             };
-            lookup.insert(path, (dataflow_id, node.id.clone(), Some(op.id)));
+            lookup
+                .entry(path)
+                .or_default()
+                .push((dataflow_id, node.id.clone(), Some(op.id)));
         }
     }
     lookup
@@ -425,7 +431,7 @@ nodes:
 
         let lookup = hot_reload_watch_paths(nodes.into_values(), &working_dir, dataflow_id);
 
-        let watched: Vec<_> = lookup.values().collect();
+        let watched: Vec<_> = lookup.values().flatten().collect();
         assert_eq!(
             watched,
             [&(
@@ -435,6 +441,48 @@ nodes:
             )],
         );
         assert!(lookup.contains_key(&working_dir.join("local_op.py")));
+    }
+
+    /// Operators reused with different inputs share one source file; editing
+    /// it must reload every one of them, not only the last node inserted.
+    #[test]
+    fn hot_reload_watch_paths_keeps_every_operator_sharing_a_source() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("op.py"), "").unwrap();
+        let descriptor: Descriptor = serde_yaml::from_str(
+            r#"
+nodes:
+  - id: a
+    operators:
+      - id: op
+        python: op.py
+  - id: b
+    operators:
+      - id: op
+        python: op.py
+  - id: c
+    operators:
+      - id: other
+        python: ./op.py
+"#,
+        )
+        .unwrap();
+        let nodes = descriptor.resolve_aliases_and_set_defaults().unwrap();
+        let working_dir = dir.path().canonicalize().unwrap();
+        let dataflow_id = Uuid::new_v4();
+
+        let lookup = hot_reload_watch_paths(nodes.into_values(), &working_dir, dataflow_id);
+
+        let op = |node: &str, op: &str| {
+            (
+                dataflow_id,
+                NodeId::from(node.to_string()),
+                Some(OperatorId::from(op.to_string())),
+            )
+        };
+        let mut watched = lookup[&working_dir.join("op.py")].clone();
+        watched.sort();
+        assert_eq!(watched, [op("a", "op"), op("b", "op"), op("c", "other")]);
     }
 
     /// The runtime runs an operator in its node's `deploy.working_dir`, so
