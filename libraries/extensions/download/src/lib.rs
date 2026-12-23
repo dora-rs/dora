@@ -444,6 +444,14 @@ where
                 .await
                 .wrap_err("failed to write downloaded operator to file")?;
         }
+        // tokio's `write_all` returns once the chunk is handed to the
+        // blocking pool, so a failed write (disk full, quota, I/O error)
+        // surfaces only on the next write or flush — and `sync_all` drops it.
+        // Without this flush a failure on the last chunk left a short file
+        // that the digest check, which hashes the bytes received, passed.
+        file.flush()
+            .await
+            .wrap_err("failed to write downloaded operator to file")?;
         file.sync_all().await.wrap_err("failed to `sync_all`")?;
         Ok::<(), eyre::ErrReport>(())
     };
@@ -1083,6 +1091,107 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- failed write of the last chunk ---
+
+    /// Set in the child that [`failed_last_write_is_an_error_not_a_short_file`]
+    /// re-runs under a file-size limit; names the directory to download into.
+    #[cfg(target_os = "linux")]
+    const SHORT_WRITE_CHILD_ENV: &str = "DORA_DOWNLOAD_TEST_SHORT_WRITE_DIR";
+
+    /// A write that fails on the body's last chunk (disk full, quota, I/O
+    /// error) must fail the download. `tokio::fs::File::write_all` returns
+    /// before the bytes reach the disk and `sync_all` drops a failed
+    /// in-flight write, so without a `flush` the short file was renamed into
+    /// place — and passed the SHA-256 check, which hashes the bytes received
+    /// rather than the bytes written.
+    ///
+    /// The failure is provoked with a file-size limit (`RLIMIT_FSIZE`), so the
+    /// download runs in a child process where that limit is set and `SIGXFSZ`
+    /// ignored, making an over-limit write return `EFBIG` instead of killing
+    /// the process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_last_write_is_an_error_not_a_short_file() {
+        // Small enough to arrive as one chunk, so the write that crosses the
+        // limit is the last one: a failure on an earlier chunk was already
+        // reported by the next `write_all`.
+        const BODY_LEN: usize = 4096;
+        // `ulimit -f` counts 512-byte blocks in POSIX `sh`, 1024-byte ones in
+        // bash: either way the limit lands inside the body.
+        const LIMIT_BLOCKS: usize = 1;
+
+        if let Some(dir) = std::env::var_os(SHORT_WRITE_CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            use sha2::{Digest, Sha256};
+
+            let body = vec![7u8; BODY_LEN];
+            let digest: String = Sha256::digest(&body)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let mut response =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY_LEN}\r\n\r\n").into_bytes();
+            response.extend_from_slice(&body);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = runtime.block_on(async {
+                let addr = serve(response).await;
+                let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                let url = format!("http://{addr}/artifact.bin");
+                super::download_with(&client, url.as_str(), &dir, Some(&digest)).await
+            });
+            match result {
+                Ok(path) => panic!(
+                    "download reported success with a file of {} of {BODY_LEN} bytes",
+                    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+                ),
+                Err(err) => assert!(
+                    format!("{err:?}").contains("failed to write downloaded operator"),
+                    "expected a write error, got: {err:?}"
+                ),
+            }
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("dora-download-short-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        // The child's output goes to pipes, never inherited: under the size
+        // limit, a write to a stdout that is a regular file (`cargo test >
+        // log`) would itself fail with `EFBIG` and fail the child.
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "trap '' XFSZ; ulimit -f {LIMIT_BLOCKS} && exec \"$0\" --exact --test-threads=1 \
+                 tests::failed_last_write_is_an_error_not_a_short_file"
+            ))
+            .arg(&exe)
+            .env(SHORT_WRITE_CHILD_ENV, &dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "child test failed: {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            leftovers.is_empty(),
+            "a failed download must leave nothing behind, found {leftovers:?}"
+        );
     }
 
     // --- read timeout (stalled body) ---
