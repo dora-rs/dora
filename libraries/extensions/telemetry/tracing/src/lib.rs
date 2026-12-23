@@ -697,24 +697,25 @@ mod tests {
 
     #[test]
     fn otel_filter_enables_daemon_running_dataflow_trace_by_default() {
-        let is_enabled = |env_log: &str, target: &'static str, level: Level| {
-            let filter = super::otel_filter(env_log);
-            let subscriber = tracing_subscriber::Registry::default()
-                .with(tracing_subscriber::layer::Identity::new().with_filter(filter));
-            tracing::subscriber::with_default(
-                subscriber,
-                || tracing::enabled!(target: target, level),
-            )
-        };
+        macro_rules! otel_enabled {
+            ($env_log:expr, $target:literal, $level:expr) => {{
+                let filter = super::otel_filter($env_log);
+                let subscriber = tracing_subscriber::Registry::default()
+                    .with(tracing_subscriber::layer::Identity::new().with_filter(filter));
+                tracing::subscriber::with_default(subscriber, || {
+                    tracing::enabled!(target: $target, $level)
+                })
+            }};
+        }
 
-        assert!(is_enabled(
+        assert!(otel_enabled!(
             "",
             "dora_daemon::running_dataflow",
             Level::TRACE
         ));
-        assert!(!is_enabled("", "dora_daemon::log", Level::TRACE));
-        assert!(is_enabled("", "dora_daemon::log", Level::DEBUG));
-        assert!(!is_enabled(
+        assert!(!otel_enabled!("", "dora_daemon::log", Level::TRACE));
+        assert!(otel_enabled!("", "dora_daemon::log", Level::DEBUG));
+        assert!(!otel_enabled!(
             "dora_daemon=info",
             "dora_daemon::running_dataflow",
             Level::TRACE
