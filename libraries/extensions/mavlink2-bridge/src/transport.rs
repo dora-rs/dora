@@ -122,8 +122,23 @@ fn serial_device(url: &Url) -> BridgeResult<String> {
     // (with its leading slash). Both come back percent-encoded (a space is
     // `%20`, a literal `%` or `#` is written `%25`/`%23`), so decode before
     // the name reaches the OS.
+    if url.port().is_some() {
+        return Err(BridgeError::Config(format!(
+            "serial URL '{url}' must not have a port; set the rate with `?baud=`"
+        )));
+    }
     let raw = match url.host_str() {
-        Some(host) if !host.is_empty() => host,
+        Some(host) if !host.is_empty() => {
+            // `serial://dev/ttyUSB0` (two slashes) parses as host `dev` with
+            // path `/ttyUSB0`; opening `dev` would silently drop the path.
+            if !matches!(url.path(), "" | "/") {
+                return Err(BridgeError::Config(format!(
+                    "serial URL '{url}' has both a host and a path; for a Unix \
+                     device path use three slashes, e.g. 'serial:///dev/ttyUSB0'"
+                )));
+            }
+            host
+        }
         _ => url.path(),
     };
     let device = percent_encoding::percent_decode_str(raw)
@@ -141,7 +156,7 @@ fn serial_device(url: &Url) -> BridgeResult<String> {
             "serial device path in '{url}' contains a NUL byte"
         )));
     }
-    if device.is_empty() {
+    if device.is_empty() || device == "/" {
         return Err(BridgeError::Config(format!(
             "missing device path in '{url}'"
         )));
