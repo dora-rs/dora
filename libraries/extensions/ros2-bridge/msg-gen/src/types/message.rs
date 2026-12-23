@@ -329,10 +329,6 @@ impl Message {
     }
 
     pub fn topic_def(&self, package_name: &str) -> (impl ToTokens, impl ToTokens) {
-        if self.members.is_empty() {
-            return (quote! {}, quote! {});
-        };
-
         let topic_name = format_ident!("Topic__{package_name}__{}", self.name);
         let cxx_topic_name = format!("Topic_{}", self.name);
         let create_topic = format_ident!("new__Topic__{package_name}__{}", self.name);
@@ -628,6 +624,33 @@ mod codegen_tests {
             generated.contains("pub(super) _dummy: u8,") && !generated.contains("serde"),
             "expected a serialized `_dummy: u8` member in:\n{generated}"
         );
+    }
+
+    // An empty message like `std_msgs/Empty` is a real topic type, so C++
+    // needs its topic, publisher and subscription functions too.
+    #[test]
+    fn an_empty_message_gets_topic_functions() {
+        let message = Message {
+            package: "test_pkg".to_string(),
+            name: "Empty".to_string(),
+            members: vec![],
+            constants: vec![],
+        };
+        let (def, impls) = message.topic_def("test_pkg");
+        let def = def.into_token_stream().to_string();
+        let impls = impls.into_token_stream().to_string();
+        for name in [
+            "new__Topic__test_pkg__Empty",
+            "new__Publisher__test_pkg__Empty",
+            "new__Subscription__test_pkg__Empty",
+            "publish__test_pkg__Empty",
+            "downcast__test_pkg__Empty",
+        ] {
+            assert!(
+                def.contains(name) && impls.contains(name),
+                "expected `{name}` in the generated topic code:\n{def}\n{impls}"
+            );
+        }
     }
 
     // A `wstring` default names `U16String` through the parent module, which
