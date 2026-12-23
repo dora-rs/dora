@@ -4169,6 +4169,32 @@ nodes:
         );
     }
 
+    /// A variable may hold an absolute path. The module then counts as
+    /// absolutely referenced, although the path as written is not absolute.
+    #[test]
+    fn expand_accepts_absolute_module_path_from_variable() {
+        let tmp = TempDir::new().unwrap();
+        let modules = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&modules).unwrap();
+        write_file(
+            &modules,
+            "m.yml",
+            "module:\n  name: m\nnodes:\n  - id: worker\n    path: worker.py\n",
+        );
+        let dataflow_dir = tmp.path().join("dataflow");
+        std::fs::create_dir_all(&dataflow_dir).unwrap();
+
+        let desc = parse_descriptor(&format!(
+            "nodes:\n  - id: m\n    module: ${{DORA_TEST_MODULES_DIR_UNSET:-{}}}/m.yml\n",
+            modules.display()
+        ));
+        let expanded = expand_modules(&desc, &dataflow_dir).unwrap();
+        assert_eq!(
+            Path::new(expanded.nodes[0].path.as_ref().unwrap()),
+            modules.join("worker.py")
+        );
+    }
+
     /// A module nested in an absolutely referenced one is reached through
     /// that absolute location, so its inner paths stay absolute too.
     #[test]
