@@ -325,7 +325,8 @@ The example requester in `examples/ros2-bridge/yaml-bridge-service/` does this.
 
 When the inputs close normally, the service client waits for requests already
 in flight, subject to the response timeout. When it receives a `Stop` event,
-it abandons outstanding calls and exits without waiting for their responses.
+it abandons outstanding calls, drops requests that are still queued, and exits
+without waiting for responses.
 
 ### Service Server
 
