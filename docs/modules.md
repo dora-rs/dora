@@ -124,6 +124,8 @@ Reference a module in a dataflow node using the `module:` field instead of `path
 
 The module node's `inputs:` map wires parent outputs to module input ports. External nodes reference module outputs as `<module_id>/<output_name>` (e.g., `nav_stack/cmd_vel`).
 
+Like a node's `path:`, a module path is relative to the file that references it, or absolute, and it can point anywhere. Dataflows in subfolders can share one `modules/` folder with `module: ../../modules/robot.yml`. The module's inner node paths are rewritten relative to the dataflow file's directory (`../../modules/...`). Inside a module referenced by an absolute path, they stay absolute.
+
 ## Parameters
 
 Pass configuration values to modules via `params:`:
@@ -255,7 +257,7 @@ This checks:
 - Every declared output is produced by exactly one direct child node or nested module declared output (counting `operator:`/`operators:` and legacy `custom:` outputs)
 - No duplicate node IDs
 - Internal wiring is consistent
-- Nested module files exist, are relative paths, are acyclic, and stay within the nesting depth limit
+- Nested module files exist, are acyclic, and stay within the nesting depth limit
 
 Every check above runs recursively: a nested module file is validated in full,
 not just read for its declared outputs.
@@ -290,7 +292,7 @@ module's inner nodes.
 
 ## Security
 
-- **Relative module paths**: `module:` paths (top-level and nested) must be relative (absolute paths are rejected). Relative traversal (`../`) is allowed so dataflows in subdirectories can reference shared `modules/` folders; inner node and operator relative paths are rewritten to remain relative to the dataflow file's directory.
+- **No path confinement**: Module paths are not confined, just like a node's `path:`, which can already run any executable. Treat a module file like any other code you run.
 - **Symlinks**: A `..` after a symlink in a `module:` path is rejected when it names a different file than the path as written. Inner paths resolve lexically, next to the link.
 - **File size limit**: Module files are capped at 1 MB.
 - **Depth limit**: Recursive nesting is capped at 8 levels.

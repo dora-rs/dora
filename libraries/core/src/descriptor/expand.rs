@@ -105,10 +105,15 @@ pub fn expand_modules_with_boundaries(
         });
     }
 
-    let dataflow_dir = normalize_path(dunce::simplified(
-        &std::path::absolute(base_dir)
-            .with_context(|| format!("failed to make base_dir absolute: {}", base_dir.display()))?,
-    ));
+    // Physical, like the daemon's working dir: a `..` in a `module:` path then
+    // leaves the directory the OS would, even when the dataflow's directory
+    // is reached through a symlink.
+    let dataflow_dir = dunce::canonicalize(base_dir).with_context(|| {
+        format!(
+            "failed to resolve dataflow directory: {}",
+            base_dir.display()
+        )
+    })?;
     let mut seen = HashSet::new();
     let mut flat_nodes = Vec::new();
     let mut output_maps: BTreeMap<String, ModuleOutputMap> = BTreeMap::new();
@@ -119,7 +124,7 @@ pub fn expand_modules_with_boundaries(
             // Field validation happens inside `expand_module_node`, so top-level
             // and nested module nodes go through the same whitelist.
             let (mut expanded, omap) =
-                expand_module_node(node, base_dir, &dataflow_dir, 0, &mut seen)?;
+                expand_module_node(node, &dataflow_dir, Some(&dataflow_dir), 0, &mut seen)?;
             // Propagate the module node's own `build` to each expanded leaf node,
             // mirroring how a nested module node's build is propagated in Phase 2
             // of `expand_module_node`. `check_module` accepts `build` for exactly
@@ -254,14 +259,6 @@ fn check_module_file_inner(
     // Check nested module files exist and collect their declared outputs
     for node in &module_file.nodes {
         if let Some(ref mod_path) = node.module {
-            if is_absolute_any_platform(mod_path) {
-                bail!(
-                    "module `{}`: nested module path `{}` must be relative (node `{}`)",
-                    module_file.module.name,
-                    mod_path,
-                    node.id,
-                );
-            }
             // The same field whitelist applies at every nesting level.
             // Without this, `dora expand --module m.yml` reports a file as
             // valid while `dora run` on a dataflow using it hard-fails.
@@ -339,14 +336,6 @@ fn collect_module_source_outputs(
         }
 
         let node_outputs = if let Some(ref mod_path) = node.module {
-            if is_absolute_any_platform(mod_path) {
-                bail!(
-                    "module `{}`: nested module path `{}` must be relative (node `{}`)",
-                    module_file.module.name,
-                    mod_path,
-                    node.id,
-                );
-            }
             let nested = module_dir.join(mod_path);
             let nested_canonical = nested.canonicalize().with_context(|| {
                 format!(
@@ -562,10 +551,14 @@ fn node_output_refs(node: &Node) -> Vec<(String, String)> {
 /// Expand a single module node into its constituent flat nodes.
 ///
 /// Returns `(expanded_nodes, output_map)`; see [`ModuleOutputMap`].
+///
+/// Inner paths are rewritten relative to `relative_base`, the dataflow's
+/// directory. It is `None` below a module referenced by an absolute path,
+/// whose inner paths stay absolute.
 fn expand_module_node(
     node: &Node,
     base_dir: &Path,
-    dataflow_dir: &Path,
+    relative_base: Option<&Path>,
     depth: u8,
     seen: &mut HashSet<PathBuf>,
 ) -> eyre::Result<(Vec<Node>, ModuleOutputMap)> {
@@ -589,14 +582,8 @@ fn expand_module_node(
         .as_ref()
         .expect("expand_module_node called on non-module node");
 
-    if is_absolute_any_platform(module_path_str) {
-        bail!(
-            "module path `{}` must be relative (node `{}`)",
-            module_path_str,
-            node.id
-        );
-    }
-
+    // Like a node's `path:`, a module path is not confined: it may be
+    // absolute or climb out of the dataflow's directory with `..`.
     let module_path = base_dir.join(module_path_str);
     let canonical = dunce::canonicalize(&module_path)
         .with_context(|| format!("module file not found: {}", module_path.display()))?;
@@ -630,6 +617,10 @@ fn expand_module_node(
             node.id
         );
     }
+
+    // An absolute module path names one place on every machine. Relative to
+    // the dataflow's directory it would only hold at the same depth.
+    let relative_base = relative_base.filter(|_| !is_absolute_any_platform(module_path_str));
 
     let module_id = node.id.to_string();
     let module_dir = absolute_module
@@ -763,7 +754,7 @@ fn expand_module_node(
             )?;
         }
 
-        resolve_inner_node_paths(&mut inner_node, module_dir, dataflow_dir);
+        resolve_inner_node_paths(&mut inner_node, module_dir, relative_base);
 
         if let Some(args) = &mut inner_node.args {
             *args = substitute_module_vars(args, params, Some(dir));
@@ -811,7 +802,7 @@ fn expand_module_node(
             let nested_id = inner_node.id.to_string();
             let accumulated_build = inner_node.build.clone();
             let (mut nested, nested_omap) =
-                expand_module_node(&inner_node, module_dir, dataflow_dir, depth + 1, seen)?;
+                expand_module_node(&inner_node, module_dir, relative_base, depth + 1, seen)?;
             // Propagate the outer module's accumulated build to each nested leaf node,
             // mirroring how `deploy` is propagated through recursion.
             if let Some(ref outer_build) = accumulated_build {
@@ -915,14 +906,14 @@ pub fn reject_path_fallback(node: &Node, module: Option<&str>) -> eyre::Result<(
     Ok(())
 }
 
-fn resolve_inner_node_paths(node: &mut Node, module_dir: &Path, dataflow_dir: &Path) {
+fn resolve_inner_node_paths(node: &mut Node, module_dir: &Path, relative_base: Option<&Path>) {
     // A `git:` node's `path` is relative to its clone (the node's working dir
     // at build and spawn), not to the module file, so leave it untouched.
     if node.git.is_none()
         && let Some(ref mut path) = node.path
     {
         let as_written = path.clone();
-        resolve_module_relative_path(path, module_dir, dataflow_dir);
+        resolve_module_relative_path(path, module_dir, relative_base);
         // A single extensionless name like `dora-echo` may also be a command
         // on `$PATH` rather than a file next to the module (#3826). `path`
         // keeps meaning the file; the name as written is what spawn falls
@@ -934,35 +925,40 @@ fn resolve_inner_node_paths(node: &mut Node, module_dir: &Path, dataflow_dir: &P
     }
     if let Some(ref mut operators) = node.operators {
         for op in &mut operators.operators {
-            resolve_operator_source_paths(&mut op.config, module_dir, dataflow_dir);
+            resolve_operator_source_paths(&mut op.config, module_dir, relative_base);
         }
     }
     if let Some(ref mut operator) = node.operator {
-        resolve_operator_source_paths(&mut operator.config, module_dir, dataflow_dir);
+        resolve_operator_source_paths(&mut operator.config, module_dir, relative_base);
     }
 }
 
 fn resolve_operator_source_paths(
     config: &mut OperatorConfig,
     module_dir: &Path,
-    dataflow_dir: &Path,
+    relative_base: Option<&Path>,
 ) {
     match &mut config.source {
         OperatorSource::SharedLibrary(path) | OperatorSource::Wasm(path) => {
-            resolve_module_relative_path(path, module_dir, dataflow_dir);
+            resolve_module_relative_path(path, module_dir, relative_base);
         }
         OperatorSource::Python(source) => {
-            resolve_module_relative_path(&mut source.source, module_dir, dataflow_dir);
+            resolve_module_relative_path(&mut source.source, module_dir, relative_base);
         }
     }
 }
 
-fn resolve_module_relative_path(path: &mut String, module_dir: &Path, dataflow_dir: &Path) {
+fn resolve_module_relative_path(
+    path: &mut String,
+    module_dir: &Path,
+    relative_base: Option<&Path>,
+) {
     // Rewrite relative paths so they remain relative to the dataflow file's
     // directory (using `..` where needed). Keep them relative rather than
     // absolute because the expanded descriptor is also sent to daemons on
     // other machines. For the same reason, resolve lexically: the target of a
-    // symlinked module file or directory is specific to this machine.
+    // symlinked module file or directory is specific to this machine. Without a
+    // base, i.e. in an absolutely referenced module, the result stays absolute.
     if path == DYNAMIC_SOURCE
         || path == SHELL_SOURCE
         || super::source_is_url(path)
@@ -972,7 +968,9 @@ fn resolve_module_relative_path(path: &mut String, module_dir: &Path, dataflow_d
     }
 
     let resolved = normalize_path(&module_dir.join(path.as_str()));
-    let rewritten = relative_path(dataflow_dir, &resolved).unwrap_or(resolved);
+    let rewritten = relative_base
+        .and_then(|base| relative_path(base, &resolved))
+        .unwrap_or(resolved);
     *path = rewritten.to_string_lossy().into_owned();
 }
 
@@ -3948,7 +3946,7 @@ nodes:
     /// module reference that points to a sibling directory inside the same
     /// project (e.g. `../shared/base.yml`). The real expansion path
     /// (`expand_module_node`) allows relative traversal across directories
-    /// (rejecting only absolute paths and symlink/dotdot divergence), so such a
+    /// (rejecting only symlink/dotdot divergence), so such a
     /// reference is valid and runnable -- the standalone linter must not
     /// spuriously reject it.
     #[test]
@@ -3994,22 +3992,86 @@ nodes:
         check_module_file(&path).unwrap();
     }
 
-    // ---- Security tests ----
+    // ---- Module path tests ----
 
     #[test]
-    fn reject_absolute_module_path() {
-        let desc = parse_descriptor(
-            r#"
-nodes:
-  - id: evil
-    module: /etc/passwd
-"#,
-        );
+    fn expand_accepts_absolute_module_path() {
         let tmp = TempDir::new().unwrap();
-        let result = expand_modules(&desc, tmp.path());
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("must be relative"), "got: {msg}");
+        let modules = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&modules).unwrap();
+        let module = write_file(
+            &modules,
+            "m.yml",
+            "module:\n  name: m\nnodes:\n  - id: worker\n    path: worker.py\n",
+        );
+        let dataflow_dir = tmp.path().join("dataflow");
+        std::fs::create_dir_all(&dataflow_dir).unwrap();
+
+        let desc = parse_descriptor(&format!(
+            "nodes:\n  - id: m\n    module: {}\n",
+            module.display()
+        ));
+        let expanded = expand_modules(&desc, &dataflow_dir).unwrap();
+        // Absolute like the module path: relative to the dataflow's
+        // directory it would only hold at the same depth on every machine.
+        assert_eq!(
+            Path::new(expanded.nodes[0].path.as_ref().unwrap()),
+            modules.join("worker.py")
+        );
+    }
+
+    /// A module nested in an absolutely referenced one is reached through
+    /// that absolute location, so its inner paths stay absolute too.
+    #[test]
+    fn expand_keeps_inner_paths_absolute_below_absolute_module() {
+        let tmp = TempDir::new().unwrap();
+        let modules = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(modules.join("sub")).unwrap();
+        let outer = write_file(
+            &modules,
+            "outer.yml",
+            "module:\n  name: outer\nnodes:\n  - id: inner\n    module: sub/inner.yml\n",
+        );
+        write_file(
+            &modules.join("sub"),
+            "inner.yml",
+            "module:\n  name: inner\nnodes:\n  - id: worker\n    path: worker.py\n",
+        );
+        let dataflow_dir = tmp.path().join("dataflow");
+        std::fs::create_dir_all(&dataflow_dir).unwrap();
+
+        let desc = parse_descriptor(&format!(
+            "nodes:\n  - id: m\n    module: {}\n",
+            outer.display()
+        ));
+        let expanded = expand_modules(&desc, &dataflow_dir).unwrap();
+        assert_eq!(
+            Path::new(expanded.nodes[0].path.as_ref().unwrap()),
+            modules.join("sub").join("worker.py")
+        );
+    }
+
+    /// `dora expand --module` accepts the absolute nested references that
+    /// `dora run` accepts.
+    #[test]
+    fn check_module_file_accepts_absolute_nested_ref() {
+        let tmp = TempDir::new().unwrap();
+        let inner = write_file(
+            tmp.path(),
+            "inner.yml",
+            "module:\n  name: inner\n  outputs: [out]\nnodes:\n  - id: worker\n    path: worker.py\n    outputs: [out]\n",
+        );
+        let outer_dir = tmp.path().join("outer");
+        std::fs::create_dir_all(&outer_dir).unwrap();
+        let outer = write_file(
+            &outer_dir,
+            "outer.yml",
+            &format!(
+                "module:\n  name: outer\n  outputs: [out]\nnodes:\n  - id: nested\n    module: {}\n",
+                inner.display()
+            ),
+        );
+        check_module_file(&outer).unwrap();
     }
 
     #[test]
@@ -4065,6 +4127,38 @@ nodes:
 
         let local_path = expanded.nodes[1].path.as_ref().unwrap();
         assert_eq!(Path::new(local_path), Path::new("../../modules/worker.py"));
+    }
+
+    /// A dataflow directory reached through a symlink: `..` in `module:`
+    /// leaves the directory the OS would, and inner paths stay relative.
+    #[test]
+    fn expand_modules_through_symlinked_dataflow_dir() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let modules = repo.join("modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        write_file(
+            &modules,
+            "m.yml",
+            "module:\n  name: m\nnodes:\n  - id: worker\n    path: worker.py\n",
+        );
+        let dataflow_dir = repo.join("dataflows").join("prog");
+        std::fs::create_dir_all(&dataflow_dir).unwrap();
+        let link = tmp.path().join("df");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dataflow_dir, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_dir(&dataflow_dir, &link) {
+            eprintln!("skipping symlink test: {e}");
+            return;
+        }
+
+        let desc = parse_descriptor("nodes:\n  - id: m\n    module: ../../modules/m.yml\n");
+        let expanded = expand_modules(&desc, &link).unwrap();
+        assert_eq!(
+            Path::new(expanded.nodes[0].path.as_ref().unwrap()),
+            Path::new("../../modules/worker.py")
+        );
     }
 
     // This test guards the fix for #3341: a module directory that is a symlink
