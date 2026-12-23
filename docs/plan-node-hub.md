@@ -340,13 +340,14 @@ Field rules:
 
 | Field | Required | Notes |
 |---|---|---|
-| `apiVersion` | yes | manifest schema version, starts at 1 |
+| `apiVersion` | yes | manifest schema version (`1` or `2`; `config_schema` requires `2`) |
 | `name`, `namespace` | yes (name defaultable) | index key is `namespace/name`; pypi names PEP 503-normalized |
 | `runtime`, `entrypoint` | yes | entrypoint is a validated relative path within the working dir — a console script (Python) or build output `target/release/<bin>` (Rust/C/C++); no absolute, no `..` |
 | `inputs`, `outputs` | yes, **may be empty** | sinks have no outputs; sources no inputs (fixes the original proposal's ≥1 requirement) |
 | `inputs.*.type` etc. | recommended | type URNs; omitted = untyped (validation skips) |
 | `platforms`, `dora` | recommended | platform facet for search + pre-dispatch check; dora compat range |
 | `description`, `categories`, `keywords` | recommended | drive search |
+| `config_schema` | optional (`apiVersion: 2`) | JSON Schema (Draft 2020-12 default; external URL `$ref`s blocked) validating each node's `config:` block in `dora validate` / `dora build`. Nodes declaring `config_schema` require JSON-representable YAML in `config:` (no `.inf`/`.nan`, custom tags, or non-string map keys); per JSON Schema rules `type: integer` accepts integral floats such as `1.0`/`1e1` |
 | `env`, `types`, `requirements`, `example` | optional | |
 
 The manifest schema is published as JSON Schema (like `dora-schema.json`) for
