@@ -142,7 +142,12 @@ pub const SINGLE_OPERATOR_DEFAULT_ID: &str = "op";
 
 /// Prefixes a single-operator node's output id with the operator id
 /// (e.g. `result` -> `op/result`) so downstream references resolve to the
-/// operator-qualified output.
+/// operator-qualified output. An input that already names the operator
+/// (`op/result`) is returned unchanged, so the operator-qualified spelling
+/// documented for multi-operator nodes resolves to the same output (#4575) —
+/// unless the operator declares an output with that exact id: `op/bbox` is then
+/// a declared output written in short form, and its own name on the wire is
+/// `op/op/bbox`.
 ///
 /// Operator ids are *not* validated against the `DataId` character set when a
 /// descriptor is parsed (`OperatorId` stores its string verbatim), so build the
@@ -150,7 +155,30 @@ pub const SINGLE_OPERATOR_DEFAULT_ID: &str = "op";
 /// `[a-zA-Z0-9_./-]`, which would abort `dora check`/`graph`/`build` on an
 /// otherwise-parseable descriptor. Returning an `Err` surfaces it as a clean
 /// descriptor error instead.
-fn prefix_output_with_operator_id(op_name: &OperatorId, output: &DataId) -> eyre::Result<DataId> {
+fn prefix_output_with_operator_id(
+    op_name: &OperatorId,
+    declared_outputs: &BTreeSet<DataId>,
+    output: &DataId,
+) -> eyre::Result<DataId> {
+    let op_name: &str = op_name.as_ref();
+    // An input may already name the operator (`detector/op/bbox`). That is the
+    // spelling `docs/yaml-spec.md` documents for a node with several
+    // operators, and nothing rejects it on a single-operator node, so prefixing
+    // it again would resolve the input to `op/op/bbox` — an output nobody
+    // publishes, which the consumer then subscribes to in silence (#4575).
+    //
+    // That reading only holds while the operator does not declare an output
+    // with exactly this id. When it does, the input is that output's short
+    // form, and skipping the prefix would resolve it to `op/bbox` — again an
+    // output nobody publishes, and the very case this shortcut is meant to
+    // avoid (#4631).
+    if !declared_outputs.contains(output)
+        && output
+            .strip_prefix(op_name)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return Ok(output.clone());
+    }
     format!("{op_name}/{output}")
         .parse::<DataId>()
         .map_err(|e| {
@@ -190,9 +218,12 @@ pub fn resolve_aliases_and_set_defaults_in_topology(
         .iter()
         .chain(desc.nodes.iter())
         .filter_map(|n| {
-            n.operator
-                .as_ref()
-                .map(|op| (&n.id, op.id.as_ref().unwrap_or(&default_op_id)))
+            n.operator.as_ref().map(|op| {
+                (
+                    &n.id,
+                    (op.id.as_ref().unwrap_or(&default_op_id), &op.config.outputs),
+                )
+            })
         })
         .collect();
 
@@ -205,9 +236,11 @@ pub fn resolve_aliases_and_set_defaults_in_topology(
         if node.ros2.is_some() {
             for input in node.inputs.values_mut() {
                 if let InputMapping::User(m) = &mut input.mapping
-                    && let Some(op_name) = single_operator_nodes.get(&m.source).copied()
+                    && let Some((op_name, declared_outputs)) =
+                        single_operator_nodes.get(&m.source).copied()
                 {
-                    m.output = prefix_output_with_operator_id(op_name, &m.output)?;
+                    m.output =
+                        prefix_output_with_operator_id(op_name, declared_outputs, &m.output)?;
                 }
             }
         }
@@ -240,8 +273,11 @@ pub fn resolve_aliases_and_set_defaults_in_topology(
                 InputMapping::User(m) => Some(m),
             })
         {
-            if let Some(op_name) = single_operator_nodes.get(&mapping.source).copied() {
-                mapping.output = prefix_output_with_operator_id(op_name, &mapping.output)?;
+            if let Some((op_name, declared_outputs)) =
+                single_operator_nodes.get(&mapping.source).copied()
+            {
+                mapping.output =
+                    prefix_output_with_operator_id(op_name, declared_outputs, &mapping.output)?;
             }
         }
 
@@ -1255,6 +1291,90 @@ nodes:
         match resolved_input_mapping(&resolved_isolated, "consumer", "reading") {
             InputMapping::User(m) => {
                 assert_eq!(m.output, DataId::from("result".to_string()));
+            }
+            other => panic!("expected user mapping, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn input_that_already_names_the_single_operator_is_not_prefixed_twice() {
+        // `docs/yaml-spec.md` documents the operator-qualified spelling
+        // `<node>/<op_id>/<output>` for a node with several operators, and
+        // nothing rejects the same spelling on a single-operator node, whose
+        // id defaults to `op`. Prefixing that form a second time resolved the
+        // input to `op/op/result`, which no producer publishes, so the
+        // consumer subscribed to nothing and silently received no data
+        // (#4575).
+        let desc: Descriptor = serde_yaml::from_str(
+            "\
+nodes:
+  - id: producer
+    operator:
+      python: producer.py
+      outputs:
+        - result
+  - id: consumer
+    path: consumer
+    inputs:
+      qualified: producer/op/result
+      bare: producer/result
+",
+        )
+        .expect("parse descriptor");
+
+        let resolved = desc
+            .resolve_aliases_and_set_defaults()
+            .expect("resolve descriptor");
+
+        // Already names the operator: kept exactly as written.
+        match resolved_input_mapping(&resolved, "consumer", "qualified") {
+            InputMapping::User(m) => {
+                assert_eq!(m.source, NodeId::from("producer".to_string()));
+                assert_eq!(m.output, DataId::from("op/result".to_string()));
+            }
+            other => panic!("expected user mapping, got {other:?}"),
+        }
+
+        // The bare form keeps being rewritten to the operator-qualified one.
+        match resolved_input_mapping(&resolved, "consumer", "bare") {
+            InputMapping::User(m) => assert_eq!(m.output, DataId::from("op/result".to_string())),
+            other => panic!("expected user mapping, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn output_whose_own_id_starts_with_the_operator_id_is_still_prefixed() {
+        // An operator may declare an output whose own id starts with the
+        // operator id (`op/bbox` on the default `op`). That output's name on
+        // the wire is `op/op/bbox`, and `detector/op/bbox` is the form a
+        // consumer writes for it, exactly as for any other declared output.
+        // Skipping the prefix whenever the id merely starts with `op/` would
+        // resolve the input to `op/bbox`, an output nobody publishes, so the
+        // consumer would subscribe to nothing.
+        let desc: Descriptor = serde_yaml::from_str(
+            "\
+nodes:
+  - id: detector
+    operator:
+      python: detect.py
+      outputs:
+        - op/bbox
+  - id: consumer
+    path: consumer
+    inputs:
+      bbox: detector/op/bbox
+",
+        )
+        .expect("parse descriptor");
+
+        let resolved = desc
+            .resolve_aliases_and_set_defaults()
+            .expect("resolve descriptor");
+
+        match resolved_input_mapping(&resolved, "consumer", "bbox") {
+            InputMapping::User(m) => {
+                assert_eq!(m.source, NodeId::from("detector".to_string()));
+                assert_eq!(m.output, DataId::from("op/op/bbox".to_string()));
             }
             other => panic!("expected user mapping, got {other:?}"),
         }
