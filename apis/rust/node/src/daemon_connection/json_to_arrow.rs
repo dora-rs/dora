@@ -7,9 +7,20 @@ use arrow::array::{Array, ArrayData};
 use eyre::{Context, ContextCompat};
 
 pub fn read_json_bytes_as_arrow(data: &[u8]) -> eyre::Result<ArrayData> {
-    match arrow_json::reader::infer_json_schema(wrapped(data), None) {
-        Ok((schema, _)) => read_from_json_with_schema(wrapped(data), schema),
-        Err(_) => {
+    // Splice the raw bytes into `{ "inner":<data>}` only when they are exactly
+    // one JSON value (`from_slice` rejects trailing characters). Otherwise
+    // input like `1, "x": 2` or `"a", "inner": "b"` becomes a valid object once
+    // wrapped and is silently truncated or overridden (#4603). The bytes, not
+    // a parsed `serde_json::Value`, are still what arrow-json decodes, because
+    // arrow-json parses floats exactly and serde_json (without
+    // `float_roundtrip`) can be off by one ULP.
+    let single_value = serde_json::from_slice::<serde::de::IgnoredAny>(data).is_ok();
+    let inferred = single_value
+        .then(|| arrow_json::reader::infer_json_schema(wrapped(data), None).ok())
+        .flatten();
+    match inferred {
+        Some((schema, _)) => read_from_json_with_schema(wrapped(data), schema),
+        None => {
             // Try again by treating the input as a plain string. The bytes may
             // contain characters that are not valid on their own inside a JSON
             // string literal (`"`, `\`, raw control characters), so JSON-escape
@@ -129,6 +140,42 @@ mod tests {
     fn plain_text_with_control_characters_round_trips() {
         let data = read_json_bytes_as_arrow(b"line1\nline2\ttab").unwrap();
         assert_eq!(as_single_string(data), "line1\nline2\ttab");
+    }
+
+    #[test]
+    fn input_that_is_not_one_json_value_is_kept_as_plain_text() {
+        // Splicing these into `{ "inner":<data>}` used to yield a valid
+        // object, so the value was silently truncated or overridden (#4603).
+        for input in [
+            r#"1, "x": 2"#,
+            r#""a", "inner": "b""#,
+            "hello, world}",
+            "1 2",
+        ] {
+            let data = read_json_bytes_as_arrow(input.as_bytes()).unwrap();
+            assert_eq!(as_single_string(data), input);
+        }
+    }
+
+    #[test]
+    fn floats_are_parsed_exactly() {
+        use arrow::array::Float64Array;
+
+        // serde_json's default float parser can be off by one ULP for these.
+        for literal in [
+            "7.038531e-26",
+            "1e-45",
+            "9007199254740993.0",
+            "2.2250738585072011e-308",
+        ] {
+            let array = make_array(read_json_bytes_as_arrow(literal.as_bytes()).unwrap());
+            let floats = array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("expected a float array");
+            let expected: f64 = literal.parse().unwrap();
+            assert_eq!(floats.value(0).to_bits(), expected.to_bits(), "{literal}");
+        }
     }
 
     #[test]
