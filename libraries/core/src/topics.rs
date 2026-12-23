@@ -285,18 +285,32 @@ impl ZenohOverlay {
         let Some(path) = std::env::var_os(DORA_ZENOH_CONFIG_OVERLAY_ENV) else {
             return Ok(None);
         };
-        Self::from_path(std::path::Path::new(&path)).map(Some)
+        use eyre::Context;
+
+        let path = std::path::PathBuf::from(path);
+        // A full sentence, not a bare "named by …" suffix: callers that print
+        // the error with `{}` see only this outermost message.
+        Self::from_path(&path).map(Some).wrap_err_with(|| {
+            format!(
+                "failed to load the zenoh config overlay at `{}` named by {}",
+                path.display(),
+                DORA_ZENOH_CONFIG_OVERLAY_ENV
+            )
+        })
     }
 
     /// Read the overlay file at `path`, with the same errors as [`Self::from_env`].
+    ///
+    /// The path may come from `dora daemon --zenoh-config-overlay` rather than
+    /// the environment, so the errors name only the file; [`Self::from_env`]
+    /// adds the variable as context.
     pub fn from_path(path: &std::path::Path) -> eyre::Result<Self> {
         use eyre::Context;
 
         let contents = std::fs::read_to_string(path).wrap_err_with(|| {
             format!(
-                "failed to read the zenoh config overlay at `{}` named by {}",
-                path.display(),
-                DORA_ZENOH_CONFIG_OVERLAY_ENV
+                "failed to read the zenoh config overlay at `{}`",
+                path.display()
             )
         })?;
         Self::parse(&contents)
@@ -849,6 +863,12 @@ pub async fn open_zenoh_session_with_listen(
                 // config dora computed, so there is no dora-side endpoint list
                 // left for the overlay's to append to, and "append to whatever
                 // the file happened to set" is not a rule anyone could predict.
+                // Name the overlay where the operator set it.
+                let overlay_source = if params.config_overlay.is_some() {
+                    "--zenoh-config-overlay"
+                } else {
+                    DORA_ZENOH_CONFIG_OVERLAY_ENV
+                };
                 eyre::bail!(
                     "both {} and {} are set. {} replaces the whole zenoh \
                      configuration, while {} layers onto the one dora computes — \
@@ -856,9 +876,9 @@ pub async fn open_zenoh_session_with_listen(
                      without discarding the direct node-to-node links the daemon \
                      plans for this dataflow.",
                     zenoh::Config::DEFAULT_CONFIG_PATH_ENV,
-                    DORA_ZENOH_CONFIG_OVERLAY_ENV,
+                    overlay_source,
                     zenoh::Config::DEFAULT_CONFIG_PATH_ENV,
-                    DORA_ZENOH_CONFIG_OVERLAY_ENV,
+                    overlay_source,
                 );
             }
             let zenoh_config = zenoh::Config::from_file(&path)
@@ -1788,6 +1808,21 @@ mod tests {
             rendered.contains("tcp/127.0.0.1:1"),
             "writing a sibling subkey must not wipe dora's endpoints: {rendered}"
         );
+    }
+
+    // `from_path` also serves `dora daemon --zenoh-config-overlay`, where
+    // the environment variable may be unset: naming it would send the
+    // operator looking for a setting they never made.
+    #[cfg(feature = "zenoh")]
+    #[test]
+    fn an_unreadable_overlay_path_does_not_blame_the_env_var() {
+        let path = std::path::Path::new("/nonexistent/dora-overlay.json5");
+        let err = format!(
+            "{:#}",
+            ZenohOverlay::from_path(path).expect_err("missing file must be rejected")
+        );
+        assert!(err.contains("/nonexistent/dora-overlay.json5"), "{err}");
+        assert!(!err.contains(DORA_ZENOH_CONFIG_OVERLAY_ENV), "{err}");
     }
 
     // A malformed overlay must fail loudly: the operator asked for these

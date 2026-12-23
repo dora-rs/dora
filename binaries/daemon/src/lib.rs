@@ -17,8 +17,9 @@ use dora_core::{
         validate,
     },
     topics::{
-        DORA_DAEMON_LOCAL_LISTEN_PORT_ENV, LOCALHOST, MulticastScouting,
-        open_zenoh_session_with_listen, validate_zenoh_listen, zenoh_bind_address_for,
+        DORA_DAEMON_LOCAL_LISTEN_PORT_ENV, DORA_ZENOH_CONFIG_OVERLAY_ENV, LOCALHOST,
+        MulticastScouting, open_zenoh_session_with_listen, validate_zenoh_listen,
+        zenoh_bind_address_for,
     },
     uhlc::{self, HLC},
 };
@@ -359,7 +360,57 @@ pub struct EnvOptions {
     pub local_listen_port: Option<u16>,
     /// The zenoh config overlay file, as `DORA_ZENOH_CONFIG_OVERLAY` names it.
     /// Used for the daemon's own session and exported to spawned nodes.
+    ///
+    /// Whether it is set here or through the variable, a relative path is
+    /// resolved once, against the daemon's working directory, and spawned
+    /// nodes are handed the absolute path: they run in their dataflow's
+    /// working directory, where the relative one would name another file.
     pub zenoh_config_overlay: Option<PathBuf>,
+}
+
+/// The daemon's zenoh config overlay, resolved once at startup (see
+/// [`EnvOptions::zenoh_config_overlay`]).
+#[derive(Debug, PartialEq)]
+struct ResolvedOverlay {
+    /// Absolute path, exported to every spawned node.
+    path: Option<PathBuf>,
+    /// Whether `DORA_ZENOH_CONFIG_OVERLAY` supplied it rather than
+    /// [`EnvOptions::zenoh_config_overlay`]. Errors about the overlay name
+    /// whichever one the operator set.
+    from_env: bool,
+}
+
+/// `explicit` is [`EnvOptions::zenoh_config_overlay`] and wins over `env`, the
+/// value of `DORA_ZENOH_CONFIG_OVERLAY`.
+fn resolve_zenoh_config_overlay(
+    explicit: Option<&Path>,
+    env: Option<std::ffi::OsString>,
+) -> eyre::Result<ResolvedOverlay> {
+    let (path, from_env) = match (explicit, env) {
+        (Some(path), _) => (path.to_owned(), false),
+        (None, Some(path)) => (PathBuf::from(path), true),
+        (None, None) => {
+            return Ok(ResolvedOverlay {
+                path: None,
+                from_env: false,
+            });
+        }
+    };
+    let absolute = std::path::absolute(&path).wrap_err_with(|| {
+        format!(
+            "failed to resolve the zenoh config overlay path `{}`{}",
+            path.display(),
+            if from_env {
+                format!(" named by {DORA_ZENOH_CONFIG_OVERLAY_ENV}")
+            } else {
+                String::new()
+            }
+        )
+    })?;
+    Ok(ResolvedOverlay {
+        path: Some(absolute),
+        from_env,
+    })
 }
 
 impl EnvOptions {
@@ -1395,8 +1446,13 @@ impl Daemon {
         zenoh_bind: ZenohBind,
         disable_multicast: bool,
         bind_nodes_to_parent: bool,
-        env_options: EnvOptions,
+        mut env_options: EnvOptions,
     ) -> eyre::Result<(Self, mpsc::Receiver<Timestamped<Event>>)> {
+        let overlay = resolve_zenoh_config_overlay(
+            env_options.zenoh_config_overlay.as_deref(),
+            std::env::var_os(DORA_ZENOH_CONFIG_OVERLAY_ENV),
+        )?;
+        env_options.zenoh_config_overlay = overlay.path;
         // Fold in `DORA_ZENOH_MULTICAST` so this is the daemon's *effective*
         // decision, not just its flag. The zenoh session honors the variable on
         // its own, but the spawner forwards this field to nodes — and nodes no
@@ -1446,7 +1502,15 @@ impl Daemon {
                 } else {
                     MulticastScouting::Allowed
                 },
-                config_overlay: env_options.zenoh_config_overlay.as_deref(),
+                // An overlay from the variable is left for the session to
+                // read itself (the same file: the variable resolves against
+                // this same cwd), so its errors name the variable, not the
+                // flag. Only an explicitly passed one is handed over.
+                config_overlay: if overlay.from_env {
+                    None
+                } else {
+                    env_options.zenoh_config_overlay.as_deref()
+                },
             })
             .await
             .wrap_err("failed to open zenoh session")?;

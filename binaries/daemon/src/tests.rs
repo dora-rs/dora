@@ -4976,3 +4976,48 @@ async fn dynamic_node_handshake_delivers_per_node_user_config_yaml() {
         NodeUserConfig::from_yaml_text(node_config.user_config.as_deref().unwrap()).unwrap();
     assert_eq!(parsed, rich);
 }
+
+// -- zenoh config overlay: resolved once, absolute, from flag or env --
+
+/// Nodes run in their dataflow's working directory, so a relative overlay
+/// path must reach them already resolved against the daemon's, whichever
+/// source supplied it.
+#[test]
+fn zenoh_config_overlay_is_resolved_to_an_absolute_path_from_either_source() {
+    use std::ffi::OsString;
+
+    // Not compared against `current_dir()`: other tests may change the
+    // process cwd between the two reads.
+    let from_env = resolve_zenoh_config_overlay(None, Some(OsString::from("env.json5"))).unwrap();
+    assert!(from_env.from_env);
+    let path = from_env.path.unwrap();
+    assert!(
+        path.is_absolute() && path.ends_with("env.json5"),
+        "{}",
+        path.display()
+    );
+
+    let explicit = resolve_zenoh_config_overlay(
+        Some(Path::new("flag.json5")),
+        Some(OsString::from("env.json5")),
+    )
+    .unwrap();
+    assert!(
+        !explicit.from_env,
+        "the explicit option wins over the variable"
+    );
+    let path = explicit.path.unwrap();
+    assert!(
+        path.is_absolute() && path.ends_with("flag.json5"),
+        "{}",
+        path.display()
+    );
+
+    assert_eq!(
+        resolve_zenoh_config_overlay(None, None).unwrap(),
+        ResolvedOverlay {
+            path: None,
+            from_env: false
+        }
+    );
+}
