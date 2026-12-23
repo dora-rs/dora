@@ -623,6 +623,24 @@ impl TensorPoolManager {
             .map(|entry| entry.peer_machine.clone())
     }
 
+    /// The local mirror segment of a cross-machine pool this daemon
+    /// mirrors, with the pool's origin machine: `(origin, mirror name)`.
+    ///
+    /// `None` both for a pool without a cross-machine entry and for one
+    /// this daemon is the *origin* of. The write paths must use this, not
+    /// [`Self::is_cross`] plus [`Self::cross_pool_shmem_name`]: on the
+    /// origin the derived name is the sender node's own live segment, so a
+    /// peer's write frame for that pool would be copied into it.
+    pub fn cross_mirror(&self, dataflow_id: &str, pool_id: &str) -> Option<(String, String)> {
+        self.lock_cross_pools()
+            .get(&(dataflow_id.to_string(), pool_id.to_string()))
+            .and_then(|e| {
+                e.mirror_shmem_name
+                    .clone()
+                    .map(|n| (e.peer_machine.clone(), n))
+            })
+    }
+
     /// Whether `pool_id` (of `dataflow_id`) is a cross-machine pool this
     /// daemon participates in.
     pub fn is_cross(&self, dataflow_id: &str, pool_id: &str) -> bool {
@@ -634,8 +652,11 @@ impl TensorPoolManager {
     /// `dora_pool_{machine_id}_{dataflow_id}_{node_id}_{counter}`, derived
     /// from a `pool_{node_id}_{counter}` shaped `shared_memory_id`. Returns
     /// `None` when the id does not match that shape. Single source of truth
-    /// for the qualified name — create, write, and the free paths must agree
-    /// or a mirror leaks under a name nobody unlinks.
+    /// for the qualified name at *creation*: the mirror side records the name
+    /// in [`CrossPoolEntry::mirror_shmem_name`], and the write and free paths
+    /// use that record (see [`Self::cross_mirror`]). On the origin the same
+    /// derivation yields the sender node's own segment, so never derive a
+    /// name here to write to or unlink.
     pub fn cross_pool_shmem_name(
         machine_id: &str,
         dataflow_id: &str,
@@ -649,8 +670,8 @@ impl TensorPoolManager {
         // containing '/' or '..' explicitly; the create/mirror path must
         // agree or a crafted id could slip past the asymmetry. glibc
         // shm_open rejects an embedded '/' today, but the guard belongs
-        // at this single source of truth — create, write, and free all
-        // derive from it.
+        // at this single source of truth, which every recorded mirror name
+        // comes from.
         if node_id.contains('/')
             || node_id.contains("..")
             || counter.contains('/')
@@ -750,6 +771,29 @@ mod tests {
         assert_eq!(
             mgr.cross_peer("df_b", "pool_z_3").as_deref(),
             Some("origin")
+        );
+    }
+
+    /// Only a mirror entry resolves to a write target, and to the name it
+    /// recorded: an origin entry's derived name would be the sender node's
+    /// own segment, which the relay and direct write paths must not touch.
+    #[test]
+    fn cross_mirror_resolves_only_mirror_entries() {
+        let mgr = TensorPoolManager::new();
+        mgr.register_cross_pool("df".into(), "pool_n_0".into(), "B".into(), None);
+        assert!(mgr.is_cross("df", "pool_n_0"));
+        assert_eq!(mgr.cross_mirror("df", "pool_n_0"), None);
+        assert_eq!(mgr.cross_mirror("df", "pool_absent_0"), None);
+
+        mgr.register_cross_pool(
+            "df".into(),
+            "pool_n_0".into(),
+            "A".into(),
+            Some("recorded".into()),
+        );
+        assert_eq!(
+            mgr.cross_mirror("df", "pool_n_0"),
+            Some(("A".to_string(), "recorded".to_string()))
         );
     }
 

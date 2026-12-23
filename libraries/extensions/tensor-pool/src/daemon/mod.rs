@@ -356,8 +356,9 @@ mod cross_pool_write_tests {
             std::thread::scope(|scope| {
                 for pattern in patterns.iter() {
                     let pattern = pattern.as_slice();
+                    let shmem_name = shmem_name.as_str();
                     scope.spawn(move || {
-                        write_cross_pool_data(&dataflow_id, "B", pool_id, pattern, SIZE);
+                        write_cross_pool_data(&dataflow_id, shmem_name, pool_id, pattern, SIZE);
                     });
                 }
             });
@@ -515,6 +516,81 @@ mod cross_pool_write_tests {
         frame
     }
 
+    /// A daemon that is the *origin* of a cross-machine pool holds an entry
+    /// for it too, but no mirror segment: the name derived from the pool id
+    /// is the sender node's own live segment. The segment created here
+    /// stands in for it. A full, well-formed write frame for that pool must
+    /// be refused with the ack info and leave the segment untouched.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn direct_write_for_an_origin_pool_is_refused() {
+        use tokio::io::AsyncWriteExt;
+
+        let dataflow_id = Uuid::new_v4();
+        let pool_id = "pool_node_0";
+        const SIZE: usize = 64 * 1024;
+        create_cross_pool_shmem(
+            &dataflow_id,
+            "originA",
+            pool_id,
+            SIZE,
+            "int64",
+            &[8192],
+            "cpu",
+            None,
+        )
+        .unwrap();
+        let shmem_name =
+            TensorPoolManager::cross_pool_shmem_name("originA", &dataflow_id.to_string(), pool_id)
+                .unwrap();
+        let _cleanup = ShmemCleanup(shmem_name.clone());
+        let tensor_pool = TensorPoolManager::new();
+        // The origin side's record: the peer is the mirror, no segment.
+        tensor_pool.register_cross_pool(
+            dataflow_id.to_string(),
+            pool_id.to_string(),
+            "B".to_string(),
+            None,
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            handle_cross_data_frame(&mut stream, &tensor_pool).await
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut frame = build_frame_header(dataflow_id, pool_id, 1, SIZE as u64);
+        frame.extend(std::iter::repeat_n(0xABu8, SIZE));
+        client.write_all(&frame).await.unwrap();
+
+        let err = server.await.unwrap().unwrap_err();
+        assert!(
+            err.ack == Some((dataflow_id, pool_id.to_string(), 1)),
+            "refusal must carry the ack info: {err:?}"
+        );
+        assert!(
+            err.message.contains("does not mirror"),
+            "got: {}",
+            err.message
+        );
+        assert_origin_segment_untouched(&shmem_name, SIZE);
+    }
+
+    /// No writer began on the segment (generation still the initial odd 1)
+    /// and its data region holds none of the 0xAB test payload.
+    fn assert_origin_segment_untouched(shmem_name: &str, size: usize) {
+        let shmem = ShmemConf::new().os_id(shmem_name).open().unwrap();
+        let generation = unsafe { std::ptr::read_volatile(shmem.as_ptr().add(96) as *const u64) };
+        assert_eq!(generation, 1, "no write may begin on the origin's segment");
+        let data_offset = unsafe { read_header_u64(shmem.as_ptr().add(16)) } as usize;
+        let data = unsafe { std::slice::from_raw_parts(shmem.as_ptr().add(data_offset), size) };
+        assert!(
+            data.iter().all(|b| *b != 0xAB),
+            "the payload must not reach the origin's segment"
+        );
+    }
+
     /// A wire-controlled `size` near `u64::MAX` must be rejected, not
     /// wrap `data_offset + size` past the bounds check (which would
     /// construct a `size`-byte slice past the mapping — UB, and a
@@ -554,7 +630,7 @@ mod cross_pool_write_tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            handle_cross_data_frame(&mut stream, &tensor_pool, "B").await
+            handle_cross_data_frame(&mut stream, &tensor_pool).await
         });
 
         // data_offset + u64::MAX wraps to a small value without the
@@ -634,15 +710,7 @@ mod cross_pool_write_tests {
         let clock = Arc::new(HLC::default());
         let serve = tokio::spawn(async move {
             let (mut stream, _) = data_listener.accept().await.unwrap();
-            serve_cross_data_frame(
-                &tensor_pool,
-                "B",
-                &mirror_session,
-                &clock,
-                None,
-                &mut stream,
-            )
-            .await
+            serve_cross_data_frame(&tensor_pool, &mirror_session, &clock, None, &mut stream).await
         });
 
         // Origin-side subscriber on the memory-pool topic (the daemon's
@@ -892,7 +960,7 @@ mod cross_pool_write_tests {
         let tensor_pool_1 = tensor_pool.clone();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            handle_cross_data_frame(&mut stream, &tensor_pool_1, "B").await
+            handle_cross_data_frame(&mut stream, &tensor_pool_1).await
         });
         let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
 
@@ -917,7 +985,7 @@ mod cross_pool_write_tests {
         let tensor_pool_2 = tensor_pool.clone();
         let server2 = tokio::spawn(async move {
             let (mut stream, _) = listener2.accept().await.unwrap();
-            handle_cross_data_frame(&mut stream, &tensor_pool_2, "B").await
+            handle_cross_data_frame(&mut stream, &tensor_pool_2).await
         });
         let mut client2 = tokio::net::TcpStream::connect(addr2).await.unwrap();
         let mut frame2 = build_frame_header(dataflow_id, pool_id, 2, SIZE as u64);
@@ -944,7 +1012,7 @@ mod cross_pool_write_tests {
         let tensor_pool_3 = tensor_pool.clone();
         let server3 = tokio::spawn(async move {
             let (mut stream, _) = listener3.accept().await.unwrap();
-            handle_cross_data_frame(&mut stream, &tensor_pool_3, "B").await
+            handle_cross_data_frame(&mut stream, &tensor_pool_3).await
         });
         let mut client3 = tokio::net::TcpStream::connect(addr3).await.unwrap();
         let mut frame3 = build_frame_header(dataflow_id, pool_id, 3, SIZE as u64);
@@ -1214,7 +1282,7 @@ mod cross_pool_write_tests {
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                handle_cross_data_frame(&mut stream, &tensor_pool, "B").await
+                handle_cross_data_frame(&mut stream, &tensor_pool).await
             });
             let payload: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
             let conns = Arc::new(std::sync::Mutex::new(HashMap::new()));

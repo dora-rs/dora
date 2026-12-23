@@ -58,27 +58,28 @@ impl PoolState {
                 // Cross-machine path: pool mirrored here — write the data
                 // straight into the DORADMA data region under the seqlock
                 // protocol (receiver reads its local pool zero-copy).
-                // Pools without a cross-machine entry drop the frame at
-                // debug level. The origin addresses the frame to the
-                // pool's mirror (#3689), so this only happens for a frame
-                // that raced a free or the dataflow finishing, or one an
-                // older daemon still broadcast. A genuinely
-                // missing mirror segment still warns inside
-                // `write_cross_pool_data`.
-                let Some(origin_machine) = self
+                // A pool this daemon does not mirror drops the frame at
+                // debug level: either there is no cross-machine entry, or
+                // this daemon is the pool's origin, whose entry records no
+                // mirror segment (the derived name would be the sender
+                // node's own segment). The origin addresses the frame to
+                // the pool's mirror (#3689), so this only happens for a
+                // frame that raced a free or the dataflow finishing, or
+                // one an older daemon still broadcast. A genuinely missing
+                // mirror segment still warns inside `write_cross_pool_data`.
+                let Some((origin_machine, mirror_shmem_name)) = self
                     .tensor_pool
-                    .cross_peer(&dataflow_id.to_string(), &shared_memory_id)
+                    .cross_mirror(&dataflow_id.to_string(), &shared_memory_id)
                 else {
                     tracing::debug!(
                         pool = %shared_memory_id,
-                        "memory pool: dropping write for a pool without a cross-machine entry"
+                        "memory pool: dropping write for a pool this daemon does not mirror"
                     );
                     return Ok(());
                 };
                 // The mirror write is a synchronous 61.44MB memcpy
                 // (10-30ms) — off the event loop or it would stall
                 // heartbeats, node replies and output delivery.
-                let local_machine_id = svc.machine_id().unwrap_or_default();
                 let session = svc.zenoh_session();
                 let clock = svc.clock();
                 let shm_provider = self.shm_provider.clone();
@@ -86,7 +87,7 @@ impl PoolState {
                     // `dataflow_id` (Uuid) is Copy; captured by copy.
                     let ok = write_cross_pool_data(
                         &dataflow_id,
-                        &local_machine_id,
+                        &mirror_shmem_name,
                         &shared_memory_id,
                         &tensor_data,
                         size,
@@ -171,6 +172,27 @@ impl PoolState {
                 // keeps a daemon that never participates from mirroring
                 // anything even when a peer tries to register with it.
                 if !cross_machine_enabled() {
+                    return Ok(());
+                }
+                // Checked before anything touches the extension table or
+                // /dev/shm: on the origin, the derived mirror name is the
+                // sender node's live segment.
+                let register_pending = CROSS_REGISTER_PENDING
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&(dataflow_id, shared_memory_id.clone()));
+                if let Some(reason) = mirror_registration_refusal(
+                    &self.tensor_pool,
+                    &dataflow_id.to_string(),
+                    &shared_memory_id,
+                    register_pending,
+                    &origin_machine_id,
+                    svc.machine_id().unwrap_or_default().as_str(),
+                ) {
+                    tracing::warn!(
+                        "memory pool: refusing RegisterPool for {shared_memory_id} \
+                         from {origin_machine_id}: {reason}"
+                    );
                     return Ok(());
                 }
                 // Never mirror for a dataflow this daemon has finished —
@@ -1121,7 +1143,6 @@ impl PoolState {
         );
 
         let tensor_pool = self.tensor_pool.clone();
-        let machine_id = svc.machine_id().unwrap_or_default();
         let session = svc.zenoh_session();
         let clock = svc.clock();
         let shm_provider = self.shm_provider.clone();
@@ -1131,9 +1152,8 @@ impl PoolState {
             listener,
             cross_data_max_connections(),
             move |mut stream, peer, slot| {
-                let (tensor_pool, machine_id, session, clock, shm_provider) = (
+                let (tensor_pool, session, clock, shm_provider) = (
                     tensor_pool.clone(),
-                    machine_id.clone(),
                     session.clone(),
                     clock.clone(),
                     shm_provider.clone(),
@@ -1160,7 +1180,6 @@ impl PoolState {
                     loop {
                         match serve_cross_data_frame(
                             &tensor_pool,
-                            &machine_id,
                             &session,
                             &clock,
                             shm_provider.as_deref(),

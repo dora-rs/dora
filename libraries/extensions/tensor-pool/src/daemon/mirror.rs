@@ -364,11 +364,14 @@ pub(crate) fn create_cross_pool_shmem(
 /// A 61.44MB mirror write is a 10-30ms synchronous memcpy, so callers
 /// must not run it on the event loop — spawn it (see the `PeerMessage::Write`
 /// handler). Not async: there is nothing to await, the work is the copy.
+/// `shmem_name` is the mirror segment recorded for the pool
+/// ([`TensorPoolManager::cross_mirror`]), never a name derived from the
+/// pool id: on the origin that would be the sender node's own segment.
 /// Returns whether the mirror write completed (the caller publishes the
 /// commit ack with this outcome).
 pub(crate) fn write_cross_pool_data(
     dataflow_id: &Uuid,
-    machine_id: &str,
+    shmem_name: &str,
     shared_memory_id: &str,
     tensor_data: &[u8],
     size: usize,
@@ -398,16 +401,7 @@ pub(crate) fn write_cross_pool_data(
         }
     };
     let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-    // Must match the machine-qualified id used by `create_cross_pool_shmem`.
-    let Some(shmem_name) = TensorPoolManager::cross_pool_shmem_name(
-        machine_id,
-        &dataflow_id.to_string(),
-        shared_memory_id,
-    ) else {
-        tracing::warn!("memory pool: invalid pool id {shared_memory_id}, dropping frame");
-        return false;
-    };
-    let Ok(shmem) = ShmemConf::new().os_id(&shmem_name).open() else {
+    let Ok(shmem) = ShmemConf::new().os_id(shmem_name).open() else {
         tracing::warn!(
             "memory pool: pool {shared_memory_id} missing at write \
              (sync register should have prevented this), dropping frame"
@@ -543,6 +537,40 @@ pub(crate) fn remove_cross_pool_shmem(shmem_name: &str) {
         // whole cross-machine mirror path is Linux-only.
         tracing::debug!("memory pool: shmem removal only implemented on Linux");
     }
+}
+
+/// Why this daemon must refuse a peer's `PeerMessage::Register` for
+/// `pool_id`, or `None` to mirror it.
+///
+/// A daemon can only mirror a pool it is not the origin of. On the origin,
+/// the mirror name `cross_pool_shmem_name` derives is the sender node's own
+/// live segment: creating the "mirror" would adopt or unlink-and-recreate
+/// that segment, and recording it would replace the origin's entry (no
+/// mirror name) with one that the write paths' `cross_mirror` gate accepts.
+/// So refuse when this daemon already holds the pool's origin entry, when
+/// it is itself waiting for this pool's `RegisterAck` (`register_pending`:
+/// the origin before its entry exists), or when the registration names
+/// this daemon as the origin.
+pub(crate) fn mirror_registration_refusal(
+    tensor_pool: &TensorPoolManager,
+    dataflow_id: &str,
+    pool_id: &str,
+    register_pending: bool,
+    origin_machine_id: &str,
+    local_machine_id: &str,
+) -> Option<&'static str> {
+    if register_pending {
+        return Some("this daemon is registering the pool as its origin");
+    }
+    if !local_machine_id.is_empty() && origin_machine_id == local_machine_id {
+        return Some("the registration names this daemon as the pool's origin");
+    }
+    if tensor_pool.is_cross(dataflow_id, pool_id)
+        && tensor_pool.cross_mirror(dataflow_id, pool_id).is_none()
+    {
+        return Some("this daemon is the pool's origin");
+    }
+    None
 }
 
 /// Forget `shared_memory_id` (of `dataflow_id`) as a cross-machine pool
@@ -698,5 +726,56 @@ mod read_registered_size_tests {
         // the magic is read.
         let buf = [0u8; 8];
         assert_eq!(read_registered_size(buf.as_ptr(), buf.len()), None);
+    }
+}
+
+#[cfg(test)]
+mod mirror_registration_refusal_tests {
+    use super::{TensorPoolManager, mirror_registration_refusal};
+
+    /// A `Register` reaching the pool's origin must not be mirrored: it
+    /// would recreate the sender node's segment and turn the origin entry
+    /// into one the write paths accept.
+    #[test]
+    fn origin_refuses_to_mirror_its_own_pool() {
+        let mgr = TensorPoolManager::new();
+        mgr.register_cross_pool("df".into(), "pool_n_0".into(), "B".into(), None);
+        assert!(mirror_registration_refusal(&mgr, "df", "pool_n_0", false, "B", "A").is_some());
+        assert_eq!(mgr.cross_mirror("df", "pool_n_0"), None);
+    }
+
+    /// Before the origin's entry exists, its own pending register marks it
+    /// as the origin.
+    #[test]
+    fn an_origin_awaiting_its_register_ack_refuses() {
+        let mgr = TensorPoolManager::new();
+        assert!(mirror_registration_refusal(&mgr, "df", "pool_n_0", true, "B", "A").is_some());
+    }
+
+    #[test]
+    fn a_registration_naming_this_daemon_as_origin_is_refused() {
+        let mgr = TensorPoolManager::new();
+        assert!(mirror_registration_refusal(&mgr, "df", "pool_n_0", false, "A", "A").is_some());
+    }
+
+    /// A fresh pool, or a re-register of a pool this daemon already
+    /// mirrors, is still accepted.
+    #[test]
+    fn a_mirror_accepts_new_and_repeated_registrations() {
+        let mgr = TensorPoolManager::new();
+        assert_eq!(
+            mirror_registration_refusal(&mgr, "df", "pool_n_0", false, "A", "B"),
+            None
+        );
+        mgr.register_cross_pool(
+            "df".into(),
+            "pool_n_0".into(),
+            "A".into(),
+            Some("dora_pool_B_df_n_0".into()),
+        );
+        assert_eq!(
+            mirror_registration_refusal(&mgr, "df", "pool_n_0", false, "A", "B"),
+            None
+        );
     }
 }
