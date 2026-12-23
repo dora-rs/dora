@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use super::{Executable, default_tracing};
 use clap::Subcommand;
 use eyre::{Context, bail};
+use self_update::UpdateConfig;
 
 #[derive(Debug, Subcommand)]
 /// Dora CLI self-management commands
@@ -221,9 +222,14 @@ fn executable(permissions: std::fs::Permissions) -> std::fs::Permissions {
 /// `dora-rs/dora` release for this target. With `node_staging`, the
 /// [`NODE_BINARIES`] are also extracted from the downloaded archive into
 /// that directory, before the CLI is replaced.
+///
+/// With `authenticated`, the requests to GitHub carry the token from `GH_TOKEN`
+/// or `GITHUB_TOKEN`, if one is set. Anonymous requests share a limit of 60 per
+/// hour per IP address, which a shared CI runner can use up (#4511).
 fn cli_updater(
     node_staging: Option<PathBuf>,
-) -> eyre::Result<self_update::backends::github::Update> {
+    authenticated: bool,
+) -> self_update::errors::Result<self_update::backends::github::Update> {
     let target = env!("TARGET");
     let mut builder = self_update::backends::github::Update::configure();
     builder
@@ -234,6 +240,9 @@ fn cli_updater(
         .asset_identifier(CLI_ASSET_IDENTIFIER)
         .show_download_progress(true)
         .current_version(env!("CARGO_PKG_VERSION"));
+    if authenticated {
+        builder.auth_token_from_env();
+    }
     if let Some(staging) = node_staging {
         // The archive hook is the one point that sees the downloaded
         // archive; it only reads it, so it never rejects the update.
@@ -242,7 +251,36 @@ fn cli_updater(
             Ok(())
         });
     }
-    Ok(builder.build()?)
+    builder.build()
+}
+
+/// Runs `request` with the authenticated updater from `build`. If its token is
+/// refused, runs it once more with an anonymous one, so a stale token can't
+/// break an update that works anonymously. Also returns the updater that got
+/// through, so that later requests don't send a refused token again.
+fn with_anonymous_retry<U: UpdateConfig, T>(
+    build: impl Fn(bool) -> self_update::errors::Result<U>,
+    request: impl Fn(&U) -> self_update::errors::Result<T>,
+) -> self_update::errors::Result<(U, T)> {
+    let updater = build(true)?;
+    match request(&updater) {
+        Err(e) if updater.auth_token().is_some() && token_refused(&e) => {
+            eprintln!(
+                "warning: GitHub refused the token from GH_TOKEN/GITHUB_TOKEN, retrying without it"
+            );
+            let updater = build(false)?;
+            let response = request(&updater)?;
+            Ok((updater, response))
+        }
+        result => result.map(|response| (updater, response)),
+    }
+}
+
+/// Whether a request failed because of its token: GitHub answered 401 or 403,
+/// or the token has characters that can't be sent in a header.
+fn token_refused(error: &self_update::Error) -> bool {
+    matches!(error.http_status(), Some(401 | 403))
+        || matches!(error, self_update::Error::InvalidAuthToken { .. })
 }
 
 impl Executable for SelfSubCommand {
@@ -268,37 +306,34 @@ impl Executable for SelfSubCommand {
                 } else {
                     Some(tempfile::tempdir().wrap_err("failed to create a staging directory")?)
                 };
-                let status = cli_updater(node_staging.as_ref().map(|d| d.path().to_owned()))?;
+                let staging_path = node_staging.as_ref().map(|d| d.path().to_owned());
+                let (status, releases) = with_anonymous_retry(
+                    |authenticated| cli_updater(staging_path.clone(), authenticated),
+                    |updater| updater.get_latest_release(),
+                )
+                .map_err(|e| eyre::eyre!("failed to check for updates: {e}"))?;
 
                 if check_only {
                     // Only check if an update is available
-                    match status.get_latest_release() {
-                        Ok(releases) => {
-                            let Some(release) = releases.latest() else {
-                                bail!("failed to check for updates: no release found");
-                            };
-                            let release_version = release.version();
-                            let current_version = self_update::cargo_crate_version!();
-                            if is_newer(current_version, release_version) {
-                                println!(
-                                    "An update is available: {release_version}. {}",
-                                    check_only_update_hint(wheel)
-                                );
-                            } else {
-                                println!(
-                                    "Dora CLI is up to date (current: {current_version}, latest release: {release_version})"
-                                );
-                            }
-                        }
-                        Err(e) => bail!("failed to check for updates: {e}"),
+                    let Some(release) = releases.latest() else {
+                        bail!("failed to check for updates: no release found");
+                    };
+                    let release_version = release.version();
+                    let current_version = self_update::cargo_crate_version!();
+                    if is_newer(current_version, release_version) {
+                        println!(
+                            "An update is available: {release_version}. {}",
+                            check_only_update_hint(wheel)
+                        );
+                    } else {
+                        println!(
+                            "Dora CLI is up to date (current: {current_version}, latest release: {release_version})"
+                        );
                     }
                 } else {
                     // Refuse up front when the latest release has no CLI
                     // archive for this target, instead of downloading another
                     // platform's archive and failing inside it (#4151).
-                    let releases = status
-                        .get_latest_release()
-                        .map_err(|e| eyre::eyre!("failed to check for updates: {e}"))?;
                     if let Some(release) = releases.latest()
                         && lacks_prebuilt_update(
                             release,
@@ -431,11 +466,67 @@ mod tests {
     #[test]
     fn the_cli_updater_selects_the_cli_archive() {
         use self_update::UpdateConfig;
-        let updater = super::cli_updater(None).unwrap();
+        let updater = super::cli_updater(None, true).unwrap();
         assert_eq!(
             updater.asset_identifier(),
             Some(super::CLI_ASSET_IDENTIFIER)
         );
+    }
+
+    /// The tokens sent when the environment holds `token` and every request is
+    /// answered with HTTP `status`.
+    fn tokens_sent(token: Option<&str>, status: u16) -> Vec<Option<String>> {
+        use self_update::UpdateConfig;
+        let sent = std::cell::RefCell::new(Vec::new());
+        let result = super::with_anonymous_retry(
+            |authenticated| {
+                let mut builder = self_update::backends::github::Update::configure();
+                builder
+                    .repo_owner("dora-rs")
+                    .repo_name("dora")
+                    .bin_name("dora")
+                    .current_version("1.0.0");
+                if let Some(token) = token.filter(|_| authenticated) {
+                    builder.auth_token(token);
+                }
+                builder.build()
+            },
+            |updater| -> Result<(), _> {
+                sent.borrow_mut()
+                    .push(updater.auth_token().map(str::to_owned));
+                Err(self_update::Error::http_status_error(
+                    status,
+                    "https://host",
+                ))
+            },
+        );
+        assert_eq!(result.err().unwrap().http_status(), Some(status));
+        sent.into_inner()
+    }
+
+    #[test]
+    fn a_refused_token_is_retried_once_anonymously() {
+        for status in [401, 403] {
+            assert_eq!(
+                tokens_sent(Some("stale"), status),
+                [Some("stale".to_owned()), None],
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_failures_are_not_retried() {
+        assert_eq!(tokens_sent(Some("good"), 500), [Some("good".to_owned())]);
+        assert_eq!(tokens_sent(None, 403), [None]);
+    }
+
+    /// The fallback updater sends no token, even when the environment has one.
+    #[test]
+    fn the_anonymous_cli_updater_has_no_token() {
+        use self_update::UpdateConfig;
+        let updater = super::cli_updater(None, false).unwrap();
+        assert_eq!(updater.auth_token(), None);
     }
 
     fn v1_1_0_release() -> self_update::update::Release {
