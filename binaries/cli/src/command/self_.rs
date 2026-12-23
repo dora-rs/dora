@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use super::{Executable, default_tracing};
 use clap::Subcommand;
 use eyre::{Context, bail};
+use self_update::UpdateConfig;
 
 #[derive(Debug, Subcommand)]
 /// Dora CLI self-management commands
@@ -220,11 +221,14 @@ fn executable(permissions: std::fs::Permissions) -> std::fs::Permissions {
 /// The updater `dora self update` runs: the CLI archive of the latest
 /// `dora-rs/dora` release for this target. With `node_staging`, the
 /// [`NODE_BINARIES`] are also extracted from the downloaded archive into
-/// that directory, before the CLI is replaced. The requests to GitHub carry
-/// `token` when there is one, and are anonymous otherwise.
+/// that directory, before the CLI is replaced.
+///
+/// With `authenticated`, the requests to GitHub carry the token from `GH_TOKEN`
+/// or `GITHUB_TOKEN`, if one is set. Anonymous requests share a limit of 60 per
+/// hour per IP address, which a shared CI runner can use up (#4511).
 fn cli_updater(
     node_staging: Option<PathBuf>,
-    token: Option<&str>,
+    authenticated: bool,
 ) -> self_update::errors::Result<self_update::backends::github::Update> {
     let target = env!("TARGET");
     let mut builder = self_update::backends::github::Update::configure();
@@ -236,8 +240,8 @@ fn cli_updater(
         .asset_identifier(CLI_ASSET_IDENTIFIER)
         .show_download_progress(true)
         .current_version(env!("CARGO_PKG_VERSION"));
-    if let Some(token) = token {
-        builder.auth_token(token);
+    if authenticated {
+        builder.auth_token_from_env();
     }
     if let Some(staging) = node_staging {
         // The archive hook is the one point that sees the downloaded
@@ -250,36 +254,25 @@ fn cli_updater(
     builder.build()
 }
 
-/// The GitHub token from `GH_TOKEN`, else `GITHUB_TOKEN` (the order the `gh`
-/// CLI uses). Anonymous requests share a limit of 60 per hour per IP address,
-/// which a shared CI runner can use up (#4511).
-fn auth_token_from_env() -> Option<String> {
-    auth_token_from(|name| std::env::var(name).ok())
-}
-
-/// [`auth_token_from_env`] with the variable lookup passed in, for the tests.
-fn auth_token_from(var: impl Fn(&str) -> Option<String>) -> Option<String> {
-    ["GH_TOKEN", "GITHUB_TOKEN"]
-        .into_iter()
-        .filter_map(var)
-        .map(|token| token.trim().to_owned())
-        .find(|token| !token.is_empty())
-}
-
-/// Runs `request` with `token`. If the token is refused, runs it once more
-/// without one, so a stale token can't break an update that works anonymously.
-fn with_anonymous_retry<T>(
-    token: Option<&str>,
-    request: impl Fn(Option<&str>) -> self_update::errors::Result<T>,
-) -> self_update::errors::Result<T> {
-    match request(token) {
-        Err(e) if token.is_some() && token_refused(&e) => {
+/// Runs `request` with the authenticated updater from `build`. If its token is
+/// refused, runs it once more with an anonymous one, so a stale token can't
+/// break an update that works anonymously. Also returns the updater that got
+/// through, so that later requests don't send a refused token again.
+fn with_anonymous_retry<U: UpdateConfig, T>(
+    build: impl Fn(bool) -> self_update::errors::Result<U>,
+    request: impl Fn(&U) -> self_update::errors::Result<T>,
+) -> self_update::errors::Result<(U, T)> {
+    let updater = build(true)?;
+    match request(&updater) {
+        Err(e) if updater.auth_token().is_some() && token_refused(&e) => {
             eprintln!(
                 "warning: GitHub refused the token from GH_TOKEN/GITHUB_TOKEN, retrying without it"
             );
-            request(None)
+            let updater = build(false)?;
+            let response = request(&updater)?;
+            Ok((updater, response))
         }
-        result => result,
+        result => result.map(|response| (updater, response)),
     }
 }
 
@@ -314,15 +307,11 @@ impl Executable for SelfSubCommand {
                     Some(tempfile::tempdir().wrap_err("failed to create a staging directory")?)
                 };
                 let staging_path = node_staging.as_ref().map(|d| d.path().to_owned());
-                // Keep the updater that got through, so the update below does
-                // not send a refused token again.
-                let (status, releases) =
-                    with_anonymous_retry(auth_token_from_env().as_deref(), |token| {
-                        let updater = cli_updater(staging_path.clone(), token)?;
-                        let releases = updater.get_latest_release()?;
-                        Ok((updater, releases))
-                    })
-                    .map_err(|e| eyre::eyre!("failed to check for updates: {e}"))?;
+                let (status, releases) = with_anonymous_retry(
+                    |authenticated| cli_updater(staging_path.clone(), authenticated),
+                    |updater| updater.get_latest_release(),
+                )
+                .map_err(|e| eyre::eyre!("failed to check for updates: {e}"))?;
 
                 if check_only {
                     // Only check if an update is available
@@ -477,53 +466,41 @@ mod tests {
     #[test]
     fn the_cli_updater_selects_the_cli_archive() {
         use self_update::UpdateConfig;
-        let updater = super::cli_updater(None, None).unwrap();
+        let updater = super::cli_updater(None, true).unwrap();
         assert_eq!(
             updater.asset_identifier(),
             Some(super::CLI_ASSET_IDENTIFIER)
         );
     }
 
-    /// The token chosen when the environment holds exactly `vars`.
-    fn token_from(vars: &[(&str, &str)]) -> Option<String> {
-        super::auth_token_from(|name| {
-            vars.iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| value.to_string())
-        })
-    }
-
-    #[test]
-    fn gh_token_wins_over_github_token() {
-        let token = token_from(&[("GITHUB_TOKEN", "second"), ("GH_TOKEN", "first")]);
-        assert_eq!(token.as_deref(), Some("first"));
-    }
-
-    #[test]
-    fn github_token_is_the_fallback() {
-        let token = token_from(&[("GITHUB_TOKEN", "second")]);
-        assert_eq!(token.as_deref(), Some("second"));
-    }
-
-    #[test]
-    fn empty_tokens_are_ignored() {
-        let token = token_from(&[("GH_TOKEN", ""), ("GITHUB_TOKEN", "second")]);
-        assert_eq!(token.as_deref(), Some("second"));
-        assert_eq!(token_from(&[("GH_TOKEN", ""), ("GITHUB_TOKEN", " ")]), None);
-        assert_eq!(token_from(&[]), None);
-    }
-
-    /// The tokens sent when every request is answered with HTTP `status`.
+    /// The tokens sent when the environment holds `token` and every request is
+    /// answered with HTTP `status`.
     fn tokens_sent(token: Option<&str>, status: u16) -> Vec<Option<String>> {
+        use self_update::UpdateConfig;
         let sent = std::cell::RefCell::new(Vec::new());
-        let result: Result<(), _> = super::with_anonymous_retry(token, |token| {
-            sent.borrow_mut().push(token.map(str::to_owned));
-            Err(self_update::Error::http_status_error(
-                status,
-                "https://host",
-            ))
-        });
-        assert_eq!(result.unwrap_err().http_status(), Some(status));
+        let result = super::with_anonymous_retry(
+            |authenticated| {
+                let mut builder = self_update::backends::github::Update::configure();
+                builder
+                    .repo_owner("dora-rs")
+                    .repo_name("dora")
+                    .bin_name("dora")
+                    .current_version("1.0.0");
+                if let Some(token) = token.filter(|_| authenticated) {
+                    builder.auth_token(token);
+                }
+                builder.build()
+            },
+            |updater| -> Result<(), _> {
+                sent.borrow_mut()
+                    .push(updater.auth_token().map(str::to_owned));
+                Err(self_update::Error::http_status_error(
+                    status,
+                    "https://host",
+                ))
+            },
+        );
+        assert_eq!(result.err().unwrap().http_status(), Some(status));
         sent.into_inner()
     }
 
@@ -544,14 +521,12 @@ mod tests {
         assert_eq!(tokens_sent(None, 403), [None]);
     }
 
-    /// The token reaches the updater, and the anonymous one has none.
+    /// The fallback updater sends no token, even when the environment has one.
     #[test]
-    fn the_cli_updater_uses_the_given_token() {
+    fn the_anonymous_cli_updater_has_no_token() {
         use self_update::UpdateConfig;
-        let with = super::cli_updater(None, Some("secret")).unwrap();
-        assert_eq!(with.auth_token(), Some("secret"));
-        let without = super::cli_updater(None, None).unwrap();
-        assert_eq!(without.auth_token(), None);
+        let updater = super::cli_updater(None, false).unwrap();
+        assert_eq!(updater.auth_token(), None);
     }
 
     fn v1_1_0_release() -> self_update::update::Release {

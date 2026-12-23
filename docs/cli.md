@@ -1460,6 +1460,8 @@ dora self update [--check-only]
 
 Downloads from GitHub releases (`dora-rs/dora`). TLS certificates are validated against the operating system's trust store; minimal images need `ca-certificates` installed.
 
+If `GH_TOKEN` or `GITHUB_TOKEN` is set (checked in that order), its token is sent to `api.github.com`, and only there. This avoids GitHub's limit of 60 anonymous requests per hour per IP address, which shared CI runners can use up. If GitHub refuses the token, the command prints a warning and retries once without it.
+
 A CLI installed from the `dora-rs-cli` Python package is not replaced in place: `dora self update` stops and tells you to upgrade the package with the installer you used (`pip install -U dora-rs-cli`, `uv pip install -U dora-rs-cli`, `uv tool upgrade dora-rs-cli` or `pipx upgrade dora-rs-cli`), so the installer's record of the package stays correct. `--check-only` works the same for both installs and names that command when an update is available.
 
 #### `dora self uninstall`
