@@ -103,6 +103,11 @@ impl ClusterConfig {
         if self.machines.is_empty() {
             bail!("cluster config must define at least one machine");
         }
+        // Port 0 would bind an ephemeral port on `cluster up`, while the CLI
+        // and remote daemons still dial `:0`.
+        if self.coordinator.port == 0 {
+            bail!("coordinator port must not be 0");
+        }
         // `zenoh_peer` is interpolated verbatim into the same remote command
         // (`dora daemon --zenoh-peer {ep}`), so it needs the same guard as the
         // id/labels below — but with a charset wide enough for endpoint syntax
@@ -155,6 +160,10 @@ impl ClusterConfig {
             validate_no_leading_dash(&format!("machine `{}` host", m.id), &m.host)?;
             if let Some(user) = &m.user {
                 validate_no_leading_dash(&format!("machine `{}` user", m.id), user)?;
+            }
+            // Port 0 is not a valid SSH/SCP destination port (`-p 0` / `-P 0`).
+            if m.port == Some(0) {
+                bail!("machine `{}` port must not be 0", m.id);
             }
             // Reject daemon_port = 0: the daemon would bind an ephemeral port
             // but exports DORA_DAEMON_LOCAL_LISTEN_PORT=0 to spawned nodes
@@ -454,6 +463,24 @@ mod tests {
             "coordinator:\n  addr: 10.0.0.1\nmachines:\n  - id: a\n    host: 10.0.0.2\n    port: 99999\n",
         );
         assert!(ClusterConfig::load(f.path()).is_err());
+    }
+
+    #[test]
+    fn reject_zero_machine_port() {
+        let f = write_yaml(
+            "coordinator:\n  addr: 10.0.0.1\nmachines:\n  - id: a\n    host: 10.0.0.2\n    port: 0\n",
+        );
+        let err = ClusterConfig::load(f.path()).unwrap_err();
+        assert!(err.to_string().contains("machine `a` port must not be 0"));
+    }
+
+    #[test]
+    fn reject_zero_coordinator_port() {
+        let f = write_yaml(
+            "coordinator:\n  addr: 10.0.0.1\n  port: 0\nmachines:\n  - id: a\n    host: 10.0.0.2\n",
+        );
+        let err = ClusterConfig::load(f.path()).unwrap_err();
+        assert!(err.to_string().contains("coordinator port must not be 0"));
     }
 
     #[test]
