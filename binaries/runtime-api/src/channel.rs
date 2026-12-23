@@ -1,6 +1,8 @@
 use dora_core::config::DataId;
 use dora_message::config::{DEFAULT_QUEUE_SIZE, QueuePolicy};
-use dora_message::metadata::{GOAL_ID, GOAL_STATUS, REQUEST_ID, carries_pattern_correlation};
+use dora_message::metadata::{
+    FLUSH, GOAL_ID, GOAL_STATUS, REQUEST_ID, carries_pattern_correlation, get_bool_param,
+};
 use dora_node_api::Event;
 use futures::{
     FutureExt,
@@ -163,6 +165,25 @@ impl InputBuffer {
                     .or_insert_with(|| InputState::new(DEFAULT_QUEUE_SIZE, QueuePolicy::default()))
             }
         };
+        // A streaming `flush: true` input discards the older events of its
+        // input still queued here, as the node-side scheduler does. The
+        // runtime drains the node's event stream into this buffer right
+        // away, so a flush applied only there finds nothing to clear: the
+        // stale chunks wait here instead. Service/action correlations are
+        // kept, since their callers are waiting for them.
+        if state.queued > 0 && is_flush(&event) {
+            let before = self.queue.len();
+            self.queue.retain(|queued| {
+                !matches!(queued, Event::Input { id: other, .. } if other == id)
+                    || is_correlated(queued)
+            });
+            let drained = before - self.queue.len();
+            state.queued -= drained;
+            if drained > 0 {
+                tracing::debug!("flushed {drained} queued event(s) for operator input `{id}`");
+            }
+        }
+
         // A counter rather than a scan of the queue: once the operator lags,
         // the queue holds up to the cap (10x `queue_size` under backpressure),
         // and counting it on every push made each message cost a pass over the
@@ -256,6 +277,11 @@ fn is_correlated(event: &Event) -> bool {
     matches!(event, Event::Input { metadata, .. } if carries_pattern_correlation(&metadata.parameters))
 }
 
+/// Whether `event` is an input carrying the streaming pattern's `flush: true`.
+fn is_flush(event: &Event) -> bool {
+    matches!(event, Event::Input { metadata, .. } if get_bool_param(&metadata.parameters, FLUSH) == Some(true))
+}
+
 /// The indices of the oldest queued event of input `id`, and of the oldest
 /// one that is not a service/action correlation, found in one pass.
 fn eviction_candidates(queue: &VecDeque<Event>, id: &DataId) -> (Option<usize>, Option<usize>) {
@@ -346,15 +372,16 @@ mod tests {
         assert_eq!(queued(&buffer, &b), Some(0));
     }
 
-    fn correlated_input_event(id: &str, request_id: &str) -> Event {
+    fn input_with(id: &str, key: &str, value: Parameter) -> Event {
         let mut event = input_event(id);
         if let Event::Input { metadata, .. } = &mut event {
-            metadata.parameters.insert(
-                REQUEST_ID.to_string(),
-                Parameter::String(request_id.to_string()),
-            );
+            metadata.parameters.insert(key.to_string(), value);
         }
         event
+    }
+
+    fn correlated_input_event(id: &str, request_id: &str) -> Event {
+        input_with(id, REQUEST_ID, Parameter::String(request_id.to_string()))
     }
 
     fn request_ids(buffer: &InputBuffer) -> Vec<Option<String>> {
@@ -409,6 +436,36 @@ mod tests {
         buffer.add_event(correlated_input_event("x", "B"));
         assert_eq!(request_ids(&buffer), [Some("B".into())]);
         assert_eq!(queued(&buffer, &DataId::from("x".to_string())), Some(1));
+    }
+
+    // `flush: true` discards the older queued events of its own input, keeps
+    // other inputs and service/action correlations, and is itself queued.
+    #[test]
+    fn flush_discards_older_events_of_its_input_only() {
+        let mut buffer = InputBuffer::new(BTreeMap::new());
+        let a = DataId::from("a".to_string());
+        let b = DataId::from("b".to_string());
+        buffer.add_event(input_event("a"));
+        buffer.add_event(correlated_input_event("a", "A"));
+        buffer.add_event(input_event("b"));
+        buffer.add_event(input_event("a"));
+        buffer.add_event(closed_event("c"));
+
+        buffer.add_event(input_with("a", FLUSH, Parameter::Bool(true)));
+
+        assert_eq!(queued_ids(&buffer), ["a", "b", "c", "a"]);
+        assert_eq!(request_ids(&buffer), [Some("A".into()), None, None, None]);
+        assert_eq!(queued(&buffer, &a), Some(2));
+        assert_eq!(queued(&buffer, &b), Some(1));
+    }
+
+    // `flush: false` is an ordinary event.
+    #[test]
+    fn flush_false_keeps_queued_events() {
+        let mut buffer = InputBuffer::new(BTreeMap::new());
+        buffer.add_event(input_event("a"));
+        buffer.add_event(input_with("a", FLUSH, Parameter::Bool(false)));
+        assert_eq!(queued_ids(&buffer), ["a", "a"]);
     }
 
     // Integration-level guard for #2483: driving the *real* path
