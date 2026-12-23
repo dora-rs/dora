@@ -295,11 +295,12 @@ async fn restart_policy_always_restarts_on_clean_exit() {
 /// `restart_window` resets the restart counter after the window
 /// elapses (#1631).
 ///
-/// The daemon's restart accounting (binaries/daemon/src/spawn/prepared.rs:
-/// around the `restart` check) resets `window_count` when
-/// `window_start.elapsed() > window`. That means a node whose restarts
-/// are spaced further apart than `restart_window` can recover budget
-/// indefinitely, even with a tiny `max_restarts`.
+/// The daemon's restart accounting (`RestartWindow::record` in
+/// `binaries/daemon/src/spawn/prepared.rs`) resets the window counter once
+/// `restart_window` has elapsed since the first restart in the current window.
+/// That means a node whose restarts are spaced further apart than
+/// `restart_window` can recover budget indefinitely, even with a tiny
+/// `max_restarts`.
 ///
 /// Fixture: `delayed-crash-node` appends an incarnation marker, sleeps
 /// 500 ms, then panics on incarnations 1 and 2. Incarnation 3 exits
