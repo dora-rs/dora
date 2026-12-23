@@ -7,7 +7,7 @@ use std::{
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::Args;
-use dora_core::descriptor::{Descriptor, DescriptorExt, Node};
+use dora_core::descriptor::{Descriptor, DescriptorExt, Node, without_path_fallback};
 use dora_message::{
     common::Timestamped,
     coordinator_to_cli::DataflowIdAndName,
@@ -381,20 +381,15 @@ fn descriptor_env(yaml: &[u8], legacy: bool) -> eyre::Result<Vec<(String, String
 
 /// Linux's `MAX_ARG_STRLEN`: the longest single `NAME=value` env entry.
 ///
-/// The daemon hands every node the whole submitted descriptor, this
-/// record node's `env:` included, in one `DORA_NODE_CONFIG` entry, so the
-/// submitted YAML must stay below it.
+/// The daemon hands every node the submitted descriptor, this record node's
+/// `env:` included, in one `DORA_NODE_CONFIG` entry. It strips every node's
+/// `config:` from that shared copy and adds only the node's own config, inputs
+/// and outputs (see [`node_config_len`]), so that sum must stay below it.
 const MAX_ENV_ENTRY_LEN: usize = 128 * 1024;
 /// Room left in `DORA_NODE_CONFIG` for the node config's other fields before
 /// the raw legacy copy is dropped to make space.
 const NODE_CONFIG_HEADROOM: usize = 16 * 1024;
 
-/// `descriptor` with `record_node` appended, as YAML, with the
-/// descriptor's env entries for the record node (see [`descriptor_env`]).
-///
-/// The raw legacy copy is left out when it would push the result near
-/// [`MAX_ENV_ENTRY_LEN`]. On Linux, a result over that limit is refused,
-/// since every node's spawn would otherwise fail with a bare `E2BIG`.
 /// Strip per-node `config:` blocks from `descriptor` before encoding it into
 /// `__dora_record__`'s environment variables (`DORA_RECORD_DESCRIPTOR*`).
 ///
@@ -426,13 +421,92 @@ fn yaml_without_node_configs(
         .wrap_err("failed to serialize descriptor without node configs for recording")
 }
 
+/// The size of the largest `DORA_NODE_CONFIG` the daemon builds for
+/// `descriptor`, without its fields of a small, fixed size (see
+/// [`NODE_CONFIG_HEADROOM`]).
+///
+/// Every node gets the descriptor with all `config:` blocks removed, as
+/// `dataflow_descriptor`, and on top of it:
+/// - its own config, as YAML text in the string `user_config`,
+/// - its inputs and outputs, as `run_config`. The record node has one input per
+///   recorded topic, so this can reach tens of KiB.
+/// - an entry per output in `output_routing`.
+///
+/// All are measured inside their field, because nesting them indents every
+/// line.
+///
+/// 0 if a node of `descriptor` is invalid: running it reports the error.
+fn node_config_len(descriptor: &Descriptor) -> eyre::Result<usize> {
+    let field_len = |name: &str, value: serde_yaml::Value| -> eyre::Result<usize> {
+        let field = serde_yaml::Mapping::from_iter([(name.into(), value)]);
+        let yaml = serde_yaml::to_string(&field)
+            .wrap_err_with(|| format!("failed to serialize `{name}` for recording"))?;
+        Ok(yaml.len())
+    };
+
+    let Ok(resolved) = descriptor.resolve_aliases_and_set_defaults() else {
+        return Ok(0);
+    };
+    let node_io = dora_daemon::single_daemon_node_io(&resolved);
+
+    let mut shared = without_path_fallback(descriptor);
+    let mut largest_node = 0;
+    for node in &mut shared.nodes {
+        let mut node_len = 0;
+        if let Some(config) = node.config.take() {
+            let text = config
+                .to_yaml_text()
+                .wrap_err("failed to serialize a node `config:` for recording")?;
+            node_len += field_len("user_config", text.into())?;
+        }
+        if let Some((run_config, output_routing)) = node_io.get(&node.id) {
+            node_len += field_len("run_config", serde_yaml::to_value(run_config)?)?;
+            node_len += field_len("output_routing", serde_yaml::to_value(output_routing)?)?;
+        }
+        largest_node = largest_node.max(node_len);
+    }
+    let shared = serde_yaml::to_value(&shared)
+        .wrap_err("failed to serialize the dataflow descriptor for recording")?;
+    Ok(field_len("dataflow_descriptor", shared)? + largest_node)
+}
+
+/// The descriptor the daemon gets when `modified`, which ends with the record
+/// node, is submitted: typed, so with every default field written out, and with
+/// the nodes of `expanded` in place of `module:` nodes.
+///
+/// `None` if `modified` does not parse here, e.g. because it uses a `$VAR` that
+/// is only set where the dataflow will run.
+fn descriptor_for_daemon(
+    modified: &serde_yaml::Value,
+    expanded: Option<&Descriptor>,
+) -> Option<Descriptor> {
+    let mut descriptor: Descriptor = serde_yaml::from_value(modified.clone()).ok()?;
+    if let Some(expanded) = expanded {
+        let record_node = descriptor.nodes.pop()?;
+        descriptor.nodes = expanded.nodes.clone();
+        descriptor.nodes.push(record_node);
+    }
+    Some(descriptor)
+}
+
+/// `descriptor` with `record_node` appended, as YAML, with the
+/// descriptor's env entries for the record node (see [`descriptor_env`]).
+///
+/// The raw legacy copy is left out when it would push a node's
+/// `DORA_NODE_CONFIG` near [`MAX_ENV_ENTRY_LEN`]. On Linux, a node config over
+/// that limit is refused, since that node's spawn would otherwise fail with a
+/// bare `E2BIG`. A descriptor that does not parse here is not measured:
+/// running it reports the parse error.
+///
+/// `expanded` is `descriptor` with its modules expanded, if it has any.
 fn descriptor_with_record_node(
     descriptor: serde_yaml::Value,
+    expanded: Option<&Descriptor>,
     record_node: serde_yaml::Mapping,
     yaml: &[u8],
 ) -> eyre::Result<String> {
     let record_env_yaml = yaml_without_node_configs(&descriptor, yaml)?;
-    let build = |legacy: bool| -> eyre::Result<String> {
+    let build = |legacy: bool| -> eyre::Result<serde_yaml::Value> {
         let mut record_node = record_node.clone();
         let env = record_node
             .entry(serde_yaml::Value::String("env".to_string()))
@@ -451,22 +525,27 @@ fn descriptor_with_record_node(
             .and_then(|v| v.as_sequence_mut())
             .ok_or_else(|| eyre::eyre!("descriptor has no nodes array"))?
             .push(serde_yaml::Value::Mapping(record_node));
-        serde_yaml::to_string(&descriptor).wrap_err("failed to serialize modified descriptor")
+        Ok(descriptor)
     };
     let mut modified = build(true)?;
-    if modified.len() + NODE_CONFIG_HEADROOM > MAX_ENV_ENTRY_LEN {
+    let sent_len = |modified: &serde_yaml::Value| {
+        descriptor_for_daemon(modified, expanded).map_or(Ok(0), |d| node_config_len(&d))
+    };
+    let mut node_config = sent_len(&modified)?;
+    if node_config + NODE_CONFIG_HEADROOM > MAX_ENV_ENTRY_LEN {
         modified = build(false)?;
+        node_config = sent_len(&modified)?;
     }
-    if cfg!(target_os = "linux") && modified.len() > MAX_ENV_ENTRY_LEN {
+    if cfg!(target_os = "linux") && node_config > MAX_ENV_ENTRY_LEN {
         eyre::bail!(
             "the dataflow is too large for `dora record`: with the record node \
-             added, its descriptor is {} bytes, and the daemon passes it to \
-             every node in one environment variable, which Linux limits to \
-             {MAX_ENV_ENTRY_LEN} bytes",
-            modified.len(),
+             added, a node's config from the daemon is at least {node_config} \
+             bytes (the descriptor without `config:` blocks, plus the node's \
+             own `config:`, inputs and outputs), and it goes to the node in one \
+             environment variable, which Linux limits to {MAX_ENV_ENTRY_LEN} bytes",
         );
     }
-    Ok(modified)
+    serde_yaml::to_string(&modified).wrap_err("failed to serialize modified descriptor")
 }
 
 fn run_record(args: Record) -> eyre::Result<()> {
@@ -475,10 +554,12 @@ fn run_record(args: Record) -> eyre::Result<()> {
     let descriptor: serde_yaml::Value =
         serde_yaml::from_slice(&yaml_bytes).wrap_err("failed to parse descriptor YAML")?;
 
-    let expanded = expand_modules_for_record(Path::new(&args.file), &descriptor, &yaml_bytes)?
-        .map(|d| serde_yaml::to_value(&d).context("failed to serialize expanded dataflow"))
+    let expanded = expand_modules_for_record(Path::new(&args.file), &descriptor, &yaml_bytes)?;
+    let expanded_value = expanded
+        .as_ref()
+        .map(|d| serde_yaml::to_value(d).context("failed to serialize expanded dataflow"))
         .transpose()?;
-    let all_outputs = discover_descriptor_outputs(expanded.as_ref().unwrap_or(&descriptor))?;
+    let all_outputs = discover_descriptor_outputs(expanded_value.as_ref().unwrap_or(&descriptor))?;
     let mut all_topics: BTreeMap<String, String> = BTreeMap::new();
     for (node_id, output_id) in &all_outputs {
         let topic = format!("{node_id}/{output_id}");
@@ -581,7 +662,8 @@ fn run_record(args: Record) -> eyre::Result<()> {
         );
     }
 
-    let modified_yaml = descriptor_with_record_node(descriptor, record_node, &yaml_bytes)?;
+    let modified_yaml =
+        descriptor_with_record_node(descriptor, expanded.as_ref(), record_node, &yaml_bytes)?;
 
     // If --output-yaml, just write and exit
     if let Some(yaml_output_path) = args.output_yaml {
@@ -1212,13 +1294,34 @@ mod tests {
         submitted.contains(&format!("{}:", dora_recording::LEGACY_DESCRIPTOR_ENV))
     }
 
+    /// A record node for `topics`, with the fields `run_record` gives it.
+    fn record_node(topics: &[(String, String)]) -> serde_yaml::Mapping {
+        let topics: BTreeMap<String, String> = topics
+            .iter()
+            .map(|(node, output)| (format!("{node}/{output}"), format!("{node}___{output}")))
+            .collect();
+        let topic_map =
+            build_input_id_map(topics.iter().map(|(t, i)| (t.as_str(), i.as_str()))).unwrap();
+        let env = serde_yaml::Mapping::from_iter([(
+            "DORA_RECORD_TOPICS".into(),
+            serde_json::to_string(&topic_map).unwrap().into(),
+        )]);
+        serde_yaml::Mapping::from_iter([
+            ("id".into(), "__dora_record__".into()),
+            ("path".into(), "./dora-record-node".into()),
+            (
+                "inputs".into(),
+                build_record_inputs(&topic_map, DEFAULT_RECORD_QUEUE_SIZE).into(),
+            ),
+            ("env".into(), env.into()),
+        ])
+    }
+
     fn submitted(yaml: &[u8]) -> eyre::Result<String> {
         descriptor_with_record_node(
             serde_yaml::from_str("nodes: []").unwrap(),
-            serde_yaml::Mapping::from_iter([(
-                serde_yaml::Value::String("id".into()),
-                serde_yaml::Value::String("__dora_record__".into()),
-            )]),
+            None,
+            record_node(&[]),
             yaml,
         )
     }
@@ -1250,12 +1353,190 @@ mod tests {
         assert!(submitted.len() <= MAX_ENV_ENTRY_LEN);
     }
 
+    /// A descriptor whose nodes have large `config:` blocks, as YAML.
+    fn configured_nodes(config_lens: &[usize]) -> serde_yaml::Value {
+        let nodes = config_lens
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| {
+                let blob = String::from_utf8(incompressible_yaml(len)).unwrap();
+                serde_yaml::Value::Mapping(serde_yaml::Mapping::from_iter([
+                    ("id".into(), format!("node{i}").into()),
+                    ("path".into(), "./node".into()),
+                    (
+                        "config".into(),
+                        serde_yaml::Value::Mapping(serde_yaml::Mapping::from_iter([(
+                            "blob".into(),
+                            blob.into(),
+                        )])),
+                    ),
+                ]))
+            })
+            .collect();
+        serde_yaml::Value::Mapping(serde_yaml::Mapping::from_iter([(
+            "nodes".into(),
+            serde_yaml::Value::Sequence(nodes),
+        )]))
+    }
+
+    fn submitted_with(
+        descriptor: serde_yaml::Value,
+        expanded: Option<&Descriptor>,
+    ) -> eyre::Result<String> {
+        let yaml = serde_yaml::to_string(&descriptor).unwrap();
+        descriptor_with_record_node(descriptor, expanded, record_node(&[]), yaml.as_bytes())
+    }
+
+    /// The daemon gives each node the descriptor without `config:` blocks
+    /// plus only its own config, so three ~50 KiB configs (each under the
+    /// 64 KiB node config limit, together over 128 KiB) still record, and
+    /// keep the raw copy, which no longer carries any config (#4672).
+    #[test]
+    fn configs_of_different_nodes_are_not_added_together() {
+        let submitted = submitted_with(configured_nodes(&[50 * 1024; 3]), None).unwrap();
+        assert!(submitted.len() > MAX_ENV_ENTRY_LEN);
+        assert!(has_raw_copy(&submitted));
+        let descriptor: Descriptor = serde_yaml::from_str(&submitted).unwrap();
+        assert!(node_config_len(&descriptor).unwrap() < 64 * 1024);
+    }
+
+    /// `count` nodes with one input and one output each, as YAML.
+    fn plain_nodes(count: usize) -> serde_yaml::Value {
+        let nodes: String = (0..count)
+            .map(|i| {
+                format!(
+                    "- id: node{i}\n  path: ./node\n  inputs:\n    tick: dora/timer/millis/20\n  outputs: [out]\n"
+                )
+            })
+            .collect();
+        serde_yaml::from_str(&format!("nodes:\n{nodes}")).unwrap()
+    }
+
+    /// The length of the `DORA_NODE_CONFIG` the daemon builds for the node at
+    /// `index`, with the steps of its `descriptor_for_nodes`.
+    fn daemon_node_config_len(descriptor: &Descriptor, index: usize) -> usize {
+        let mut shared = without_path_fallback(descriptor);
+        for node in &mut shared.nodes {
+            node.config = None;
+        }
+        let node = &descriptor.nodes[index];
+        let resolved = descriptor.resolve_aliases_and_set_defaults().unwrap();
+        let (run_config, output_routing) = dora_daemon::single_daemon_node_io(&resolved)
+            .remove(&node.id)
+            .unwrap();
+        let mut node_config = dora_message::node_config::NodeConfigV2::new(
+            uuid::Uuid::nil(),
+            node.id.clone(),
+            run_config,
+            None,
+            serde_yaml::to_value(shared).unwrap(),
+            false,
+        );
+        node_config.output_routing = Some(output_routing);
+        node_config.user_config = node.config.as_ref().map(|c| c.to_yaml_text().unwrap());
+        serde_yaml::to_string(&node_config).unwrap().len()
+    }
+
+    /// The estimate matches the `NodeConfig` the daemon serializes, up to its
+    /// small per-node fields. Default fields add up over many nodes, and a
+    /// config with many short lines grows a lot as an indented YAML string.
+    #[test]
+    fn node_config_len_matches_the_config_the_daemon_serializes() {
+        let mut descriptor = plain_nodes(300);
+        descriptor["nodes"][0]["config"] =
+            serde_yaml::from_str(&format!("values:\n{}", "- 0\n".repeat(16_000))).unwrap();
+        descriptor["nodes"][1]["config"] = serde_yaml::from_str("small: 1").unwrap();
+        let descriptor: Descriptor = serde_yaml::from_value(descriptor).unwrap();
+
+        let actual = daemon_node_config_len(&descriptor, 0);
+        let estimate = node_config_len(&descriptor).unwrap();
+        assert!(estimate <= actual, "{estimate} > {actual}");
+        assert!(actual - estimate < 512, "{estimate} vs {actual}");
+    }
+
+    /// `descriptor` with a record node for all of its outputs.
+    fn recorded(descriptor: serde_yaml::Value) -> Descriptor {
+        let topics = discover_descriptor_outputs(&descriptor).unwrap();
+        let mut descriptor = descriptor;
+        descriptor["nodes"]
+            .as_sequence_mut()
+            .unwrap()
+            .push(record_node(&topics).into());
+        serde_yaml::from_value(descriptor).unwrap()
+    }
+
+    /// The record node gets an input per recorded topic, and a node with many
+    /// outputs an `output_routing` entry for each. Neither fits in
+    /// `NODE_CONFIG_HEADROOM` for a few hundred topics.
+    #[test]
+    fn node_config_len_counts_inputs_and_outputs() {
+        let many_nodes = recorded(plain_nodes(400));
+        let outputs: Vec<_> = (0..300).map(|i| format!("out{i}")).collect();
+        let one_node = recorded(
+            serde_yaml::from_str(&format!(
+                "nodes:\n- id: a\n  path: ./a\n  outputs: [{}]\n",
+                outputs.join(", ")
+            ))
+            .unwrap(),
+        );
+        for (descriptor, largest) in [(many_nodes, 400), (one_node, 0)] {
+            let actual = daemon_node_config_len(&descriptor, largest);
+            let estimate = node_config_len(&descriptor).unwrap();
+            assert!(estimate <= actual, "{estimate} > {actual}");
+            assert!(actual - estimate < 512, "{estimate} vs {actual}");
+
+            let shared = serde_yaml::to_string(&without_path_fallback(&descriptor)).unwrap();
+            assert!(actual > shared.len() + NODE_CONFIG_HEADROOM);
+        }
+    }
+
+    /// The daemon writes out every node's default fields, which more than
+    /// doubles a descriptor of plain nodes. The raw copy must be dropped when
+    /// it only fits without them, also when the nodes come from a module.
+    #[test]
+    fn raw_copy_is_dropped_when_default_fields_leave_no_room() {
+        let submitted = submitted_with(plain_nodes(500), None).unwrap();
+        assert!(submitted.len() + NODE_CONFIG_HEADROOM < MAX_ENV_ENTRY_LEN);
+        assert!(!has_raw_copy(&submitted));
+        let sent: Descriptor = serde_yaml::from_str(&submitted).unwrap();
+        assert!(daemon_node_config_len(&sent, 0) <= MAX_ENV_ENTRY_LEN);
+
+        let module: serde_yaml::Value =
+            serde_yaml::from_str("nodes:\n- id: m\n  module: ./m.yml\n").unwrap();
+        let expanded: Descriptor = serde_yaml::from_value(plain_nodes(550)).unwrap();
+        assert!(has_raw_copy(&submitted_with(module.clone(), None).unwrap()));
+        assert!(!has_raw_copy(
+            &submitted_with(module, Some(&expanded)).unwrap()
+        ));
+    }
+
+    /// `--output-yaml` can write a dataflow for another machine, so a `$VAR`
+    /// that is unset here must not fail the size check.
+    #[test]
+    fn descriptor_with_an_unset_variable_is_not_measured() {
+        let descriptor = serde_yaml::from_str(
+            "nodes:\n- id: a\n  path: ./a\n  env:\n    TOKEN: $DORA_TEST_SURELY_UNSET_VAR\n",
+        )
+        .unwrap();
+        let submitted = submitted_with(descriptor, None).unwrap();
+        assert!(submitted.contains("$DORA_TEST_SURELY_UNSET_VAR"));
+    }
+
     /// One that cannot fit even so is refused with a clear error, not left to
     /// fail every node's spawn with `E2BIG`.
     #[test]
     #[cfg(target_os = "linux")]
     fn submitted_descriptor_over_the_env_limit_is_refused() {
         let err = submitted(&incompressible_yaml(140 * 1024)).unwrap_err();
+        assert!(format!("{err}").contains("too large"), "{err}");
+
+        // Without the record node's inputs, this one would look small enough.
+        let descriptor = plain_nodes(360);
+        let topics = discover_descriptor_outputs(&descriptor).unwrap();
+        let yaml = serde_yaml::to_string(&descriptor).unwrap();
+        let err =
+            descriptor_with_record_node(descriptor, None, record_node(&topics), yaml.as_bytes())
+                .unwrap_err();
         assert!(format!("{err}").contains("too large"), "{err}");
     }
 
@@ -1462,7 +1743,8 @@ mod tests {
             serde_yaml::Value::String("dora-record-node".into()),
         );
 
-        let modified = descriptor_with_record_node(descriptor, record_node, raw_yaml).unwrap();
+        let modified =
+            descriptor_with_record_node(descriptor, None, record_node, raw_yaml).unwrap();
         let parsed: serde_yaml::Value = serde_yaml::from_str(&modified).unwrap();
         let nodes = parsed["nodes"].as_sequence().unwrap();
 
