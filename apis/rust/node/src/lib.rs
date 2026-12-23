@@ -136,6 +136,7 @@ pub mod dora_core {
 }
 pub use dora_message::{
     DataflowId,
+    descriptor::{NodeUserConfig, NodeUserConfigError},
     metadata::{
         self, FIN, FLUSH, GOAL_ID, GOAL_STATUS, GOAL_STATUS_ABORTED, GOAL_STATUS_CANCELED,
         GOAL_STATUS_SUCCEEDED, Metadata, MetadataParameters, OPEN_TELEMETRY_CONTEXT, Parameter,

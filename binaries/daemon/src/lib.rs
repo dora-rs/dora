@@ -806,10 +806,20 @@ impl Daemon {
         .await?;
         let dynamic_node_port_unavailable = listen_port.is_none().then_some(local_listen_port);
 
-        loop {
-            // Sized for bursts of inter-daemon events
-            let (remote_daemon_events_tx, remote_daemon_events_rx) = flume::bounded(100);
+        // Inter-daemon events: bind the channel once for the daemon's
+        // lifetime, not once per reconnect. Recreating it per iteration
+        // stranded the senders that `dataflow_lifecycle.rs`'s zenoh
+        // subscribers captured at dataflow start: after a reconnect the
+        // channel they held had no receiver left, so their first
+        // `send_async` failed and the subscriber dropped itself for good
+        // — cross-daemon inputs and `InputClosed` stopped arriving
+        // (dora-rs/dora#4515). Keep the original receiver alive for the
+        // whole loop so the channel stays open across reconnect gaps;
+        // each iteration streams a clone of it, like the dynamic-node
+        // channel above (dora-rs/dora#1999).
+        let (remote_daemon_events_tx, remote_daemon_events_rx) = flume::bounded(100);
 
+        loop {
             let connect_result = {
                 let incoming_events = set_up_event_stream(
                     coordinator_ws_addr,
@@ -836,7 +846,7 @@ impl Daemon {
                         reserved: requested_listen_endpoint.clone(),
                     },
                     &clock,
-                    remote_daemon_events_rx,
+                    remote_daemon_events_rx.clone(),
                     dynamic_node_events_rx.clone(),
                 );
 
@@ -907,7 +917,7 @@ impl Daemon {
                                 daemon_id,
                                 None,
                                 clock.clone(),
-                                Some(remote_daemon_events_tx),
+                                Some(remote_daemon_events_tx.clone()),
                                 initial_builds.clone(),
                                 log_destination,
                                 inter_daemon_peer.clone(),
@@ -955,7 +965,7 @@ impl Daemon {
                             d.logger
                                 .update_coordinator_target(coordinator_sender.clone(), daemon_id);
                             d.coordinator_sender = Some(coordinator_sender);
-                            d.remote_daemon_events_tx = Some(remote_daemon_events_tx);
+                            d.remote_daemon_events_tx = Some(remote_daemon_events_tx.clone());
                             d.last_coordinator_heartbeat = Instant::now();
                         }
                     }

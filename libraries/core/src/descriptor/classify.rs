@@ -247,6 +247,10 @@ const ALL_CHECKABLE_FIELDS: &[CheckableField] = &[
         name: "params",
         is_set: |node| !node.params.is_empty(),
     },
+    CheckableField {
+        name: "config",
+        is_set: |node| node.config.is_some(),
+    },
 ];
 
 fn validate_against_whitelist(node: &Node, allowed: &[&str], kind_name: &str) -> Result<()> {
@@ -333,6 +337,7 @@ const STANDARD_ALLOWED: &[&str] = &[
     "output_metadata",
     "pattern",
     "cpu_affinity",
+    "config",
 ];
 
 fn check_standard(node: &Node) -> Result<()> {
@@ -599,6 +604,7 @@ hub: dora-yolo@^0.5
             ),
             ("cpu_affinity", "id: x\npath: ./node\ncpu_affinity: [0]\n"),
             ("params", "id: x\npath: ./node\nparams:\n  speed: fast\n"),
+            ("config", "id: x\npath: ./node\nconfig:\n  rate: 10\n"),
         ];
 
         let expected: BTreeSet<_> = ALL_CHECKABLE_FIELDS
@@ -871,5 +877,45 @@ outputs: [out]
         classified.extend(["operators", "operator", "ros2", "module"]);
 
         assert_eq!(actual, classified);
+    }
+
+    #[test]
+    fn config_is_allowed_on_standard_and_dynamic_nodes_only() {
+        for yaml in [
+            "id: std_node\npath: ./node\nconfig:\n  rate_hz: 100\n",
+            "id: dyn_node\npath: dynamic\nconfig:\n  rate_hz: 100\n",
+        ] {
+            let node = parse_node(yaml);
+            classify(&node).unwrap_or_else(|e| panic!("expected config allowed for {yaml}: {e:#}"));
+        }
+
+        for (yaml, kind_name) in [
+            (
+                "id: mod_node\nmodule: modules/nav.yml\nconfig:\n  rate_hz: 100\n",
+                "Module",
+            ),
+            (
+                "id: op_node\noperator:\n  python: op.py\nconfig:\n  rate_hz: 100\n",
+                "Operator",
+            ),
+            (
+                "id: ops_node\noperators:\n  - id: op1\n    python: op.py\nconfig:\n  rate_hz: 100\n",
+                "Runtime",
+            ),
+            (
+                "id: ros_node\nros2:\n  topic: /odom\n  message_type: nav_msgs/msg/Odometry\n  direction: subscribe\nconfig:\n  rate_hz: 100\n",
+                "ROS2 bridge",
+            ),
+        ] {
+            let node = parse_node(yaml);
+            let err = format!(
+                "{:#}",
+                classify(&node).expect_err("config must be rejected on non-standard nodes")
+            );
+            assert!(
+                err.contains("config") && err.contains(kind_name),
+                "expected `{kind_name}` error mentioning `config`, got: {err}"
+            );
+        }
     }
 }

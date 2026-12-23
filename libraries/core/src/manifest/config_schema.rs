@@ -1,0 +1,590 @@
+//! JSON Schema validation for a node's `config:` block declared in
+//! `dora-node.yml`'s `config_schema` field.
+//!
+//! Backed by the [`boon`] crate behind the optional `config-schema` feature
+//! enabled only by `dora-cli` (kept out of node builds).
+//!
+//! Security and safety properties:
+//! - External `$ref` URLs (`file://`, `http://`, `https://`, etc.) are blocked
+//!   by a custom `NoExternalRefs` [`boon::UrlLoader`] with an in-memory
+//!   `mem:///config_schema.json` base URI so schema compilation never touches
+//!   the local filesystem or network.
+//! - Cheap structural caps (`MAX_SCHEMA_NODES`, `MAX_SCHEMA_DEPTH`) and a
+//!   dedicated 16 MiB validation thread prevent oversized or deeply nested
+//!   schemas from overflowing worker thread stacks.
+//! - Validation error messages are built strictly from the error kind and the
+//!   JSON Pointer path — never from `ValidationError::to_string()` or the
+//!   config instance value — so secrets in `config:` never leak into logs.
+
+use dora_message::descriptor::NodeUserConfig;
+use serde_json::Value;
+
+use super::validate::sanitize;
+
+/// Maximum JSON values allowed in a single `config_schema` document.
+const MAX_SCHEMA_NODES: usize = 4096;
+/// Maximum nesting depth allowed in a `config_schema` document.
+const MAX_SCHEMA_DEPTH: usize = 64;
+/// Stack size for the dedicated thread that runs `boon` schema compilation and
+/// validation, isolating callers on small (e.g. 2 MiB tokio worker) stacks.
+#[cfg(feature = "config-schema")]
+const VALIDATION_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of validation errors reported for a single node config.
+#[cfg(feature = "config-schema")]
+const MAX_VALIDATION_ERRORS: usize = 32;
+/// Synthetic in-memory URL used as the base URI when compiling `config_schema`
+/// so relative references never resolve against the local filesystem.
+#[cfg(feature = "config-schema")]
+const SCHEMA_MEM_URL: &str = "mem:///config_schema.json";
+
+/// Validate that `schema` is a well-formed, bounded, self-contained JSON Schema
+/// (object or boolean, no external URL references).
+///
+/// Returns a list of human-readable problem descriptions; empty means valid.
+pub fn validate_schema_definition(schema: &Value) -> Vec<String> {
+    #[allow(unused_mut)]
+    let mut errors = check_schema_limits(schema);
+    if !errors.is_empty() {
+        return errors;
+    }
+
+    #[cfg(feature = "config-schema")]
+    {
+        let schema_owned = schema.clone();
+        match run_on_validation_thread(move || {
+            compile_schema(&schema_owned)
+                .map(|_| ())
+                .map_err(|e| format_compile_error(&e))
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => errors.push(msg),
+            Err(msg) => errors.push(msg),
+        }
+    }
+
+    errors
+}
+
+/// Validate an optional [`NodeUserConfig`] against a manifest's `config_schema`.
+///
+/// - An omitted `config:` block (`None`) is validated as `{}` (not `null`), so
+///   schemas with `required` keys catch missing config while schemas with only
+///   optional properties pass.
+/// - A `config:` block containing YAML constructs that JSON cannot represent
+///   (`.inf`, `.nan`, custom tags, non-string map keys) is reported as an error
+///   rather than skipped.
+pub fn validate_user_config(schema: &Value, config: Option<&NodeUserConfig>) -> Vec<String> {
+    let instance = match config {
+        Some(cfg) => match cfg.to_json() {
+            Ok(json) => json,
+            Err(err) => return vec![sanitize(&err.to_string())],
+        },
+        None => Value::Object(serde_json::Map::new()),
+    };
+    validate_value(schema, &instance)
+}
+
+/// Validate a JSON `instance` against `schema`.
+///
+/// Error messages are constructed purely from the JSON Pointer path and error
+/// kind — never including the config value itself.
+pub fn validate_value(schema: &Value, instance: &Value) -> Vec<String> {
+    let limit_errors = check_schema_limits(schema);
+    if !limit_errors.is_empty() {
+        return limit_errors;
+    }
+
+    #[cfg(feature = "config-schema")]
+    {
+        let schema_owned = schema.clone();
+        let instance_owned = instance.clone();
+        match run_on_validation_thread(move || {
+            let (schemas, sch_index) = match compile_schema(&schema_owned) {
+                Ok(compiled) => compiled,
+                Err(err) => return vec![format_compile_error(&err)],
+            };
+            let Err(err) = schemas.validate(&instance_owned, sch_index) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            collect_validation_errors(&err, &mut out);
+            out
+        }) {
+            Ok(errs) => errs,
+            Err(msg) => vec![msg],
+        }
+    }
+
+    #[cfg(not(feature = "config-schema"))]
+    {
+        let _ = instance;
+        Vec::new()
+    }
+}
+
+/// A [`boon::UrlLoader`] that refuses every external URL (including `file://`,
+/// `http://`, and `https://`) so schema compilation never touches the local
+/// filesystem or network. Standard JSON Schema metaschemas bundled in `boon`
+/// are still resolved internally before the loader is consulted.
+#[cfg(feature = "config-schema")]
+struct NoExternalRefs;
+
+#[cfg(feature = "config-schema")]
+impl boon::UrlLoader for NoExternalRefs {
+    fn load(&self, url: &str) -> Result<Value, Box<dyn std::error::Error>> {
+        Err(format!(
+            "external schema reference `{}` is not allowed",
+            sanitize(url)
+        )
+        .into())
+    }
+}
+
+#[cfg(feature = "config-schema")]
+fn run_on_validation_thread<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let handle = std::thread::Builder::new()
+        .name("dora-config-schema".into())
+        .stack_size(VALIDATION_THREAD_STACK_BYTES)
+        .spawn(f)
+        .map_err(|err| format!("failed to spawn config_schema validation thread: {err}"))?;
+    handle
+        .join()
+        .map_err(|_| "config_schema validation aborted unexpectedly".to_owned())
+}
+
+#[cfg(feature = "config-schema")]
+fn compile_schema(
+    schema: &Value,
+) -> Result<(boon::Schemas, boon::SchemaIndex), Box<boon::CompileError>> {
+    let mut schemas = boon::Schemas::new();
+    let mut compiler = boon::Compiler::new();
+    compiler.set_default_draft(boon::Draft::V2020_12);
+    compiler.use_loader(Box::new(NoExternalRefs));
+    compiler
+        .add_resource(SCHEMA_MEM_URL, schema.clone())
+        .map_err(Box::new)?;
+    let idx = compiler
+        .compile(SCHEMA_MEM_URL, &mut schemas)
+        .map_err(Box::new)?;
+    Ok((schemas, idx))
+}
+
+/// Cheap O(N) root-type, size, and nesting-depth check run before compiling
+/// with `boon` so deeply nested or huge schemas fail cleanly instead of
+/// blowing the stack.
+fn check_schema_limits(schema: &Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    if !schema.is_object() && !schema.is_boolean() {
+        errors.push("config_schema must be a JSON object or boolean".into());
+        return errors;
+    }
+    let mut nodes = 0usize;
+    walk_limits(schema, 0, &mut nodes, &mut errors);
+    errors
+}
+
+fn walk_limits(value: &Value, depth: usize, nodes: &mut usize, errors: &mut Vec<String>) {
+    if !errors.is_empty() {
+        return;
+    }
+    if depth > MAX_SCHEMA_DEPTH {
+        errors.push(format!(
+            "config_schema exceeds maximum nesting depth ({MAX_SCHEMA_DEPTH})"
+        ));
+        return;
+    }
+    *nodes += 1;
+    if *nodes > MAX_SCHEMA_NODES {
+        errors.push(format!(
+            "config_schema exceeds maximum size ({MAX_SCHEMA_NODES} JSON values)"
+        ));
+        return;
+    }
+
+    match value {
+        Value::Object(map) => {
+            for child in map.values() {
+                walk_limits(child, depth + 1, nodes, errors);
+                if !errors.is_empty() {
+                    return;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                walk_limits(item, depth + 1, nodes, errors);
+                if !errors.is_empty() {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(feature = "config-schema")]
+fn format_pointer(loc: &boon::InstanceLocation<'_>) -> String {
+    let s = loc.to_string();
+    if s.is_empty() {
+        "/".to_string()
+    } else {
+        sanitize(&s)
+    }
+}
+
+#[cfg(feature = "config-schema")]
+fn format_compile_error(error: &boon::CompileError) -> String {
+    format!("invalid JSON Schema: {}", sanitize(&error.to_string()))
+}
+
+#[cfg(feature = "config-schema")]
+fn collect_validation_errors(error: &boon::ValidationError<'_, '_>, out: &mut Vec<String>) {
+    use boon::ErrorKind as K;
+
+    if out.len() > MAX_VALIDATION_ERRORS {
+        return;
+    }
+
+    let is_wrapper = matches!(
+        error.kind,
+        K::Schema { .. } | K::Group | K::Reference { .. } | K::AllOf
+    );
+    if is_wrapper && !error.causes.is_empty() {
+        for cause in &error.causes {
+            collect_validation_errors(cause, out);
+            if out.len() > MAX_VALIDATION_ERRORS {
+                return;
+            }
+        }
+        return;
+    }
+
+    if out.len() == MAX_VALIDATION_ERRORS {
+        out.push(format!(
+            "... truncated after {MAX_VALIDATION_ERRORS} config schema errors"
+        ));
+        return;
+    }
+
+    out.push(format_validation_error(error));
+}
+
+/// Format a validation error using ONLY the instance JSON Pointer and the
+/// error kind (schema constraint), never the config value itself.
+#[cfg(feature = "config-schema")]
+fn format_validation_error(error: &boon::ValidationError<'_, '_>) -> String {
+    let path = format_pointer(&error.instance_location);
+    format!("{path}: {}", describe_kind(&error.kind))
+}
+
+#[cfg(feature = "config-schema")]
+fn describe_kind(kind: &boon::ErrorKind<'_, '_>) -> String {
+    use boon::ErrorKind as K;
+    match kind {
+        K::AdditionalItems { got } => {
+            format!("array has {got} unexpected additional item(s)")
+        }
+        K::AdditionalProperties { got } => {
+            let names: Vec<String> = got.iter().take(8).map(|k| sanitize(k)).collect();
+            let suffix = if got.len() > 8 { ", ..." } else { "" };
+            format!(
+                "unexpected additional property(ies): {}{suffix}",
+                names.join(", ")
+            )
+        }
+        K::AnyOf => "value does not match any schema in `anyOf`".into(),
+        K::AllOf => "value does not match all schemas in `allOf`".into(),
+        K::OneOf(None) => "value does not match any schema in `oneOf`".into(),
+        K::OneOf(Some(_)) => "value matches more than one schema in `oneOf`".into(),
+        K::Const { .. } => "value does not match expected `const`".into(),
+        K::Contains => "array does not contain a matching item for `contains`".into(),
+        K::ContentEncoding { want, .. } => {
+            format!("value does not match contentEncoding `{}`", sanitize(want))
+        }
+        K::ContentMediaType { want, .. } => {
+            format!("value does not match contentMediaType `{}`", sanitize(want))
+        }
+        K::ContentSchema => "decoded content does not match `contentSchema`".into(),
+        K::Dependency { prop, missing } | K::DependentRequired { prop, missing } => {
+            let names: Vec<String> = missing.iter().take(8).map(|k| sanitize(k)).collect();
+            let suffix = if missing.len() > 8 { ", ..." } else { "" };
+            format!(
+                "property `{}` requires property(ies): {}{suffix}",
+                sanitize(prop),
+                names.join(", ")
+            )
+        }
+        K::Enum { .. } => "value is not one of the allowed `enum` values".into(),
+        K::ExclusiveMaximum { want, .. } => format!("value must be < {want}"),
+        K::ExclusiveMinimum { want, .. } => format!("value must be > {want}"),
+        K::FalseSchema => "value is disallowed by schema".into(),
+        K::Format { want, .. } => format!("value does not match format `{}`", sanitize(want)),
+        K::MaxContains { want, .. } => {
+            format!("array has more matching items than `maxContains` ({want})")
+        }
+        K::MaxItems { want, .. } => format!("array must have at most {want} item(s)"),
+        K::Maximum { want, .. } => format!("value must be <= {want}"),
+        K::MaxLength { want, .. } => format!("string length must be at most {want}"),
+        K::MaxProperties { want, .. } => {
+            format!("object must have at most {want} property(ies)")
+        }
+        K::MinContains { want, .. } => {
+            format!("array must have at least {want} matching item(s) for `minContains`")
+        }
+        K::MinItems { want, .. } => format!("array must have at least {want} item(s)"),
+        K::Minimum { want, .. } => format!("value must be >= {want}"),
+        K::MinLength { want, .. } => format!("string length must be at least {want}"),
+        K::MinProperties { want, .. } => {
+            format!("object must have at least {want} property(ies)")
+        }
+        K::MultipleOf { want, .. } => format!("value must be a multiple of {want}"),
+        K::Not => "value must not match the disallowed `not` subschema".into(),
+        K::Pattern { want, .. } => {
+            let pat = sanitize(want);
+            format!("string does not match pattern `{pat}`")
+        }
+        K::PropertyName { .. } => "object contains a property name failing `propertyNames`".into(),
+        K::Required { want } => {
+            if want.len() == 1 {
+                format!("missing required property `{}`", sanitize(want[0]))
+            } else {
+                let names: Vec<String> = want
+                    .iter()
+                    .take(8)
+                    .map(|k| format!("`{}`", sanitize(k)))
+                    .collect();
+                let suffix = if want.len() > 8 { ", ..." } else { "" };
+                format!("missing required properties {}{suffix}", names.join(", "))
+            }
+        }
+        K::Type { want, .. } => {
+            let list: Vec<String> = want.iter().map(|t| format!("`{t}`")).collect();
+            if list.len() == 1 {
+                format!("invalid type (expected {})", list[0])
+            } else {
+                format!("invalid type (expected one of {})", list.join(", "))
+            }
+        }
+        K::UniqueItems { .. } => "array items must be unique".into(),
+        K::RefCycle { .. } => "schema contains a recursive `$ref` cycle".into(),
+        K::Reference { .. } | K::Schema { .. } | K::Group => "value does not match schema".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_non_object_and_overdeep_schemas() {
+        let errs = validate_schema_definition(&json!("not-a-schema"));
+        assert!(!errs.is_empty(), "string root must be rejected");
+        assert!(errs[0].contains("JSON object or boolean"), "{errs:?}");
+
+        let mut deep = json!({"type": "string"});
+        for _ in 0..=MAX_SCHEMA_DEPTH {
+            deep = json!({"not": deep});
+        }
+        let errs = validate_schema_definition(&deep);
+        assert!(!errs.is_empty(), "overdeep schema must be rejected");
+        assert!(errs[0].contains("nesting depth"), "{errs:?}");
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn no_external_refs_loader_blocks_file_and_http_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("external.json");
+        std::fs::write(&target, r#"{"type": "string"}"#).unwrap();
+        let file_url = format!("file://{}", target.display());
+
+        // `NoExternalRefs` must block `file:///` even when the target exists on
+        // disk, and must block remote HTTP(S) URLs as well.
+        for external_url in [file_url, "https://example.com/schema.json".to_string()] {
+            let schema = json!({"$ref": external_url});
+            let err = compile_schema(&schema)
+                .err()
+                .expect("NoExternalRefs must reject external ref");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("external schema reference"),
+                "unexpected compile error for {external_url}: {msg}"
+            );
+
+            let errs = validate_schema_definition(&schema);
+            assert!(
+                !errs.is_empty(),
+                "validate_schema_definition must reject {external_url}"
+            );
+        }
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn valid_recursive_tree_schema_is_allowed() {
+        let tree = json!({
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "children": {
+                            "type": "array",
+                            "items": {"$ref": "#/$defs/node"}
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            "$ref": "#/$defs/node"
+        });
+        assert!(validate_schema_definition(&tree).is_empty());
+        assert!(
+            validate_value(
+                &tree,
+                &json!({"name": "root", "children": [{"name": "leaf"}]})
+            )
+            .is_empty()
+        );
+        let errs = validate_value(&tree, &json!({"name": "root", "children": [{}]}));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("/children/0"), "{errs:?}");
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn validates_full_json_schema_keywords_and_never_leaks_config_values() {
+        let schema = json!({
+            "type": "object",
+            "required": ["device", "token", "mode", "rate_hz"],
+            "additionalProperties": false,
+            "properties": {
+                "device": { "type": "string", "pattern": "^/dev/" },
+                "token": { "type": "string", "minLength": 20, "const": "expected-secret-shape" },
+                "mode": { "type": "string", "enum": ["shm", "rpmsg"] },
+                "rate_hz": { "type": "integer", "minimum": 1, "multipleOf": 10 },
+                "tags": { "type": "array", "uniqueItems": true, "items": { "type": "string" } }
+            }
+        });
+        assert!(validate_schema_definition(&schema).is_empty());
+
+        let secret = "hunter2-super-secret";
+        let bad = json!({
+            "device": format!("bad-{secret}"),
+            "token": secret,
+            "mode": secret,
+            "rate_hz": 5,
+            "tags": [secret, secret],
+            "extra": secret
+        });
+        let errs = validate_value(&schema, &bad);
+        assert!(
+            errs.len() >= 5,
+            "expected multiple violations, got: {errs:?}"
+        );
+        for err in &errs {
+            assert!(
+                !err.contains(secret),
+                "error message must never leak config value: {err}"
+            );
+        }
+        assert!(errs.iter().any(|e| e.starts_with("/device:")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.starts_with("/mode:")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.starts_with("/rate_hz:")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.starts_with("/tags:")), "{errs:?}");
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn omitted_config_validates_as_empty_object_and_non_json_yaml_is_rejected() {
+        let optional_schema = json!({
+            "type": "object",
+            "properties": { "rate_hz": { "type": "integer" } }
+        });
+        assert!(validate_user_config(&optional_schema, None).is_empty());
+
+        let required_schema = json!({
+            "type": "object",
+            "required": ["device"],
+            "properties": { "device": { "type": "string" } }
+        });
+        let errs = validate_user_config(&required_schema, None);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("device"), "{errs:?}");
+
+        let non_json = NodeUserConfig::from_yaml_text("{ rate_hz: .inf, secret: !tag hunter2 }")
+            .expect("valid YAML");
+        let errs = validate_user_config(&optional_schema, Some(&non_json));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(!errs[0].contains("hunter2"), "{errs:?}");
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn rejects_invalid_schema_meta_keywords() {
+        let bad_schema = json!({
+            "type": "object",
+            "properties": {
+                "rate_hz": { "type": "integer", "minimum": "not-a-number" }
+            }
+        });
+        let errs = validate_schema_definition(&bad_schema);
+        assert!(
+            !errs.is_empty(),
+            "malformed minimum keyword must be rejected"
+        );
+    }
+
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn allows_ref_property_name_const_data_and_local_anchor() {
+        let prop_named_ref = json!({
+            "type": "object",
+            "required": ["$ref"],
+            "properties": {
+                "$ref": { "type": "string" },
+                "example": { "const": { "$ref": "https://example.com/not-a-schema" } }
+            }
+        });
+        assert!(
+            validate_schema_definition(&prop_named_ref).is_empty(),
+            "property named `$ref` and `const` data with `$ref` must be allowed"
+        );
+        assert!(
+            validate_value(
+                &prop_named_ref,
+                &json!({
+                    "$ref": "hello",
+                    "example": { "$ref": "https://example.com/not-a-schema" }
+                })
+            )
+            .is_empty()
+        );
+        let errs = validate_value(&prop_named_ref, &json!({"$ref": 123}));
+        assert!(!errs.is_empty(), "type check on property `$ref` must run");
+
+        let anchored = json!({
+            "$defs": {
+                "pos_int": {
+                    "$anchor": "pos_int",
+                    "type": "integer",
+                    "minimum": 1
+                }
+            },
+            "type": "object",
+            "properties": {
+                "rate_hz": { "$ref": "#pos_int" }
+            }
+        });
+        assert!(
+            validate_schema_definition(&anchored).is_empty(),
+            "local `$anchor` must be allowed"
+        );
+        assert!(validate_value(&anchored, &json!({"rate_hz": 50})).is_empty());
+        assert!(!validate_value(&anchored, &json!({"rate_hz": 0})).is_empty());
+    }
+}

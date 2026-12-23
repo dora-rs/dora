@@ -294,10 +294,12 @@ binaries and clients can continue reading them.
 
 Two consequences worth knowing:
 
-- A resolved path that escapes the dataflow directory is rejected. A module
-  cannot reach a sibling project via `python: ../shared/op.py`, and the
-  `../../target/debug/<bin>` idiom used by the example dataflows cannot be
-  used from inside a module.
+- A resolved relative path that traverses outside the dataflow directory
+  (for example, `python: ../shared/op.py` or `../../target/debug/<bin>`) is
+  rewritten to remain relative to the dataflow directory using `..` segments.
+  Resolution is lexical: if the module file or its directory is a symlink,
+  inner paths resolve next to the link, not next to its target. `$MODULE_DIR`
+  is the directory of the target.
 - `build:` commands still run with the **dataflow** directory as their working
   directory. An artifact a build produces must therefore be referenced from
   where the build put it, which is not the module directory --- so
@@ -307,7 +309,8 @@ Two consequences worth knowing:
 
 ## Security
 
-- **Path confinement**: Module file paths must resolve with lexical containment in the project root, plus physical containment in the root or in the target of an in-tree symlink. Absolute paths and directory traversal (`../`) that escape these boundaries are rejected.
+- **Relative module paths**: `module:` paths (top-level and nested) must be relative (absolute paths are rejected). Relative traversal (`../`) is allowed so dataflows in subdirectories can reference shared `modules/` folders; inner node and operator relative paths are rewritten to remain relative to the dataflow file's directory.
+- **Symlinks**: A `..` after a symlink in a `module:` path is rejected when it names a different file than the path as written. Inner paths resolve lexically, next to the link.
 - **File size limit**: Module files are capped at 1 MB.
 - **Depth limit**: Recursive nesting is capped at 8 levels.
 - **Param key validation**: Parameter keys must be alphanumeric with underscores only.

@@ -781,8 +781,11 @@ impl Spawner {
 
     /// The descriptor a node gets in its `NodeConfig`.
     fn descriptor_for_nodes(&self) -> eyre::Result<serde_yaml::Value> {
-        serde_yaml::to_value(without_path_fallback(&self.dataflow_descriptor))
-            .context("failed to serialize dataflow descriptor to YAML")
+        let mut descriptor = without_path_fallback(&self.dataflow_descriptor);
+        for node in &mut descriptor.nodes {
+            node.config = None;
+        }
+        serde_yaml::to_value(descriptor).context("failed to serialize dataflow descriptor to YAML")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -800,6 +803,13 @@ impl Spawner {
     ) -> eyre::Result<impl Future<Output = eyre::Result<PreparedNode>> + use<>> {
         let dataflow_id = self.dataflow_id;
         let node_id = node.id.clone();
+        dora_core::descriptor::validate::check_node_user_config_size(&node)?;
+        let user_config_yaml = node
+            .config
+            .as_ref()
+            .map(|cfg| cfg.to_yaml_text())
+            .transpose()
+            .with_context(|| format!("failed to serialize `config:` for node `{node_id}`"))?;
         logger
             .log(
                 LogLevel::Debug,
@@ -849,6 +859,7 @@ impl Spawner {
         );
         node_config.write_events_to = write_events_to;
         node_config.output_routing = Some(output_routing);
+        node_config.user_config = user_config_yaml;
 
         let mut logger = logger
             .try_clone()
@@ -1222,6 +1233,36 @@ mod tests {
                 .descriptor_for_nodes()
                 .expect("serialize descriptor"),
             serde_yaml::to_value(&without).expect("serialize descriptor")
+        );
+    }
+
+    /// Per-node `config:` blocks must be stripped from the shared descriptor
+    /// embedded in every node's `DORA_NODE_CONFIG`, so one large or sensitive
+    /// config neither inflates nor leaks to sibling nodes, and older node APIs
+    /// with `deny_unknown_fields` still parse the shared descriptor.
+    #[test]
+    fn nodes_get_the_descriptor_without_node_config() {
+        let nodes = "nodes:\n  - id: configured\n    path: ./configured\n  - id: plain\n    path: ./plain\n";
+        let mut spawner = spawner_for(None, false);
+        spawner.dataflow_descriptor = serde_yaml::from_str(&nodes.replace(
+            "path: ./configured\n",
+            "path: ./configured\n    config:\n      secret: hunter2\n",
+        ))
+        .expect("parse descriptor");
+        assert!(spawner.dataflow_descriptor.nodes[0].config.is_some());
+        let without: Descriptor = serde_yaml::from_str(nodes).expect("parse descriptor");
+
+        let rendered = spawner
+            .descriptor_for_nodes()
+            .expect("serialize descriptor");
+        assert_eq!(
+            rendered,
+            serde_yaml::to_value(&without).expect("serialize descriptor")
+        );
+        assert!(
+            !serde_yaml::to_string(&rendered)
+                .unwrap()
+                .contains("hunter2")
         );
     }
 

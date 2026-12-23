@@ -30,7 +30,7 @@ use crate::{
 /// Same serialized shape as
 /// [`daemon_to_node::NodeConfig`](crate::daemon_to_node::NodeConfig), but
 /// `#[non_exhaustive]` so that fields can be added in a minor release.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct NodeConfigV2 {
     pub dataflow_id: DataflowId,
@@ -53,6 +53,34 @@ pub struct NodeConfigV2 {
     /// path (correct, just without the direct-zenoh fast path).
     #[serde(default)]
     pub output_routing: Option<BTreeMap<DataId, OutputRouting>>,
+    /// Per-node `config:` block serialized as YAML text.
+    ///
+    /// Carried as a YAML string so YAML-only values (`.inf`, `.nan`, tags,
+    /// non-string map keys) survive JSON dynamic-node handshakes unchanged,
+    /// while older nodes ignore the unknown key and newer nodes default it to
+    /// `None` when talking to an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_config: Option<String>,
+}
+
+impl std::fmt::Debug for NodeConfigV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeConfigV2")
+            .field("dataflow_id", &self.dataflow_id)
+            .field("node_id", &self.node_id)
+            .field("run_config", &self.run_config)
+            .field("daemon_communication", &self.daemon_communication)
+            .field("dataflow_descriptor", &self.dataflow_descriptor)
+            .field("dynamic", &self.dynamic)
+            .field("write_events_to", &self.write_events_to)
+            .field("restart_count", &self.restart_count)
+            .field("output_routing", &self.output_routing)
+            .field(
+                "user_config",
+                &self.user_config.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl NodeConfigV2 {
@@ -81,6 +109,7 @@ impl NodeConfigV2 {
             write_events_to: None,
             restart_count: 0,
             output_routing: None,
+            user_config: None,
         }
     }
 
@@ -101,6 +130,7 @@ impl NodeConfigV2 {
             write_events_to,
             restart_count,
             output_routing,
+            user_config,
         } = self;
         NodeConfigV2Parts {
             dataflow_id,
@@ -112,6 +142,7 @@ impl NodeConfigV2 {
             write_events_to,
             restart_count,
             output_routing,
+            user_config,
         }
     }
 }
@@ -131,6 +162,7 @@ pub struct NodeConfigV2Parts {
     pub write_events_to: Option<PathBuf>,
     pub restart_count: u32,
     pub output_routing: Option<BTreeMap<DataId, OutputRouting>>,
+    pub user_config: Option<String>,
 }
 
 /// The configuration of a runtime node and its operators, passed from the
@@ -247,5 +279,48 @@ mod tests {
         assert_eq!(config.restart_count, 0);
         assert!(config.output_routing.is_none());
         assert!(config.write_events_to.is_none());
+        assert!(config.user_config.is_none());
+    }
+
+    #[test]
+    fn user_config_round_trips_yaml_and_json_with_tcp_and_legacy_compat() {
+        let rich = crate::descriptor::NodeUserConfig::from_yaml_text(
+            "{ gain: .nan, limit: -.inf, tagged: !secret abc, 1: numeric-key }",
+        )
+        .unwrap();
+        let mut config = v2();
+        config.user_config = Some(rich.to_yaml_text().unwrap());
+        let debug_repr = format!("{config:?}");
+        assert!(
+            !debug_repr.contains("abc") && !debug_repr.contains("numeric-key"),
+            "Debug formatting of NodeConfigV2 must redact user_config: {debug_repr}"
+        );
+        assert!(debug_repr.contains("<redacted>"), "{debug_repr}");
+
+        // Spawned-node YAML path (includes externally tagged DaemonCommunication::Tcp).
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        let old_yaml: NodeConfig = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(old_yaml.node_id, config.node_id);
+        let new_yaml: NodeConfigV2 = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(
+            crate::descriptor::NodeUserConfig::from_yaml_text(
+                new_yaml.user_config.as_deref().unwrap()
+            )
+            .unwrap(),
+            rich
+        );
+
+        // Dynamic-node JSON path.
+        let json = serde_json::to_string(&config).unwrap();
+        let old_json: NodeConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(old_json.node_id, config.node_id);
+        let new_json: NodeConfigV2 = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            crate::descriptor::NodeUserConfig::from_yaml_text(
+                new_json.user_config.as_deref().unwrap()
+            )
+            .unwrap(),
+            rich
+        );
     }
 }
