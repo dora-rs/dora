@@ -1150,8 +1150,9 @@ fn expand_env_references(value: &str) -> eyre::Result<String> {
     Ok(serde_with_expand_env::with_expand_envs(deserializer)?)
 }
 
-/// A `module:` path with its `$VAR` / `${VAR}` references expanded, by the same
-/// rules as a string in an `env:` block. Every site that resolves a module path
+/// A `module:` path with its `$VAR` / `${VAR}` references expanded by the
+/// environment-variable rules of an `env:` value (`$MODULE_DIR` and module
+/// params are not substituted). Every site that resolves a module path
 /// -- the real expansion and the standalone module linter -- goes through this,
 /// so `dora expand --module` and `dora run` cannot disagree about what a path
 /// means (#3805).
@@ -2872,8 +2873,10 @@ nodes:
             "expected the default to select the ker module"
         );
 
-        // An unset variable without a default is an error that names it,
-        // instead of a confusing "module file not found".
+        // An unset variable without a default is an error from the expansion,
+        // naming the variable, instead of a confusing "module file not found".
+        // A plain not-found error also contains the variable name (it quotes
+        // the path as written), so assert on the expansion context as well.
         let desc = parse_descriptor(
             r#"
 nodes:
@@ -2884,8 +2887,16 @@ nodes:
         // The full chain, because the context above it only names the node.
         let err = format!("{:?}", expand_modules(&desc, base).unwrap_err());
         assert!(
+            err.contains("failed to expand environment variables in the module path"),
+            "the error should come from the expansion, got: {err}"
+        );
+        assert!(
             err.contains("DORA_TEST_MODULE_PATH_VAR_MISSING"),
             "the error should name the missing variable, got: {err}"
+        );
+        assert!(
+            !err.contains("module file not found"),
+            "the unexpanded path should never be looked up, got: {err}"
         );
     }
 
