@@ -288,8 +288,14 @@ pub fn resolve_aliases_and_set_defaults_in_topology(
                 // undeclared multi-topic mapping instead of silently dropping
                 // every message at runtime (dora-rs/dora#3484). Service/action
                 // configs leave `topics` unset and are skipped.
+                validate::validate_ros2_qos(&node.id, &config.qos)?;
                 if let Some(topics) = &config.topics {
                     validate_ros2_topic_ports(&node.id, topics, &node.inputs, &node.outputs)?;
+                    for topic in topics {
+                        if let Some(qos) = &topic.qos {
+                            validate::validate_ros2_qos(&node.id, qos)?;
+                        }
+                    }
                 }
                 let bridge_config_json = serde_json::to_string(&config)
                     .context("failed to serialize ROS2 bridge config")?;
@@ -2239,5 +2245,54 @@ nodes:
             msg.contains("`operator`"),
             "the error must list the single-`operator` kind, got: {msg}"
         );
+    }
+
+    /// Regression test for dora-rs/dora#4621: invalid QoS durations must be
+    /// rejected on the `dora start` resolution path (not only by `dora check`),
+    /// before any daemon or bridge process is spawned.
+    #[test]
+    fn resolve_rejects_invalid_ros2_qos_durations() {
+        for bad in ["-1.0", ".nan", ".inf", "-.inf", "1e30"] {
+            for field in ["lease_duration", "max_blocking_time"] {
+                let top_level_yaml = format!(
+                    r#"
+nodes:
+  - id: bridge
+    outputs: [scan]
+    ros2:
+      topic: /scan
+      message_type: sensor_msgs/LaserScan
+      direction: subscribe
+      qos:
+        {field}: {bad}
+"#
+                );
+                let desc: Descriptor = serde_yaml::from_str(&top_level_yaml).expect("parse");
+                assert!(
+                    desc.resolve_aliases_and_set_defaults().is_err(),
+                    "top-level ros2.qos.{field}={bad} must be rejected during resolution"
+                );
+
+                let per_topic_yaml = format!(
+                    r#"
+nodes:
+  - id: bridge
+    outputs: [scan]
+    ros2:
+      topics:
+        - topic: /scan
+          message_type: sensor_msgs/LaserScan
+          direction: subscribe
+          qos:
+            {field}: {bad}
+"#
+                );
+                let desc: Descriptor = serde_yaml::from_str(&per_topic_yaml).expect("parse");
+                assert!(
+                    desc.resolve_aliases_and_set_defaults().is_err(),
+                    "per-topic ros2.topics[].qos.{field}={bad} must be rejected during resolution"
+                );
+            }
+        }
     }
 }

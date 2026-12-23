@@ -228,7 +228,7 @@ fn run_zenoh_topic_mode(
         let (package, message_name) = parse_type_str(&topic.message_type)?;
         let identity = resolve_message(compatibility, &package, &message_name, &resolver)?;
         let key = DataKey::new(domain_id, &topic.topic, &identity)?;
-        let qos = topic.qos.as_ref().unwrap_or(&config.qos).to_neutral_qos();
+        let qos = topic.qos.as_ref().unwrap_or(&config.qos).to_neutral_qos()?;
         let token = TopicToken {
             name: topic.topic.clone(),
             type_name: identity.dds_name.clone(),
@@ -341,7 +341,7 @@ fn run_zenoh_service_mode(
     )?;
     let domain_id = parse_ros_domain_id(std::env::var("ROS_DOMAIN_ID").ok().as_deref());
     let key = DataKey::new(domain_id, name, &identity)?;
-    let qos = config.qos.to_neutral_qos();
+    let qos = config.qos.to_neutral_qos()?;
     let token = TopicToken {
         name: name.into(),
         type_name: identity.dds_name.clone(),
@@ -367,7 +367,7 @@ fn run_zenoh_service_mode(
                 MAX_PENDING_REQUESTS,
             ))?;
             let (mut node, events) = DoraNode::init_from_env()?;
-            let limit = service_client_in_flight_limit(&config.qos);
+            let limit = service_client_in_flight_limit(&config.qos)?;
             // The driver gives up on unanswered calls; this only bounds a
             // query it no longer waits for.
             let backstop = SERVICE_RESPONSE_TIMEOUT
@@ -603,7 +603,7 @@ fn run_zenoh_action_mode(
         message_name: Cow::Owned(format!("{action_type}_Feedback")),
         messages,
     };
-    let qos = config.qos.to_neutral_qos();
+    let qos = config.qos.to_neutral_qos()?;
     let qos_string = ZenohQosMapping::from_ros_qos(&qos).to_string();
     let token =
         |name: &str,
@@ -1572,7 +1572,7 @@ fn run_topic_mode(
             .qos
             .as_ref()
             .unwrap_or(&config.qos)
-            .to_dds_qos();
+            .to_dds_qos()?;
 
         let ros_topic = ros_node
             .create_topic(
@@ -1664,7 +1664,7 @@ fn run_service_mode(
 
     let (mut ros_node, _pool, diagnostics, node_name) = create_ros_node(&config)?;
 
-    let service_qos = bridge_endpoint_qos(&config);
+    let service_qos = bridge_endpoint_qos(&config)?;
     let service_ros2_name = absolute_ros2_name(service_name)?;
     let is_client = matches!(role, Ros2Role::Client);
 
@@ -1692,7 +1692,7 @@ fn run_service_mode(
 
             run_service_client(
                 client,
-                service_client_in_flight_limit(&config.qos),
+                service_client_in_flight_limit(&config.qos)?,
                 request_type_info,
                 response_type_info,
             )
@@ -1892,8 +1892,8 @@ fn run_action_mode(
     let feedback_type_info = make_type_info("Feedback");
 
     let (mut ros_node, _pool, diagnostics, node_name) = create_ros_node(&config)?;
-    let qos = bridge_endpoint_qos(&config);
-    let status_qos = action_status_qos(&config.qos);
+    let qos = bridge_endpoint_qos(&config)?;
+    let status_qos = action_status_qos(&config.qos)?;
     let action_ros2_name = absolute_ros2_name(action_name)?;
     let action_type_name = ros2_client::ActionTypeName::new(&package, &type_name);
 
@@ -3041,7 +3041,7 @@ fn resolve_topics(config: &Ros2BridgeConfig) -> eyre::Result<Vec<Ros2TopicConfig
 /// Topic QoS defaults to best effort, but ROS 2 service and action endpoints
 /// require reliable delivery, so `reliable` is always forced on and a
 /// best-effort configuration is ignored.
-fn service_or_action_qos(config: &Ros2QosConfig) -> ros2_client::QosProfile {
+fn service_or_action_qos(config: &Ros2QosConfig) -> eyre::Result<ros2_client::QosProfile> {
     service_qos_config(config).to_dds_qos()
 }
 
@@ -3055,12 +3055,14 @@ fn service_qos_config(config: &Ros2QosConfig) -> Ros2QosConfig {
 }
 
 /// How many requests a YAML service client with `config` keeps in flight.
-fn service_client_in_flight_limit(config: &Ros2QosConfig) -> usize {
-    service_client::in_flight_limit(service_qos_config(config).to_neutral_qos().history)
+fn service_client_in_flight_limit(config: &Ros2QosConfig) -> eyre::Result<usize> {
+    Ok(service_client::in_flight_limit(
+        service_qos_config(config).to_neutral_qos()?.history,
+    ))
 }
 
 /// QoS for the service and action endpoints of a bridge config.
-fn bridge_endpoint_qos(config: &Ros2BridgeConfig) -> ros2_client::QosProfile {
+fn bridge_endpoint_qos(config: &Ros2BridgeConfig) -> eyre::Result<ros2_client::QosProfile> {
     service_or_action_qos(&config.qos)
 }
 
@@ -3069,7 +3071,7 @@ fn bridge_endpoint_qos(config: &Ros2BridgeConfig) -> ros2_client::QosProfile {
 /// ROS 2 action clients subscribe to the status topic with transient-local
 /// durability, so the status publisher and subscription always use reliable,
 /// transient-local delivery regardless of the configured topic QoS.
-fn action_status_qos(config: &Ros2QosConfig) -> ros2_client::QosProfile {
+fn action_status_qos(config: &Ros2QosConfig) -> eyre::Result<ros2_client::QosProfile> {
     let mut qos = config.clone();
     qos.reliable = true;
     qos.keep_last = config.keep_last.or(Some(10));
@@ -3077,24 +3079,34 @@ fn action_status_qos(config: &Ros2QosConfig) -> ros2_client::QosProfile {
     qos.to_dds_qos()
 }
 
+fn parse_qos_duration(field: &str, secs: f64) -> eyre::Result<Duration> {
+    Duration::try_from_secs_f64(secs)
+        .map_err(|err| eyre!("invalid QoS `{field}` duration ({secs}): {err}"))
+}
+
 trait ToNeutralQos {
-    fn to_neutral_qos(&self) -> Ros2Qos;
-    fn to_dds_qos(&self) -> ros2_client::QosProfile {
-        dora_ros2_bridge::transport::dds::to_qos_profile(&self.to_neutral_qos())
+    fn to_neutral_qos(&self) -> eyre::Result<Ros2Qos>;
+    fn to_dds_qos(&self) -> eyre::Result<ros2_client::QosProfile> {
+        Ok(dora_ros2_bridge::transport::dds::to_qos_profile(
+            &self.to_neutral_qos()?,
+        ))
     }
 }
 
 impl ToNeutralQos for Ros2QosConfig {
-    fn to_neutral_qos(&self) -> Ros2Qos {
-        let lease_duration = self.lease_duration.map(Duration::from_secs_f64);
-        Ros2Qos {
+    fn to_neutral_qos(&self) -> eyre::Result<Ros2Qos> {
+        let lease_duration = self
+            .lease_duration
+            .map(|secs| parse_qos_duration("lease_duration", secs))
+            .transpose()?;
+        let max_blocking_time = self
+            .max_blocking_time
+            .map(|secs| parse_qos_duration("max_blocking_time", secs))
+            .transpose()?
+            .unwrap_or(Duration::from_millis(100));
+        Ok(Ros2Qos {
             reliability: if self.reliable {
-                Reliability::Reliable {
-                    max_blocking_time: self
-                        .max_blocking_time
-                        .map(Duration::from_secs_f64)
-                        .unwrap_or(Duration::from_millis(100)),
-                }
+                Reliability::Reliable { max_blocking_time }
             } else {
                 Reliability::BestEffort
             },
@@ -3115,7 +3127,7 @@ impl ToNeutralQos for Ros2QosConfig {
                 Some("manual_by_topic") => Liveliness::ManualByTopic { lease_duration },
                 _ => Liveliness::Automatic { lease_duration },
             },
-        }
+        })
     }
 }
 
@@ -4038,7 +4050,7 @@ mod domain_and_qos_tests {
 
     #[test]
     fn service_endpoint_qos_is_reliable_with_keep_last_ten_by_default() {
-        let qos = neutral(&service_or_action_qos(&Ros2QosConfig::default()));
+        let qos = neutral(&service_or_action_qos(&Ros2QosConfig::default()).unwrap());
 
         assert!(matches!(qos.reliability, Reliability::Reliable { .. }));
         assert_eq!(qos.history, History::KeepLast { depth: 10 });
@@ -4050,7 +4062,7 @@ mod domain_and_qos_tests {
         let mut config = Ros2QosConfig::default();
         config.reliable = false;
 
-        let qos = neutral(&service_or_action_qos(&config));
+        let qos = neutral(&service_or_action_qos(&config).unwrap());
 
         assert!(matches!(qos.reliability, Reliability::Reliable { .. }));
     }
@@ -4060,7 +4072,7 @@ mod domain_and_qos_tests {
         let mut config = Ros2QosConfig::default();
         config.keep_last = Some(20);
 
-        let qos = neutral(&service_or_action_qos(&config));
+        let qos = neutral(&service_or_action_qos(&config).unwrap());
 
         assert_eq!(qos.history, History::KeepLast { depth: 20 });
     }
@@ -4070,7 +4082,7 @@ mod domain_and_qos_tests {
         let mut config = Ros2QosConfig::default();
         config.keep_all = true;
 
-        let qos = neutral(&service_or_action_qos(&config));
+        let qos = neutral(&service_or_action_qos(&config).unwrap());
 
         assert_eq!(qos.history, History::KeepAll);
     }
@@ -4083,7 +4095,7 @@ mod domain_and_qos_tests {
         config.lease_duration = Some(3.0);
         config.max_blocking_time = Some(0.25);
 
-        let qos = neutral(&service_or_action_qos(&config));
+        let qos = neutral(&service_or_action_qos(&config).unwrap());
 
         assert_eq!(qos.durability, Durability::TransientLocal);
         assert_eq!(
@@ -4105,7 +4117,7 @@ mod domain_and_qos_tests {
         let mut config = Ros2BridgeConfig::default();
         config.qos.keep_last = Some(20);
 
-        let qos = neutral(&bridge_endpoint_qos(&config));
+        let qos = neutral(&bridge_endpoint_qos(&config).unwrap());
 
         assert!(matches!(qos.reliability, Reliability::Reliable { .. }));
         assert_eq!(qos.history, History::KeepLast { depth: 20 });
@@ -4115,7 +4127,7 @@ mod domain_and_qos_tests {
 
     #[test]
     fn action_status_qos_is_reliable_transient_local_by_default() {
-        let qos = neutral(&action_status_qos(&Ros2QosConfig::default()));
+        let qos = neutral(&action_status_qos(&Ros2QosConfig::default()).unwrap());
 
         assert!(matches!(qos.reliability, Reliability::Reliable { .. }));
         assert_eq!(qos.durability, Durability::TransientLocal);
@@ -4128,7 +4140,7 @@ mod domain_and_qos_tests {
         config.reliable = false;
         config.durability = Some("volatile".to_string());
 
-        let qos = neutral(&action_status_qos(&config));
+        let qos = neutral(&action_status_qos(&config).unwrap());
 
         assert!(matches!(qos.reliability, Reliability::Reliable { .. }));
         assert_eq!(qos.durability, Durability::TransientLocal);
@@ -4139,9 +4151,31 @@ mod domain_and_qos_tests {
         let mut config = Ros2QosConfig::default();
         config.keep_last = Some(3);
 
-        let qos = neutral(&action_status_qos(&config));
+        let qos = neutral(&action_status_qos(&config).unwrap());
 
         assert_eq!(qos.history, History::KeepLast { depth: 3 });
         assert_eq!(qos.durability, Durability::TransientLocal);
+    }
+
+    #[test]
+    fn to_neutral_qos_rejects_invalid_durations_without_panicking() {
+        use super::ToNeutralQos;
+
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e30] {
+            let mut bad_lease = Ros2QosConfig::default();
+            bad_lease.lease_duration = Some(bad);
+            assert!(
+                bad_lease.to_neutral_qos().is_err(),
+                "lease_duration={bad} must return Err"
+            );
+
+            let mut bad_blocking = Ros2QosConfig::default();
+            bad_blocking.reliable = true;
+            bad_blocking.max_blocking_time = Some(bad);
+            assert!(
+                bad_blocking.to_neutral_qos().is_err(),
+                "max_blocking_time={bad} must return Err"
+            );
+        }
     }
 }
