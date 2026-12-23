@@ -36,7 +36,7 @@ fn ament_prefix_paths() -> Vec<PathBuf> {
     println!("cargo:rerun-if-env-changed=RMW_IMPLEMENTATION");
     println!("cargo:rerun-if-env-changed=ROS_DISTRO");
 
-    let paths: Vec<_> = ament_prefix_path.split(':').map(PathBuf::from).collect();
+    let paths: Vec<_> = std::env::split_paths(ament_prefix_path.as_str()).collect();
     for path in &paths {
         println!("cargo:rerun-if-changed={}", path.display());
     }
