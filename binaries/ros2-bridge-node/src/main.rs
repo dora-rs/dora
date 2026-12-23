@@ -2057,6 +2057,11 @@ fn run_action_client(
                     continue;
                 }
 
+                // Signaled when the result reader finishes (or drops) so the
+                // feedback thread exits instead of blocking forever on the DDS
+                // subscription stream after goal completion (dora-rs/dora#4623).
+                let (goal_done_tx, goal_done_rx) = futures::channel::oneshot::channel::<()>();
+
                 // Spawn feedback reader thread
                 let feedback_tx = tx.clone();
                 let fb_type_info = feedback_type_info.clone();
@@ -2065,24 +2070,12 @@ fn run_action_client(
                     let _guard = TypeInfoGuard::deserialize(fb_type_info);
                     let stream = client_ref.feedback_stream(goal_id);
                     futures::pin_mut!(stream);
-                    futures::executor::block_on(async {
-                        while let Some(item) = stream.next().await {
-                            match item {
-                                Ok(msg) => {
-                                    if let Some(data) = msg.0 {
-                                        if feedback_tx.send(ActionEvent::Feedback(data)).is_err() {
-                                            break;
-                                        }
-                                    } else {
-                                        tracing::warn!("action feedback contained no data");
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("action feedback error: {e:?}");
-                                }
-                            }
-                        }
-                    });
+                    futures::executor::block_on(forward_feedback_until_done(
+                        stream,
+                        goal_done_rx,
+                        &feedback_tx,
+                        |msg| msg.0,
+                    ));
                 });
 
                 // Spawn result reader thread
@@ -2091,6 +2084,7 @@ fn run_action_client(
                 let client_ref = client.clone();
                 std::thread::spawn(move || {
                     let _permit = permit;
+                    let _goal_done = goal_done_tx;
                     let _guard = TypeInfoGuard::deserialize(res_type_info);
                     let result = futures::executor::block_on(async {
                         let recv = client_ref.async_request_result(goal_id);
@@ -2099,7 +2093,9 @@ fn run_action_client(
                         match futures::future::select(recv, timeout).await {
                             futures::future::Either::Left((result, _)) => Some(result),
                             futures::future::Either::Right(_) => {
-                                tracing::warn!("action result timed out");
+                                tracing::warn!(
+                                    "action result timed out; stopping feedback forwarding for goal {goal_id:?}"
+                                );
                                 None
                             }
                         }
@@ -2138,6 +2134,40 @@ fn run_action_client(
 enum ActionEvent {
     Feedback(ArrayData),
     Result(ArrayData),
+}
+
+async fn forward_feedback_until_done<S, T, E>(
+    mut stream: S,
+    mut goal_done_rx: futures::channel::oneshot::Receiver<()>,
+    feedback_tx: &flume::Sender<ActionEvent>,
+    mut extract: impl FnMut(T) -> Option<ArrayData>,
+) where
+    S: futures::Stream<Item = Result<T, E>> + Unpin,
+    E: std::fmt::Debug,
+{
+    loop {
+        let next_item = stream.next();
+        futures::pin_mut!(next_item);
+        match futures::future::select(next_item, &mut goal_done_rx).await {
+            futures::future::Either::Left((Some(item), _)) => match item {
+                Ok(msg) => {
+                    if let Some(data) = extract(msg) {
+                        if feedback_tx.send(ActionEvent::Feedback(data)).is_err() {
+                            break;
+                        }
+                    } else {
+                        tracing::warn!("action feedback contained no data");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("action feedback error: {e:?}");
+                }
+            },
+            futures::future::Either::Left((None, _)) | futures::future::Either::Right((_, _)) => {
+                break;
+            }
+        }
+    }
 }
 
 enum ServerEvent {
@@ -4143,5 +4173,73 @@ mod domain_and_qos_tests {
 
         assert_eq!(qos.history, History::KeepLast { depth: 3 });
         assert_eq!(qos.durability, Durability::TransientLocal);
+    }
+}
+
+#[cfg(test)]
+mod action_feedback_forwarder_tests {
+    #[test]
+    fn feedback_forwarder_exits_when_goal_done_sender_drops_on_pending_stream() {
+        let (tx, _rx) = flume::unbounded();
+        let (goal_done_tx, goal_done_rx) = futures::channel::oneshot::channel::<()>();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+
+        let handle = std::thread::spawn(move || {
+            let stream = futures::stream::pending::<Result<Option<arrow::array::ArrayData>, ()>>();
+            futures::executor::block_on(super::forward_feedback_until_done(
+                stream,
+                goal_done_rx,
+                &tx,
+                |data| data,
+            ));
+            let _ = finished_tx.send(());
+        });
+
+        drop(goal_done_tx);
+        finished_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("feedback forwarder must exit promptly once goal_done_tx drops (#4623)");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn feedback_forwarder_drains_buffered_items_before_exiting_on_done() {
+        use arrow::array::{Array, Int32Array};
+        use futures::StreamExt;
+
+        let (tx, rx) = flume::unbounded();
+        let (goal_done_tx, goal_done_rx) = futures::channel::oneshot::channel::<()>();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let data1 = Int32Array::from(vec![1]).into_data();
+        let data2 = Int32Array::from(vec![2]).into_data();
+
+        // Drop `goal_done_tx` before polling: because `select` polls the
+        // stream first, already-buffered items must still be forwarded before
+        // the pending tail triggers exit.
+        drop(goal_done_tx);
+
+        let handle = std::thread::spawn(move || {
+            let stream = futures::stream::iter(vec![Ok::<_, ()>(Some(data1)), Ok(Some(data2))])
+                .chain(futures::stream::pending());
+            futures::executor::block_on(super::forward_feedback_until_done(
+                stream,
+                goal_done_rx,
+                &tx,
+                |data| data,
+            ));
+            let _ = finished_tx.send(());
+        });
+
+        finished_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("feedback forwarder must exit after draining buffered items (#4623)");
+        handle.join().unwrap();
+
+        let mut forwarded = Vec::new();
+        while let Ok(super::ActionEvent::Feedback(data)) = rx.try_recv() {
+            let arr = Int32Array::from(data);
+            forwarded.push(arr.value(0));
+        }
+        assert_eq!(forwarded, vec![1, 2]);
     }
 }
