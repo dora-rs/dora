@@ -149,44 +149,7 @@ impl Coordinator {
         }
         if !disconnected.is_empty() {
             tracing::error!("Disconnecting daemons that failed watchdog: {disconnected:?}");
-            for machine_id in &disconnected {
-                self.daemon_connections.remove(machine_id);
-                if let Err(e) = self.store.unregister_daemon(machine_id) {
-                    tracing::warn!("failed to persist daemon unregistration: {e}");
-                }
-            }
-            // While the dataflows are still running: the disconnect below can
-            // take one out of `running_dataflows` (#4161).
-            self.commit_answered_topology_changes(&disconnected).await;
-            let disconnect_actions = cleanup_disconnected_daemons_from_running_dataflows(
-                &mut self.running_dataflows,
-                &disconnected,
-                &mut self.pending_restarts,
-            );
-            apply_disconnect_actions(
-                disconnect_actions,
-                &mut self.running_dataflows,
-                &mut self.reclaimed_launches,
-                &mut self.daemon_connections,
-                &mut self.archived_dataflows,
-                &mut self.dataflow_results,
-                &mut self.resent_finish_reports,
-                &mut self.pending_restarts,
-                &self.store,
-                &self.clock,
-            )
-            .await?;
-            cleanup_disconnected_daemons_from_running_builds(
-                &mut self.running_builds,
-                &mut self.finished_builds,
-                &disconnected,
-            );
-            notify_daemons_about_disconnected_peers(
-                &disconnected,
-                &mut self.daemon_connections,
-                &self.clock,
-            )
-            .await?;
+            self.disconnect_daemons(&disconnected).await;
         }
         // Spawn timeout watchdog: detect distributed starts that are
         // stuck waiting for one or more `spawn_result` reports and
@@ -337,50 +300,8 @@ impl Coordinator {
         // or trigger spurious dataflow cleanup (#2392).
         if self.daemon_connections.connection_id_of(&daemon_id) == Some(connection_id) {
             tracing::info!("Daemon `{daemon_id}` exited");
-            self.daemon_connections.remove(&daemon_id);
-            if let Err(e) = self.store.unregister_daemon(&daemon_id) {
-                tracing::warn!("failed to persist daemon unregistration: {e}");
-            }
             let disconnected = BTreeSet::from([daemon_id]);
-            // While the dataflows are still running: the disconnect below can
-            // take one out of `running_dataflows` (#4161).
-            self.commit_answered_topology_changes(&disconnected).await;
-            let disconnect_actions = cleanup_disconnected_daemons_from_running_dataflows(
-                &mut self.running_dataflows,
-                &disconnected,
-                &mut self.pending_restarts,
-            );
-            apply_disconnect_actions(
-                disconnect_actions,
-                &mut self.running_dataflows,
-                &mut self.reclaimed_launches,
-                &mut self.daemon_connections,
-                &mut self.archived_dataflows,
-                &mut self.dataflow_results,
-                &mut self.resent_finish_reports,
-                &mut self.pending_restarts,
-                &self.store,
-                &self.clock,
-            )
-            .await?;
-            // Mirror the watchdog disconnect path: fail any in-flight
-            // build the exited daemon was still part of. Without this, a
-            // multi-daemon `dora build` where one daemon exits cleanly
-            // mid-build never sees its pending set resolve (the exited
-            // daemon's entry lingers), so the build is not finalized by
-            // the `DataflowBuildResult` handler and instead hangs until
-            // `check_build_timeouts` fires the 20-minute deadline. #1465.
-            cleanup_disconnected_daemons_from_running_builds(
-                &mut self.running_builds,
-                &mut self.finished_builds,
-                &disconnected,
-            );
-            notify_daemons_about_disconnected_peers(
-                &disconnected,
-                &mut self.daemon_connections,
-                &self.clock,
-            )
-            .await?;
+            self.disconnect_daemons(&disconnected).await;
         } else {
             tracing::debug!(
                 "ignoring stale DaemonExit for `{daemon_id}` \
@@ -388,6 +309,64 @@ impl Coordinator {
             );
         }
         Ok(())
+    }
+
+    /// Unregister disconnected daemons, clean up their running dataflows and
+    /// builds, and notify surviving peers. Errors in individual broadcast/notify
+    /// steps are logged rather than propagated so transient failures cannot
+    /// abort `handle_heartbeat_interval` or crash `start_inner` (#4625).
+    async fn disconnect_daemons(&mut self, disconnected: &BTreeSet<DaemonId>) {
+        for daemon_id in disconnected {
+            self.daemon_connections.remove(daemon_id);
+            if let Err(e) = self.store.unregister_daemon(daemon_id) {
+                tracing::warn!("failed to persist daemon unregistration: {e}");
+            }
+        }
+        // While the dataflows are still running: the disconnect below can
+        // take one out of `running_dataflows` (#4161).
+        self.commit_answered_topology_changes(disconnected).await;
+        let disconnect_actions = cleanup_disconnected_daemons_from_running_dataflows(
+            &mut self.running_dataflows,
+            disconnected,
+            &mut self.pending_restarts,
+        );
+        if let Err(err) = apply_disconnect_actions(
+            disconnect_actions,
+            &mut self.running_dataflows,
+            &mut self.reclaimed_launches,
+            &mut self.daemon_connections,
+            &mut self.archived_dataflows,
+            &mut self.dataflow_results,
+            &mut self.resent_finish_reports,
+            &mut self.pending_restarts,
+            &self.store,
+            &self.clock,
+        )
+        .await
+        {
+            tracing::warn!("failed to apply disconnect actions: {err:#}");
+        }
+        // Mirror the watchdog disconnect path: fail any in-flight
+        // build the exited daemon was still part of. Without this, a
+        // multi-daemon `dora build` where one daemon exits cleanly
+        // mid-build never sees its pending set resolve (the exited
+        // daemon's entry lingers), so the build is not finalized by
+        // the `DataflowBuildResult` handler and instead hangs until
+        // `check_build_timeouts` fires the 20-minute deadline. #1465.
+        cleanup_disconnected_daemons_from_running_builds(
+            &mut self.running_builds,
+            &mut self.finished_builds,
+            disconnected,
+        );
+        if let Err(err) = notify_daemons_about_disconnected_peers(
+            disconnected,
+            &mut self.daemon_connections,
+            &self.clock,
+        )
+        .await
+        {
+            tracing::warn!("failed to notify daemons about disconnected peers: {err:#}");
+        }
     }
 
     pub(crate) async fn handle_node_metrics(

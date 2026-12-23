@@ -530,8 +530,13 @@ pub(crate) async fn apply_disconnect_actions(
                 .await;
             }
             DisconnectAction::ReleaseReadyBarrier(uuid) => {
-                if let Some(df) = running_dataflows.get_mut(&uuid) {
-                    broadcast_all_nodes_ready(uuid, df, daemon_connections, store, clock).await?;
+                if let Some(df) = running_dataflows.get_mut(&uuid)
+                    && let Err(err) =
+                        broadcast_all_nodes_ready(uuid, df, daemon_connections, store, clock).await
+                {
+                    tracing::warn!(
+                        "failed to broadcast AllNodesReady for dataflow `{uuid}`: {err:#}"
+                    );
                 }
             }
             DisconnectAction::ReclaimOrphaned(uuid) => {
