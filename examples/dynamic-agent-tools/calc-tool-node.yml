@@ -1,6 +1,6 @@
 # Calculator tool — add dynamically with:
 #   dora node add --from-yaml calc-tool-node.yml --dataflow <name>
-#   dora node connect <dataflow> calc-tool/response agent/tool-response
+#   dora node connect --dataflow <name> calc-tool/response agent/tool-response
 
 id: calc-tool
 path: calc_tool.py

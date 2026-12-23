@@ -4,7 +4,7 @@
 # This node filters values, keeping only even numbers.
 # Upstream inputs are declared so Zenoh subscriptions are established on startup.
 # After adding, wire its output into downstream consumers with:
-#   dora node connect <dataflow> filter/output receiver/filtered
+#   dora node connect --dataflow <name> filter/output receiver/filtered
 
 id: filter
 path: filter.py
