@@ -575,6 +575,8 @@ The `rust::Str`, `rust::Slice` and `OutputSender&` arguments are valid only unti
 
 Threads that the operator started must have finished before the `Operator` destructor returns, because the library is unloaded afterwards.
 
+The runtime makes all calls to an operator from one thread, so an operator may keep thread-local or thread-bound state. This includes the `Operator` destructor.
+
 - `new_operator()` -- called once at startup; returns the operator instance.
 - `on_input()` -- called for every input event; process data and optionally send outputs. `data` is empty for metadata-only inputs such as `dora/timer/...` ticks or outputs sent as `()`, so check `data.empty()` / `data.size()` before indexing it.
 - `on_input_closed()` -- called when an upstream input stream closes (the daemon delivers `Event::InputClosed { id }`). Operator can log, flush per-input state, or `send_output(output_sender, ...)` to emit a final/status message in response. Set `result.stop = true` to request shutdown.

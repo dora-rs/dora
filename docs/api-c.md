@@ -227,6 +227,8 @@ Return an `DoraResult_t` with `.error = NULL` on success.
 
 ### Pointer contracts
 
+The runtime makes all calls to an operator from one thread, so an operator may keep thread-local or thread-bound state.
+
 Breaking any of these is undefined behavior:
 
 - `event`, `event->input` and `send_output` are valid only during the `dora_on_event` call that received them. Do not store them or pass them to a thread that outlives the call, and do not use the same input from two threads at once.

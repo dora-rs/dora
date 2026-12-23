@@ -290,7 +290,7 @@ impl SharedLibraryOperator<'_> {
                 status,
                 // SAFETY: `operator_context.raw` comes from this library's
                 // `dora_init_operator`, is dropped only after this loop, and is used
-                // by this thread only. The event's Arrow input was exported by us as
+                // by this thread only, which also called `dora_init_operator`. The event's Arrow input was exported by us as
                 // a matching pair. The operator must return a valid `DoraStatus` and
                 // an error allocated by the same allocator, neither of which is
                 // checked (dora-rs/dora#4704).
@@ -322,7 +322,8 @@ struct OperatorContext<'lib> {
 impl Drop for OperatorContext<'_> {
     fn drop(&mut self) {
         // SAFETY: `raw` comes from this library's `dora_init_operator`, and this
-        // `Drop` impl is the only place that passes it to `dora_drop_operator`. A returned error must
+        // `Drop` impl is the only place that passes it to `dora_drop_operator`. It runs at the
+        // end of `SharedLibraryOperator::run`, on the thread that created `raw`. A returned error must
         // use the same allocator, which is not checked (dora-rs/dora#4704).
         let result = unsafe { (self.drop_fn.drop_operator)(self.raw) };
         // A panic in the operator's `Drop` is caught on the operator side and
