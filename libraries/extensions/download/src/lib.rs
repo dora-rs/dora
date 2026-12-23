@@ -401,24 +401,34 @@ where
     // mismatched or interrupted download never leaves a usable file at the
     // target path.
     //
-    // The temp name is unique (pid + process-wide counter) and independent of
-    // `filename`'s length: two concurrent downloads into the same dir — the
-    // daemon can spawn nodes sharing one content-addressed hub artifact — must
-    // not race on a single `.partial` file, and a `.{filename}.partial` scheme
-    // would also push an already-max-length filename past the 255-byte
-    // component limit.
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp_path = target_dir.join(format!(
-        ".dora-download-{}-{}.partial",
-        std::process::id(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    // The guard removes the temp file on every exit except a successful
-    // rename, including the future being dropped mid-download (task aborted,
-    // runtime shut down on Ctrl-C). The file is created synchronously so the
-    // guard cannot race tokio's blocking-pool `File::create`.
-    let file = std::fs::File::create(&tmp_path).wrap_err("failed to create target file")?;
-    let mut tmp_guard = RemoveOnDrop(Some(tmp_path.clone()));
+    // The temp file is created by `tempfile`: a random name, opened with
+    // `O_CREAT | O_EXCL`. The name is unique, so two concurrent downloads into
+    // the same dir (the daemon can spawn nodes sharing one content-addressed
+    // hub artifact) do not race on one file. It is also unpredictable and never
+    // follows a symlink, so in a directory other users can write to (the CLI
+    // downloads a dataflow URL into the current directory) nobody can plant a
+    // symlink at the next temp name and have the download written, and later
+    // chmodded, through it into a file it points at. The name is independent
+    // of `filename`'s length, so an already-max-length filename is not pushed
+    // past the 255-byte component limit.
+    //
+    // `NamedTempFile` removes the file when dropped, on every exit except a
+    // successful `persist`, including the future being dropped mid-download
+    // (task aborted, runtime shut down on Ctrl-C).
+    let tmp = tempfile::Builder::new()
+        .prefix(".dora-download-")
+        .suffix(".partial")
+        .tempfile_in(target_dir)
+        .wrap_err("failed to create target file")?;
+    // Set the mode through the open handle (`fchmod`), not by path.
+    #[cfg(unix)]
+    tmp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o700))
+        .wrap_err("failed to make downloaded file executable")?;
+    let file = tmp
+        .as_file()
+        .try_clone()
+        .wrap_err("failed to create target file")?;
     let mut hasher = Sha256::new();
     let mut response = response;
     let stream_to_tmp = async {
@@ -464,31 +474,11 @@ where
         );
     }
 
-    #[cfg(unix)]
-    tokio::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o700))
-        .await
-        .wrap_err("failed to make downloaded file executable")?;
-
-    tokio::fs::rename(&tmp_path, &path)
-        .await
+    tmp.persist(&path)
+        .map_err(|err| err.error)
         .wrap_err("failed to move downloaded file into place")?;
-    // Renamed into place: nothing left to clean up.
-    tmp_guard.0 = None;
 
     Ok(path.to_path_buf())
-}
-
-/// Deletes the file at the held path when dropped, unless the path was taken
-/// out first. A synchronous `remove_file` is used because `Drop` cannot await;
-/// it is a single unlink, and failure (already gone) is ignored.
-struct RemoveOnDrop(Option<PathBuf>);
-
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -929,6 +919,35 @@ mod tests {
             Some("mod\u{e8}le.bin"),
             "a raw UTF-8 Content-Disposition filename must not fall back to the URL name"
         );
+    }
+
+    /// Regression: the temp file used to sit at a predictable
+    /// `.dora-download-<pid>-<n>.partial` and was opened with `File::create`,
+    /// which follows a symlink there and truncates its target. A symlink
+    /// planted at those names must not be written through.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_does_not_write_through_a_planted_temp_symlink() {
+        let url = serve_once(b"", "/flow.yml").await;
+        let target_dir =
+            std::env::temp_dir().join(format!("dora-download-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&target_dir);
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let victim = target_dir.join("victim");
+        std::fs::write(&victim, b"keep me").unwrap();
+        for n in 0..256 {
+            let name = format!(".dora-download-{}-{n}.partial", std::process::id());
+            std::os::unix::fs::symlink(&victim, target_dir.join(name)).unwrap();
+        }
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let result = super::download_with(&client, url.as_str(), &target_dir, None).await;
+        let victim_after = std::fs::read(&victim);
+        let downloaded = result.as_ref().ok().map(std::fs::read);
+        let _ = std::fs::remove_dir_all(&target_dir);
+
+        assert_eq!(downloaded.unwrap().unwrap(), b"ok");
+        assert_eq!(victim_after.unwrap(), b"keep me");
     }
 
     // --- Redirect policy ---
