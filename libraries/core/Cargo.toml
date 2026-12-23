@@ -56,6 +56,7 @@ boon = { version = "0.6.1", optional = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 proptest = { workspace = true }
+url = { workspace = true }
 
 # Outside the 1.x guarantee (docs/api-rust.md, "Stability scope at 1.0"):
 # the Rust Semantic Review page shows its breaking changes as allowed.
