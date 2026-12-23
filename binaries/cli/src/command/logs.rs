@@ -1285,21 +1285,29 @@ fn follow_subscription_level(
 /// coordinator whether the dataflow is still running.
 const FOLLOW_FINISH_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Upper bound for the time between those checks, which back off while the
+/// stream stays silent.
+const FOLLOW_FINISH_POLL_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Ends a followed log stream once its dataflow has finished.
 ///
-/// Yields items as they arrive. After `poll` without one, it asks `finished`;
-/// once that says yes, it keeps yielding until the stream has been quiet for
-/// another `poll`, then ends. A failed check counts as "still running". It
-/// also ends if the stream closes.
+/// Yields items as they arrive. After `poll` without one, it asks `finished`.
+/// While the answer is no, it asks again after twice the previous wait, up to
+/// `max_poll`; the next item resets the wait to `poll`. Once the answer is yes,
+/// it keeps yielding until the stream has been quiet for another `poll`, then
+/// ends. A failed check counts as "still running". It also ends if the stream
+/// closes.
 struct FollowUntilFinished {
     poll: std::time::Duration,
+    max_poll: std::time::Duration,
     finished: bool,
 }
 
 impl FollowUntilFinished {
-    fn new(poll: std::time::Duration) -> Self {
+    fn new(poll: std::time::Duration, max_poll: std::time::Duration) -> Self {
         Self {
             poll,
+            max_poll,
             finished: false,
         }
     }
@@ -1309,16 +1317,36 @@ impl FollowUntilFinished {
         rx: &std::sync::mpsc::Receiver<T>,
         finished: &mut impl FnMut() -> Result<bool>,
     ) -> Option<T> {
+        self.next_from(|wait| rx.recv_timeout(wait), finished)
+    }
+
+    /// [`next`](Self::next) with the timed receive passed in, so that a test
+    /// can check the waits without sleeping.
+    fn next_from<T>(
+        &mut self,
+        mut recv_timeout: impl FnMut(
+            std::time::Duration,
+        ) -> Result<T, std::sync::mpsc::RecvTimeoutError>,
+        finished: &mut impl FnMut() -> Result<bool>,
+    ) -> Option<T> {
         use std::sync::mpsc::RecvTimeoutError;
+        let mut wait = self.poll;
         loop {
-            match rx.recv_timeout(self.poll) {
+            match recv_timeout(wait) {
                 Ok(item) => return Some(item),
                 Err(RecvTimeoutError::Disconnected) => return None,
                 Err(RecvTimeoutError::Timeout) if self.finished => return None,
-                Err(RecvTimeoutError::Timeout) => match finished() {
-                    Ok(finished) => self.finished = finished,
-                    Err(err) => tracing::debug!("{err:?}"),
-                },
+                Err(RecvTimeoutError::Timeout) => {
+                    match finished() {
+                        Ok(finished) => self.finished = finished,
+                        Err(err) => tracing::debug!("{err:?}"),
+                    }
+                    wait = if self.finished {
+                        self.poll
+                    } else {
+                        (wait * 2).min(self.max_poll)
+                    };
+                }
             }
         }
     }
@@ -1376,7 +1404,7 @@ fn stream_logs_from_coordinator(
     // The coordinator can't close this stream (it shares the connection's log
     // channel), so ask whether the dataflow is still running when it is quiet.
     // Once `Check` says stopped, lines still on their way are printed until the
-    // stream has been quiet for another poll. A 1.2+ coordinator sends queued
+    // stream has been quiet for another second. A 1.2+ coordinator sends queued
     // lines ahead of the reply; 1.0 and 1.1 send them just after it.
     // `Check` also says stopped while a dataflow whose daemons all
     // disconnected waits for one to come back (Recovering). The coordinator
@@ -1392,7 +1420,7 @@ fn stream_logs_from_coordinator(
         .wrap_err("failed to check whether the dataflow is still running")?;
         Ok(matches!(reply, ControlRequestReply::DataflowStopped { .. }))
     };
-    let mut follow = FollowUntilFinished::new(FOLLOW_FINISH_POLL);
+    let mut follow = FollowUntilFinished::new(FOLLOW_FINISH_POLL, FOLLOW_FINISH_POLL_MAX);
     while let Some(raw) = follow.next(&log_rx, &mut dataflow_finished) {
         let raw = match raw {
             Ok(bytes) => bytes,
@@ -2520,7 +2548,35 @@ mod tests {
     }
 
     fn short_follow() -> FollowUntilFinished {
-        FollowUntilFinished::new(std::time::Duration::from_millis(20))
+        let poll = std::time::Duration::from_millis(20);
+        FollowUntilFinished::new(poll, poll)
+    }
+
+    /// The waits grow while the stream is silent, a line resets them, and the
+    /// quiet period after the finish is short again.
+    #[test]
+    fn follow_checks_back_off_while_the_stream_is_silent() {
+        use std::sync::mpsc::RecvTimeoutError;
+        let mut follow = FollowUntilFinished::new(FOLLOW_FINISH_POLL, FOLLOW_FINISH_POLL_MAX);
+        let mut waits = Vec::new();
+        // The sixth receive yields a line, all others time out.
+        let mut recv_timeout = |wait: std::time::Duration| {
+            waits.push(wait.as_secs());
+            if waits.len() == 6 {
+                Ok(1)
+            } else {
+                Err(RecvTimeoutError::Timeout)
+            }
+        };
+        // Still running for the first seven checks, finished on the eighth.
+        let mut checks = 0;
+        let mut finished = || {
+            checks += 1;
+            Ok(checks == 8)
+        };
+        assert_eq!(follow.next_from(&mut recv_timeout, &mut finished), Some(1));
+        assert_eq!(follow.next_from(&mut recv_timeout, &mut finished), None);
+        assert_eq!(waits, [1, 2, 4, 5, 5, 5, 1, 2, 4, 1]);
     }
 
     /// A dataflow that had already finished when `--follow` subscribed: the
@@ -2589,7 +2645,8 @@ mod tests {
         };
         // A poll long enough that a late-scheduled sender still beats it on a
         // loaded runner; the line itself arrives after about 5 ms.
-        let mut follow = FollowUntilFinished::new(std::time::Duration::from_millis(500));
+        let poll = std::time::Duration::from_millis(500);
+        let mut follow = FollowUntilFinished::new(poll, poll);
         assert_eq!(follow.next(&rx, &mut finished), Some(9));
         assert_eq!(follow.next(&rx, &mut finished), None);
         drop(late_sender);
