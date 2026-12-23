@@ -29,10 +29,10 @@
  *   - A `dora_context` argument is either NULL (where noted below) or a
  *     pointer returned by init_dora_context_from_env that has not been
  *     freed yet.
- *   - A `dora_event` argument is a non-NULL pointer returned by
- *     dora_next_event that has not been freed yet, unless NULL is explicitly
- *     allowed below. dora_next_event returns NULL at the end of the stream,
- *     so check its result before calling the read_dora_* functions.
+ *   - A `dora_event` argument is NULL or a pointer returned by
+ *     dora_next_event that has not been freed yet. dora_next_event returns
+ *     NULL at the end of the stream; the read_dora_* functions read a NULL
+ *     event as a Stop event, and free_dora_event ignores it.
  *   - Every out-pointer (`out_ptr`, `out_len`) must be non-NULL, suitably
  *     aligned for its type, and writable.
  *   - Every (pointer, length) input pair must be readable for `length`
@@ -80,35 +80,37 @@ enum DoraEventType
     DoraEventType_Unknown,
 };
 /* Thread-safe: yes (read-only). The returned enum value is by-value; no
- * state is mutated on the event. `dora_event` must be non-NULL. */
+ * state is mutated on the event. A NULL event, which dora_next_event
+ * returns once all event streams are closed, reads as DoraEventType_Stop. */
 enum DoraEventType read_dora_event_type(void *dora_event);
 
 /* Thread-safe: yes (read-only on `dora_event`). The caller is responsible
  * for ensuring the `out_ptr` / `out_len` destinations are not aliased by
  * other concurrent calls.
- * `dora_event` must be non-NULL; `out_ptr` and `out_len` must be non-NULL,
- * aligned and writable, and are written on every call. For an input event,
- * `*out_ptr` / `*out_len` receive the input id (valid UTF-8, not
- * NUL-terminated), borrowed from the event until free_dora_event. For any
- * other event they receive NULL / 0. */
+ * `dora_event` may be NULL (see read_dora_event_type); `out_ptr` and
+ * `out_len` must be non-NULL, aligned and writable, and are written on every
+ * call. For an input event, `*out_ptr` / `*out_len` receive the input id
+ * (valid UTF-8, not NUL-terminated), borrowed from the event until
+ * free_dora_event. For a NULL event or any other event they receive
+ * NULL / 0. */
 void read_dora_input_id(void *dora_event, char **out_ptr, size_t *out_len);
 
 /* Thread-safe: yes (read-only on `dora_event`). Same caveat as
  * read_dora_input_id about caller-owned out destinations.
- * `dora_event` must be non-NULL; `out_ptr` and `out_len` must be non-NULL,
+ * `dora_event` may be NULL; `out_ptr` and `out_len` must be non-NULL,
  * aligned and writable, and are written on every call. For an input with a
  * non-empty UInt8 payload, `*out_ptr` / `*out_len` receive the payload
- * bytes, borrowed from the event until free_dora_event. Otherwise (not an
- * input, empty or Null payload, a non-UInt8 payload, or a UInt8 payload with
- * null slots) they receive NULL / 0. */
+ * bytes, borrowed from the event until free_dora_event. Otherwise (a NULL
+ * event, not an input, empty or Null payload, a non-UInt8 payload, or a
+ * UInt8 payload with null slots) they receive NULL / 0. */
 void read_dora_input_data(void *dora_event, char **out_ptr, size_t *out_len);
 
-/* Thread-safe: yes (read-only). Returns by value. `dora_event` must be
- * non-NULL. The timestamp is NTP64,
+/* Thread-safe: yes (read-only). Returns by value. A NULL event returns
+ * 0. The timestamp is NTP64,
  * not nanoseconds: the upper 32 bits are seconds since the UNIX epoch, the
  * lower 32 bits the fraction of a second in units of 2^-32 s. In nanoseconds:
  * (ts >> 32) * 1000000000ull + (((ts & 0xFFFFFFFFull) * 1000000000ull) >> 32)
- * Returns 0 if the event is not an input event. */
+ * Returns 0 if the event is NULL or not an input event. */
 unsigned long long read_dora_input_timestamp(void *dora_event);
 
 /* Thread-safe: NO. Mutates the context's internal sender state. Concurrent

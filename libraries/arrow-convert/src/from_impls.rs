@@ -1,3 +1,4 @@
+use arrow::array::temporal_conversions::{MICROSECONDS_IN_DAY, NANOSECONDS_IN_DAY};
 use arrow::{
     array::{Array, ArrayAccessor, AsArray, PrimitiveArray},
     datatypes::{ArrowPrimitiveType, ArrowTemporalType},
@@ -194,13 +195,26 @@ impl TryFrom<&DoraArray> for NaiveTime {
             .as_any()
             .downcast_ref::<arrow::array::Time64MicrosecondArray>()
         {
-            return single_temporal(array, |a, i| a.value_as_time(i), CTX);
+            return single_temporal(array, |a, i| time64_in_day(a, i, MICROSECONDS_IN_DAY), CTX);
         }
         let array = array_ref(value)
             .as_primitive_opt::<arrow::datatypes::Time64NanosecondType>()
             .context("not any of the primitive Time arrays")?;
-        single_temporal(array, |a, i| a.value_as_time(i), CTX)
+        single_temporal(array, |a, i| time64_in_day(a, i, NANOSECONDS_IN_DAY), CTX)
     }
+}
+
+/// `value_as_time` for a `Time64` array, but `None` outside `[0, 86400 s)`:
+/// arrow casts the whole-second count with `as u32`, so an out-of-spec value of
+/// 2^32 s or more (or a large negative one) would wrap to an unrelated time.
+fn time64_in_day<T>(array: &PrimitiveArray<T>, i: usize, units_per_day: i64) -> Option<NaiveTime>
+where
+    T: ArrowTemporalType<Native = i64>,
+{
+    if !(0..units_per_day).contains(&array.value(i)) {
+        return None;
+    }
+    array.value_as_time(i)
 }
 
 /// Reads a length-1 `Timestamp` array of any unit.
@@ -387,6 +401,45 @@ mod tests {
             let value = NaiveDateTime::try_from(&data).unwrap();
             assert_eq!(value, utc_midnight, "{data_type}");
         }
+    }
+
+    /// A Time64 value outside one day is an error, not a time wrapped by
+    /// arrow's truncating `as u32` cast of the second count.
+    #[test]
+    fn test_naive_time_rejects_out_of_day_time64() {
+        use arrow::array::{Time64MicrosecondArray, Time64NanosecondArray};
+        use chrono::NaiveTime;
+
+        let micros =
+            |v: i64| from_array_ref(make_array(Time64MicrosecondArray::from(vec![v]).into()));
+        let nanos =
+            |v: i64| from_array_ref(make_array(Time64NanosecondArray::from(vec![v]).into()));
+        let wrap_us = (1_i64 << 32) * 1_000_000 + 5_000_000;
+        let wrap_ns = (1_i64 << 32) * 1_000_000_000 + 5;
+        for data in [
+            micros(wrap_us),
+            micros(-wrap_us),
+            micros(86_400_000_000),
+            micros(-1),
+            nanos(wrap_ns),
+            nanos(-wrap_ns),
+            nanos(86_400_000_000_000),
+            nanos(-1),
+        ] {
+            assert!(NaiveTime::try_from(&data).is_err(), "{data:?}");
+        }
+
+        let last_us = NaiveTime::from_hms_micro_opt(23, 59, 59, 999_999).unwrap();
+        assert_eq!(
+            NaiveTime::try_from(&micros(86_399_999_999)).unwrap(),
+            last_us
+        );
+        let last_ns = NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999).unwrap();
+        assert_eq!(
+            NaiveTime::try_from(&nanos(86_399_999_999_999)).unwrap(),
+            last_ns
+        );
+        assert_eq!(NaiveTime::try_from(&nanos(0)).unwrap(), NaiveTime::MIN);
     }
 
     /// The temporal and `bool` scalars reject a bad shape with the same three

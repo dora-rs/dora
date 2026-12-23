@@ -8,7 +8,7 @@ set -euo pipefail
 
 DISTRO=$1 CASE=$2 PROJECT=$3 SERVICE=$4
 RMW=rmw_zenoh_cpp
-INTEROP_COMPOSE_FILE=docker-compose.ros2-zenoh.yml
+INTEROP_COMPOSE_FILE=docker/docker-compose.ros2-zenoh.yml
 INTEROP_ARTIFACTS=$DORA_ROS2_ZENOH_ARTIFACTS
 INTEROP_DOMAIN=0
 FIXTURES="$(dirname "${BASH_SOURCE[0]}")/../../ros2-dds/fixtures"

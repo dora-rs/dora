@@ -214,12 +214,7 @@ fn hot_reload_lookup(
     dataflow_id: Uuid,
 ) -> eyre::Result<HashMap<PathBuf, WatchedOperator>> {
     let nodes = dataflow.resolve_aliases_and_set_defaults()?;
-    let working_dir = dataflow_path
-        .canonicalize()
-        .context("failed to canonicalize dataflow path")?
-        .parent()
-        .ok_or_else(|| eyre::eyre!("canonicalized dataflow path has no parent"))?
-        .to_owned();
+    let working_dir = crate::common::canonicalize_working_dir(None, dataflow_path)?;
     Ok(hot_reload_watch_paths(
         nodes.into_values(),
         &working_dir,

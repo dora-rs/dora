@@ -20,7 +20,7 @@ use dora_message::{
     daemon_to_coordinator::{CoordinatorRequest, DaemonEvent},
     daemon_to_node::{DaemonReply, NodeEvent},
     descriptor::RestartPolicy,
-    dynamic_node::DynamicNodeConfigReply,
+    dynamic_node::DynamicNodeConfigReplyV2 as DynamicNodeConfigReply,
     node_to_daemon::{DynamicNodeEvent, Timestamped},
 };
 use eyre::{Context, ContextCompat, Result, eyre};
@@ -185,7 +185,7 @@ impl Daemon {
                     Ok((config, peering)) => (Ok(config), Some(peering)),
                     Err(err) => (Err(err), None),
                 };
-                let reply = DynamicNodeConfigReply::NodeConfig { result, zenoh };
+                let reply = DynamicNodeConfigReply::node_config(result, zenoh);
                 let _ = reply_tx.send(Some(reply)).map_err(|_| {
                     error!("could not send node info reply from daemon to coordinator")
                 });

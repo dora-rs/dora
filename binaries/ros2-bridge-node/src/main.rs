@@ -366,14 +366,15 @@ fn run_zenoh_service_mode(
                 token,
                 MAX_PENDING_REQUESTS,
             ))?;
-            let (mut node, events) = DoraNode::init_from_env()?;
+            let (mut node, mut events) = DoraNode::init_from_env()?;
             let limit = service_client_in_flight_limit(&config.qos);
             // The driver gives up on unanswered calls; this only bounds a
             // query it no longer waits for.
             let backstop = SERVICE_RESPONSE_TIMEOUT
                 .saturating_mul(u32::try_from(limit + 1).unwrap_or(u32::MAX));
-            futures::executor::block_on(service_client::drive_service_calls(
-                service_client::requests(events),
+            let stop = events.manual_stop();
+            let driver = service_client::drive_service_calls(
+                service_client::requests(&mut events),
                 limit,
                 SERVICE_RESPONSE_TIMEOUT,
                 |data| {
@@ -411,7 +412,8 @@ fn run_zenoh_service_mode(
                     node.send_output("response".into(), parameters, StructArray::from(data))?;
                     Ok(())
                 },
-            ))?;
+            );
+            futures::executor::block_on(service_client::until_manual_stop(stop, driver))?;
         }
         Ros2Role::Server => {
             let server = Arc::new(futures::executor::block_on(NodeServiceServer::declare(
@@ -1735,15 +1737,16 @@ fn run_service_client(
     request_type_info: TypeInfo<'static>,
     response_type_info: TypeInfo<'static>,
 ) -> eyre::Result<()> {
-    let (mut node, dora_events) = DoraNode::init_from_env()?;
+    let (mut node, mut dora_events) = DoraNode::init_from_env()?;
     let calls =
         service_client::DdsServiceCalls::new(client, request_type_info, response_type_info)?;
 
     // A failed or unanswered call fails only this request, as on the Zenoh
     // transport: one slow or absent ROS2 server must not tear down the whole
     // bridge node.
-    futures::executor::block_on(service_client::drive_service_calls(
-        service_client::requests(dora_events),
+    let stop = dora_events.manual_stop();
+    let driver = service_client::drive_service_calls(
+        service_client::requests(&mut dora_events),
         limit,
         SERVICE_RESPONSE_TIMEOUT,
         |data| calls.call(data.to_data()),
@@ -1762,7 +1765,8 @@ fn run_service_client(
             }
             Ok(())
         },
-    ))
+    );
+    futures::executor::block_on(service_client::until_manual_stop(stop, driver))
 }
 
 fn run_service_server(
@@ -3027,14 +3031,9 @@ fn resolve_topics(config: &Ros2BridgeConfig) -> eyre::Result<Vec<Ros2TopicConfig
                 .message_type
                 .clone()
                 .context("message_type required with single topic")?;
-            Ok(vec![Ros2TopicConfig {
-                topic: topic.clone(),
-                message_type,
-                direction: config.direction.clone(),
-                output: None,
-                input: None,
-                qos: None,
-            }])
+            let mut resolved = Ros2TopicConfig::new(topic.clone(), message_type);
+            resolved.direction = config.direction.clone();
+            Ok(vec![resolved])
         }
         (None, Some(topics)) => Ok(topics.clone()),
         _ => eyre::bail!("topic mode requires exactly one of `topic` or `topics` to be set"),
@@ -3053,11 +3052,10 @@ fn service_or_action_qos(config: &Ros2QosConfig) -> ros2_client::QosProfile {
 /// `config` as a service or action endpoint applies it: reliable, with a
 /// history of 10 unless configured.
 fn service_qos_config(config: &Ros2QosConfig) -> Ros2QosConfig {
-    Ros2QosConfig {
-        reliable: true,
-        keep_last: config.keep_last.or(Some(10)),
-        ..config.clone()
-    }
+    let mut qos = config.clone();
+    qos.reliable = true;
+    qos.keep_last = config.keep_last.or(Some(10));
+    qos
 }
 
 /// How many requests a YAML service client with `config` keeps in flight.
@@ -3076,13 +3074,11 @@ fn bridge_endpoint_qos(config: &Ros2BridgeConfig) -> ros2_client::QosProfile {
 /// durability, so the status publisher and subscription always use reliable,
 /// transient-local delivery regardless of the configured topic QoS.
 fn action_status_qos(config: &Ros2QosConfig) -> ros2_client::QosProfile {
-    Ros2QosConfig {
-        reliable: true,
-        keep_last: config.keep_last.or(Some(10)),
-        durability: Some("transient_local".to_string()),
-        ..config.clone()
-    }
-    .to_dds_qos()
+    let mut qos = config.clone();
+    qos.reliable = true;
+    qos.keep_last = config.keep_last.or(Some(10));
+    qos.durability = Some("transient_local".to_string());
+    qos.to_dds_qos()
 }
 
 trait ToNeutralQos {
@@ -4055,10 +4051,9 @@ mod domain_and_qos_tests {
 
     #[test]
     fn service_endpoint_qos_forces_reliable_even_when_config_is_best_effort() {
-        let config = Ros2QosConfig {
-            reliable: false,
-            ..Ros2QosConfig::default()
-        };
+        let mut config = Ros2QosConfig::default();
+        config.reliable = false;
+
         let qos = neutral(&service_or_action_qos(&config));
 
         assert!(matches!(qos.reliability, Reliability::Reliable { .. }));
@@ -4066,10 +4061,9 @@ mod domain_and_qos_tests {
 
     #[test]
     fn service_endpoint_qos_keeps_explicit_history_depth() {
-        let config = Ros2QosConfig {
-            keep_last: Some(20),
-            ..Ros2QosConfig::default()
-        };
+        let mut config = Ros2QosConfig::default();
+        config.keep_last = Some(20);
+
         let qos = neutral(&service_or_action_qos(&config));
 
         assert_eq!(qos.history, History::KeepLast { depth: 20 });
@@ -4077,10 +4071,9 @@ mod domain_and_qos_tests {
 
     #[test]
     fn service_endpoint_qos_keeps_keep_all() {
-        let config = Ros2QosConfig {
-            keep_all: true,
-            ..Ros2QosConfig::default()
-        };
+        let mut config = Ros2QosConfig::default();
+        config.keep_all = true;
+
         let qos = neutral(&service_or_action_qos(&config));
 
         assert_eq!(qos.history, History::KeepAll);
@@ -4088,13 +4081,12 @@ mod domain_and_qos_tests {
 
     #[test]
     fn service_endpoint_qos_preserves_durability_liveliness_and_blocking_time() {
-        let config = Ros2QosConfig {
-            durability: Some("transient_local".to_string()),
-            liveliness: Some("manual_by_topic".to_string()),
-            lease_duration: Some(3.0),
-            max_blocking_time: Some(0.25),
-            ..Ros2QosConfig::default()
-        };
+        let mut config = Ros2QosConfig::default();
+        config.durability = Some("transient_local".to_string());
+        config.liveliness = Some("manual_by_topic".to_string());
+        config.lease_duration = Some(3.0);
+        config.max_blocking_time = Some(0.25);
+
         let qos = neutral(&service_or_action_qos(&config));
 
         assert_eq!(qos.durability, Durability::TransientLocal);
@@ -4114,13 +4106,8 @@ mod domain_and_qos_tests {
 
     #[test]
     fn bridge_endpoint_qos_uses_the_configured_qos() {
-        let config = Ros2BridgeConfig {
-            qos: Ros2QosConfig {
-                keep_last: Some(20),
-                ..Ros2QosConfig::default()
-            },
-            ..Ros2BridgeConfig::default()
-        };
+        let mut config = Ros2BridgeConfig::default();
+        config.qos.keep_last = Some(20);
 
         let qos = neutral(&bridge_endpoint_qos(&config));
 
@@ -4141,11 +4128,10 @@ mod domain_and_qos_tests {
 
     #[test]
     fn action_status_qos_overrides_best_effort_volatile_config() {
-        let config = Ros2QosConfig {
-            reliable: false,
-            durability: Some("volatile".to_string()),
-            ..Ros2QosConfig::default()
-        };
+        let mut config = Ros2QosConfig::default();
+        config.reliable = false;
+        config.durability = Some("volatile".to_string());
+
         let qos = neutral(&action_status_qos(&config));
 
         assert!(matches!(qos.reliability, Reliability::Reliable { .. }));
@@ -4154,10 +4140,9 @@ mod domain_and_qos_tests {
 
     #[test]
     fn action_status_qos_keeps_explicit_history_depth() {
-        let config = Ros2QosConfig {
-            keep_last: Some(3),
-            ..Ros2QosConfig::default()
-        };
+        let mut config = Ros2QosConfig::default();
+        config.keep_last = Some(3);
+
         let qos = neutral(&action_status_qos(&config));
 
         assert_eq!(qos.history, History::KeepLast { depth: 3 });

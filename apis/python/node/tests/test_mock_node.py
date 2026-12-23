@@ -276,3 +276,15 @@ def test_mock_node_runtime_only_methods_raise_not_implemented():
     # Accepts the same optional `id` keyword as `dora.Node` (dora-rs/dora#2801).
     with pytest.raises(NotImplementedError):
         node.merge_external_events(None, id="pose")
+
+
+def test_mock_node_user_config():
+    """user_config() defaults to None and returns an isolated copy when set."""
+    default_node = MockNode([])
+    assert default_node.user_config() is None
+
+    configured = MockNode([], user_config={"transport": {"kind": "shm"}, "ports": [16, 17]})
+    first = configured.user_config()
+    assert first == {"transport": {"kind": "shm"}, "ports": [16, 17]}
+    first["transport"]["kind"] = "mutated"
+    assert configured.user_config()["transport"]["kind"] == "shm"

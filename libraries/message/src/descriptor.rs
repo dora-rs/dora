@@ -195,8 +195,13 @@ pub struct Descriptor {
 }
 
 // Wire descriptors must remain readable by peers whose strict `Node` schema
-// predates `path_fallback`. Control requests carry it separately; daemon spawn
-// requests already carry it in the permissive resolved `CustomNode`.
+// predates `path_fallback` or `config`, and must keep per-node `config:` out
+// of the shared descriptor so one large config does not inflate every node's
+// `DORA_NODE_CONFIG`. Control requests carry them in side maps; daemon spawn
+// requests carry them on the resolved `ResolvedNode` / `CustomNode`.
+//
+// The function retains the baseline `serialize_without_path_fallback` name so
+// the frozen wire-surface checker sees no attribute change on existing fields.
 pub(crate) fn serialize_without_path_fallback<S>(
     descriptor: &Descriptor,
     serializer: S,
@@ -207,6 +212,7 @@ where
     let mut descriptor = descriptor.clone();
     for node in &mut descriptor.nodes {
         node.path_fallback = None;
+        node.config = None;
     }
     descriptor.serialize(serializer)
 }
@@ -222,6 +228,19 @@ impl Descriptor {
                     .map(|name| (node.id.clone(), name.clone()))
             })
             .collect()
+    }
+
+    /// Per-node `config:` blocks serialized as YAML text, keyed by node id,
+    /// for out-of-band wire delivery and lossless coordinator persistence.
+    #[doc(hidden)]
+    pub fn user_configs_yaml(&self) -> Result<BTreeMap<NodeId, String>, NodeUserConfigError> {
+        let mut out = BTreeMap::new();
+        for node in &self.nodes {
+            if let Some(config) = &node.config {
+                out.insert(node.id.clone(), config.to_yaml_text()?);
+            }
+        }
+        Ok(out)
     }
 
     /// A dataflow of `nodes` with every dataflow-level option left at its
@@ -1077,6 +1096,392 @@ pub struct Node {
     #[schemars(skip)]
     #[doc(hidden)]
     pub path_fallback: Option<String>,
+
+    /// Arbitrary node-specific YAML configuration passed through to the node
+    /// without interpretation by Dora.
+    ///
+    /// Nodes can retrieve this block at runtime via `DoraNode::user_config()` or
+    /// deserialize it into a strongly typed struct via `DoraNode::user_config_as::<T>()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<NodeUserConfig>,
+}
+
+/// Arbitrary node-specific configuration declared under a node's `config:` key.
+///
+/// The internal YAML representation is opaque so dora can evolve the storage
+/// format without breaking callers. Use [`Self::deserialize_into`] to decode
+/// into a typed Rust struct, or [`Self::to_json`] when a JSON representation is
+/// needed.
+///
+/// `Debug` output is redacted so formatting a `Node`, `ResolvedNode`, or
+/// `NodeUserConfig` in logs or tracing spans never leaks secrets.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NodeUserConfig(serde_yaml::Value);
+
+impl fmt::Debug for NodeUserConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NodeUserConfig(<redacted>)")
+    }
+}
+
+/// Error returned when decoding or converting a [`NodeUserConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeUserConfigError(String);
+
+impl fmt::Display for NodeUserConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NodeUserConfigError {}
+
+impl NodeUserConfig {
+    /// Deserialize this node config into a strongly typed Rust value `T`.
+    ///
+    /// Named `deserialize_into` rather than `deserialize` so it does not shadow
+    /// `<NodeUserConfig as serde::Deserialize>::deserialize` in path syntax.
+    ///
+    /// Error messages preserve the offending field path and expected type while
+    /// redacting concrete scalar values so secrets in `config:` do not leak
+    /// into node logs.
+    pub fn deserialize_into<T: serde::de::DeserializeOwned>(
+        &self,
+    ) -> Result<T, NodeUserConfigError> {
+        serde_path_to_error::deserialize(self.0.clone()).map_err(|err| {
+            let path: Vec<String> = err
+                .path()
+                .iter()
+                .map(|segment| match segment {
+                    serde_path_to_error::Segment::Seq { index } => index.to_string(),
+                    serde_path_to_error::Segment::Map { key } => key.clone(),
+                    serde_path_to_error::Segment::Enum { variant } => variant.clone(),
+                    serde_path_to_error::Segment::Unknown => "?".to_owned(),
+                })
+                .collect();
+            NodeUserConfigError(format!(
+                "failed to deserialize node config at {}: {}",
+                format_json_pointer(&path),
+                redact_serde_yaml_error(&err.inner().to_string())
+            ))
+        })
+    }
+
+    /// Convert this node config into a [`serde_json::Value`].
+    ///
+    /// Fails on YAML constructs that JSON cannot represent faithfully:
+    /// non-finite floats (`.nan`, `.inf`, `-.inf`), tagged values, and
+    /// non-string mapping keys. Error messages identify the offending
+    /// JSON-pointer path and never include the config value itself.
+    pub fn to_json(&self) -> Result<serde_json::Value, NodeUserConfigError> {
+        let mut path = Vec::new();
+        yaml_value_to_json(&self.0, &mut path)
+    }
+
+    /// Verify this config can be converted faithfully to Python objects.
+    ///
+    /// Unlike [`Self::to_json`], non-finite floats (`.inf`, `-.inf`, `.nan`)
+    /// are permitted because Python `float` represents them natively; YAML tags
+    /// and unhashable sequence/mapping keys are rejected with a JSON-pointer
+    /// path and without leaking the config value.
+    #[doc(hidden)]
+    pub fn check_python_compatible(&self) -> Result<(), NodeUserConfigError> {
+        let mut path = Vec::new();
+        check_yaml_python_compatible(&self.0, &mut path)
+    }
+
+    /// Serialize this config as YAML text for lossless wire delivery across
+    /// JSON-framed coordinator/daemon messages.
+    #[doc(hidden)]
+    pub fn to_yaml_text(&self) -> Result<String, NodeUserConfigError> {
+        serde_yaml::to_string(&self.0).map_err(|err| {
+            NodeUserConfigError(format!("failed to serialize node config to YAML: {err}"))
+        })
+    }
+
+    /// Parse a config from YAML text produced by [`Self::to_yaml_text`].
+    #[doc(hidden)]
+    pub fn from_yaml_text(yaml: &str) -> Result<Self, NodeUserConfigError> {
+        serde_yaml::from_str(yaml)
+            .map(Self)
+            .map_err(|err| NodeUserConfigError(format!("failed to parse node config YAML: {err}")))
+    }
+}
+
+impl JsonSchema for NodeUserConfig {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "NodeUserConfig".into()
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Arbitrary node-specific YAML configuration passed through to the node without interpretation by Dora."
+        })
+    }
+}
+
+/// Find the end index (exclusive) of a Rust-style quoted string literal
+/// starting at `s[0] == '"'`, handling `\\` and `\"` escapes so embedded
+/// `", expected` text inside a secret string cannot trick the redactor.
+fn quoted_string_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Redact concrete scalar values from a `serde_yaml` deserialization error
+/// message while keeping structural diagnostics (`expected ...`, missing/unknown
+/// field names) intact so secrets in `config:` never leak into node logs.
+///
+/// Only recognizes anchored `starts_with` serde error prefixes (never
+/// substring `.contains`) so an adversarial string value containing phrases
+/// such as `missing field \`x\`` or `invalid length ` cannot bypass redaction.
+/// Falls back to a fixed redacted message whenever the error shape does not
+/// match a known value-free or safely-strip-able `serde` diagnostic.
+fn redact_serde_yaml_error(raw: &str) -> String {
+    // Anchored (`starts_with`) value-free structural serde diagnostics:
+    // field names and sequence lengths only, never scalar config values.
+    if raw.starts_with("missing field `")
+        || raw.starts_with("unknown field `")
+        || raw.starts_with("duplicate field `")
+        || raw.starts_with("invalid length ")
+    {
+        return raw.to_owned();
+    }
+
+    const KINDS: &[&str] = &[
+        "floating point ",
+        "string ",
+        "integer ",
+        "boolean ",
+        "character ",
+    ];
+    // Kinds that carry no value, spelled as `serde::de::Unexpected` displays
+    // them: `invalid type: unit value, expected u32` (a YAML null),
+    // `invalid type: sequence, expected ...`, and so on.
+    const VALUE_FREE_KINDS: &[&str] = &[
+        "unit value,",
+        "Option value,",
+        "byte array,",
+        "newtype struct,",
+        "sequence,",
+        "map,",
+        "enum,",
+        "unit variant,",
+        "newtype variant,",
+        "tuple variant,",
+        "struct variant,",
+    ];
+
+    for marker in ["invalid type: ", "invalid value: "] {
+        if let Some(after_marker) = raw.strip_prefix(marker) {
+            for kind in KINDS {
+                if let Some(val_and_rest) = after_marker.strip_prefix(kind) {
+                    // For quoted strings (`string "..."`), walk escaped quotes
+                    // so embedded `", expected` inside the secret value cannot
+                    // split the message prematurely.
+                    if let Some(end) = quoted_string_end(val_and_rest) {
+                        let tail = &val_and_rest[end..];
+                        if tail.starts_with(", expected") {
+                            return format!("{marker}{kind}<redacted>{tail}");
+                        }
+                    } else if let Some(exp_rel) = val_and_rest.rfind(", expected") {
+                        let tail = &val_and_rest[exp_rel..];
+                        return format!("{marker}{kind}<redacted>{tail}");
+                    }
+                    return "invalid value or type in node config".to_owned();
+                }
+            }
+            if VALUE_FREE_KINDS.iter().any(|k| after_marker.starts_with(k)) {
+                return raw.to_owned();
+            }
+            return "invalid value or type in node config".to_owned();
+        }
+    }
+
+    const UNKNOWN_VARIANT: &str = "unknown variant ";
+    if let Some(after_marker) = raw.strip_prefix(UNKNOWN_VARIANT) {
+        if let Some(exp_rel) = after_marker.rfind(", expected") {
+            let tail = &after_marker[exp_rel..];
+            return format!("{UNKNOWN_VARIANT}<redacted>{tail}");
+        }
+        return "unknown enum variant in node config".to_owned();
+    }
+
+    // Any unrecognized custom `serde::de::Error::custom(...)` message may embed
+    // raw config values; fail closed with a fixed diagnostic (the caller still
+    // attaches the offending JSON Pointer path).
+    "invalid value or type in node config".to_owned()
+}
+
+fn format_json_pointer(path: &[String]) -> String {
+    if path.is_empty() {
+        return "/".to_owned();
+    }
+    let mut out = String::new();
+    for segment in path {
+        out.push('/');
+        for ch in segment.chars() {
+            match ch {
+                '~' => out.push_str("~0"),
+                '/' => out.push_str("~1"),
+                _ => out.push(ch),
+            }
+        }
+    }
+    out
+}
+
+fn yaml_value_to_json(
+    value: &serde_yaml::Value,
+    path: &mut Vec<String>,
+) -> Result<serde_json::Value, NodeUserConfigError> {
+    match value {
+        serde_yaml::Value::Null => Ok(serde_json::Value::Null),
+        serde_yaml::Value::Bool(b) => Ok(serde_json::Value::Bool(*b)),
+        serde_yaml::Value::String(s) => Ok(serde_json::Value::String(s.clone())),
+        serde_yaml::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(serde_json::Value::Number(i.into()))
+            } else if let Some(u) = n.as_u64() {
+                Ok(serde_json::Value::Number(u.into()))
+            } else if let Some(f) = n.as_f64() {
+                serde_json::Number::from_f64(f)
+                    .map(serde_json::Value::Number)
+                    .ok_or_else(|| {
+                        NodeUserConfigError(format!(
+                            "node config at `{}` contains a non-finite float, which cannot be represented as JSON",
+                            format_json_pointer(path)
+                        ))
+                    })
+            } else {
+                Err(NodeUserConfigError(format!(
+                    "node config at `{}` contains a number that cannot be represented as JSON",
+                    format_json_pointer(path)
+                )))
+            }
+        }
+        serde_yaml::Value::Sequence(seq) => {
+            let mut out = Vec::with_capacity(seq.len());
+            for (idx, item) in seq.iter().enumerate() {
+                path.push(idx.to_string());
+                let converted = yaml_value_to_json(item, path);
+                path.pop();
+                out.push(converted?);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        serde_yaml::Value::Mapping(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, item) in map {
+                let Some(key_str) = key.as_str() else {
+                    return Err(NodeUserConfigError(format!(
+                        "node config at `{}` contains a non-string mapping key, which cannot be represented as JSON",
+                        format_json_pointer(path)
+                    )));
+                };
+                path.push(key_str.to_owned());
+                let converted = yaml_value_to_json(item, path);
+                path.pop();
+                out.insert(key_str.to_owned(), converted?);
+            }
+            Ok(serde_json::Value::Object(out))
+        }
+        serde_yaml::Value::Tagged(_) => Err(NodeUserConfigError(format!(
+            "node config at `{}` contains a YAML tagged value, which cannot be represented as JSON",
+            format_json_pointer(path)
+        ))),
+    }
+}
+
+fn check_yaml_python_compatible(
+    value: &serde_yaml::Value,
+    path: &mut Vec<String>,
+) -> Result<(), NodeUserConfigError> {
+    match value {
+        serde_yaml::Value::Null
+        | serde_yaml::Value::Bool(_)
+        | serde_yaml::Value::Number(_)
+        | serde_yaml::Value::String(_) => Ok(()),
+        serde_yaml::Value::Sequence(seq) => {
+            for (idx, item) in seq.iter().enumerate() {
+                path.push(idx.to_string());
+                let res = check_yaml_python_compatible(item, path);
+                path.pop();
+                res?;
+            }
+            Ok(())
+        }
+        serde_yaml::Value::Mapping(map) => {
+            for (key, item) in map {
+                let seg = match key {
+                    serde_yaml::Value::String(s) => s.clone(),
+                    serde_yaml::Value::Number(n) => n.to_string(),
+                    serde_yaml::Value::Bool(b) => b.to_string(),
+                    serde_yaml::Value::Null => "null".to_owned(),
+                    serde_yaml::Value::Sequence(_)
+                    | serde_yaml::Value::Mapping(_)
+                    | serde_yaml::Value::Tagged(_) => {
+                        return Err(NodeUserConfigError(format!(
+                            "node config at `{}` contains an unhashable or tagged mapping key, \
+                             which cannot be represented as a Python dict key",
+                            format_json_pointer(path)
+                        )));
+                    }
+                };
+                path.push(seg);
+                let res = check_yaml_python_compatible(item, path);
+                path.pop();
+                res?;
+            }
+            Ok(())
+        }
+        serde_yaml::Value::Tagged(_) => Err(NodeUserConfigError(format!(
+            "node config at `{}` contains a YAML tagged value, which cannot be represented in Python",
+            format_json_pointer(path)
+        ))),
+    }
+}
+
+mod option_node_user_config_yaml {
+    use super::NodeUserConfig;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S>(
+        value: &Option<NodeUserConfig>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(config) => {
+                let text = config.to_yaml_text().map_err(serde::ser::Error::custom)?;
+                serializer.serialize_some(&text)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<NodeUserConfig>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let text = Option::<String>::deserialize(deserializer)?;
+        text.map(|yaml| NodeUserConfig::from_yaml_text(&yaml).map_err(serde::de::Error::custom))
+            .transpose()
+    }
 }
 
 impl Node {
@@ -1140,6 +1545,7 @@ impl Node {
             deploy: None,
             startup_timeout: None,
             path_fallback: None,
+            config: None,
         }
     }
 }
@@ -1168,6 +1574,17 @@ pub struct ResolvedNode {
 
     #[serde(flatten)]
     pub kind: CoreNodeKind,
+
+    /// Arbitrary node-specific configuration carried through from [`Node::config`].
+    // Appended last so existing fields keep their wire-format order, and framed
+    // as YAML text so YAML-only values (`.nan`, `.inf`, tags, non-string keys)
+    // survive JSON coordinator↔daemon messages unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "option_node_user_config_yaml"
+    )]
+    pub config: Option<NodeUserConfig>,
 }
 
 #[allow(missing_docs)]
@@ -1187,12 +1604,13 @@ impl ResolvedNode {
             cpu_affinity: None,
             deploy: None,
             kind,
+            config: None,
         }
     }
 
     /// The resolved node for `node`'s node-level keys — `id`, `name`,
-    /// `description`, `env`, `cpu_affinity`, `deploy` — around an already
-    /// resolved `kind`. `env` is carried as declared; merging the
+    /// `description`, `env`, `cpu_affinity`, `deploy`, `config` — around an
+    /// already resolved `kind`. `env` is carried as declared; merging the
     /// dataflow-level `env` into it is the caller's job.
     ///
     /// The kind-level keys are dropped: for a custom node
@@ -1214,6 +1632,7 @@ impl ResolvedNode {
             cpu_affinity: node.cpu_affinity,
             deploy: node.deploy,
             kind,
+            config: node.config,
         }
     }
 
@@ -1878,6 +2297,13 @@ impl fmt::Display for EnvValue {
 /// Exactly one of `topic`, `topics`, `service`, or `action` must be set.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+// The `ros2:` key is outside the 1.x stability guarantee (docs/api-rust.md,
+// "Stability scope at 1.0"), so it has to be able to gain keys in a minor
+// release. A new field on an exhaustive struct breaks every struct literal,
+// which `cargo-semver-checks` reports as a major change. Start from
+// `Ros2BridgeConfig::default()` and assign the fields you need; they are all
+// still `pub`.
+#[non_exhaustive]
 pub struct Ros2BridgeConfig {
     /// Native transport used to communicate with the ROS2 graph.
     ///
@@ -2008,6 +2434,8 @@ fn default_ros2_namespace() -> String {
 /// Configuration for a single ROS2 topic in multi-topic mode.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+// See the note on `Ros2BridgeConfig`. Construct with `Ros2TopicConfig::new`.
+#[non_exhaustive]
 pub struct Ros2TopicConfig {
     /// ROS2 topic name.
     pub topic: String,
@@ -2046,6 +2474,24 @@ pub fn derive_port_id(topic: &str) -> String {
 }
 
 impl Ros2TopicConfig {
+    /// A `subscribe` topic of type `message_type` with every option left at
+    /// its default (the state a YAML entry with only `topic` and
+    /// `message_type` deserializes to).
+    ///
+    /// `Ros2TopicConfig` is `#[non_exhaustive]`, so other crates cannot build
+    /// one with a struct literal. Start here and assign the options you need —
+    /// the fields are all still `pub`.
+    pub fn new(topic: String, message_type: String) -> Self {
+        Self {
+            topic,
+            message_type,
+            direction: Ros2Direction::default(),
+            output: None,
+            input: None,
+            qos: None,
+        }
+    }
+
     /// The dora output a `subscribe` topic feeds: the explicit `output:`
     /// mapping, or the topic-derived id when that is unset.
     ///
@@ -2124,6 +2570,8 @@ pub enum Ros2Direction {
 /// ROS2 Quality of Service configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+// See the note on `Ros2BridgeConfig`. Start from `Ros2QosConfig::default()`.
+#[non_exhaustive]
 pub struct Ros2QosConfig {
     /// Use reliable transport (default: false = best effort).
     #[serde(default)]
@@ -2540,6 +2988,116 @@ nodes:
         assert_eq!(desc.nodes[0].cpu_affinity, None);
     }
 
+    fn user_config_of(yaml: &str) -> NodeUserConfig {
+        let desc: Descriptor = serde_yaml::from_str(yaml).unwrap();
+        desc.nodes[0]
+            .config
+            .clone()
+            .expect("config should be parsed")
+    }
+
+    #[test]
+    fn node_config_parses_arbitrary_yaml_and_defaults_to_none() {
+        let yaml = r#"
+nodes:
+  - id: base-controller
+    path: ./dora-rtos-bridge-node
+    config:
+      transport:
+        kind: shm_ring
+        map_offset: 65536
+      ports: [16, 17]
+  - id: plain
+    path: ./plain
+"#;
+        let desc: Descriptor = serde_yaml::from_str(yaml).unwrap();
+        let json = desc.nodes[0].config.as_ref().unwrap().to_json().unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "transport": { "kind": "shm_ring", "map_offset": 65536 },
+                "ports": [16, 17],
+            })
+        );
+
+        assert_eq!(desc.nodes[1].config, None);
+        let serialized = serde_yaml::to_string(&desc.nodes[1]).unwrap();
+        assert!(
+            !serialized.contains("config:"),
+            "unset config should be omitted on serialization: {serialized}"
+        );
+    }
+
+    #[test]
+    fn user_config_deserializes_into_the_nodes_own_type() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Transport {
+            kind: String,
+            rate_hz: f64,
+        }
+        let config = user_config_of(
+            r#"
+nodes:
+  - id: n
+    path: ./n
+    config: { kind: shm_ring, rate_hz: .inf }
+"#,
+        );
+        assert_eq!(
+            config.deserialize_into::<Transport>().unwrap(),
+            Transport {
+                kind: "shm_ring".into(),
+                rate_hz: f64::INFINITY
+            }
+        );
+        let err = config.deserialize_into::<Vec<u8>>().unwrap_err();
+        assert!(err.to_string().contains("node config"), "{err}");
+    }
+
+    /// The per-node delivery carries YAML text, so that what JSON cannot hold
+    /// survives the coordinator↔daemon JSON messages unchanged.
+    #[test]
+    fn user_config_yaml_text_round_trips_what_json_cannot_hold() {
+        let config = user_config_of(
+            r#"
+nodes:
+  - id: n
+    path: ./n
+    config: { gain: .nan, limit: -.inf, tagged: !secret abc, 1: numeric-key }
+"#,
+        );
+        let text = config.to_yaml_text().unwrap();
+        let back = NodeUserConfig::from_yaml_text(&text).unwrap();
+        assert_eq!(back, config);
+        assert!(text.contains(".nan") && text.contains("-.inf") && text.contains("!secret"));
+    }
+
+    #[test]
+    fn user_config_to_json_names_the_offending_path_but_not_the_value() {
+        for (yaml, path) in [
+            ("{ a: { b: .inf } }", "/a/b"),
+            ("{ a: [1, .nan] }", "/a/1"),
+            ("{ token: !secret hunter2 }", "/token"),
+            ("{ outer: { 7: x } }", "/outer"),
+            ("{ 'a/b': { 'c~d': .inf } }", "/a~1b/c~0d"),
+        ] {
+            let config = NodeUserConfig::from_yaml_text(yaml).unwrap();
+            let err = config.to_json().unwrap_err().to_string();
+            assert!(err.contains(&format!("`{path}`")), "{yaml}: {err}");
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
+
+    #[test]
+    fn user_config_schema_accepts_any_value() {
+        let schema = schemars::schema_for!(NodeUserConfig);
+        // No `type`, `enum` or `const`: the dataflow YAML stays as it was.
+        let schema = schema.as_object().expect("an object schema");
+        for key in ["type", "enum", "const", "anyOf", "oneOf"] {
+            assert!(!schema.contains_key(key), "{key} in {schema:?}");
+        }
+    }
+
     #[test]
     fn debug_flag_accepts_new_name() {
         let yaml = r#"
@@ -2795,5 +3353,206 @@ debug:
                 );
             }
         }
+    }
+
+    /// `deserialize_into` must accept and reject exactly what
+    /// `serde_yaml::from_value` does, so a node's `config:` is read the same
+    /// way as every other YAML in dora.
+    #[test]
+    fn deserialize_into_matches_serde_yaml() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Lim {
+            min: f64,
+            max: f64,
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        enum Mode {
+            Off,
+            Rate(u32),
+            Window { len: u32 },
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Cfg {
+            #[serde(default)]
+            limits: Option<Lim>,
+            #[serde(default)]
+            pair: Option<(u8, u8)>,
+            #[serde(default)]
+            mode: Option<Mode>,
+        }
+
+        fn check(yaml: &str) {
+            let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let expected = serde_yaml::from_value::<Cfg>(value.clone());
+            let actual = NodeUserConfig(value).deserialize_into::<Cfg>();
+            match (&expected, &actual) {
+                (Ok(e), Ok(a)) => assert_eq!(e, a, "{yaml}"),
+                (Err(_), Err(_)) => {}
+                _ => {
+                    panic!("{yaml}: serde_yaml gave {expected:?}, deserialize_into gave {actual:?}")
+                }
+            }
+        }
+
+        for yaml in [
+            "limits: { min: 1, max: 2 }",
+            "limits: [10, 20]",
+            "limits: [10, 20, 30]",
+            "pair: [1, 2]",
+            "pair: [1, 2, 3]",
+            "mode: Off",
+            "mode: { Off: null }",
+            "mode: { Rate: 5 }",
+            "mode: !Rate 5",
+            "mode: { Window: { len: 3 } }",
+            "mode: !Window { len: 3 }",
+            "mode: [Rate, 5]",
+            "{}",
+        ] {
+            check(yaml);
+        }
+    }
+
+    #[test]
+    fn deserialize_into_redacts_secret_values_while_preserving_field_and_expected_type() {
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum Mode {
+            Shm,
+            Rpmsg,
+        }
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct Cfg {
+            rate_hz: u32,
+            #[serde(default)]
+            mode: Option<Mode>,
+        }
+
+        // String secret in integer field: preserves JSON Pointer path + expected type.
+        let cfg = NodeUserConfig::from_yaml_text("rate_hz: hunter2-secret").unwrap();
+        assert!(
+            !format!("{cfg:?}").contains("hunter2-secret"),
+            "Debug formatting of NodeUserConfig must be redacted"
+        );
+        let err = cfg.deserialize_into::<Cfg>().unwrap_err().to_string();
+        assert!(
+            !err.contains("hunter2-secret"),
+            "deserialize_into must not leak string value: {err}"
+        );
+        assert!(err.contains("at /rate_hz:"), "{err}");
+        assert!(err.contains("string <redacted>"), "{err}");
+        assert!(err.contains("expected u32"), "{err}");
+
+        // Out-of-range numeric value
+        let cfg = NodeUserConfig::from_yaml_text("rate_hz: -987654321").unwrap();
+        let err = cfg.deserialize_into::<Cfg>().unwrap_err().to_string();
+        assert!(
+            !err.contains("987654321"),
+            "deserialize_into must not leak numeric value: {err}"
+        );
+        assert!(err.contains("at /rate_hz:"), "{err}");
+        assert!(err.contains("integer <redacted>"), "{err}");
+        assert!(err.contains("expected u32"), "{err}");
+
+        // Unknown enum variant secret
+        let cfg =
+            NodeUserConfig::from_yaml_text("rate_hz: 10\nmode: hunter2-variant-secret").unwrap();
+        let err = cfg.deserialize_into::<Cfg>().unwrap_err().to_string();
+        assert!(
+            !err.contains("hunter2-variant-secret"),
+            "deserialize_into must not leak unknown variant value: {err}"
+        );
+        assert!(err.contains("at /mode:"), "{err}");
+        assert!(err.contains("unknown variant <redacted>"), "{err}");
+
+        // Adversarial strings containing `, expected`, escaped quotes, or
+        // serde structural phrases (`missing field`, `invalid length`, etc.)
+        // must NOT bypass redaction.
+        for sneaky in [
+            "rate_hz: 'prefix, expected hunter2-secret'",
+            r#"rate_hz: 'prefix", expected hunter2-secret'"#,
+            "rate_hz: 'hunter2-secret missing field `x`'",
+            "rate_hz: 'invalid length hunter2-secret'",
+            "rate_hz: 'unknown field `hunter2-secret`'",
+            "rate_hz: 'duplicate field `hunter2-secret`'",
+        ] {
+            let cfg = NodeUserConfig::from_yaml_text(sneaky).unwrap();
+            let err = cfg.deserialize_into::<Cfg>().unwrap_err().to_string();
+            assert!(
+                !err.contains("hunter2-secret"),
+                "adversarial string bypassed redaction for {sneaky}: {err}"
+            );
+            assert!(err.contains("at /rate_hz:"), "{err}");
+            assert!(err.contains("string <redacted>, expected u32"), "{err}");
+        }
+
+        // Nested sequence/struct path + custom serde error redaction.
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct Motor {
+            addr: std::net::IpAddr,
+        }
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct NestedCfg {
+            motors: Vec<Motor>,
+        }
+        let nested = NodeUserConfig::from_yaml_text(
+            "motors:\n  - addr: 127.0.0.1\n  - addr: hunter2-bad-ip\n",
+        )
+        .unwrap();
+        let err = nested
+            .deserialize_into::<NestedCfg>()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("hunter2-bad-ip"),
+            "custom parse error must not leak value: {err}"
+        );
+        assert!(err.contains("at /motors/1/addr:"), "{err}");
+
+        // Value-free kinds keep serde's message, so a field left empty in the
+        // YAML still tells the user it was null and what type was expected.
+        for (yaml, kind) in [
+            ("rate_hz:", "unit value"),
+            ("rate_hz: ~", "unit value"),
+            ("rate_hz: [1]", "sequence"),
+            ("rate_hz: {a: 1}", "map"),
+        ] {
+            let cfg = NodeUserConfig::from_yaml_text(yaml).unwrap();
+            let err = cfg.deserialize_into::<Cfg>().unwrap_err().to_string();
+            assert!(err.contains("at /rate_hz:"), "{yaml}: {err}");
+            assert!(
+                err.contains(&format!("invalid type: {kind}, expected u32")),
+                "{yaml}: {err}"
+            );
+        }
+        // Every value-free kind, formatted by serde itself so a change in its
+        // wording fails here instead of silently redacting these messages.
+        use serde::de::Unexpected;
+        for kind in [
+            Unexpected::Unit,
+            Unexpected::Option,
+            Unexpected::Bytes(b"hunter2-secret"),
+            Unexpected::NewtypeStruct,
+            Unexpected::Seq,
+            Unexpected::Map,
+            Unexpected::Enum,
+            Unexpected::UnitVariant,
+            Unexpected::NewtypeVariant,
+            Unexpected::TupleVariant,
+            Unexpected::StructVariant,
+        ] {
+            let raw = format!("invalid type: {kind}, expected u32");
+            assert_eq!(redact_serde_yaml_error(&raw), raw);
+        }
+
+        // Unrecognized custom error messages fail closed without leaking values.
+        assert_eq!(
+            redact_serde_yaml_error("custom parser failed on hunter2-secret"),
+            "invalid value or type in node config"
+        );
     }
 }

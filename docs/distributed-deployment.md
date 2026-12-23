@@ -403,6 +403,12 @@ Waiting for 2 daemon(s) to connect...
 All 2 daemons connected.
 ```
 
+> **Security:** the coordinator listens on all interfaces, and `dora cluster up`
+> starts it without token authentication. Anyone who can reach the coordinator
+> port can start dataflows, which runs programs on the cluster machines. Limit
+> the port to the cluster machines with a firewall, or use a private network
+> such as a VPN.
+
 ### dora cluster status
 
 Show the current status of the cluster. Displays connected daemons and active dataflow count.
@@ -480,6 +486,9 @@ Installing dora-daemon-robot on ubuntu@10.0.0.2... OK
 Installing dora-daemon-gpu-server on ubuntu@10.0.0.3... OK
 2/2 succeeded.
 ```
+
+> **Security:** the unit sets no `User=`, so systemd runs the daemon, and every
+> node it spawns, as root.
 
 ### dora cluster uninstall
 

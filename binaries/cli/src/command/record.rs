@@ -395,11 +395,43 @@ const NODE_CONFIG_HEADROOM: usize = 16 * 1024;
 /// The raw legacy copy is left out when it would push the result near
 /// [`MAX_ENV_ENTRY_LEN`]. On Linux, a result over that limit is refused,
 /// since every node's spawn would otherwise fail with a bare `E2BIG`.
+/// Strip per-node `config:` blocks from `descriptor` before encoding it into
+/// `__dora_record__`'s environment variables (`DORA_RECORD_DESCRIPTOR*`).
+///
+/// The daemon embeds every node's `env:` in the shared descriptor inside
+/// `DORA_NODE_CONFIG`, so leaving `config:` inside the record env would leak
+/// every node's secrets to every sibling node and eat into `NODE_CONFIG_HEADROOM`.
+fn yaml_without_node_configs(
+    descriptor: &serde_yaml::Value,
+    raw_yaml: &[u8],
+) -> eyre::Result<Vec<u8>> {
+    let mut stripped = descriptor.clone();
+    let mut removed_any = false;
+    if let Some(nodes) = stripped.get_mut("nodes").and_then(|v| v.as_sequence_mut()) {
+        for node in nodes {
+            if let Some(map) = node.as_mapping_mut()
+                && map
+                    .remove(serde_yaml::Value::String("config".to_string()))
+                    .is_some()
+            {
+                removed_any = true;
+            }
+        }
+    }
+    if !removed_any {
+        return Ok(raw_yaml.to_vec());
+    }
+    serde_yaml::to_string(&stripped)
+        .map(String::into_bytes)
+        .wrap_err("failed to serialize descriptor without node configs for recording")
+}
+
 fn descriptor_with_record_node(
     descriptor: serde_yaml::Value,
     record_node: serde_yaml::Mapping,
     yaml: &[u8],
 ) -> eyre::Result<String> {
+    let record_env_yaml = yaml_without_node_configs(&descriptor, yaml)?;
     let build = |legacy: bool| -> eyre::Result<String> {
         let mut record_node = record_node.clone();
         let env = record_node
@@ -407,7 +439,7 @@ fn descriptor_with_record_node(
             .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()))
             .as_mapping_mut()
             .ok_or_else(|| eyre::eyre!("record node `env` is not a mapping"))?;
-        for (key, value) in descriptor_env(yaml, legacy)? {
+        for (key, value) in descriptor_env(&record_env_yaml, legacy)? {
             env.insert(
                 serde_yaml::Value::String(key),
                 serde_yaml::Value::String(value),
@@ -502,15 +534,7 @@ fn run_record(args: Record) -> eyre::Result<()> {
     let record_node_bin = find_record_node_binary()?;
 
     // Build env vars
-    let mut env_mapping = serde_yaml::Mapping::new();
-    env_mapping.insert(
-        serde_yaml::Value::String("DORA_RECORD_FILE".to_string()),
-        serde_yaml::Value::String(output_path.to_string_lossy().to_string()),
-    );
-    env_mapping.insert(
-        serde_yaml::Value::String("DORA_RECORD_TOPICS".to_string()),
-        serde_yaml::Value::String(topics_json),
-    );
+    let env_mapping = record_node_env(&output_path, topics_json);
 
     // Build the record node YAML entry
     let mut record_node = serde_yaml::Mapping::new();
@@ -530,6 +554,24 @@ fn run_record(args: Record) -> eyre::Result<()> {
         serde_yaml::Value::String("env".to_string()),
         serde_yaml::Value::Mapping(env_mapping),
     );
+
+    let has_node_configs = descriptor
+        .get("nodes")
+        .and_then(|v| v.as_sequence())
+        .is_some_and(|nodes| {
+            nodes.iter().any(|n| {
+                n.as_mapping().is_some_and(|m| {
+                    m.contains_key(serde_yaml::Value::String("config".to_string()))
+                })
+            })
+        });
+    if has_node_configs {
+        eprintln!(
+            "warning: per-node `config:` blocks are omitted from the `.drec` recording \
+             descriptor to avoid storing secrets; pass `--config-from <dataflow.yml>` \
+             to `dora replay` to restore them on live nodes"
+        );
+    }
 
     let modified_yaml = descriptor_with_record_node(descriptor, record_node, &yaml_bytes)?;
 
@@ -977,6 +1019,19 @@ fn prepare_proxy_event(
     }
 }
 
+fn record_node_env(output_path: &Path, topics_json: String) -> serde_yaml::Mapping {
+    let mut env_mapping = serde_yaml::Mapping::new();
+    env_mapping.insert(
+        serde_yaml::Value::String("DORA_RECORD_FILE".to_string()),
+        serde_yaml::Value::String(output_path.to_string_lossy().replace('$', "$$")),
+    );
+    env_mapping.insert(
+        serde_yaml::Value::String("DORA_RECORD_TOPICS".to_string()),
+        serde_yaml::Value::String(topics_json),
+    );
+    env_mapping
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1128,6 +1183,17 @@ mod tests {
             yaml.as_slice()
         );
         assert_eq!(decoded_descriptor(&env), yaml);
+    }
+
+    #[test]
+    fn record_file_env_escapes_dollar_for_env_expansion() {
+        let env = record_node_env(std::path::Path::new("rec$HOME.drec"), "{}".to_string());
+        let raw = env
+            .get(serde_yaml::Value::String("DORA_RECORD_FILE".to_string()))
+            .expect("DORA_RECORD_FILE must be set");
+        let parsed: dora_message::descriptor::EnvValue =
+            serde_yaml::from_value(raw.clone()).expect("escaped path must parse as EnvValue");
+        assert_eq!(parsed.to_string(), "rec$HOME.drec");
     }
 
     /// What the record node gets out of [`dora_recording::DESCRIPTOR_ENV`].
@@ -1395,6 +1461,60 @@ mod tests {
                 source: "camera".parse().unwrap(),
                 output: "image".parse().unwrap(),
             })
+        );
+    }
+
+    #[test]
+    fn record_descriptor_env_strips_per_node_user_configs() {
+        let raw_yaml = b"nodes:\n  - id: worker\n    path: ./worker\n    config:\n      token: hunter2-secret\n";
+        let descriptor: serde_yaml::Value = serde_yaml::from_slice(raw_yaml).unwrap();
+        let mut record_node = serde_yaml::Mapping::new();
+        record_node.insert(
+            serde_yaml::Value::String("id".into()),
+            serde_yaml::Value::String("__dora_record__".into()),
+        );
+        record_node.insert(
+            serde_yaml::Value::String("path".into()),
+            serde_yaml::Value::String("dora-record-node".into()),
+        );
+
+        let modified = descriptor_with_record_node(descriptor, record_node, raw_yaml).unwrap();
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&modified).unwrap();
+        let nodes = parsed["nodes"].as_sequence().unwrap();
+
+        // The original worker node keeps its `config:` block for private delivery.
+        assert_eq!(nodes[0]["config"]["token"].as_str(), Some("hunter2-secret"));
+
+        // The injected `__dora_record__` node's env must NOT carry `config:` in
+        // either the raw or deflate+base64 descriptor entries.
+        let env = nodes[1]["env"].as_mapping().unwrap();
+        if let Some(raw_env) = env
+            .get(serde_yaml::Value::String("DORA_RECORD_DESCRIPTOR".into()))
+            .and_then(|v| v.as_str())
+        {
+            assert!(
+                !raw_env.contains("hunter2-secret"),
+                "raw record descriptor env leaked node config: {raw_env}"
+            );
+        }
+        let b64 = env
+            .get(serde_yaml::Value::String(
+                "DORA_RECORD_DESCRIPTOR_DEFLATE_BASE64".into(),
+            ))
+            .and_then(|v| v.as_str())
+            .expect("compressed record descriptor env");
+        use base64::Engine;
+        use std::io::Read;
+        let compressed = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let mut decoded = String::new();
+        flate2::read::DeflateDecoder::new(&compressed[..])
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert!(
+            !decoded.contains("hunter2-secret"),
+            "compressed record descriptor env leaked node config: {decoded}"
         );
     }
 }

@@ -14,11 +14,11 @@ use std::{
 
 // reexport for compatibility
 pub use dora_message::descriptor::{
-    CoreNodeKind, CustomNode, DYNAMIC_SOURCE, Descriptor, Node, OperatorConfig, OperatorDefinition,
-    OperatorSource, PythonSource, RUNTIME_PYTHON, RUNTIME_SHARED_LIBRARY, RUNTIME_WASM,
-    ResolvedNode, RmwZenohCompatibility, Ros2BridgeConfig, Ros2Direction, Ros2QosConfig,
-    Ros2TopicConfig, Ros2TransportConfig, RuntimeNode, SHELL_SOURCE, SingleOperatorDefinition,
-    descriptor_for_display,
+    CoreNodeKind, CustomNode, DYNAMIC_SOURCE, Descriptor, Node, NodeUserConfig,
+    NodeUserConfigError, OperatorConfig, OperatorDefinition, OperatorSource, PythonSource,
+    RUNTIME_PYTHON, RUNTIME_SHARED_LIBRARY, RUNTIME_WASM, ResolvedNode, RmwZenohCompatibility,
+    Ros2BridgeConfig, Ros2Direction, Ros2QosConfig, Ros2TopicConfig, Ros2TransportConfig,
+    RuntimeNode, SHELL_SOURCE, SingleOperatorDefinition, descriptor_for_display,
 };
 pub use validate::ResolvedNodeExt;
 pub use visualize::collect_dora_timers;
@@ -27,9 +27,9 @@ mod classify;
 /// Lexically normalize a path (collapse `.` and resolve `..`) without touching
 /// the filesystem — the executable may not be built yet when this is called.
 ///
-/// Used to sanitize untrusted node paths before a containment check, so the
-/// two callers (module expansion and manifest injection) must collapse `..`
-/// identically; keeping a single implementation prevents them from drifting.
+/// Module expansion uses it to rewrite the paths inside a module, manifest
+/// injection to sanitize node paths before a containment check. Keeping a
+/// single implementation makes both collapse `..` identically.
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -325,6 +325,7 @@ pub fn resolve_aliases_and_set_defaults_in_topology(
         // `DataId::from` panic in the coordinator and the daemon.
         validate::check_operator_ids(&resolved_node)?;
         validate::check_runtime_operator_count(&resolved_node)?;
+        validate::check_node_user_config_size(&resolved_node)?;
         // Merge the dataflow-level `env` into the per-node `env`. Per-node keys
         // win on conflict so a node can override a shared default (e.g. global
         // `RUST_LOG=info` with one verbose node setting `RUST_LOG=debug`).
@@ -401,16 +402,13 @@ pub(crate) fn resolve_ros2_single_topic<'a>(
     let mut resolved = config.clone();
     resolved.topic = None;
     resolved.message_type = None;
-    resolved.topics = Some(vec![Ros2TopicConfig {
-        topic: topic.clone(),
-        message_type: message_type.clone(),
-        direction: config.direction.clone(),
-        output,
-        input,
-        // Per-topic QoS unset, so the topic inherits the bridge-level `qos`
-        // the single-topic form already carries.
-        qos: None,
-    }]);
+    // Per-topic QoS stays unset, so the topic inherits the bridge-level `qos`
+    // the single-topic form already carries.
+    let mut resolved_topic = Ros2TopicConfig::new(topic.clone(), message_type.clone());
+    resolved_topic.direction = config.direction.clone();
+    resolved_topic.output = output;
+    resolved_topic.input = input;
+    resolved.topics = Some(vec![resolved_topic]);
     Ok(Cow::Owned(resolved))
 }
 

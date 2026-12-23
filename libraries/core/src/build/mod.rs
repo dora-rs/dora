@@ -46,7 +46,7 @@ impl Builder {
             repo,
             commit_hash,
             subdir,
-            hub: _,
+            hub,
         }) = git
         {
             if let Some(subdir) = &subdir {
@@ -60,7 +60,7 @@ impl Builder {
                 prev_git,
                 &target_dir,
             )?;
-            Some((git_folder, subdir))
+            Some((git_folder, subdir, hub.is_some()))
         } else {
             None
         };
@@ -73,25 +73,34 @@ impl Builder {
         self,
         node: ResolvedNode,
         logger: &mut impl BuildLogger,
-        git_folder: Option<(GitFolder, Option<String>)>,
+        git_folder: Option<(GitFolder, Option<String>, bool)>,
     ) -> eyre::Result<BuiltNode> {
         logger.log_message(LogLevel::Debug, "building node").await;
         let python_env_dir;
         let node_working_dir = match &node.kind {
             CoreNodeKind::Custom(n) => {
                 let node_working_dir = match git_folder {
-                    Some((git_folder, subdir)) => {
+                    Some((git_folder, subdir, is_hub)) => {
                         let clone_dir = git_folder.prepare(logger).await?;
                         tracing::warn!(
                             "using git clone directory as working dir: \
                             this behavior is unstable and might change"
                         );
-                        match subdir {
+                        let dir = match subdir {
                             // monorepo node: build, env prep, and spawn root
                             // at `<clone>/<subdir>` (validated above)
                             Some(subdir) => confine_subdir(&clone_dir, &subdir)?,
                             None => clone_dir,
+                        };
+                        // Plain `git:` nodes cannot be schema-checked before
+                        // cloning (`hub:` nodes were already checked against
+                        // the index manifest before build). Validate any
+                        // `dora-node.yml` `config_schema` in the clone before
+                        // running the build command.
+                        if !is_hub {
+                            crate::manifest::inject::validate_cloned_git_node_config(&node, &dir)?;
                         }
+                        dir
                     }
                     None => self.base_working_dir,
                 };

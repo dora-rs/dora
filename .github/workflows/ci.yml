@@ -504,7 +504,10 @@ jobs:
       - name: Run daemon coordinator-reconnect E2E
         run: >
           cargo test -p dora-examples --test daemon-reconnect-e2e -- --test-threads=1
-        timeout-minutes: 15
+        # The two-daemon coordinator-restart case (#4515) added ~3 min: two
+        # daemons come up, the coordinator is killed and restarted on the same
+        # store, and the producer keeps emitting across the outage.
+        timeout-minutes: 20
       # Regression for #2938: a node added to a running *distributed*
       # dataflow used to hang forever in `Node()` init. Spawns a real
       # coordinator + two named daemons. Same `dora-examples` exclusion.
@@ -951,6 +954,6 @@ jobs:
           env-vars: ImageOS
           # Save only on `main`; PRs restore-only (see clippy job note).
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo install cargo-lichking
+      - run: cargo install cargo-lichking --locked --version 0.9.0
       - name: Check dependency licenses
         run: cargo lichking check

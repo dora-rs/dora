@@ -99,22 +99,26 @@ pub unsafe extern "C" fn dora_next_event(context: *mut c_void) -> *mut c_void {
 
 /// Reads out the type of the given event.
 ///
+/// A null event, which [`dora_next_event`] returns once all event streams
+/// are closed, reads as [`EventType::Stop`].
+///
 /// ## Safety
 ///
-/// The `event` argument must be a non-null dora event received through
+/// The `event` argument must be null or a dora event received through
 /// [`dora_next_event`]. The event must be still valid, i.e., not
 /// freed yet.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn read_dora_event_type(event: *const ()) -> EventType {
-    // SAFETY: per the `# Safety` contract, `event` is a non-null pointer to a
-    // live boxed `Event` from `dora_next_event`. The event is only read here,
-    // and `Event: Sync`, so concurrent reads from other threads are fine.
-    let event: &Event = unsafe { &*event.cast() };
+    // SAFETY: per the `# Safety` contract, `event` is null or points to a
+    // live boxed `Event` from `dora_next_event`; `as_ref` maps null to `None`.
+    // The event is only read here, and `Event: Sync`, so concurrent reads from
+    // other threads are fine.
+    let event: Option<&Event> = unsafe { event.cast::<Event>().as_ref() };
     match event {
-        Event::Stop(_) => EventType::Stop,
-        Event::Input { .. } => EventType::Input,
-        Event::InputClosed { .. } => EventType::InputClosed,
-        Event::Error(_) => EventType::Error,
+        None | Some(Event::Stop(_)) => EventType::Stop,
+        Some(Event::Input { .. }) => EventType::Input,
+        Some(Event::InputClosed { .. }) => EventType::InputClosed,
+        Some(Event::Error(_)) => EventType::Error,
         _ => EventType::Unknown,
     }
 }
@@ -133,11 +137,12 @@ pub enum EventType {
 /// Writes the `out_ptr` and `out_len` with the start pointer and length of the
 /// ID string of the input. The ID is guaranteed to be valid UTF-8.
 ///
-/// Writes a null pointer and length `0` if the given event is not an input event.
+/// Writes a null pointer and length `0` if the given event is null or not an
+/// input event.
 ///
 /// ## Safety
 ///
-/// - The `event` argument must be a non-null dora event received through
+/// - The `event` argument must be null or a dora event received through
 ///   [`dora_next_event`]. The event must be still valid, i.e., not
 ///   freed yet. The returned `out_ptr` must not be used after
 ///   freeing the `event`, since it points directly into the event's
@@ -155,11 +160,12 @@ pub unsafe extern "C" fn read_dora_input_id(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) {
-    // SAFETY: per the `# Safety` contract, `event` is a non-null pointer to a
-    // live boxed `Event` from `dora_next_event`; it is only read here.
-    let event: &Event = unsafe { &*event.cast() };
+    // SAFETY: per the `# Safety` contract, `event` is null or points to a
+    // live boxed `Event` from `dora_next_event`; `as_ref` maps null to `None`,
+    // and the event is only read here.
+    let event: Option<&Event> = unsafe { event.cast::<Event>().as_ref() };
     match event {
-        Event::Input { id, .. } => {
+        Some(Event::Input { id, .. }) => {
             let id = id.as_str().as_bytes();
             let ptr = id.as_ptr();
             let len = id.len();
@@ -187,8 +193,8 @@ pub unsafe extern "C" fn read_dora_input_id(
 /// input's data array. The data array is a raw byte array, whose format
 /// depends on the source operator/node.
 ///
-/// Writes a null pointer and length `0` if the given event is not an input event
-/// or when an input event has no associated data.
+/// Writes a null pointer and length `0` if the given event is null or not an
+/// input event, or when an input event has no associated data.
 ///
 /// The raw-byte C API can only expose `UInt8` (and empty `Null`) payloads.
 /// A payload of any other Arrow type (for example an `Int32`/`Float` array
@@ -200,7 +206,7 @@ pub unsafe extern "C" fn read_dora_input_id(
 ///
 /// ## Safety
 ///
-/// - The `event` argument must be a non-null dora event received through
+/// - The `event` argument must be null or a dora event received through
 ///   [`dora_next_event`]. The event must be still valid, i.e., not
 ///   freed yet. The returned `out_ptr` must not be used after
 ///   freeing the `event`, since it points directly into the event's
@@ -215,13 +221,14 @@ pub unsafe extern "C" fn read_dora_input_data(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) {
-    // SAFETY: per the `# Safety` contract, `event` is a non-null pointer to a
-    // live boxed `Event` from `dora_next_event`; it is only read here.
-    let event: &Event = unsafe { &*event.cast() };
+    // SAFETY: per the `# Safety` contract, `event` is null or points to a
+    // live boxed `Event` from `dora_next_event`; `as_ref` maps null to `None`,
+    // and the event is only read here.
+    let event: Option<&Event> = unsafe { event.cast::<Event>().as_ref() };
     match event {
         // The payload is decoded from a self-describing Arrow IPC stream, so the
         // type is read from the array itself.
-        Event::Input { data, .. } => match data.as_array().data_type() {
+        Some(Event::Input { data, .. }) => match data.as_array().data_type() {
             dora_node_api::arrow_v59::datatypes::DataType::UInt8 => {
                 // A zero-length payload carries no data. `values().as_ptr()`
                 // returns a non-null, dangling-but-aligned pointer for an empty
@@ -287,7 +294,7 @@ pub unsafe extern "C" fn read_dora_input_data(
 
 /// Reads out the timestamp of the given input event from metadata.
 ///
-/// Returns `0` if the given event is not an input event.
+/// Returns `0` if the given event is null or not an input event.
 ///
 /// The value is the hybrid logical clock timestamp in NTP64 format, **not**
 /// nanoseconds: a 32.32 fixed-point number whose upper 32 bits are whole
@@ -297,16 +304,17 @@ pub unsafe extern "C" fn read_dora_input_data(
 ///
 /// ## Safety
 ///
-/// The `event` argument must be a non-null dora event received through
+/// The `event` argument must be null or a dora event received through
 /// [`dora_next_event`]. The event must be still valid, i.e., not
 /// freed yet.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn read_dora_input_timestamp(event: *const ()) -> core::ffi::c_ulonglong {
-    // SAFETY: per the `# Safety` contract, `event` is a non-null pointer to a
-    // live boxed `Event` from `dora_next_event`; it is only read here.
-    let event: &Event = unsafe { &*event.cast() };
+    // SAFETY: per the `# Safety` contract, `event` is null or points to a
+    // live boxed `Event` from `dora_next_event`; `as_ref` maps null to `None`,
+    // and the event is only read here.
+    let event: Option<&Event> = unsafe { event.cast::<Event>().as_ref() };
     match event {
-        Event::Input { metadata, .. } => metadata.timestamp().get_time().as_u64(),
+        Some(Event::Input { metadata, .. }) => metadata.timestamp().get_time().as_u64(),
         _ => 0,
     }
 }
@@ -560,6 +568,38 @@ mod tests {
             free_dora_event(ptr::null_mut());
             free_dora_context(ptr::null_mut());
         }
+    }
+
+    /// `dora_next_event` returns NULL once all event streams are closed, so
+    /// a C loop that reads the event before checking for NULL passes NULL to
+    /// the readers. They must read it as end of stream (a `Stop` with no
+    /// input), not dereference it.
+    #[test]
+    fn readers_treat_a_null_event_as_end_of_stream() {
+        let event: *const () = ptr::null();
+        let sentinel: u8 = 0;
+        let mut out_ptr: *const u8 = &sentinel;
+        let mut out_len: usize = 42;
+        // SAFETY: a null event is allowed, and the out-pointers are live,
+        // aligned locals.
+        unsafe {
+            assert!(matches!(read_dora_event_type(event), EventType::Stop));
+            read_dora_input_id(event, &mut out_ptr, &mut out_len);
+        }
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
+
+        let mut out_ptr: *const u8 = &sentinel;
+        let mut out_len: usize = 42;
+        // SAFETY: as above.
+        unsafe {
+            read_dora_input_data(event, &mut out_ptr, &mut out_len);
+        }
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
+
+        // SAFETY: a null event is allowed.
+        assert_eq!(unsafe { read_dora_input_timestamp(event) }, 0);
     }
 
     /// Regression test for #2030: a non-UInt8 input (e.g. Int32 from another

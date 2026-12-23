@@ -9,7 +9,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 # The rclpy peers are shared with the Zenoh harness; they are RMW-agnostic.
 PEERS=/workspace/tests/ros2-zenoh/peers
 INTEROP_DOMAIN=${INTEROP_DOMAIN:-${DORA_ROS2_DDS_DOMAIN:-}}
-compose=(docker compose -f "$ROOT/${INTEROP_COMPOSE_FILE:-docker-compose.ros2-dds.yml}" --profile "$DISTRO" -p "$PROJECT")
+compose=(docker compose -f "$ROOT/${INTEROP_COMPOSE_FILE:-docker/docker-compose.ros2-dds.yml}" --profile "$DISTRO" -p "$PROJECT")
 
 log_dir="${INTEROP_ARTIFACTS:-${DORA_ROS2_DDS_ARTIFACTS:-}}/$RMW"
 mkdir -p "$log_dir"
