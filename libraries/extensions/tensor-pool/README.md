@@ -46,22 +46,30 @@ those are what the daemon half implements.
 
 ```python
 from dora import Node
-from dora_tensor_pool import get_tensor_info, tensor_from_info   # helpers, torch-only
+from dora_tensor_pool import tensor_from_info   # receiver-side helper, torch-only
 
 node = Node()
-pool_id = node.register_tensor_pool(get_tensor_info(tensor), device="cuda:0")
+pool_id = node.register_tensor_pool(tensor, device="cuda:0")
 node.send_output("frame", pool_id)          # hand the id along as normal data
 ...
-node.write_tensor_pool(pool_id, get_tensor_info(next_tensor))
+node.write_tensor_pool(pool_id, next_tensor)
 node.free_tensor_pool(pool_id)
 ```
+
+`register_tensor_pool` and `write_tensor_pool` take the source tensor itself:
+any CPU or CUDA tensor that supports DLPack (`__dlpack__`), such as a torch
+tensor or a numpy array. A non-contiguous torch tensor or numpy array is
+copied into a contiguous one first, as `get_tensor_info` did. They read its address, size, element type
+and device from the DLPack export, so no argument can make them read memory
+the tensor does not own. A dict from `get_tensor_info` is still accepted and
+read through its `"tensor"` entry; a dict with only a raw `"ptr"` is refused.
 
 Runnable dataflows are in [`examples/`](examples/), covering CPU↔CPU, CPU↔CUDA,
 CUDA↔CUDA and the negative lifecycle cases.
 
 ### GPU pool placement and write completion
 
-For a local CUDA receiver, `register_tensor_pool(info, device="cuda:N")`
+For a local CUDA receiver, `register_tensor_pool(tensor, device="cuda:N")`
 allocates the pool on that receiver device and exports that allocation's IPC
 handle. A CUDA writer on another device copies the complete payload into this
 pool with `cudaMemcpyPeer` when P2P is available. Same-device writes use DtoD;

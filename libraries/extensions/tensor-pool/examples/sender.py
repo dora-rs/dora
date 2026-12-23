@@ -9,7 +9,6 @@ import numpy as np
 import pyarrow as pa
 import torch
 from dora import Node
-from dora_tensor_pool import get_tensor_info
 
 SIZE = 15000 * 512
 MESSAGE_COUNT = int(os.getenv("message_num", "100"))
@@ -39,9 +38,8 @@ for i in range(MESSAGE_COUNT):
 
     if i == 0:
         print(f"Sender preview: {torch_tensor[:5]}")
-        tensor_info = get_tensor_info(torch_tensor)
         memory_pool_id = node.register_tensor_pool(
-            tensor_info, RECEIVER_DEVICE, machine=os.getenv("cross_machine")
+            torch_tensor, RECEIVER_DEVICE, machine=os.getenv("cross_machine")
         )
         if memory_pool_id is None:
             if os.getenv("cross_machine"):
@@ -63,10 +61,9 @@ for i in range(MESSAGE_COUNT):
         node.send_output("data", memory_pool_id, metadata)
         node.next()
     else:
-        tensor_info = get_tensor_info(torch_tensor)
         if SCENARIO == "write_after_free" and i == 1:
             node.free_tensor_pool(memory_pool_id)
-        node.write_tensor_pool(memory_pool_id, tensor_info)
+        node.write_tensor_pool(memory_pool_id, torch_tensor)
         node.send_output("data", pa.array([]), metadata)
         # Turn-based handshake: wait for the receiver's ack (it sends
         # next_require after consuming this frame) before writing the
