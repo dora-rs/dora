@@ -126,14 +126,14 @@ The module node's `inputs:` map wires parent outputs to module input ports. Exte
 
 Like a node's `path:`, a module path is relative to the file that references it, or absolute, and it can point anywhere. Dataflows in subfolders can share one `modules/` folder with `module: ../../modules/robot.yml`. The module's inner node paths are rewritten relative to the dataflow file's directory (`../../modules/...`). Inside a module referenced by an absolute path, they stay absolute.
 
-The path is expanded the same way as an `env:` value: `$VAR`, `${VAR}` and `${VAR:-default}` are replaced against the environment of the `dora` CLI that loads the dataflow, so one dataflow can pick between implementations of a role at start time:
+The path is expanded against the environment of the `dora` CLI that loads the dataflow: `$VAR`, `${VAR}` and `${VAR:-default}` are replaced, so one dataflow can pick between implementations of a role at start time:
 
 ```yaml
 - id: nav_stack
   module: modules/${NAV_IMPL:-navigation}.module.yml
 ```
 
-The expanded path then goes through the same resolution as a literal one: it is relative to the file that references it or absolute, and the module file must exist at the result.
+Only environment variables are expanded here. `$MODULE_DIR` and module `params:` are not substituted in a `module:` path, and a relative path already resolves against the file that references it. The expanded path then goes through the same resolution as a literal one: it is relative to the file that references it or absolute, and the module file must exist at the result.
 
 ## Parameters
 
