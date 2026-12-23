@@ -1,0 +1,12 @@
+# A source node (no `inputs:`) with `restart_policy: on-failure` must be
+# restarted until it exits cleanly (dora-rs/dora#4514).
+nodes:
+  - id: crashing-source
+    build: cargo build -p delayed-crash-node
+    path: ../../target/debug/delayed-crash-node
+    restart_policy: on-failure
+    max_restarts: 5
+    env:
+      DORA_TEST_MARKER_FILE: /tmp/dora-on-failure-source.log
+      DORA_TEST_CRASH_AFTER_MS: "100"
+      DORA_TEST_EXIT_ON_INCARCATION: "3"
