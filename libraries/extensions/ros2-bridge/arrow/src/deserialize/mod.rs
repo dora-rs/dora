@@ -1,4 +1,4 @@
-use super::{DUMMY_STRUCT_NAME, TypeInfo};
+use super::{DUMMY_STRUCT_NAME, TypeInfo, serialize::string_bound};
 use arrow::{
     array::{ArrayData, StructArray, make_array},
     datatypes::{DataType, Field},
@@ -195,10 +195,10 @@ impl<'de> serde::de::Visitor<'de> for StructVisitor<'_> {
                     dora_ros2_bridge_msg_gen::types::primitives::NestableType::GenericString(t) => {
                         match t {
                             dora_ros2_bridge_msg_gen::types::primitives::GenericString::String | dora_ros2_bridge_msg_gen::types::primitives::GenericString::BoundedString(_)=> {
-                                data.next_element_seed(string::StringDeserializer)?
+                                data.next_element_seed(string::StringDeserializer(string_bound(t)))?
                             },
                             dora_ros2_bridge_msg_gen::types::primitives::GenericString::WString | dora_ros2_bridge_msg_gen::types::primitives::GenericString::BoundedWString(_) => {
-                                data.next_element_seed(string::WStringDeserializer)?
+                                data.next_element_seed(string::WStringDeserializer(string_bound(t)))?
                             },
                         }
                     }
@@ -210,7 +210,11 @@ impl<'de> serde::de::Visitor<'de> for StructVisitor<'_> {
                     data.next_element_seed(sequence::SequenceDeserializer{item_type: &s.value_type, type_info: self.type_info})?
                 },
                 dora_ros2_bridge_msg_gen::types::MemberType::BoundedSequence(s) => {
-                    data.next_element_seed(sequence::SequenceDeserializer{ item_type: &s.value_type, type_info: self.type_info})?
+                    let value = data.next_element_seed(sequence::SequenceDeserializer{ item_type: &s.value_type, type_info: self.type_info})?;
+                    if let Some(value) = &value {
+                        check_sequence_bound(value, s.max_size, &member.name)?;
+                    }
+                    value
                 },
             };
 
@@ -239,6 +243,24 @@ impl<'de> serde::de::Visitor<'de> for StructVisitor<'_> {
 
         Ok(struct_array.into())
     }
+}
+
+/// Rejects a received `T[<=N]` field with more than `N` elements: the
+/// serializer refuses to publish one, so only a malformed or hostile sample
+/// can carry it.
+fn check_sequence_bound<E: serde::de::Error>(
+    value: &ArrayData,
+    max: usize,
+    member: &str,
+) -> Result<(), E> {
+    // `value` is a one-row list; its child holds the sequence elements.
+    let len = value.child_data().first().map_or(0, ArrayData::len);
+    if len > max {
+        return Err(error(format!(
+            "received sequence {member} of {len} elements exceeds its bound of {max}"
+        )));
+    }
+    Ok(())
 }
 
 fn error<E, T>(e: T) -> E
@@ -437,5 +459,99 @@ mod tests {
             .unwrap()
             .as_primitive::<arrow::datatypes::Int32Type>();
         assert_eq!(x.value(0), 7);
+    }
+
+    /// Decodes CDR `bytes` as a `test_pkg/Bounded` message with one member `v`.
+    fn decode_one_member(r#type: MemberType, bytes: &[u8]) -> Result<ArrayData, String> {
+        let message = Message {
+            package: "test_pkg".to_string(),
+            name: "Bounded".to_string(),
+            members: vec![member("v", r#type)],
+            constants: vec![],
+        };
+        let package = HashMap::from([("Bounded".to_string(), message)]);
+        let type_info = TypeInfo {
+            package_name: Cow::Borrowed("test_pkg"),
+            message_name: Cow::Borrowed("Bounded"),
+            messages: Arc::new(HashMap::from([("test_pkg".to_string(), package)])),
+        };
+        let seed = StructDeserializer::new(Cow::Owned(type_info));
+        let mut deserializer = cdr_encoding::CdrDeserializer::<LittleEndian>::new(bytes);
+        serde::de::DeserializeSeed::deserialize(seed, &mut deserializer).map_err(|e| e.to_string())
+    }
+
+    /// CDR of an `int32[]` holding `values`.
+    fn cdr_i32_sequence(values: &[i32]) -> Vec<u8> {
+        let mut bytes = (values.len() as u32).to_le_bytes().to_vec();
+        for v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// CDR of a `string`: length with the NUL, the bytes, the NUL.
+    fn cdr_string(s: &str) -> Vec<u8> {
+        let mut bytes = (s.len() as u32 + 1).to_le_bytes().to_vec();
+        bytes.extend_from_slice(s.as_bytes());
+        bytes.push(0);
+        bytes
+    }
+
+    #[test]
+    fn a_received_bounded_sequence_longer_than_its_bound_is_rejected() {
+        use dora_ros2_bridge_msg_gen::types::sequences::BoundedSequence;
+        let int32_upto_2 = || {
+            MemberType::BoundedSequence(BoundedSequence {
+                value_type: NestableType::BasicType(BasicType::I32),
+                max_size: 2,
+            })
+        };
+
+        decode_one_member(int32_upto_2(), &cdr_i32_sequence(&[1, 2]))
+            .expect("a sequence at its bound must decode");
+        let err = decode_one_member(int32_upto_2(), &cdr_i32_sequence(&[1, 2, 3]))
+            .expect_err("a sequence past its bound must be rejected");
+        assert!(err.contains("exceeds its bound of 2"), "{err}");
+    }
+
+    #[test]
+    fn a_received_bounded_string_longer_than_its_bound_is_rejected() {
+        use dora_ros2_bridge_msg_gen::types::primitives::GenericString;
+        let string_upto_3 = || {
+            MemberType::NestableType(NestableType::GenericString(GenericString::BoundedString(3)))
+        };
+
+        decode_one_member(string_upto_3(), &cdr_string("abc"))
+            .expect("a string at its bound must decode");
+        let err = decode_one_member(string_upto_3(), &cdr_string("abcd"))
+            .expect_err("a string past its bound must be rejected");
+        assert!(err.contains("exceeds its bound of 3"), "{err}");
+    }
+
+    #[test]
+    fn a_received_element_of_a_bounded_string_sequence_is_bound_checked() {
+        use dora_ros2_bridge_msg_gen::types::primitives::GenericString;
+        let strings_upto_3 = || {
+            MemberType::Sequence(Sequence {
+                value_type: NestableType::GenericString(GenericString::BoundedString(3)),
+            })
+        };
+        let cdr_strings = |items: &[&str]| {
+            let mut bytes = (items.len() as u32).to_le_bytes().to_vec();
+            for item in items {
+                // Each string length prefix is 4-byte aligned.
+                while !bytes.len().is_multiple_of(4) {
+                    bytes.push(0);
+                }
+                bytes.extend_from_slice(&cdr_string(item));
+            }
+            bytes
+        };
+
+        decode_one_member(strings_upto_3(), &cdr_strings(&["ab", "abc"]))
+            .expect("elements at their bound must decode");
+        let err = decode_one_member(strings_upto_3(), &cdr_strings(&["ab", "abcd"]))
+            .expect_err("an element past its bound must be rejected");
+        assert!(err.contains("exceeds its bound of 3"), "{err}");
     }
 }

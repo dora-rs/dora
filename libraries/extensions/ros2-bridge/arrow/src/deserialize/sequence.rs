@@ -10,9 +10,9 @@ use dora_ros2_bridge_msg_gen::types::primitives::{self, BasicType, NestableType}
 use serde::Deserialize;
 use std::{borrow::Cow, ops::Deref, sync::Arc};
 
-use crate::TypeInfo;
+use crate::{TypeInfo, serialize::string_bound};
 
-use super::{StructDeserializer, error};
+use super::{StructDeserializer, error, string::check_bound};
 
 /// Maximum number of elements allowed in a deserialized sequence.
 /// This prevents unbounded allocations from malformed CDR packets.
@@ -171,6 +171,7 @@ impl<'de> serde::de::Visitor<'de> for SequenceVisitor<'_> {
                                 "string sequence exceeds maximum of {MAX_SEQUENCE_ELEMENTS} elements"
                             )));
                         }
+                        check_bound("string", value.len(), string_bound(t))?;
                         array.append_value(value);
                     }
                     let mut list = ListBuilder::new(array);
@@ -188,6 +189,7 @@ impl<'de> serde::de::Visitor<'de> for SequenceVisitor<'_> {
                                 "wstring sequence exceeds maximum of {MAX_SEQUENCE_ELEMENTS} elements"
                             )));
                         }
+                        check_bound("wstring", u16_vec.len(), string_bound(t))?;
                         let utf8 =
                             String::from_utf16(&u16_vec).map_err(serde::de::Error::custom)?;
                         array.append_value(utf8);

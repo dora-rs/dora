@@ -1,7 +1,8 @@
 use arrow::array::{ArrayData, StringBuilder};
 use core::fmt;
 
-pub struct StringDeserializer;
+/// Carries the `N` of a `string<=N>` field, `None` for an unbounded `string`.
+pub struct StringDeserializer(pub Option<usize>);
 
 impl<'de> serde::de::DeserializeSeed<'de> for StringDeserializer {
     type Value = ArrayData;
@@ -10,12 +11,12 @@ impl<'de> serde::de::DeserializeSeed<'de> for StringDeserializer {
     where
         D: serde::Deserializer<'de>,
     {
-        deserializer.deserialize_str(StringVisitor)
+        deserializer.deserialize_str(StringVisitor(self.0))
     }
 }
 
 /// Based on https://docs.rs/serde_yaml/0.9.22/src/serde_yaml/value/de.rs.html#14-121
-struct StringVisitor;
+struct StringVisitor(Option<usize>);
 
 impl serde::de::Visitor<'_> for StringVisitor {
     type Value = ArrayData;
@@ -28,6 +29,7 @@ impl serde::de::Visitor<'_> for StringVisitor {
     where
         E: serde::de::Error,
     {
+        check_bound("string", s.len(), self.0)?;
         let mut array = StringBuilder::new();
         array.append_value(s);
         Ok(array.finish().into())
@@ -37,6 +39,7 @@ impl serde::de::Visitor<'_> for StringVisitor {
     where
         E: serde::de::Error,
     {
+        check_bound("string", s.len(), self.0)?;
         let mut array = StringBuilder::new();
         array.append_value(s);
         Ok(array.finish().into())
@@ -47,7 +50,9 @@ impl serde::de::Visitor<'_> for StringVisitor {
 ///
 /// WStrings are serialized as `Vec<u16>` in CDR. We deserialize the u16
 /// sequence, convert to UTF-8, and store as a regular Arrow StringArray.
-pub struct WStringDeserializer;
+///
+/// Carries the `N` of a `wstring<=N>` field, `None` for an unbounded `wstring`.
+pub struct WStringDeserializer(pub Option<usize>);
 
 impl<'de> serde::de::DeserializeSeed<'de> for WStringDeserializer {
     type Value = ArrayData;
@@ -56,11 +61,11 @@ impl<'de> serde::de::DeserializeSeed<'de> for WStringDeserializer {
     where
         D: serde::Deserializer<'de>,
     {
-        deserializer.deserialize_seq(WStringVisitor)
+        deserializer.deserialize_seq(WStringVisitor(self.0))
     }
 }
 
-struct WStringVisitor;
+struct WStringVisitor(Option<usize>);
 
 impl<'de> serde::de::Visitor<'de> for WStringVisitor {
     type Value = ArrayData;
@@ -87,10 +92,27 @@ impl<'de> serde::de::Visitor<'de> for WStringVisitor {
             }
             u16_buf.push(value);
         }
+        check_bound("wstring", u16_buf.len(), self.0)?;
         let utf8 = String::from_utf16(&u16_buf).map_err(serde::de::Error::custom)?;
         let mut array = StringBuilder::new();
         array.append_value(utf8);
         Ok(array.finish().into())
+    }
+}
+
+/// Rejects a received `string<=N>` longer than `N` bytes or `wstring<=N>`
+/// longer than `N` UTF-16 code units, the same bounds the serializer enforces
+/// before publishing.
+pub(super) fn check_bound<E: serde::de::Error>(
+    kind: &str,
+    len: usize,
+    bound: Option<usize>,
+) -> Result<(), E> {
+    match bound {
+        Some(max) if len > max => Err(E::custom(format!(
+            "received {kind} of length {len} exceeds its bound of {max}"
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -123,10 +145,22 @@ mod tests {
     fn wstring_roundtrips() {
         // UTF-16 code units for "hi".
         let seq = U16Seq([104u16, 105].into_iter());
-        let data = WStringVisitor.visit_seq(seq).expect("valid wstring");
+        let data = WStringVisitor(None).visit_seq(seq).expect("valid wstring");
         let array = StringArray::from(data);
         assert_eq!(array.len(), 1);
         assert_eq!(array.value(0), "hi");
+    }
+
+    #[test]
+    fn a_wstring_longer_than_its_bound_is_rejected() {
+        // "hi" is two UTF-16 code units.
+        WStringVisitor(Some(2))
+            .visit_seq(U16Seq([104u16, 105].into_iter()))
+            .expect("a wstring at its bound must decode");
+        let err = WStringVisitor(Some(1))
+            .visit_seq(U16Seq([104u16, 105].into_iter()))
+            .expect_err("a wstring past its bound must be rejected");
+        assert!(err.to_string().contains("exceeds its bound of 1"), "{err}");
     }
 
     #[test]
@@ -135,7 +169,7 @@ mod tests {
         // One code unit past the cap; the iterator is lazy so nothing is
         // allocated beyond the cap before the guard fires.
         let seq = U16Seq(std::iter::repeat_n(b'a' as u16, MAX_SEQUENCE_ELEMENTS + 1));
-        let err = WStringVisitor
+        let err = WStringVisitor(None)
             .visit_seq(seq)
             .expect_err("wstring past the element cap must be rejected");
         assert!(
