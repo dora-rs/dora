@@ -1650,9 +1650,7 @@ impl DoraNode {
         // it — avoids rebuilding the layout + IPC headers for the length query.
         let prepared = ipc_encode::PreparedUint8Ipc::new(data_len)
             .map_err(|e| NodeError::Output(format!("Arrow IPC encode: {e}")))?;
-        let mut sample = self
-            .sample_allocator
-            .allocate_for_path(prepared.byte_len(), self.output_direct_ready(&output_id))?;
+        let mut sample = self.allocate_data_sample_for_output(&output_id, prepared.byte_len())?;
         let offset = prepared
             .encode_header_into(&mut sample)
             .map_err(|e| NodeError::Output(format!("Arrow IPC encode: {e}")))?;
@@ -2683,9 +2681,29 @@ impl DoraNode {
 
     /// Allocates a [`DataSample`] of the specified size.
     ///
-    /// See [`SampleAllocator::allocate`] for the allocation strategy.
+    /// See [`SampleAllocator::allocate`] for the allocation strategy. This
+    /// assumes the direct zenoh path; when the output id is known, prefer
+    /// [`allocate_data_sample_for_output`](Self::allocate_data_sample_for_output).
     pub fn allocate_data_sample(&mut self, data_len: usize) -> NodeResult<DataSample> {
         self.sample_allocator.allocate(data_len)
+    }
+
+    /// Allocates a [`DataSample`] for a send on `output_id`, sized and placed
+    /// for that output's delivery path.
+    ///
+    /// Unlike [`allocate_data_sample`](Self::allocate_data_sample), which
+    /// assumes the direct zenoh path, an output pinned to the daemon path (a
+    /// `backpressure` or cross-machine consumer, or a startup handshake that
+    /// did not finish) gets a heap buffer: a shared-memory one would only be
+    /// copied out again and would take pool space from the direct outputs.
+    /// Prefer this whenever the output id is known up front.
+    pub fn allocate_data_sample_for_output(
+        &mut self,
+        output_id: &DataId,
+        data_len: usize,
+    ) -> NodeResult<DataSample> {
+        self.sample_allocator
+            .allocate_for_output(output_id, data_len)
     }
 
     /// A handle for building output samples off this node's thread.
@@ -3179,6 +3197,18 @@ impl SampleAllocator {
         Ok(self
             .try_allocate_shm(data_len, direct)
             .unwrap_or_else(|| AVec::__from_elem(128, 0, data_len).into()))
+    }
+
+    /// [`allocate`](Self::allocate) for a sample sent under `output_id`, on
+    /// that output's delivery path (see [`output_is_direct`](Self::output_is_direct)
+    /// and [`allocate_for_path`](Self::allocate_for_path)). Backs
+    /// [`DoraNode::allocate_data_sample_for_output`].
+    pub(crate) fn allocate_for_output(
+        &self,
+        output_id: &DataId,
+        data_len: usize,
+    ) -> NodeResult<DataSample> {
+        self.allocate_for_path(data_len, self.output_is_direct(output_id))
     }
 
     /// The shared-memory half of [`allocate_for_path`](Self::allocate_for_path):
@@ -5323,6 +5353,18 @@ mod operator_boundary_tests {
         let frozen = encode("op/frozen");
         assert!(!is_shm(&frozen.sample));
         assert_eq!(frozen.as_bytes(), direct.as_bytes());
+
+        // Raw per-output allocation (Python's `send_output_raw`, #4542)
+        // follows the same path choice: only a ready direct output gets SHM.
+        let alloc = |id: &str| {
+            node_allocator
+                .allocate_for_output(&DataId::from(id.to_owned()), len)
+                .unwrap()
+        };
+        assert!(is_shm(&alloc("op/direct")));
+        assert!(!is_shm(&alloc("op/frozen")));
+        assert!(!is_shm(&alloc("op/pinned")));
+        assert_eq!(alloc("op/frozen").len(), len);
     }
 
     /// The path choice itself needs no SHM provider, so it is checked on every
