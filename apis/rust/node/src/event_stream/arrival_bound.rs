@@ -11,6 +11,10 @@
 //! is counted as a drop by whichever side releases it: the list here or the
 //! scheduler's eviction.
 //!
+//! A released message still sits in the channel or the queue until the node
+//! skips it, so the stream keeps a count of them (see `Slot`) to tell whether
+//! anything deliverable is left (`EventStream::is_empty`).
+//!
 //! Nothing is released once `Stop` or `AllInputsClosed` is in the channel. The
 //! node reads nothing that arrives after either, so a message behind it must
 //! not release one ahead of it.
@@ -18,8 +22,8 @@
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Mutex, MutexGuard, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -32,7 +36,33 @@ use dora_message::{
 
 use super::should_warn_drop;
 
-type Slot = Mutex<Option<ArrayData>>;
+/// The payload of a waiting message, or `None` once it was taken for
+/// delivery or released.
+#[derive(Debug)]
+pub(crate) struct Slot {
+    data: Mutex<Option<ArrayData>>,
+    /// Set when the bound releases the payload: the stream's count of released
+    /// messages still waiting, which this slot leaves when it is dropped, i.e.
+    /// when the node skips or evicts its message.
+    released: OnceLock<Arc<AtomicUsize>>,
+}
+
+impl Slot {
+    fn new(data: ArrayData) -> Self {
+        Self {
+            data: Mutex::new(Some(data)),
+            released: OnceLock::new(),
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Some(released) = self.released.get() {
+            released.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -54,7 +84,7 @@ impl ZenohPayload {
     /// Returns `None` if the bound already did.
     pub(crate) fn settle(self) -> Option<Self> {
         match self {
-            Self::Waiting(slot) => lock(&slot).take().map(Self::Settled),
+            Self::Waiting(slot) => lock(&slot.data).take().map(Self::Settled),
             settled => Some(settled),
         }
     }
@@ -62,7 +92,7 @@ impl ZenohPayload {
     /// The data, or `None` if the bound released it.
     pub(crate) fn data(&self) -> Option<ArrayData> {
         match self {
-            Self::Waiting(slot) => lock(slot).clone(),
+            Self::Waiting(slot) => lock(&slot.data).clone(),
             Self::Settled(data) => Some(data.clone()),
         }
     }
@@ -91,6 +121,8 @@ pub(crate) struct ArrivalBound {
     /// Set by the event thread just before it puts `Stop` or `AllInputsClosed`
     /// in the channel.
     stop_enqueued: Arc<AtomicBool>,
+    /// The stream's count of released messages that are still waiting.
+    released: Arc<AtomicUsize>,
 }
 
 impl ArrivalBound {
@@ -101,6 +133,7 @@ impl ArrivalBound {
         input: &Input,
         dropped: Arc<AtomicU64>,
         stop_enqueued: Arc<AtomicBool>,
+        released: Arc<AtomicUsize>,
     ) -> Option<Self> {
         let policy = input.queue_policy.unwrap_or_default();
         (policy == QueuePolicy::DropOldest).then(|| Self {
@@ -113,6 +146,7 @@ impl ArrivalBound {
             waiting: Mutex::default(),
             dropped,
             stop_enqueued,
+            released,
         })
     }
 
@@ -126,7 +160,7 @@ impl ArrivalBound {
         if carries_pattern_correlation(&metadata.parameters) {
             return (ZenohPayload::Settled(data), None);
         }
-        let slot = Arc::new(Mutex::new(Some(data)));
+        let slot = Arc::new(Slot::new(data));
         let waiting = Waiting(Arc::downgrade(&slot));
         (ZenohPayload::Waiting(slot), Some(waiting))
     }
@@ -152,7 +186,16 @@ impl ArrivalBound {
                 && waiting
                     .pop_front()
                     .and_then(|slot| slot.upgrade())
-                    .is_some_and(|slot| lock(&slot).take().is_some())
+                    .is_some_and(|slot| {
+                        let released = lock(&slot.data).take().is_some();
+                        if released {
+                            // Counted while `slot` is held here, so its drop
+                            // can't take it out of the count first.
+                            let _ = slot.released.set(self.released.clone());
+                            self.released.fetch_add(1, Ordering::Release);
+                        }
+                        released
+                    })
         };
         if released {
             let drops = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
@@ -211,9 +254,14 @@ mod tests {
     #[test]
     fn releases_the_oldest_waiting_payloads_beyond_queue_size() {
         let dropped = Arc::new(AtomicU64::new(0));
-        let bound =
-            ArrivalBound::for_input("cam".into(), &input(2), dropped.clone(), Arc::default())
-                .unwrap();
+        let bound = ArrivalBound::for_input(
+            "cam".into(),
+            &input(2),
+            dropped.clone(),
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
 
         let settled = send(&bound, 1, MetadataParameters::new()).settle().unwrap();
         let waiting: Vec<_> = (2..=5)
@@ -228,14 +276,44 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 2);
     }
 
+    /// A released payload stays in the stream's count until its message is
+    /// dropped, i.e. skipped or evicted by the node.
+    #[test]
+    fn counts_released_payloads_until_their_message_is_dropped() {
+        let released = Arc::new(AtomicUsize::new(0));
+        let bound = ArrivalBound::for_input(
+            "cam".into(),
+            &input(1),
+            Arc::default(),
+            Arc::default(),
+            released.clone(),
+        )
+        .unwrap();
+
+        let first = send(&bound, 1, MetadataParameters::new());
+        assert_eq!(released.load(Ordering::Acquire), 0);
+        let second = send(&bound, 2, MetadataParameters::new());
+        assert_eq!(released.load(Ordering::Acquire), 1);
+
+        assert_eq!(value(second), Some(2));
+        assert_eq!(released.load(Ordering::Acquire), 1);
+        assert_eq!(value(first), None);
+        assert_eq!(released.load(Ordering::Acquire), 0);
+    }
+
     /// A service or action message is never released and doesn't count toward
     /// the cap.
     #[test]
     fn keeps_correlated_messages() {
         let dropped = Arc::new(AtomicU64::new(0));
-        let bound =
-            ArrivalBound::for_input("srv".into(), &input(1), dropped.clone(), Arc::default())
-                .unwrap();
+        let bound = ArrivalBound::for_input(
+            "srv".into(),
+            &input(1),
+            dropped.clone(),
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
         let mut params = MetadataParameters::new();
         params.insert(
             dora_message::metadata::REQUEST_ID.into(),
@@ -260,7 +338,14 @@ mod tests {
             serde_yaml::from_str("source: a/out\nqueue_size: 1\nqueue_policy: backpressure\n")
                 .unwrap();
         assert!(
-            ArrivalBound::for_input("cmd".into(), &input, Arc::default(), Arc::default()).is_none()
+            ArrivalBound::for_input(
+                "cmd".into(),
+                &input,
+                Arc::default(),
+                Arc::default(),
+                Arc::default()
+            )
+            .is_none()
         );
     }
 }
