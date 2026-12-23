@@ -553,7 +553,21 @@ spawn_dataflow [INFO 1.234s] {build_id="abc", session_id="def"}
 - **Performance analysis** -- identify slow spans in dataflow lifecycle operations
 - **Deployment troubleshooting** -- understand the sequence and timing of coordinator operations
 
-For full distributed tracing across daemons and nodes, set `DORA_OTLP_ENDPOINT` and use an OTLP-compatible backend.
+### Distributed Tracing & AI Pipeline Profiling (OTLP + Jaeger)
+
+For end-to-end distributed tracing across daemons, operator runtimes, and multi-stage AI pipelines (for example `camera -> vision -> embedding -> llm`), set `DORA_OTLP_ENDPOINT` to an OTLP gRPC collector such as Jaeger:
+
+```bash
+# 1. Start Jaeger with OTLP gRPC (4317) and UI (16686)
+docker run -d --name jaeger -p 4317:4317 -p 16686:16686 jaegertracing/all-in-one:latest
+
+# 2. Run your dataflow with OTLP export enabled
+DORA_OTLP_ENDPOINT=http://localhost:4317 dora run examples/python-operator-dataflow/dataflow_llm.yml
+```
+
+- **Propagating trace context across Python nodes**: Pass `metadata=event["metadata"]` to `node.send_output(...)` so Dora's `open_telemetry_context` (`traceparent` / `tracestate`) links downstream stages into the same trace.
+- **Rust nodes**: Call `dora_node_api::init_tracing(...)` at startup; `DoraNode::send_output` automatically injects the active OpenTelemetry context when `open_telemetry_context` is not already set.
+- **Reading the waterfall**: Open `http://localhost:16686`, select a service (`dora-daemon`, node ID, or operator runtime), and compare per-node `on_event` / inference span durations against inter-node hop gaps to pinpoint bottlenecks.
 
 ---
 
