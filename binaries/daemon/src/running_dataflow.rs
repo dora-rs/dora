@@ -636,6 +636,52 @@ impl RunningDataflow {
         self.dropped_event_streams.remove(node_id);
     }
 
+    /// [`forget_node_bookkeeping`](Self::forget_node_bookkeeping) for the
+    /// `ReplaceNode` commit, which keeps the node's circuit-broken inputs.
+    ///
+    /// A `broken_inputs` entry records that an input's producer is still
+    /// alive but went quiet past its `input_timeout`. That is dataflow-level
+    /// state about the edge, like `open_inputs` (which the replacement also
+    /// keeps), and the replacement's edges are validated identical. Dropping
+    /// it left the input neither open nor broken: the replacement was sent
+    /// `AllInputsClosed` on subscribe if that was its last data input, and
+    /// when the producer resumed, nothing re-opened the input, so the
+    /// replacement never received `InputRecovered` or another message on it.
+    ///
+    /// The breaker itself belongs to the definition, so it follows
+    /// `new_inputs`: an input the replacement still gives an `input_timeout`
+    /// stays broken and recovers with the new timeout, and one it no longer
+    /// does is open again, since its producer never finished.
+    pub(crate) fn forget_replaced_node_bookkeeping(
+        &mut self,
+        node_id: &NodeId,
+        new_inputs: &BTreeMap<DataId, Input>,
+    ) {
+        let broken: Vec<DataId> = self
+            .broken_inputs
+            .keys()
+            .filter(|(node, _)| node == node_id)
+            .map(|(_, input_id)| input_id.clone())
+            .collect();
+        self.forget_node_bookkeeping(node_id);
+        for input_id in broken {
+            match new_inputs.get(&input_id).and_then(|i| i.input_timeout) {
+                Some(timeout) => {
+                    self.broken_inputs.insert(
+                        (node_id.clone(), input_id),
+                        Duration::from_secs_f64(timeout),
+                    );
+                }
+                None => {
+                    self.open_inputs
+                        .entry(node_id.clone())
+                        .or_default()
+                        .insert(input_id);
+                }
+            }
+        }
+    }
+
     /// Record that a node deliberately dropped its daemon event stream on
     /// normal shutdown (`EventStreamDropped`): remove its send channel and mark
     /// it so an upstream still producing to it — while its `running_nodes`
