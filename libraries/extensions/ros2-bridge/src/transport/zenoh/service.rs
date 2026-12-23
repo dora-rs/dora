@@ -46,6 +46,17 @@ pub enum ServiceError {
     Zenoh(String),
 }
 
+/// The error reply a server sends to a request it has no room for.
+pub const QUEUE_FULL_REPLY: &str = "service request queue full";
+
+impl ServiceError {
+    /// The server had no room for the request: it was not handled, so the
+    /// same request can be sent again later.
+    pub fn is_queue_full(&self) -> bool {
+        matches!(self, ServiceError::Remote(message) if message == QUEUE_FULL_REPLY)
+    }
+}
+
 pub fn request_id_from_attachment(bytes: Option<&[u8]>) -> Result<RequestId, ServiceError> {
     let attachment = Attachment::decode(bytes.ok_or(ServiceError::MalformedAttachment)?)
         .map_err(|_| ServiceError::MalformedAttachment)?;
@@ -154,15 +165,33 @@ impl RawServiceServer {
                 match (id, payload) {
                     (Ok(id), Some(payload)) => {
                         let request = ServiceRequest { id, payload };
+                        // `query` is a handle: this clone and the one in
+                        // `pending` answer the same query.
                         let inserted = callback_pending
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())
-                            .insert(id, query, elapsed(origin));
-                        if inserted.is_ok() && sender.try_send(request).is_err() {
-                            let _ = callback_pending
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .take(id, elapsed(origin));
+                            .insert(id, query.clone(), elapsed(origin));
+                        let full = match inserted {
+                            Ok(()) => match sender.try_send(request) {
+                                Ok(()) => false,
+                                Err(error) => {
+                                    let _ = callback_pending
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner())
+                                        .take(id, elapsed(origin));
+                                    // `Disconnected` only while the server is
+                                    // being dropped: not a full queue, so no
+                                    // "queue full" reply.
+                                    matches!(error, flume::TrySendError::Full(_))
+                                }
+                            },
+                            Err(ServiceError::PendingLimit { .. }) => true,
+                            // A repeated id is dropped without a reply, so
+                            // the pending request keeps its answer.
+                            Err(_) => false,
+                        };
+                        if full {
+                            let _ = query.reply_err(QUEUE_FULL_REPLY).wait();
                         }
                     }
                     _ => {
