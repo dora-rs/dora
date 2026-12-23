@@ -28,7 +28,7 @@ use dora_ros2_bridge::transport::dds;
 use dora_ros2_bridge::transport::diagnostics::{DdsDiagnostics, Role};
 use dora_ros2_bridge::transport::zenoh::{
     Context as ZenohContext, ContextOptions as ZenohContextOptions,
-    compatibility::{TypeDescriptionResolver, resolve_action, resolve_message, resolve_service},
+    compatibility::{TypeDescriptionResolver, resolve_message, resolve_service},
     keyexpr::{DataKey, TopicToken},
     pubsub::{NodePublisher, NodeSubscription, PubSubError},
     qos::ZenohQosMapping,
@@ -227,15 +227,8 @@ fn run_zenoh_topic_mode(
     for topic in resolve_topics(config)? {
         let (package, message_name) = parse_type_str(&topic.message_type)?;
         let identity = resolve_message(compatibility, &package, &message_name, &resolver)?;
-        let name = zenoh_ros2_name(&topic.topic)?;
-        let key = DataKey::new(domain_id, &name, &identity)?;
         let qos = topic.qos.as_ref().unwrap_or(&config.qos).to_neutral_qos();
-        let token = TopicToken {
-            name,
-            type_name: identity.dds_name.clone(),
-            type_hash: identity.key_hash_component(),
-            qos: ZenohQosMapping::from_ros_qos(&qos).to_string(),
-        };
+        let (key, token) = zenoh_endpoint(domain_id, &topic.topic, &identity, &qos)?;
         let type_info = TypeInfo {
             package_name: Cow::Owned(package),
             message_name: Cow::Owned(message_name),
@@ -327,7 +320,7 @@ fn run_zenoh_service_mode(
     let Ros2TransportConfig::Zenoh { compatibility, .. } = config.transport else {
         unreachable!()
     };
-    let name = zenoh_ros2_name(config.service.as_deref().context("service name required")?)?;
+    let name = config.service.as_deref().context("service name required")?;
     let (package, service_name) = parse_type_str(
         config
             .service_type
@@ -341,14 +334,8 @@ fn run_zenoh_service_mode(
         &TypeDescriptionResolver::from_ament_prefix_path(),
     )?;
     let domain_id = parse_ros_domain_id(std::env::var("ROS_DOMAIN_ID").ok().as_deref());
-    let key = DataKey::new(domain_id, &name, &identity)?;
     let qos = config.qos.to_neutral_qos();
-    let token = TopicToken {
-        name,
-        type_name: identity.dds_name.clone(),
-        type_hash: identity.key_hash_component(),
-        qos: ZenohQosMapping::from_ros_qos(&qos).to_string(),
-    };
+    let (key, token) = zenoh_endpoint(domain_id, name, &identity, &qos)?;
     let request_info = TypeInfo {
         package_name: Cow::Owned(package.clone()),
         message_name: Cow::Owned(format!("{service_name}_Request")),
@@ -547,50 +534,24 @@ fn run_zenoh_action_mode(
     let Ros2TransportConfig::Zenoh { compatibility, .. } = config.transport else {
         unreachable!()
     };
-    let action_name = zenoh_ros2_name(config.action.as_deref().context("action name required")?)?;
+    let action_name = config.action.as_deref().context("action name required")?;
     let (package, action_type) = parse_type_str(
         config
             .action_type
             .as_deref()
             .context("action_type required")?,
     )?;
-    let resolver = TypeDescriptionResolver::from_ament_prefix_path();
-    let identities = resolve_action(compatibility, &package, &action_type, &resolver)?;
-    let find = |suffix: &str| {
-        identities
-            .iter()
-            .find(|identity| identity.ros_name.ends_with(suffix))
-            .cloned()
-            .with_context(|| format!("missing action identity {suffix}"))
-    };
-    let cancel = resolve_service(compatibility, "action_msgs", "CancelGoal", &resolver)?;
-    let status = resolve_message(compatibility, "action_msgs", "GoalStatusArray", &resolver)?;
     let domain = parse_ros_domain_id(std::env::var("ROS_DOMAIN_ID").ok().as_deref());
-    let endpoints = dora_ros2_bridge::transport::action::ActionEndpoints::new(
-        &action_name,
+    let qos = config.qos.to_neutral_qos();
+    let (keys, tokens) = zenoh_action_endpoints(
+        domain,
+        compatibility,
+        action_name,
         &package,
         &action_type,
-    );
-    let send_goal_identity = find("_SendGoal")?;
-    let get_result_identity = find("_GetResult")?;
-    let feedback_identity = find("_FeedbackMessage")?;
-    let keys = ActionKeys {
-        send_goal: DataKey::new(domain, &endpoints.send_goal.name, &send_goal_identity)?
-            .as_str()
-            .into(),
-        get_result: DataKey::new(domain, &endpoints.get_result.name, &get_result_identity)?
-            .as_str()
-            .into(),
-        cancel_goal: DataKey::new(domain, &endpoints.cancel_goal.name, &cancel)?
-            .as_str()
-            .into(),
-        feedback: DataKey::new(domain, &endpoints.feedback.name, &feedback_identity)?
-            .as_str()
-            .into(),
-        status: DataKey::new(domain, &endpoints.status.name, &status)?
-            .as_str()
-            .into(),
-    };
+        &qos,
+        &TypeDescriptionResolver::from_ament_prefix_path(),
+    )?;
     let goal_info = TypeInfo {
         package_name: Cow::Owned(package.clone()),
         message_name: Cow::Owned(format!("{action_type}_Goal")),
@@ -605,31 +566,6 @@ fn run_zenoh_action_mode(
         package_name: Cow::Owned(package),
         message_name: Cow::Owned(format!("{action_type}_Feedback")),
         messages,
-    };
-    let qos = config.qos.to_neutral_qos();
-    let qos_string = ZenohQosMapping::from_ros_qos(&qos).to_string();
-    let token =
-        |name: &str,
-         identity: &dora_ros2_bridge::transport::zenoh::compatibility::RosTypeIdentity| {
-            TopicToken {
-                name: name.into(),
-                type_name: identity.dds_name.clone(),
-                type_hash: identity.key_hash_component(),
-                qos: qos_string.clone(),
-            }
-        };
-    let tokens = ActionTokens {
-        send_goal: token(&endpoints.send_goal.name, &send_goal_identity),
-        get_result: token(&endpoints.get_result.name, &get_result_identity),
-        cancel_goal: token(&endpoints.cancel_goal.name, &cancel),
-        feedback: token(&endpoints.feedback.name, &feedback_identity),
-        status: TopicToken {
-            qos: ZenohQosMapping::from_ros_qos(
-                &dora_ros2_bridge::transport::action::zenoh::action_status_qos(&qos),
-            )
-            .to_string(),
-            ..token(&endpoints.status.name, &status)
-        },
     };
     match config.role.as_ref().context("role required for action")? {
         Ros2Role::Client => {
@@ -3008,6 +2944,50 @@ fn zenoh_ros2_name(name: &str) -> eyre::Result<String> {
     Ok(absolute_ros2_name(name)?.to_string())
 }
 
+/// The data key and graph token of a Zenoh topic or service named `name` in
+/// the YAML config.
+fn zenoh_endpoint(
+    domain: usize,
+    name: &str,
+    identity: &dora_ros2_bridge::transport::zenoh::compatibility::RosTypeIdentity,
+    qos: &Ros2Qos,
+) -> eyre::Result<(DataKey, TopicToken)> {
+    let name = zenoh_ros2_name(name)?;
+    let key = DataKey::new(domain, &name, identity)?;
+    let token = TopicToken {
+        name,
+        type_name: identity.dds_name.clone(),
+        type_hash: identity.key_hash_component(),
+        qos: ZenohQosMapping::from_ros_qos(qos).to_string(),
+    };
+    Ok((key, token))
+}
+
+/// The data keys and graph tokens of a Zenoh action named `name` in the YAML
+/// config.
+fn zenoh_action_endpoints(
+    domain: usize,
+    compatibility: dora_message::descriptor::RmwZenohCompatibility,
+    name: &str,
+    package: &str,
+    action_type: &str,
+    qos: &Ros2Qos,
+    resolver: &TypeDescriptionResolver,
+) -> eyre::Result<(ActionKeys, ActionTokens)> {
+    let name = zenoh_ros2_name(name)?;
+    Ok(
+        dora_ros2_bridge::transport::action::zenoh::resolve_action_endpoints(
+            domain,
+            compatibility,
+            &name,
+            package,
+            action_type,
+            qos,
+            resolver,
+        )?,
+    )
+}
+
 fn parse_type_str(type_str: &str) -> eyre::Result<(String, String)> {
     let (pkg, type_name) = type_str
         .split_once('/')
@@ -3192,7 +3172,7 @@ mod dds_call_failure_tests {
 
 #[cfg(test)]
 mod ros2_name_tests {
-    use super::{absolute_ros2_name, ros2_client::NodeName, zenoh_ros2_name};
+    use super::{absolute_ros2_name, ros2_client::NodeName};
 
     #[test]
     fn a_namespaced_name_keeps_every_segment() {
@@ -3212,23 +3192,73 @@ mod ros2_name_tests {
 
     /// rmw_zenoh announces absolute names, so a relative name in the YAML
     /// must be announced with its leading `/` too, or ROS 2 peers never match
-    /// it (an action client waited 20 s for a server on `/fibonacci`).
+    /// it (an action client waited 20 s for a server on `/fibonacci`). These
+    /// are the functions `run_zenoh_{topic,service,action}_mode` build their
+    /// keys and tokens with.
     #[test]
-    fn a_zenoh_name_is_announced_absolute() {
-        for (configured, announced) in [
-            ("fibonacci", "/fibonacci"),
-            ("/fibonacci", "/fibonacci"),
-            ("camera/image_raw", "/camera/image_raw"),
-        ] {
-            assert_eq!(zenoh_ros2_name(configured).unwrap(), announced);
-        }
-        let endpoints = dora_ros2_bridge::transport::action::ActionEndpoints::new(
-            &zenoh_ros2_name("fibonacci").unwrap(),
-            "example_interfaces",
-            "Fibonacci",
-        );
-        assert_eq!(endpoints.send_goal.name, "/fibonacci/_action/send_goal");
-        assert!(zenoh_ros2_name("/a//b").is_err());
+    fn a_relative_zenoh_name_is_announced_absolute() {
+        use super::{
+            Ros2Qos, TypeDescriptionResolver, resolve_message, resolve_service,
+            zenoh_action_endpoints, zenoh_endpoint,
+        };
+        use dora_message::descriptor::RmwZenohCompatibility::Humble;
+        let resolver = TypeDescriptionResolver::from_prefixes([]);
+        let qos = Ros2Qos::default();
+
+        let message = resolve_message(Humble, "std_msgs", "String", &resolver).unwrap();
+        let (absolute_key, absolute_token) = zenoh_endpoint(7, "/chatter", &message, &qos).unwrap();
+        let (key, token) = zenoh_endpoint(7, "chatter", &message, &qos).unwrap();
+        assert_eq!(token.name, "/chatter");
+        assert_eq!(token, absolute_token);
+        assert_eq!(key.as_str(), absolute_key.as_str());
+        let (_, token) = zenoh_endpoint(7, "camera/image_raw", &message, &qos).unwrap();
+        assert_eq!(token.name, "/camera/image_raw");
+
+        let service =
+            resolve_service(Humble, "example_interfaces", "AddTwoInts", &resolver).unwrap();
+        let (_, token) = zenoh_endpoint(7, "add_two_ints", &service, &qos).unwrap();
+        assert_eq!(token.name, "/add_two_ints");
+
+        let action = |name| {
+            zenoh_action_endpoints(
+                7,
+                Humble,
+                name,
+                "example_interfaces",
+                "Fibonacci",
+                &qos,
+                &resolver,
+            )
+            .unwrap()
+        };
+        let (absolute_keys, absolute_tokens) = action("/fibonacci");
+        let (keys, tokens) = action("fibonacci");
+        assert_eq!(tokens.send_goal.name, "/fibonacci/_action/send_goal");
+        assert_eq!(tokens.status.name, "/fibonacci/_action/status");
+        let all_keys = |k: &super::ActionKeys| {
+            [
+                &k.send_goal,
+                &k.get_result,
+                &k.cancel_goal,
+                &k.feedback,
+                &k.status,
+            ]
+            .map(|key| key.clone())
+        };
+        let all_tokens = |t: &super::ActionTokens| {
+            [
+                &t.send_goal,
+                &t.get_result,
+                &t.cancel_goal,
+                &t.feedback,
+                &t.status,
+            ]
+            .map(|token| token.clone())
+        };
+        assert_eq!(all_tokens(&tokens), all_tokens(&absolute_tokens));
+        assert_eq!(all_keys(&keys), all_keys(&absolute_keys));
+
+        assert!(zenoh_endpoint(7, "/a//b", &message, &qos).is_err());
     }
 
     #[test]

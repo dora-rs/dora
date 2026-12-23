@@ -1199,6 +1199,8 @@ When they can't be set up (those type descriptions are missing or can't be
 read, or the namespace has no valid Zenoh key, like `/a//b`), the node fails
 to start.
 
+On native Zenoh, a service or action name without a leading `/` is announced at the root (`add_two_ints` as `/add_two_ints`), the same as the YAML bridge does, not under the node's namespace as rcl would resolve it. Topics do go under the node's namespace.
+
 The blocking calls (`call`, `take_*`) release the GIL while waiting. See
 `examples/ros2-bridge/python/{service-client,service-server,action-client,action-server,parameter}/`.
 
@@ -1412,6 +1414,7 @@ have their own notes under [Discovery & RMW notes](#discovery--rmw-notes-native-
 - **Action server wait**: Before its first goal, the action client waits up to 20 s for the action server. If the server is not there by then, it logs a warning and each goal times out (30s) until the server appears.
 - **Service client limits**: The YAML service client keeps at most `qos.keep_last` (default 10, at most 64) requests in flight, and its 30 s response timeout is not configurable.
 - **QoS uniform for service/action channels**: The `qos` config applies to all service/action sub-channels (goal, result, cancel, feedback, status). Per-channel QoS is not configurable. On the DDS transport these channels additionally apply the override described in [Service and action QoS](#service-and-action-qos-dds-only); on the Zenoh transport ordinary service/action channels use the configured QoS as-is. On both transports the action status channel is always reliable and `transient_local` (see [Action status channel](#action-status-channel)).
+- **Relative names are resolved at the root**: A `topic`, `service` or `action` name without a leading `/` (`chatter`) is used as `/chatter` on both transports, not under the bridge's `namespace` as rcl would resolve it. Write the full name (`/robot1/chatter`) to put it under a namespace.
 - **`AMENT_PREFIX_PATH` required**: The bridge fails at startup if no ROS2 message definitions are found.
 - **Max 64 topics**: Multi-topic mode supports at most 64 topics per bridge node.
 - **Max 8 concurrent action goals**: Additional goals receive `Aborted` status (DDS without a `goal_response` input) or are rejected (native Zenoh, or with a `goal_response` input) when the limit is reached.
