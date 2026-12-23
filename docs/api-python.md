@@ -250,6 +250,12 @@ These log entries are captured with full metadata (level, message, file path, li
 
 > **Note:** Do not call `logging.basicConfig()` before creating `Node()`. The constructor sets up the bridge; calling `basicConfig()` first may install a conflicting handler.
 
+After creating `Node()`, an explicit `logging.basicConfig(filename=...)` or
+`logging.basicConfig(stream=...)` uses Python's standard file or stream handler
+instead of the default host bridge. These calls retain Python's normal logging
+defaults. Use `force=True` to replace an existing root logger configuration;
+without it, `basicConfig()` leaves an already configured root logger unchanged.
+
 **Explicit node API:**
 
 #### `log(level, message, target=None, fields=None)`
