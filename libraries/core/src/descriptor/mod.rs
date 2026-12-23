@@ -27,9 +27,9 @@ mod classify;
 /// Lexically normalize a path (collapse `.` and resolve `..`) without touching
 /// the filesystem — the executable may not be built yet when this is called.
 ///
-/// Used to sanitize untrusted node paths before a containment check, so the
-/// two callers (module expansion and manifest injection) must collapse `..`
-/// identically; keeping a single implementation prevents them from drifting.
+/// Module expansion uses it to rewrite the paths inside a module, manifest
+/// injection to sanitize node paths before a containment check. Keeping a
+/// single implementation makes both collapse `..` identically.
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {

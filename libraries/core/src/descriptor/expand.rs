@@ -105,10 +105,10 @@ pub fn expand_modules_with_boundaries(
         });
     }
 
-    let dataflow_dir = dunce::canonicalize(base_dir).unwrap_or(normalize_path(dunce::simplified(
+    let dataflow_dir = normalize_path(dunce::simplified(
         &std::path::absolute(base_dir)
             .with_context(|| format!("failed to make base_dir absolute: {}", base_dir.display()))?,
-    )));
+    ));
     let mut seen = HashSet::new();
     let mut flat_nodes = Vec::new();
     let mut output_maps: BTreeMap<String, ModuleOutputMap> = BTreeMap::new();
@@ -274,11 +274,6 @@ fn check_module_file_inner(
                     module_file.module.name, mod_path, node.id,
                 )
             })?;
-            // Note: we intentionally do NOT reject a nested reference that
-            // leaves `module_dir` (e.g. `../shared/base.yml`). We keep the
-            // absolute-path rejection and the `canonicalize()` existence check
-            // above.
-            //
             // Load nested module to collect its declared outputs.
             let nested_module = load_module_file(&nested_canonical, ".")?;
             check_nested_module_required_inputs(
@@ -615,6 +610,9 @@ fn expand_module_node(
         })?,
     ));
 
+    // Inner paths resolve against the module's lexical directory, so it must
+    // hold the file that is actually loaded. A `..` after a symlink breaks
+    // that: the OS follows the link, the lexical path does not.
     if dunce::canonicalize(&absolute_module).ok().as_ref() != Some(&canonical) {
         bail!(
             "module path `{}` crosses a symlink with `..`; lexical and physical locations differ (node `{}`)",
@@ -639,10 +637,9 @@ fn expand_module_node(
         .expect("module file must have a parent directory");
 
     // Builds and nodes can run from a Git checkout or a custom working directory.
-    let canonical_module_dir = canonical
+    let physical_dir = canonical
         .parent()
-        .ok_or_else(|| eyre::eyre!("module file has no parent: {}", canonical.display()))?;
-    let physical_dir = canonical_module_dir
+        .ok_or_else(|| eyre::eyre!("module file has no parent: {}", canonical.display()))?
         .to_string_lossy()
         .replace(std::path::MAIN_SEPARATOR, "/");
     let dir = physical_dir.as_str();
@@ -766,7 +763,7 @@ fn expand_module_node(
             )?;
         }
 
-        resolve_inner_node_paths(&mut inner_node, canonical_module_dir, dataflow_dir);
+        resolve_inner_node_paths(&mut inner_node, module_dir, dataflow_dir);
 
         if let Some(args) = &mut inner_node.args {
             *args = substitute_module_vars(args, params, Some(dir));
@@ -964,7 +961,8 @@ fn resolve_module_relative_path(path: &mut String, module_dir: &Path, dataflow_d
     // Rewrite relative paths so they remain relative to the dataflow file's
     // directory (using `..` where needed). Keep them relative rather than
     // absolute because the expanded descriptor is also sent to daemons on
-    // other machines.
+    // other machines. For the same reason, resolve lexically: the target of a
+    // symlinked module file or directory is specific to this machine.
     if path == DYNAMIC_SOURCE
         || path == SHELL_SOURCE
         || super::source_is_url(path)
@@ -4069,8 +4067,8 @@ nodes:
         assert_eq!(Path::new(local_path), Path::new("../../modules/worker.py"));
     }
 
-    // This test guards the fix for #3341: an in-tree module directory that is
-    // a symlink pointing outside the project root.
+    // This test guards the fix for #3341: a module directory that is a symlink
+    // pointing outside the dataflow's directory.
     #[test]
     fn expand_modules_accepts_symlinked_module_dir() {
         let tmp = TempDir::new().unwrap();
@@ -4122,8 +4120,7 @@ nodes:
         assert_eq!(expanded.nodes.len(), 1);
         assert_eq!(expanded.nodes[0].id.to_string(), "m.worker");
         let rewritten_path = expanded.nodes[0].path.as_ref().unwrap();
-        let expected_rel = Path::new("..").join("shared_modules").join("worker.py");
-        assert_eq!(Path::new(rewritten_path), expected_rel);
+        assert_eq!(Path::new(rewritten_path), Path::new("modules/worker.py"));
         let module_dir_arg = expanded.nodes[0].args.as_ref().unwrap();
         assert_eq!(
             dunce::canonicalize(project_dir.join(rewritten_path)).unwrap(),
@@ -4132,40 +4129,32 @@ nodes:
     }
 
     #[test]
-    fn expand_modules_symlinked_module_dir_dotdot_inner_path_matches_module_dir() {
+    fn expand_modules_resolves_inner_dotdot_next_to_symlinked_module_dir() {
         let tmp = TempDir::new().unwrap();
-        let modules_dir = tmp.path().join("modules");
-        let node_dir = tmp.path().join("nodes").join("x");
-        std::fs::create_dir_all(&modules_dir).unwrap();
-        std::fs::create_dir_all(&node_dir).unwrap();
-        write_file(&node_dir, "main.py", "");
+        let shared_dir = tmp.path().join("ext").join("shared_modules");
+        std::fs::create_dir_all(&shared_dir).unwrap();
         write_file(
-            &modules_dir,
+            &shared_dir,
             "shared.yml",
             r#"
 module:
   name: shared
-  inputs: [in_val]
-  outputs: [out_val]
 
 nodes:
   - id: worker
-    path: ../nodes/x/main.py
-    args: "$MODULE_DIR/../nodes/x/main.py"
-    inputs:
-      data: _mod/in_val
-    outputs:
-      - out_val
+    path: ../nodes/worker.py
+  - id: outside
+    path: ../../target/debug/worker
 "#,
         );
 
-        let dataflow_dir = tmp.path().join("dataflows").join("prog_a");
-        std::fs::create_dir_all(&dataflow_dir).unwrap();
-        let symlink_path = dataflow_dir.join("modules");
+        let project_dir = tmp.path().join("project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let symlink_path = project_dir.join("modules");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&modules_dir, &symlink_path).unwrap();
+        std::os::unix::fs::symlink(&shared_dir, &symlink_path).unwrap();
         #[cfg(windows)]
-        if let Err(e) = std::os::windows::fs::symlink_dir(&modules_dir, &symlink_path) {
+        if let Err(e) = std::os::windows::fs::symlink_dir(&shared_dir, &symlink_path) {
             eprintln!("skipping symlink test: {e}");
             return;
         }
@@ -4175,25 +4164,76 @@ nodes:
 nodes:
   - id: m
     module: modules/shared.yml
-    inputs:
-      in_val: source/data
 "#,
         );
 
-        let expanded = expand_modules(&desc, &dataflow_dir).unwrap();
-        assert_eq!(expanded.nodes.len(), 1);
-        let rewritten_path = expanded.nodes[0].path.as_ref().unwrap();
-        let expected_rel = Path::new("..")
-            .join("..")
-            .join("nodes")
-            .join("x")
-            .join("main.py");
-        assert_eq!(Path::new(rewritten_path), expected_rel);
-        let module_dir_arg = expanded.nodes[0].args.as_ref().unwrap();
+        let expanded = expand_modules(&desc, &project_dir).unwrap();
+        let paths: Vec<_> = expanded
+            .nodes
+            .iter()
+            .map(|n| Path::new(n.path.as_ref().unwrap()))
+            .collect();
         assert_eq!(
-            dunce::canonicalize(dataflow_dir.join(rewritten_path)).unwrap(),
-            dunce::canonicalize(module_dir_arg).unwrap()
+            paths,
+            [
+                Path::new("nodes/worker.py"),
+                Path::new("../target/debug/worker")
+            ]
         );
+    }
+
+    #[test]
+    fn expand_modules_resolves_inner_paths_next_to_symlinked_module_file() {
+        let tmp = TempDir::new().unwrap();
+        let vendor_dir = tmp.path().join("vendor").join("cam");
+        std::fs::create_dir_all(&vendor_dir).unwrap();
+        write_file(
+            &vendor_dir,
+            "module.yml",
+            r#"
+module:
+  name: cam
+
+nodes:
+  - id: worker
+    path: worker.py
+  - id: op
+    operator:
+      python: op.py
+"#,
+        );
+
+        let project_dir = tmp.path().join("project");
+        let modules_dir = project_dir.join("modules");
+        std::fs::create_dir_all(&modules_dir).unwrap();
+        let link = modules_dir.join("cam.yml");
+        let target = vendor_dir.join("module.yml");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(&target, &link) {
+            eprintln!("skipping symlink test: {e}");
+            return;
+        }
+
+        let desc = parse_descriptor(
+            r#"
+nodes:
+  - id: m
+    module: modules/cam.yml
+"#,
+        );
+
+        let expanded = expand_modules(&desc, &project_dir).unwrap();
+        assert_eq!(
+            Path::new(expanded.nodes[0].path.as_ref().unwrap()),
+            Path::new("modules/worker.py")
+        );
+        let operator = expanded.nodes[1].operator.as_ref().unwrap();
+        let OperatorSource::Python(source) = &operator.config.source else {
+            panic!("expected a Python operator");
+        };
+        assert_eq!(Path::new(&source.source), Path::new("modules/op.py"));
     }
 
     #[test]
@@ -4234,8 +4274,8 @@ nodes:
         }
 
         // `modules/../top.yml` traverses `..` over the in-tree symlink `modules`.
-        // Lexically and physically, it resolves to `project/top.yml`, within
-        // the project directory and must be accepted.
+        // Lexically and physically, it resolves to `project/top.yml`, so it
+        // must be accepted.
         let desc = parse_descriptor(
             r#"
 nodes:
@@ -4283,6 +4323,15 @@ nodes:
             eprintln!("skipping symlink test: {e}");
             return;
         }
+
+        // Both files exist, so only comparing them reveals the mismatch.
+        let project_shared = project_dir.join("shared");
+        std::fs::create_dir_all(&project_shared).unwrap();
+        write_file(
+            &project_shared,
+            "x.yml",
+            "module:\n  name: project_x\n  inputs: []\n  outputs: []\nnodes: []",
+        );
 
         // `modules/../shared/x.yml` resolves via the symlink to `external/shared/x.yml`,
         // while lexically normalizing to `project/shared/x.yml`.
