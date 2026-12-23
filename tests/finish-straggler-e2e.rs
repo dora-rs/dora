@@ -13,8 +13,8 @@
 //!
 //! This is a plain `#[test]` (not `#[tokio::test]`) because it mutates the
 //! process environment: under Rust 2024 `std::env::set_var` is only sound
-//! while the process is single-threaded, so the var must be set before any
-//! runtime threads exist. The test sets it first, then builds the runtime.
+//! while no other thread accesses the environment, so the var must be set
+//! before any runtime threads exist. The test sets it first, then builds the runtime.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -24,10 +24,10 @@ use dora_message::SessionId;
 
 #[test]
 fn finish_straggler_watchdog_escalates_wedged_node() {
-    // Enable the opt-in watchdog for this daemon. Set BEFORE any runtime or
-    // other thread exists so the env mutation is single-threaded.
-    // SAFETY: the process is still single-threaded here — no runtime has been
-    // built and `cargo build` below only spawns separate child processes.
+    // Enable the opt-in watchdog for this daemon, before any runtime exists.
+    // SAFETY: this is the only test in this binary, and no runtime has been built
+    // yet. The only other thread is libtest's main thread, which waits for this
+    // test and does not access the environment.
     unsafe { std::env::set_var("DORA_FINISH_DRAIN_GRACE_SECS", "2") };
 
     for pkg in ["emit-then-exit-source-node", "hang-after-init-node"] {

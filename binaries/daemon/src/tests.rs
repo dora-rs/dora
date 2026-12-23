@@ -204,8 +204,12 @@ async fn finish_dataflow_cleans_local_state_when_coordinator_send_fails() {
 
     #[cfg(feature = "tensor-pool")]
     {
+        // SAFETY: not fully upheld. `set_var` requires that no other thread reads
+        // the environment outside `std::env`, but the test harness runs other
+        // tests in parallel. Tolerated in this test only.
         unsafe { std::env::set_var("DORA_MEMORY_POOL_CROSS_MACHINE", "1") };
         daemon.pool_subscribe_dataflow(dataflow_id);
+        // SAFETY: as above.
         unsafe { std::env::remove_var("DORA_MEMORY_POOL_CROSS_MACHINE") };
         assert!(
             daemon.pool.has_subscriber(&dataflow_id),

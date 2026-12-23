@@ -3,8 +3,8 @@
 //! The extension lives in `dora-tensor-pool` and reaches this daemon only
 //! through [`DaemonServices`]. This file is the whole of dora's side of that
 //! seam: the capability implementations, and the call sites that drive the
-//! extension's lifecycle. Nothing pool-shaped — no segment layout, no CUDA,
-//! no `unsafe` — appears in this crate.
+//! extension's lifecycle. Nothing pool-shaped — no segment layout, no CUDA, no
+//! pool-related `unsafe` outside tests — appears in this crate.
 
 use std::{net::SocketAddr, sync::Arc};
 

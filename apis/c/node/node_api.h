@@ -45,8 +45,9 @@
  */
 
 /* Thread-safe: yes. Creates a fresh dora context from env vars; no shared
- * state at entry. Typically called once at node startup. Returns NULL on
- * error. */
+ * state at entry. No other thread may modify the environment (e.g. with
+ * setenv) during the call. Typically called once at node startup. Returns
+ * NULL on error. */
 void *init_dora_context_from_env();
 
 /* Thread-safe: NO. Takes ownership of the context and drops it. The caller
@@ -117,7 +118,9 @@ unsigned long long read_dora_input_timestamp(void *dora_event);
  * calls with the same `dora_context` are undefined behavior.
  * Returns 0 on success, -1 on error. A NULL `dora_context` or NULL `id_ptr`
  * returns -1. `id_ptr` must be readable for `id_len` bytes; an id that is
- * not valid UTF-8 or not a valid output id returns -1. If `data_len` > 0,
+ * not valid UTF-8 or not a valid output id (e.g. empty or with a space)
+ * returns -1. Data for a valid id that is not declared as an output of this
+ * node is dropped, and the call returns 0. If `data_len` > 0,
  * `data_ptr` must be readable for `data_len` bytes (NULL with a non-zero
  * length returns -1); `(NULL, 0)` sends an empty payload. The data is copied
  * before the call returns, so the caller keeps ownership of both buffers. */

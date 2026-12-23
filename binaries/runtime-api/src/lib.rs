@@ -127,9 +127,7 @@ pub fn main(runner: impl OperatorRunner) -> eyre::Result<()> {
     // Hold the backend's guard until *after* the main event loop has joined
     // below. The shared-library backend returns the loaded `.so` here. Since
     // dora-rs/dora#2742 the loop no longer holds Arrow arrays exported by the
-    // operator, but values whose vtable lives in the `.so` can still be in
-    // flight (an `OperatorEvent::Panic` payload). Unloading it earlier dangles
-    // those. See [`RunnerGuard`].
+    // operator, so this is a precaution. See [`RunnerGuard`].
     let _operator_guard = runner
         .run_operator(
             &node_id,

@@ -488,11 +488,16 @@ fn generate_default_impls(create_cxx_bridge: bool) -> proc_macro2::TokenStream {
             }
         }
 
+        // SAFETY (all three `ExternType` impls): the `Id` is the name under which
+        // the bridge declares the type, and `Opaque` keeps C++ from holding it by
+        // value. `quote!` drops comments, so the generated impls need the `allow`.
+        #[allow(clippy::undocumented_unsafe_blocks, reason = "documented in dora-ros2-bridge-msg-gen")]
         unsafe impl cxx::ExternType for Ros2Node {
             type Id = cxx::type_id!("Ros2Node");
             type Kind = cxx::kind::Opaque;
         }
 
+        #[allow(clippy::undocumented_unsafe_blocks, reason = "documented in dora-ros2-bridge-msg-gen")]
         unsafe impl cxx::ExternType for Ros2Context {
             type Id = cxx::type_id!("Ros2Context");
             type Kind = cxx::kind::Opaque;
@@ -503,6 +508,7 @@ fn generate_default_impls(create_cxx_bridge: bool) -> proc_macro2::TokenStream {
             pub id: ros2_client::action::GoalId,
         }
 
+        #[allow(clippy::undocumented_unsafe_blocks, reason = "documented in dora-ros2-bridge-msg-gen")]
         unsafe impl cxx::ExternType for ActionGoalId {
             type Id = cxx::type_id!("ActionGoalId");
             type Kind = cxx::kind::Opaque;

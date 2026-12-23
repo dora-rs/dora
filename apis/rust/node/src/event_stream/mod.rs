@@ -2296,9 +2296,16 @@ fn zenoh_payload_to_buffer(payload: zenoh::bytes::ZBytes) -> arrow::buffer::Buff
             let ptr =
                 NonNull::new(slice.as_ptr() as *mut u8).expect("zenoh SHM payload ptr is null");
             let len = slice.len();
-            // SAFETY: `ptr` points into the SHM region owned by `payload`;
-            // moving `payload` into the Arc keeps the region mapped for the
-            // lifetime of the Buffer.
+            // SAFETY: `ptr`/`len` describe a slice of the SHM mapping owned by
+            // `payload`. `ZBytes` keeps that mapping behind an `Arc`, so moving
+            // `payload` into the allocation owner doesn't move it, and keeps it
+            // alive for the lifetime of the Buffer. Nobody may write to it during
+            // that time: co-located senders are trusted not to modify a sample after
+            // sending it ("Trust Model" in docs/architecture.md), and dora's own SHM
+            // pool reuses a chunk only once it is unreferenced. Not upheld for heap
+            // `put`s of 3 KiB or more that zenoh itself moves into shared memory:
+            // zenoh may reuse those chunks while we still hold them if this process
+            // stalls (dora-rs/dora#4707).
             unsafe {
                 arrow::buffer::Buffer::from_custom_allocation(
                     ptr,

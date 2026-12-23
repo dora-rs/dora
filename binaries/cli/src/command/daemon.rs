@@ -221,6 +221,7 @@ impl Executable for Daemon {
             #[cfg(unix)]
             {
                 // Lock all memory to prevent page faults.
+                // SAFETY: `mlockall` only takes flags and accesses no memory of ours.
                 let lock_result = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) };
                 if lock_result == 0 {
                     eprintln!("RT: mlockall enabled (memory locked)");
@@ -238,8 +239,12 @@ impl Executable for Daemon {
                     // because musl libc's sched_param has extra POSIX
                     // fields (sched_ss_*) that glibc doesn't expose
                     // (dora-rs/adora#170).
+                    // SAFETY: `sched_param` is a C struct of integers (and timespecs on
+                    // musl), for which all-zero bytes are a valid value.
                     let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
                     param.sched_priority = 50;
+                    // SAFETY: `param` is initialized and outlives the call, which only
+                    // reads it. 0 selects the calling thread.
                     let sched_result =
                         unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) };
                     if sched_result == 0 {

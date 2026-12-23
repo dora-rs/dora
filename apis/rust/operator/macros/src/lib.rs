@@ -25,6 +25,9 @@ fn register_operator_impl(item: &TokenStream2) -> syn::Result<TokenStream2> {
     let operator_ty: syn::TypePath = syn::parse2(item.clone())
         .map_err(|e| syn::Error::new(e.span(), "expected type as argument"))?;
 
+    // The runtime calls the three generated functions through `extern "C"` function
+    // pointers. Each forwards to the `dora_operator_api::raw` function of the same
+    // name, whose `# Safety` section states what the runtime must uphold.
     let init = quote! {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn dora_init_operator() -> dora_operator_api::types::DoraInitResult {
@@ -69,8 +72,8 @@ fn register_operator_impl(item: &TokenStream2) -> syn::Result<TokenStream2> {
     // On Windows, we need to explicitly export symbols when linking a Rust staticlib
     // into a C++ DLL. This embeds linker directives directly into the object file.
     // SAFETY: The `.drectve` section is specifically designed for passing linker
-    // directives on Windows. The content is a valid null-terminated string of
-    // MSVC linker options that only affects symbol visibility.
+    // directives on Windows. The content is a space-separated list of MSVC linker
+    // options that only affects symbol visibility.
     let windows_exports = quote! {
         #[cfg(target_os = "windows")]
         #[unsafe(link_section = ".drectve")]

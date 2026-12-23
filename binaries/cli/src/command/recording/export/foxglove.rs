@@ -849,6 +849,7 @@ mod tests {
         use arrow_schema::{DataType, Field};
         use std::sync::Arc;
         let marker = 0x0001_0203_usize;
+        // SAFETY: a `Null` array has no buffers, so its length describes no memory.
         let child = unsafe {
             ArrayData::new_unchecked(
                 DataType::Null,
@@ -861,6 +862,8 @@ mod tests {
             )
         };
         let ty = DataType::Struct(vec![Field::new("x", DataType::Null, false)].into());
+        // SAFETY: a struct array has no buffers of its own, and its only child has
+        // the same length.
         let parent =
             unsafe { ArrayData::new_unchecked(ty, marker, Some(0), None, 0, vec![], vec![child]) };
         let values = Arc::new(StructArray::from(parent));
@@ -875,6 +878,7 @@ mod tests {
                 values.data_type().clone(),
                 true,
             )]));
+            // SAFETY: the only column matches the schema and has `marker` rows.
             let batch = unsafe {
                 arrow::record_batch::RecordBatch::new_unchecked(schema, vec![values], marker)
             };

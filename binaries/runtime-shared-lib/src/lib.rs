@@ -9,6 +9,8 @@
 //! `python -uc "import dora; dora.start_runtime()"`, so the wheel's runtime has
 //! to be able to host them. See `dora-runtime-python`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use dora_core::{
     config::NodeId,
     descriptor::{Descriptor, OperatorDefinition, OperatorSource},
@@ -40,9 +42,7 @@ impl OperatorRunner for SharedLibRunner {
     ) -> eyre::Result<RunnerGuard> {
         match &operator.config.source {
             // The loaded library is handed back as the runner guard so it stays
-            // mapped until the event loop has joined: values whose vtable lives
-            // in this `.so` (an `OperatorEvent::Panic` payload) can still be in
-            // flight, and dropping them after an unload SIGSEGVs.
+            // mapped until the event loop has joined. See `RunnerGuard`.
             OperatorSource::SharedLibrary(source) => runner::run(
                 node_id,
                 &operator.id,

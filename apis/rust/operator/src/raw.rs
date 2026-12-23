@@ -20,9 +20,12 @@ use std::ffi::c_void;
 ///
 /// # Safety
 ///
-/// The returned `operator_context` points to a leaked `Box<O>`. The caller must
-/// eventually pass it to [`dora_drop_operator::<O>`] exactly once (with the same
-/// `O`) to reclaim it, and must not use it after that.
+/// Calling this has no precondition; the obligations are on the returned
+/// `operator_context`, which points to a leaked `Box<O>`. It may only be passed
+/// to [`dora_on_event::<O>`] and [`dora_drop_operator::<O>`] with the same `O`,
+/// to the latter at most once, and must not be used after that. Unless `O` is
+/// `Send`, those calls must happen on the thread that called this function. The
+/// operator is leaked if it is never dropped.
 ///
 /// A panic in `O::default()` is caught and reported as an init error with a
 /// null `operator_context`, like a panic in [`dora_on_event`]: this function is
@@ -51,12 +54,17 @@ pub unsafe fn dora_init_operator<O: DoraOperator>() -> DoraInitResult {
 ///
 /// `operator_context` must be a pointer previously returned by
 /// [`dora_init_operator::<O>`] for the same `O`, and must not have been dropped
-/// already. After this call the pointer is dangling and must not be reused.
+/// already. Unless `O` is `Send`, this must run on the thread that called
+/// [`dora_init_operator`]. After this call the pointer is dangling and must not be
+/// reused.
 ///
 /// A panic in `O`'s `Drop` impl is caught and reported as an error rather than
 /// unwinding across the C ABI boundary (see [`dora_init_operator`]).
 pub unsafe fn dora_drop_operator<O>(operator_context: *mut c_void) -> DoraResult {
     let raw: *mut O = operator_context.cast();
+    // SAFETY: per the `# Safety` contract, `raw` is the pointer that
+    // `dora_init_operator::<O>` leaked from a `Box<O>`, and it has not been
+    // dropped yet, so we take back the only ownership of it.
     let operator = unsafe { Box::from_raw(raw) };
     // `AssertUnwindSafe` is sound: the operator is consumed here, so nothing
     // can observe it in a broken state after a panic.
@@ -75,8 +83,12 @@ pub unsafe fn dora_drop_operator<O>(operator_context: *mut c_void) -> DoraResult
 /// # Safety
 ///
 /// `operator_context` must be a valid pointer returned by
-/// [`dora_init_operator::<O>`] for the same `O` and not yet dropped. `event` and
-/// `send_output` must be valid for the duration of the call.
+/// [`dora_init_operator::<O>`] for the same `O` and not yet dropped, and no other
+/// call may use it at the same time. Unless `O` is `Send` (which [`DoraOperator`]
+/// does not require), this must run on the thread that called
+/// [`dora_init_operator`]. If `event.input` is set, its `data_array` and
+/// `schema` must form a matching Arrow C Data Interface pair, because arrow
+/// imports them without validating the buffers against the schema.
 pub unsafe fn dora_on_event<O: DoraOperator>(
     event: &mut RawEvent,
     send_output: &SendOutput,
@@ -84,6 +96,8 @@ pub unsafe fn dora_on_event<O: DoraOperator>(
 ) -> OnEventResult {
     let mut output_sender = DoraOutputSender(send_output);
 
+    // SAFETY: per the `# Safety` contract, `operator_context` points to a live
+    // `O` that nothing else uses during this call.
     let operator: &mut O = unsafe { &mut *operator_context.cast() };
 
     let event_variant = if let Some(input) = &mut event.input {
@@ -93,6 +107,8 @@ pub unsafe fn dora_on_event<O: DoraOperator>(
                 status: DoraStatus::Continue,
             };
         };
+        // SAFETY: the caller guarantees (see `# Safety`) that `data_array` and
+        // `schema` are a matching pair.
         let data = unsafe { arrow::ffi::from_ffi(data_array, &input.schema) };
 
         match data {
@@ -129,8 +145,9 @@ pub unsafe fn dora_on_event<O: DoraOperator>(
     // that boundary is a forced process abort. Report it as an operator error
     // instead (dora-rs/dora#2027). The runtime treats any `error` as fatal
     // regardless of `status`, so the `Stop` below just matches the normal
-    // error path. `AssertUnwindSafe` is sound here because the operator is torn
-    // down after an error and never re-entered.
+    // error path. `AssertUnwindSafe` is fine here because the operator receives no
+    // further event after an error. Only its `Drop` impl still runs on the
+    // possibly half-updated state, and a panic there is caught too.
     //
     // Caveats: this only protects under `panic = "unwind"` (the default) — an
     // operator dylib built with `panic = "abort"` aborts before the unwind is

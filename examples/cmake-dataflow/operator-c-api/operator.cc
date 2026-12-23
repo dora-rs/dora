@@ -43,7 +43,8 @@ extern "C" OnEventResult_t dora_on_event(
         char *id = dora_read_input_id(input);
 
         Vec_uint8_t data = dora_read_data(input);
-        assert(data.ptr != NULL);
+        // An empty payload has a non-NULL `ptr`, so check the length too.
+        assert(data.ptr != NULL && data.len > 0);
 
         std::cout
             << "C++ Operator (C-API) received input `" << id << "` with data: [";

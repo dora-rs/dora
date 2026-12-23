@@ -37,6 +37,7 @@ The Node API is used by standalone C executables that participate in an Dora dat
 - A `dora_context` argument is a pointer returned by `init_dora_context_from_env` that has not been freed yet, or `NULL` where a function below allows it.
 - A `dora_event` argument is `NULL` or a pointer returned by `dora_next_event` that has not been freed yet. `dora_next_event` returns `NULL` at the end of the stream; the `read_dora_*` functions read a `NULL` event as a stop event, and `free_dora_event` ignores it.
 - Every out-pointer (`out_ptr`, `out_len`) must be non-`NULL`, suitably aligned for its type, and writable.
+- Pointers returned through out-pointers borrow from the event. They must not be used after `free_dora_event`, and the bytes must not be modified: a payload may be shared memory that other nodes read too.
 - Every (pointer, length) input pair must be readable for `length` bytes and must not be modified during the call. The bytes need not be NUL-terminated.
 - A context or event must not be used by two threads at the same time, except that several threads may read the same event concurrently. See the header for each function's thread-safety contract.
 
@@ -151,7 +152,7 @@ int dora_send_output(
 );
 ```
 
-Sends output data to all downstream subscribers. The output ID (`id_ptr`/`id_len`) must be a valid UTF-8 string matching one of the node's declared outputs in the dataflow YAML. The data (`data_ptr`/`data_len`) is sent as raw bytes (UInt8 Arrow array).
+Sends output data to all downstream subscribers. The output ID (`id_ptr`/`id_len`) must be a valid UTF-8 string matching one of the node's declared outputs in the dataflow YAML. Data for a valid output ID that is not declared there is dropped, and the call still returns `0`. A malformed ID (for example empty or with a space) returns `-1`. The data (`data_ptr`/`data_len`) is sent as raw bytes (UInt8 Arrow array).
 
 Returns `0` on success, `-1` on error. Errors are logged via `tracing`.
 
@@ -224,6 +225,20 @@ Called once when the operator is being unloaded. Free all resources associated w
 
 Return an `DoraResult_t` with `.error = NULL` on success.
 
+### Pointer contracts
+
+The runtime makes all calls to an operator from one thread, so an operator may keep thread-local or thread-bound state.
+
+Breaking any of these is undefined behavior:
+
+- `event`, `event->input` and `send_output` are valid only during the `dora_on_event` call that received them. Do not store them or pass them to a thread that outlives the call, and do not use the same input from two threads at once.
+- `event->input` is `NULL` for every event that is not an input. `dora_read_input_id` and `dora_read_data` do not accept `NULL`, so check it first.
+- The `send_output` and `id` arguments of `dora_send_operator_output` must not be `NULL`.
+- `dora_init_operator`, `dora_on_event` and `dora_drop_operator` must not let a C++ exception or a `longjmp` escape into the runtime.
+- `DoraResult_t.error` must be `NULL` or an error that the operator received from `dora_send_operator_output`. Return each such error at most once and do not use it afterwards. The runtime frees it with the Rust allocator, so it must never point to memory that you allocated yourself.
+- `status` must be one of the `DoraStatus` values.
+- Threads that the operator started must have finished before `dora_drop_operator` returns, because the library is unloaded afterwards.
+
 ### Event Handling
 
 #### `dora_on_event`
@@ -255,7 +270,7 @@ Use `send_output` to emit data to downstream nodes (see `dora_send_operator_outp
 char *dora_read_input_id(const Input_t *input);
 ```
 
-Returns a newly allocated null-terminated string containing the input ID. The caller must free it with `dora_free_input_id`.
+Returns a newly allocated null-terminated string containing the input ID. The caller must free it with `dora_free_input_id`, exactly once. Do not write to the string: its allocation size is recomputed from its length when it is freed.
 
 #### `dora_read_data`
 
@@ -263,9 +278,9 @@ Returns a newly allocated null-terminated string containing the input ID. The ca
 Vec_uint8_t dora_read_data(Input_t *input);
 ```
 
-Reads the input data as a byte array. Consumes the underlying Arrow array from the input (the data can only be read once per event). Returns a `Vec_uint8_t` with `.ptr = NULL` if the input has no data or the data has already been consumed.
+Reads the input data as a byte array. Consumes the underlying Arrow array from the input (the data can only be read once per event). Only `UInt8` payloads without null slots are supported. Returns a `Vec_uint8_t` with `.ptr = NULL` for any other payload type (including metadata-only inputs such as timer ticks), or if the data has already been consumed. An empty `UInt8` payload gives a non-`NULL` `.ptr` with `.len = 0`, so check `.len` before reading.
 
-The caller must free the returned data with `dora_free_data`. Freeing a result whose `.ptr` is `NULL` is a no-op, so the result can be freed unconditionally.
+The caller must free the returned data with `dora_free_data`, exactly once. Freeing a result whose `.ptr` is `NULL` is a no-op, so the result can be freed unconditionally.
 
 ### Output Sending
 
@@ -282,7 +297,9 @@ DoraResult_t dora_send_operator_output(
 
 Sends output data to downstream subscribers. The `id` must be a null-terminated string matching one of the operator's declared outputs. The data (`data_ptr`/`data_len`) is converted to a UInt8 Arrow array internally.
 
-Returns an `DoraResult_t` with `.error = NULL` on success.
+If `data_len` is greater than zero, `data_ptr` must be readable for `data_len` bytes. `data_ptr = NULL` with `data_len = 0` sends an empty payload. The data is copied before the call returns.
+
+Returns a `DoraResult_t` with `.error = NULL` on success. An `id` that is not valid UTF-8, or `data_ptr = NULL` with a non-zero length, returns an error.
 
 ### Memory Management
 
@@ -292,6 +309,7 @@ The Operator API allocates memory that the caller must free using the correspond
 |-------------------|---------------|
 | `dora_read_input_id` | `dora_free_input_id` |
 | `dora_read_data` | `dora_free_data` |
+| `error` of `dora_send_operator_output` | None. Return it from `dora_on_event`, and the runtime frees it. Otherwise it leaks. |
 
 ```c
 void dora_free_input_id(char *input_id);
@@ -312,7 +330,7 @@ typedef struct Vec_uint8 {
 } Vec_uint8_t;
 ```
 
-A Rust-allocated byte vector. Access `len` bytes starting at `ptr`. Do not modify `cap`. Free with `dora_free_data`.
+A Rust-allocated byte vector. Access `len` bytes starting at `ptr`. Do not modify `ptr`, `len` or `cap`. Free with `dora_free_data`.
 
 #### `DoraResult_t`
 
@@ -322,7 +340,7 @@ typedef struct DoraResult {
 } DoraResult_t;
 ```
 
-Generic result type. A `NULL` error pointer indicates success. When non-NULL, the error pointer contains a UTF-8 error message.
+Generic result type. A `NULL` error pointer indicates success. When non-NULL, the error pointer contains a UTF-8 error message that was allocated by Rust. There is currently no function to create or free an error from C, so an operator can only return `NULL` or an error it received from `dora_send_operator_output` ([#4704](https://github.com/dora-rs/dora/issues/4704)). To report an error of your own, log it and return `DORA_STATUS_STOP`.
 
 #### `DoraInitResult_t`
 
@@ -403,7 +421,7 @@ Event metadata containing an OpenTelemetry trace context string.
 enum DoraStatus {
     DORA_STATUS_CONTINUE = 0,  // Keep running
     DORA_STATUS_STOP     = 1,  // Stop this operator
-    DORA_STATUS_STOP_ALL = 2,  // Stop the entire dataflow
+    DORA_STATUS_STOP_ALL = 2,  // Not implemented yet: the runtime reports an error
 };
 typedef uint8_t DoraStatus_t;
 ```
@@ -632,4 +650,10 @@ clang -I path/to/dora/apis/c/operator operator.c ...
 
 ### C++ Compatibility
 
-Both headers include `extern "C"` guards (in the operator headers) or use C-compatible declarations (in the node header), so they can be included directly from C++ source files.
+The operator headers include `extern "C"` guards and can be included directly from C++ source files. The node header has no such guard, so wrap its include:
+
+```cpp
+extern "C" {
+#include "node_api.h"
+}
+```

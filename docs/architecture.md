@@ -454,7 +454,7 @@ There is no separate release message: lifetime follows the Arrow `Buffer` that h
 
 dora treats all nodes of a dataflow that run on the same machine as one trust domain, like the threads of one program. It does not defend a node against a misbehaving local peer.
 
-**Why.** Payloads of `ZERO_COPY_THRESHOLD` or more reach a receiver on the same machine without a copy: the receiver reads the sender's [Zenoh shared-memory](#zero-copy-shared-memory) buffer in place. The sender's process keeps its own writable mapping of that pool, and the operating system cannot revoke it. Arrow validates a payload once, when it is decoded, and its accessors trust that validation afterwards (for example, `StringArray::value` reads offsets without bounds checks). A sender that writes into a buffer after publishing it therefore causes undefined behavior in its receivers: out-of-bounds reads through rewritten offsets, invalid UTF-8 behind a `&str`, or, for any data type, a data race on memory the receiver holds as immutable. No validation in the receiver can prevent this without giving up zero-copy.
+**Why.** Payloads of `ZERO_COPY_THRESHOLD` or more reach a receiver on the same machine without a copy: the receiver reads the sender's [Zenoh shared-memory](#zero-copy-shared-memory) buffer in place. Slightly smaller payloads can do so too, because Zenoh by default moves heap-buffered messages of 3 KiB or more into shared memory for receivers on the same machine (`transport_optimization` in its shared-memory config). Zenoh can also reuse the buffer of such a message while a receiver still holds it, if the receiver's process stalls for more than about 100 ms ([#4707](https://github.com/dora-rs/dora/issues/4707)). The sender's process keeps its own writable mapping of that pool, and the operating system cannot revoke it. Arrow validates a payload once, when it is decoded, and its accessors trust that validation afterwards (for example, `StringArray::value` reads offsets without bounds checks). A sender that writes into a buffer after publishing it therefore causes undefined behavior in its receivers: out-of-bounds reads through rewritten offsets, invalid UTF-8 behind a `&str`, or, for any data type, a data race on memory the receiver holds as immutable. No validation in the receiver can prevent this without giving up zero-copy.
 
 **What senders must uphold.**
 
@@ -463,7 +463,7 @@ dora treats all nodes of a dataflow that run on the same machine as one trust do
 
 **Paths without this exposure.** The receiver decodes from memory only it can write to when:
 
-- the payload is smaller than `ZERO_COPY_THRESHOLD` (heap-buffered Zenoh `put`)
+- the encoded payload is smaller than both `ZERO_COPY_THRESHOLD` and Zenoh's own 3 KiB shared-memory threshold
 - the output takes the daemon path: the payload arrives over TCP into a `DataMessage::Vec` owned by the receiver
 - the sender runs on another machine: the bytes arrive over the network into the receiver's own buffers
 

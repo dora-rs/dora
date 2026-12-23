@@ -333,6 +333,9 @@ fn decode_and_render(
     let ptr =
         NonNull::new(data.as_ptr() as *mut u8).ok_or_else(|| eyre!("payload pointer is null"))?;
     let len = data.len();
+    // SAFETY: `ptr`/`len` describe the heap allocation of `data`. Moving `data`
+    // into the `Arc` doesn't move that allocation, and keeps it alive and
+    // unmodified for as long as the buffer exists.
     let buffer = unsafe { arrow::buffer::Buffer::from_custom_allocation(ptr, len, Arc::new(data)) };
     let array = decode_arrow_ipc_zero_copy(buffer)?;
     // A decoded array can still make arrow panic while printing it. Before

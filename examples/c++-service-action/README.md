@@ -42,7 +42,10 @@ const std::string request_id(request.request_id);
 ```
 
 On failure `request_id` is empty, so a caller that ignores `error` cannot
-end up waiting on a correlation that was never sent.
+end up waiting for a request that failed to send. This does not cover an
+output that is not listed in the dataflow YAML: such a request is dropped
+but still returns a `request_id`
+([#4705](https://github.com/dora-rs/dora/issues/4705)).
 
 `recv_service_response` then blocks for that specific reply, with a timeout
 and server-restart detection:

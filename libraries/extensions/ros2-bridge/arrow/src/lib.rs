@@ -96,8 +96,9 @@ const DUMMY_STRUCT_NAME: &str = "struct";
 // The bridge uses dynamic types, so we use thread-local TypeInfo storage
 // to pass type information into Serialize/Deserialize impls.
 //
-// SAFETY: The bridge event loop is single-threaded per service/action, so
-// thread-local access is race-free.
+// The type info must be set on the same thread that then runs the
+// (de)serialization. A service or action can use several threads, so each one
+// creates its own `TypeInfoGuard` around the calls it makes.
 
 thread_local! {
     static SERIALIZE_TYPE_INFO: RefCell<Option<TypeInfo<'static>>> = const { RefCell::new(None) };

@@ -211,8 +211,9 @@ impl DestroyWait {
 /// Whether any process is still in the group led by `pid`.
 ///
 /// Signal 0 performs the permission and existence checks without delivering
-/// anything, so this asks the kernel the question directly rather than
-/// enumerating every process on the machine.
+/// anything, so this asks the kernel directly rather than enumerating every
+/// process on the machine. A group whose members we may not signal (`EPERM`)
+/// counts as empty.
 #[cfg(unix)]
 fn process_group_has_members(pid: u32) -> bool {
     // SAFETY: signal 0 delivers nothing; this is a pure existence check.

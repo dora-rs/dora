@@ -45,6 +45,9 @@ pub fn run(
         adjust_shared_library_path(Path::new(source))?
     };
 
+    // SAFETY: loading runs the library's initialization routines (and unloading
+    // its termination routines). The operator library is code the user chose to
+    // run in this process, so we trust it like the rest of the process.
     let library = unsafe {
         libloading::Library::new(&path)
             .wrap_err_with(|| format!("failed to load shared library at `{}`", path.display()))?
@@ -93,11 +96,15 @@ pub fn run(
     // and unloading first turned freeing one into a jump into unmapped memory
     // (SIGSEGV under a high output rate at shutdown). Since dora-rs/dora#2742
     // outputs are encoded into dora-owned samples on this thread and the arrays
-    // never leave it, so that specific hazard is gone — but values whose vtable
-    // lives in the `.so` can still be in flight when we return (an
-    // `OperatorEvent::Panic` payload above is a `Box<dyn Any>` built inside it,
-    // and `OperatorEvent::Finished` only means the channel slot was taken). The
-    // caller keeps this mapped until the main loop has joined.
+    // never leave it. Operator panics don't leave the `.so` as payloads either:
+    // unwinding out of `extern "C"` aborts, so they come back as error strings,
+    // and the `OperatorEvent::Panic` above is built by this crate. So nothing
+    // handed to the main loop points into the `.so` today. The caller still keeps
+    // it mapped until the loop has joined, so that a future event that does
+    // cannot turn into a use-after-unload.
+    //
+    // This does not cover threads the operator spawned: one that is still running
+    // when the library is unloaded executes unmapped code.
     Ok(library)
 }
 
@@ -115,6 +122,9 @@ impl SharedLibraryOperator<'_> {
             let DoraInitResult {
                 result,
                 operator_context,
+                // SAFETY: `dora_init_operator` takes no arguments. That the symbol has
+                // this signature and layout, and that a returned error uses the same
+                // allocator, is assumed (see `Bindings::init`).
             } = unsafe { (self.bindings.init_operator.init_operator)() };
             let raw = match result.error {
                 Some(error) => {
@@ -142,6 +152,11 @@ impl SharedLibraryOperator<'_> {
             } = output;
             let parameters = output_parameters(&open_telemetry_context);
 
+            // SAFETY: we trust the loaded library to pass a matching `data_array`
+            // and `schema`, as documented on `Output`. Neither arrow nor we check it.
+            // `dora_send_operator_output` and `DoraOutputSender` uphold it by
+            // exporting both from one array, but a library that builds an `Output`
+            // itself can break it without `unsafe` (dora-rs/dora#4704).
             let arrow_array = match unsafe { arrow::ffi::from_ffi(data_array, &schema) } {
                 Ok(a) => dora_node_api::DoraArray::from_array(arrow::array::make_array(a)),
                 Err(err) => return DoraResult::from_error(err.to_string()),
@@ -273,6 +288,12 @@ impl SharedLibraryOperator<'_> {
             let OnEventResult {
                 result: DoraResult { error },
                 status,
+                // SAFETY: `operator_context.raw` comes from this library's
+                // `dora_init_operator`, is dropped only after this loop, and is used
+                // by this thread only, which also called `dora_init_operator`. The event's Arrow input was exported by us as
+                // a matching pair. The operator must return a valid `DoraStatus` and
+                // an error allocated by the same allocator, neither of which is
+                // checked (dora-rs/dora#4704).
             } = unsafe {
                 (self.bindings.on_event.on_event)(
                     &mut operator_event,
@@ -300,6 +321,10 @@ struct OperatorContext<'lib> {
 
 impl Drop for OperatorContext<'_> {
     fn drop(&mut self) {
+        // SAFETY: `raw` comes from this library's `dora_init_operator`, and this
+        // `Drop` impl is the only place that passes it to `dora_drop_operator`. It runs at the
+        // end of `SharedLibraryOperator::run`, on the thread that created `raw`. A returned error must
+        // use the same allocator, which is not checked (dora-rs/dora#4704).
         let result = unsafe { (self.drop_fn.drop_operator)(self.raw) };
         // A panic in the operator's `Drop` is caught on the operator side and
         // returned here; log it rather than losing it (the runtime is already
@@ -318,6 +343,11 @@ struct Bindings<'lib> {
 
 impl<'lib> Bindings<'lib> {
     fn init(library: &'lib libloading::Library) -> Result<Self, eyre::Error> {
+        // SAFETY: the symbols must have the signatures of the `Dora*` types, with
+        // the same type layouts as in this build. `register_operator!` and
+        // `operator_api.h` declare them that way, but nothing checks that the
+        // library was built with a compatible dora version, compiler and
+        // allocator (dora-rs/dora#4704).
         let bindings = unsafe {
             Bindings {
                 init_operator: library

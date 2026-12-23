@@ -33,7 +33,14 @@ typedef struct Vec_uint8 {
 
 /** <No documentation available> */
 typedef struct DoraResult {
-    /** <No documentation available> */
+    /** \brief
+     *  The error message, or `None` (`NULL` in C) on success.
+     *
+     *  The runtime frees it with the Rust allocator. From C, it must therefore be
+     *  `NULL` or an error received from [`dora_send_operator_output`], which may
+     *  be returned at most once. It must never point to memory that the operator
+     *  allocated itself.
+     */
     Vec_uint8_t * error;
 } DoraResult_t;
 
@@ -134,7 +141,15 @@ typedef struct RawEvent {
     Vec_uint8_t error;
 } RawEvent_t;
 
-/** <No documentation available> */
+/** \brief
+ *  An output that an operator hands to the runtime through [`SendOutput`].
+ *
+ *  `data_array` and `schema` must form a matching Arrow C Data Interface pair. The
+ *  runtime imports them without validating the buffers against the schema, so a
+ *  mismatched pair makes it read out of bounds. [`dora_send_operator_output`] and
+ *  the Rust operator API uphold this. Code that builds an `Output` itself must
+ *  ensure it, even though the compiler does not ask for `unsafe` there.
+ */
 typedef struct Output Output_t;
 
 /** \brief
@@ -173,7 +188,7 @@ typedef struct Metadata {
 } Metadata_t;
 
 /** \brief
- *  Free a vector returned by [`dora_read_data`].
+ *  Free a vector returned by [`dora_read_data`], exactly once.
  *
  *  Like `free(NULL)`, a vector whose `ptr` is `NULL` (the `None` result of
  *  [`dora_read_data`]) is accepted and ignored.
@@ -182,7 +197,13 @@ void
 dora_free_data (
     Vec_uint8_t _data);
 
-/** <No documentation available> */
+/** \brief
+ *  Frees a string returned by [`dora_read_input_id`].
+ *
+ *  From C: pass exactly the non-`NULL` pointer that [`dora_read_input_id`]
+ *  returned, once. Do not write to the string before that: its allocation size
+ *  is recomputed from the position of the terminating NUL.
+ */
 void
 dora_free_input_id (
     char * _input_id);
@@ -192,22 +213,22 @@ dora_free_input_id (
  *
  *  # Consume-on-read
  *
- *  This **mutates** `input`: the first successful call moves the payload out of
- *  `input`, so a second call on the same `input` returns `None` (and logs a
- *  "double read?" note to stderr) rather than the same bytes again. Read the
- *  data at most once per event.
+ *  This **mutates** `input`: the first call moves the payload out of `input`,
+ *  even if it then returns `None`. A second call on the same `input` returns
+ *  `None` (and logs a "double read?" note to stderr) rather than the same bytes
+ *  again. Read the data at most once per event.
  *
  *  # `None` cases
  *
  *  `None` is returned — never an error type — in every non-success case:
  *  - the data was already taken by a previous call (see above);
  *  - the Arrow FFI import of the payload failed;
- *  - the payload's Arrow type is unsupported by this raw-byte API, which reads
- *  only `UInt8` payloads (a zero-length `UInt8` array reads back as an empty
- *  vector). A payload of any other Arrow type — including a metadata-only
- *  `()` payload, which is a null array, and an `Int32`/`Float` array from
- *  another node — yields `None`, so a `None` result is not by itself proof
- *  that the message carried no data.
+ *  - the payload is not supported by this raw-byte API, which reads only `UInt8`
+ *  payloads without null slots (a zero-length `UInt8` array reads back as an
+ *  empty vector with a non-null `ptr`). A payload of any other Arrow type —
+ *  including a metadata-only `()` payload, which is a null array, and an
+ *  `Int32`/`Float` array from another node — yields `None`, so a `None` result
+ *  is not by itself proof that the message carried no data.
  *
  *  Each of these logs a diagnostic to stderr.
  *
@@ -229,14 +250,21 @@ dora_free_input_id (
  *  are public, so safe Rust code can build such a pair; this precondition is
  *  why the function is `unsafe`.
  *
- *  C and C++ operators only see `Input` as an opaque pointer obtained from
- *  the runtime, so they satisfy this automatically.
+ *  From C and C++, `input` must be the non-`NULL` `event->input` of the current
+ *  `dora_on_event` call (it is `NULL` for every event that is not an input). It
+ *  must not be used after that call returns, nor by two threads at the same
+ *  time. The runtime guarantees that such an input is a matching Arrow pair.
  */
 Vec_uint8_t
 dora_read_data (
     Input_t * input);
 
-/** <No documentation available> */
+/** \brief
+ *  Returns the id of `input` as a newly allocated NUL-terminated string.
+ *
+ *  From C: `input` must be the non-`NULL` `event->input` of the current
+ *  `dora_on_event` call. Free the result with [`dora_free_input_id`].
+ */
 char *
 dora_read_input_id (
     Input_t const * input);
@@ -246,8 +274,10 @@ dora_read_input_id (
  *
  *  # Safety
  *
- *  - `send_output` must be a valid reference.
- *  - `id` must be a valid null-terminated UTF-8 string.
+ *  - `send_output` must be the non-null pointer passed to the current
+ *  `dora_on_event` call, and must not be used after that call returns.
+ *  - `id` must be a non-null pointer to a null-terminated string. An `id` that
+ *  is not valid UTF-8 is rejected with an error.
  *  - If `data_len > 0`, then `data_ptr` must be a non-null, well-aligned
  *  pointer to `data_len` bytes of initialized memory, and that memory
  *  must not be mutated for the duration of this call.
