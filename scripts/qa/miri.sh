@@ -14,6 +14,8 @@
 #   dora-arrow-convert   libraries/arrow-convert/src/ffi_bridge.rs: the
 #                        transmutes between the arrow 58 and 59 C Data
 #                        Interface structs, and their release callbacks.
+#                        Also src/internal.rs: slices of nested arrays built
+#                        with `build_unchecked`.
 #
 # Install: rustup toolchain install nightly --component miri
 #          (`make qa-miri-install`)
@@ -39,8 +41,8 @@ echo "=== miri: dora-node-api-c (lib tests) ==="
 MIRIFLAGS="${MIRIFLAGS:-} -Zmiri-disable-isolation" \
   cargo "+$TOOLCHAIN" miri test -p dora-node-api-c --lib || status=1
 
-echo "=== miri: dora-arrow-convert ffi_bridge (arrow-v58) ==="
-cargo "+$TOOLCHAIN" miri test -p dora-arrow-convert --features arrow-v58 --lib ffi_bridge \
+echo "=== miri: dora-arrow-convert ffi_bridge and internal (arrow-v58) ==="
+cargo "+$TOOLCHAIN" miri test -p dora-arrow-convert --features arrow-v58 --lib -- ffi_bridge internal \
   || status=1
 
 exit "$status"

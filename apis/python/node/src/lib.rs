@@ -1295,7 +1295,7 @@ impl Node {
             // The send gets a clone, and `array` is dropped here, with the GIL:
             // the array may wrap Python-owned memory, which needs the GIL to
             // be freed (dora-rs/dora#2742).
-            let array = arrow::array::make_array(arrow_array);
+            let array = dora_arrow_convert::internal::from_array_data(arrow_array);
             send_on(&self.node, py, len, |node| {
                 node.send_output(output_id, parameters, array.clone())
             })?;

@@ -28,6 +28,7 @@ rmw-zenoh = ["dora-ros2-bridge/rmw-zenoh"]
 [dependencies]
 cxx = "1.0.194"
 dora-node-api = { workspace = true , features = ["arrow-v59"] }
+dora-arrow-convert = { workspace = true }
 dora-core = { workspace = true }
 eyre = { workspace = true }
 dora-ros2-bridge = { workspace = true, optional = true }

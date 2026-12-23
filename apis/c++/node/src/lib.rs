@@ -1832,7 +1832,7 @@ unsafe fn send_arrow_output_impl(
     // something checked here: `from_ffi` does not fully validate the buffers.
     match unsafe { arrow::ffi::from_ffi(array, &schema) } {
         Ok(array_data) => {
-            let arrow_array = arrow::array::make_array(array_data);
+            let arrow_array = dora_arrow_convert::internal::from_array_data(array_data);
             let parameters: DoraMetadataParameters = metadata
                 .map(|metadata| metadata.into_parameters())
                 .unwrap_or_default();
@@ -2601,6 +2601,40 @@ mod tests {
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].get("id").and_then(|v| v.as_str()), Some("out"));
         assert_eq!(received[0].get("data"), Some(&serde_json::json!([1, 2, 3])));
+    }
+
+    /// Arrow C++ exports a slice as an offset on the outermost array. With a
+    /// struct inside the sliced struct, that made arrow panic, which aborts the
+    /// process across the cxx bridge.
+    #[test]
+    fn send_arrow_output_delivers_a_slice_of_a_nested_struct() {
+        use arrow::{
+            array::{Array, ArrayRef, Int32Array, StructArray},
+            datatypes::Field,
+        };
+        use dora_node_api::integration_testing::drain_outputs;
+        use std::sync::Arc;
+
+        let wrap = |name: &str, child: ArrayRef| -> ArrayRef {
+            let field = Field::new(name, child.data_type().clone(), false);
+            Arc::new(StructArray::from(vec![(Arc::new(field), child)]))
+        };
+        let x = Arc::new(Int32Array::from_iter_values(0..5));
+        let poses = wrap("position", wrap("x", x));
+        let slice = poses.into_data().into_builder().offset(3).len(2);
+        let (mut array, mut schema) =
+            arrow::ffi::to_ffi(&slice.build().expect("valid slice")).expect("export array");
+
+        let (mut sender, mut rx, _events) = testing_output_sender();
+        let result = send_arrow(&mut sender, "out", &mut array, &mut schema);
+        assert!(result.error.is_empty(), "{}", result.error);
+
+        let received = drain_outputs(&mut rx);
+        assert_eq!(received.len(), 1);
+        assert_eq!(
+            received[0].get("data"),
+            Some(&serde_json::json!([{"position": {"x": 3}}, {"position": {"x": 4}}]))
+        );
     }
 
     /// Released structs must be rejected with an error instead of panicking
