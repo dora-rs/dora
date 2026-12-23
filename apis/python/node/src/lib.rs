@@ -43,6 +43,18 @@ fn runtime() -> PyResult<&'static Runtime> {
         .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("Failed to create Tokio runtime"))
 }
 
+/// The message of a Python `logging.LogRecord`, followed by its traceback and
+/// stack if it has them, which is what Python's own handlers write.
+fn record_message(record: &Bound<'_, PyAny>) -> PyResult<String> {
+    let formatter = record.py().import("logging")?.call_method0("Formatter")?;
+    // `format` caches the traceback in `exc_text`. Put the old value back, or
+    // later handlers would skip their own `formatException`.
+    let exc_text = record.getattr("exc_text")?;
+    let message = formatter.call_method1("format", (record,))?.to_string();
+    record.setattr("exc_text", exc_text)?;
+    Ok(message)
+}
+
 /// Consume a Python `logging.LogRecord` and emit a Rust `tracing::Event` instead.
 ///
 /// Emits synchronously on the calling thread (no async needed since there are
@@ -58,7 +70,7 @@ fn host_log<'py>(record: Bound<'py, PyAny>) -> PyResult<()> {
     // correctly). Keep the `?`: a non-integer `levelno` is malformed input and
     // should surface at the call site, not be silently coerced to a level.
     let level = record.getattr("levelno")?.extract::<i64>()?;
-    let message = record.getattr("getMessage")?.call0()?.to_string();
+    let message = record_message(&record)?;
     let pathname = record.getattr("pathname")?.to_string();
     let lineno = record.getattr("lineno")?.extract::<u32>().unwrap_or(0);
     let target = record.getattr("name")?.to_string();
@@ -1492,7 +1504,8 @@ mod tests {
             "import types\n\
              record = types.SimpleNamespace(\
              levelno={levelno}, getMessage=lambda: 'msg', \
-             pathname='f.py', lineno=1, name='t')"
+             pathname='f.py', lineno=1, name='t', \
+             exc_info=None, exc_text=None, stack_info=None)"
         ))
         .unwrap();
         py.run(&code, None, Some(&locals)).unwrap();
@@ -1651,6 +1664,60 @@ mod tests {
     fn host_log_rejects_non_integer_level() {
         Python::attach(|py| {
             assert!(host_log(make_record(py, "'x'")).is_err());
+        });
+    }
+
+    // `logging.exception(..)` puts the traceback next to the message in the
+    // record, and `stack_info=True` does so with the stack. The log must get
+    // them, like with Python's own handlers.
+    #[test]
+    fn record_message_includes_the_traceback() {
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            py.run(
+                cr#"
+import logging
+
+records = []
+logger = logging.Logger("camera")
+logger.addFilter(records.append)
+try:
+	{}["exposure"]
+except KeyError:
+	logger.exception("read of %s failed", "/dev/video0")
+logger.warning("slow frame", stack_info=True)
+logger.info("started")
+"#,
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            let records = globals.get_item("records").unwrap().unwrap();
+            let messages: Vec<_> = records
+                .try_iter()
+                .unwrap()
+                .map(|record| {
+                    let record = record.unwrap();
+                    let message = record_message(&record).unwrap();
+                    // A later handler must still format the traceback itself.
+                    assert!(record.getattr("exc_text").unwrap().is_none());
+                    message
+                })
+                .collect();
+
+            let [exception, stack, plain] = messages.as_slice() else {
+                panic!("expected three messages, got {messages:?}");
+            };
+            assert!(
+                exception.starts_with("read of /dev/video0 failed\nTraceback (most recent call")
+                    && exception.ends_with("\nKeyError: 'exposure'"),
+                "{exception}"
+            );
+            assert!(
+                stack.starts_with("slow frame\nStack (most recent call"),
+                "{stack}"
+            );
+            assert_eq!(plain, "started");
         });
     }
 

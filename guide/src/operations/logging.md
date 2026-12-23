@@ -600,7 +600,7 @@ node.log_trace("entering loop iteration")
 print("raw output")
 ```
 
-**How the Python logging bridge works:** When `Node()` is created, it installs a custom `logging.Handler` that routes all Python `logging` calls through Rust's `tracing` system. The daemon parses these as structured log entries with level, message, file path, and line number. This happens automatically -- no configuration needed.
+**How the Python logging bridge works:** When `Node()` is created, it installs a custom `logging.Handler` that routes all Python `logging` calls through Rust's `tracing` system. The daemon parses these as structured log entries with level, message, file path, and line number. The message includes the traceback of `logging.exception(...)` or `exc_info=True`. This happens automatically -- no configuration needed.
 
 | Method | Structured? | Fields support? | When to use |
 |--------|------------|-----------------|-------------|

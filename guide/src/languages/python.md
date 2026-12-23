@@ -238,7 +238,7 @@ logging.warning("High temperature")      # -> structured "warn" log entry
 logging.debug("Raw bytes: %s", data)     # -> structured "debug" log entry
 ```
 
-These log entries are captured with full metadata (level, message, file path, line number) and work with `min_log_level` filtering, `send_logs_as` routing, and `dora/logs` subscribers.
+These log entries are captured with full metadata (level, message, file path, line number) and work with `min_log_level` filtering, `send_logs_as` routing, and `dora/logs` subscribers. The message includes the traceback of `logging.exception(...)` or `exc_info=True`.
 
 > **Note:** Do not call `logging.basicConfig()` before creating `Node()`. The constructor sets up the bridge; calling `basicConfig()` first may install a conflicting handler.
 
