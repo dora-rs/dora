@@ -129,7 +129,7 @@ fn log_contains(path: &Path, needle: &str) -> bool {
 
 /// Number of lines in `path` that start with `prefix`. Missing file counts
 /// as zero, so this can poll a marker file before the observer created it.
-fn count_lines(path: &Path, prefix: &str) -> usize {
+fn count_lines_with_prefix(path: &Path, prefix: &str) -> usize {
     std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
@@ -915,7 +915,7 @@ fn cross_daemon_events_survive_coordinator_restart() {
     let coord_log = tmp.path().join("coordinator.log");
     let dataflow_yml = tmp.path().join("dataflow.yml");
 
-    // The producer emits 100 `random` values on a 200 ms timer (about 20 s
+    // The producer emits 100 `random` values on a 500 ms timer (about 50 s
     // of sending), so it is still mid-run when the coordinator is killed and
     // restarted, and its later exit is what triggers the `InputClosed`
     // assertion. The observer records one line per event it is delivered,
@@ -930,7 +930,7 @@ fn cross_daemon_events_survive_coordinator_restart() {
              machine: A\n    \
              path: {producer}\n    \
              inputs:\n      \
-             tick: dora/timer/millis/200\n    \
+             tick: dora/timer/millis/500\n    \
              outputs:\n      \
              - random\n  \
              - id: observer\n    \
@@ -1020,7 +1020,7 @@ fn cross_daemon_events_survive_coordinator_restart() {
     }
 
     wait_until(
-        || count_lines(&marker, "Input:") >= 5,
+        || count_lines_with_prefix(&marker, "Input:") >= 5,
         Duration::from_secs(60),
         "cross-daemon inputs to reach the observer",
     );
@@ -1051,7 +1051,7 @@ fn cross_daemon_events_survive_coordinator_restart() {
 
     // Everything delivered up to this point is legitimate pre-restart
     // delivery; the bug loses only what comes after the reconnect.
-    let before_restart = count_lines(&marker, "Input:");
+    let before_restart = count_lines_with_prefix(&marker, "Input:");
 
     // 4. Restart the coordinator on the same store. The daemons reconnect
     //    and the coordinator re-adopts the running dataflow.
@@ -1079,7 +1079,7 @@ fn cross_daemon_events_survive_coordinator_restart() {
     //    so its daemon forwards new events that must cross to the
     //    observer's daemon over the (recreated) connection.
     if !wait_for(
-        || count_lines(&marker, "Input:") > before_restart,
+        || count_lines_with_prefix(&marker, "Input:") > before_restart,
         Duration::from_secs(90),
     ) {
         dump_logs(&coord_log, &daemon_log("A"));
