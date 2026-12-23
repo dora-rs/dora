@@ -827,11 +827,10 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
         .collect();
 
     let mut msg_count: u64 = 0;
-    // Whether the stream ended on its own rather than because we asked it to.
-    // The coordinator closes a subscriber that takes no frame for 10 s
-    // (`MAX_TOPIC_SUBSCRIBER_STALL`), and the CLI sees that as a bare
-    // `Disconnected` — indistinguishable from a clean finish unless we keep
-    // track (#3282).
+    // A disconnected receiver may mean the dataflow finished or the stream
+    // was interrupted: the connection closed, or the coordinator's `topic_end`
+    // gave a reason other than `finished`. Only the latter warrants the warning
+    // below (#3282).
     let mut ended_unexpectedly = false;
     loop {
         // Check for Ctrl-C
@@ -883,7 +882,7 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
             Ok(Err(_)) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                ended_unexpectedly = true;
+                ended_unexpectedly = !data_rx.ended_cleanly();
                 break;
             }
         }
@@ -908,10 +907,10 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
     // writing fell behind the stream, are counted and reported below.
     if ended_unexpectedly {
         eprintln!(
-            "Recording ended: the data stream closed before the recording was stopped. \
-             Messages may be missing — the coordinator drops frames for a subscriber it \
-             cannot keep up with as soon as its queue is full, and closes it after 10 \
-             seconds without accepting any frame."
+            "Recording ended: the data stream closed before the recording was stopped, \
+             and the dataflow did not finish. Either the connection to the coordinator \
+             closed, or the coordinator lost the dataflow: all its daemons disconnected, \
+             or its spawn failed. Messages may be missing."
         );
     }
     let dropped = data_rx.dropped();

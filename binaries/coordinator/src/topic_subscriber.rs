@@ -36,13 +36,31 @@ const DROP_WARNING_INTERVAL: Duration = Duration::from_secs(5);
 pub struct TopicFrameSender {
     tx: mpsc::Sender<TopicFrame>,
     stalled_since: Arc<Mutex<Option<Instant>>>,
+    /// Subscriptions that have ended, and why, so the connection can tell the
+    /// CLI after flushing their queued frames. See [`TopicSubscriber::end`].
+    ended: mpsc::UnboundedSender<(uuid::Uuid, TopicEndReason)>,
+}
+
+/// Why a subscription ended, as the `reason` of the `topic_end` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TopicEndReason {
+    /// Every daemon reported the dataflow finished. The only clean end.
+    Finished,
+    /// The coordinator stopped serving the dataflow without it finishing:
+    /// all its daemons disconnected and it is recovering, or its spawn
+    /// failed. Its nodes may still be running.
+    Interrupted,
 }
 
 impl From<mpsc::Sender<TopicFrame>> for TopicFrameSender {
+    /// A sender whose end notices go nowhere, for tests that only look at
+    /// frames.
     fn from(tx: mpsc::Sender<TopicFrame>) -> Self {
         Self {
             tx,
             stalled_since: Arc::default(),
+            ended: mpsc::unbounded_channel().0,
         }
     }
 }
@@ -57,11 +75,24 @@ impl TopicFrameSender {
 
 /// A CLI connection's topic-frame channel: one sender, cloned for each of the
 /// connection's subscriptions.
+///
+/// The third value receives the IDs of subscriptions that have ended, with
+/// the reason; it is unbounded because each subscription ends at most once.
 pub(crate) fn topic_frame_channel(
     capacity: usize,
-) -> (TopicFrameSender, mpsc::Receiver<TopicFrame>) {
+) -> (
+    TopicFrameSender,
+    mpsc::Receiver<TopicFrame>,
+    mpsc::UnboundedReceiver<(uuid::Uuid, TopicEndReason)>,
+) {
     let (tx, rx) = mpsc::channel(capacity);
-    (tx.into(), rx)
+    let (ended, ended_rx) = mpsc::unbounded_channel();
+    let sender = TopicFrameSender {
+        tx,
+        stalled_since: Arc::default(),
+        ended,
+    };
+    (sender, rx, ended_rx)
 }
 
 /// What became of a frame offered to a subscriber.
@@ -167,6 +198,21 @@ impl TopicSubscriber {
 
     pub(crate) fn close(&mut self) {
         self.sender = None;
+    }
+
+    /// Close the subscriber because the coordinator no longer serves its
+    /// dataflow, and tell the CLI connection, with `reason`, so it can end the
+    /// subscription for the CLI.
+    ///
+    /// [`Self::close`] alone only drops this subscriber's clone of the
+    /// connection's sender. The connection keeps its own, and its other
+    /// subscriptions share the channel, so the CLI never saw the end and
+    /// `dora topic echo` kept waiting after the dataflow had finished.
+    pub(crate) fn end(&mut self, subscription_id: uuid::Uuid, reason: TopicEndReason) {
+        if let Some(sender) = self.sender.take() {
+            // The connection may already be gone; then nobody is listening.
+            let _ = sender.ended.send((subscription_id, reason));
+        }
     }
 }
 

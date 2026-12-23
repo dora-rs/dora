@@ -1122,7 +1122,7 @@ mod tests {
     /// be evicted (dora-rs/dora#4024 review).
     #[tokio::test(start_paused = true)]
     async fn a_quiet_subscription_sharing_a_busy_connection_is_not_evicted() {
-        let (sender, mut rx) = crate::topic_subscriber::topic_frame_channel(1);
+        let (sender, mut rx, _ended) = crate::topic_subscriber::topic_frame_channel(1);
         let (busy, quiet) = (Uuid::new_v4(), Uuid::new_v4());
         let mut subscribers = BTreeMap::from([
             (busy, TopicSubscriber::new(BTreeMap::new(), sender.clone())),
@@ -1149,7 +1149,7 @@ mod tests {
     /// channel has refused every frame for `MAX_TOPIC_SUBSCRIBER_STALL`.
     #[tokio::test(start_paused = true)]
     async fn a_connection_that_stops_reading_loses_all_its_subscriptions() {
-        let (sender, _rx) = crate::topic_subscriber::topic_frame_channel(1);
+        let (sender, _rx, _ended) = crate::topic_subscriber::topic_frame_channel(1);
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         let mut subscribers = BTreeMap::from([
             (a, TopicSubscriber::new(BTreeMap::new(), sender.clone())),

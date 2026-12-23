@@ -3,7 +3,7 @@
 //! streams behind a CLI subscription.
 
 use crate::state::{DaemonConnections, RunningDataflow};
-use crate::topic_subscriber;
+use crate::topic_subscriber::{self, TopicEndReason};
 use dora_core::uhlc::HLC;
 use dora_message::{
     DataflowId,
@@ -490,17 +490,22 @@ fn topic_stop_requests(
     Ok(stop_requests)
 }
 
-/// Close every CLI topic-subscriber channel on a finished dataflow so the
-/// corresponding `dora topic echo/hz/info` client sees EOF on its receiver
-/// instead of hanging forever.
+/// Close every CLI topic-subscriber channel on a dataflow the coordinator no
+/// longer serves, so the corresponding `dora topic echo/hz/info` client sees
+/// EOF on its receiver instead of hanging forever.
 ///
-/// Called from the `DataflowFinishedOnDaemon` arm of the event loop when the
-/// last daemon has finished. Pulling this out of the inline match arm gives
+/// Called with [`TopicEndReason::Finished`] from the `DataflowFinishedOnDaemon`
+/// arm of the event loop when the last daemon has finished, and with
+/// [`TopicEndReason::Interrupted`] on an orphan reclaim or a failed spawn,
+/// where the dataflow has not finished. Pulling this out of the inline match arm gives
 /// the behavior a named call site: removing it from the event loop shows up
 /// in a code review as "no more callers of close_topic_subscribers_on_finish".
-pub(crate) fn close_topic_subscribers_on_finish(dataflow: &mut RunningDataflow) {
-    for subscriber in dataflow.topic_subscribers.values_mut() {
-        subscriber.close();
+pub(crate) fn close_topic_subscribers_on_finish(
+    dataflow: &mut RunningDataflow,
+    reason: TopicEndReason,
+) {
+    for (subscription_id, subscriber) in &mut dataflow.topic_subscribers {
+        subscriber.end(*subscription_id, reason);
     }
 }
 
