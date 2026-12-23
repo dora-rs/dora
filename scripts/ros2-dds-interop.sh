@@ -153,7 +153,7 @@ source "$ROOT/scripts/cargo-target-dir.sh"
 TARGET_DIR="$(cargo_target_dir "$ROOT")"
 PROJECT="dora-rmw-dds-${DISTRO}-$$"
 SERVICE="${DISTRO}-dds"
-compose=(docker compose -f "$ROOT/docker-compose.ros2-dds.yml" --profile "$DISTRO" -p "$PROJECT")
+compose=(docker compose -f "$ROOT/docker/docker-compose.ros2-dds.yml" --profile "$DISTRO" -p "$PROJECT")
 cleanup() {
   # Stop any case still running (Ctrl-C), then the container.
   pkill -P $$ 2>/dev/null || true

@@ -507,7 +507,7 @@ cargo run --example benchmark --release
 
 ## 贡献
 
-我们欢迎各经验水平的贡献者。请参见[贡献指南](CONTRIBUTING.md)以开始。
+我们欢迎各经验水平的贡献者。请参见[贡献指南](.github/CONTRIBUTING.md)以开始。
 
 ### 交流
 

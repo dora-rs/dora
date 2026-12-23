@@ -5,7 +5,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # shellcheck source=cargo-target-dir.sh
 source "$ROOT/scripts/cargo-target-dir.sh"
 TARGET_DIR="$(cargo_target_dir "$ROOT")"
-COMPOSE=(docker compose -f "$ROOT/docker-compose.ros2-zenoh.yml" --profile)
+COMPOSE=(docker compose -f "$ROOT/docker/docker-compose.ros2-zenoh.yml" --profile)
 PY_CASES=(topic-pub topic-sub service-client service-server action-client action-server graph domain namespace qos-transient-local parameters parameter-client rosout)
 # The YAML-bridge cells of the DDS matrix, run on native Zenoh.
 # shellcheck source=../tests/ros2-dds/fixtures/yaml-cases.sh
