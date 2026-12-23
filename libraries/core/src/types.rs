@@ -78,8 +78,18 @@ impl TypeDef {
     /// would hold more than `MAX_SCHEMA_FIELDS` fields: see
     /// [`resolve_field_type`].
     pub fn to_arrow_schema_with_registry(&self, registry: &TypeRegistry) -> Option<Schema> {
+        self.to_arrow_schema_in_package(registry, None)
+    }
+
+    /// Convert to an Arrow `Schema`, preferring short-name matches in `package`
+    /// before falling back to globally unique short names.
+    pub fn to_arrow_schema_in_package(
+        &self,
+        registry: &TypeRegistry,
+        package: Option<&str>,
+    ) -> Option<Schema> {
         let mut budget = MAX_SCHEMA_FIELDS;
-        self.build_schema(|t| resolve_field_type(t, registry, 0, &mut budget))
+        self.build_schema(|t| resolve_field_type_in_package(t, registry, package, 0, &mut budget))
     }
 
     /// Fail-closed: if any declared field cannot be resolved, returns `None`
@@ -158,9 +168,16 @@ const MAX_SCHEMA_FIELDS: usize = 4096;
 /// fields). Building, comparing and printing such a schema would hang
 /// `dora build` / `dora validate` on an untrusted package; the budget stops
 /// it after `MAX_SCHEMA_FIELDS` resolutions instead.
-fn resolve_field_type(
+/// Extract the package prefix (`<ns>/<pkg>/v<N>`) from a URN (ignoring any `[...]` params).
+pub fn package_prefix_of(urn: &str) -> Option<&str> {
+    let base = urn.split('[').next().unwrap_or(urn);
+    base.rsplit_once('/').map(|(pkg, _)| pkg)
+}
+
+fn resolve_field_type_in_package(
     type_str: &str,
     registry: &TypeRegistry,
+    current_package: Option<&str>,
     depth: u8,
     budget: &mut usize,
 ) -> Option<DataType> {
@@ -187,16 +204,16 @@ fn resolve_field_type(
         .and_then(|s| s.strip_suffix('>'))
         .map(str::trim)
     {
-        let inner_dt = resolve_field_type(inner, registry, depth + 1, budget)?;
+        let inner_dt =
+            resolve_field_type_in_package(inner, registry, current_package, depth + 1, budget)?;
         return Some(DataType::LargeList(Arc::new(Field::new(
             "item", inner_dt, true,
         ))));
     }
 
-    // 3. Try registry lookup (full URN or short name)
-    let def = registry
-        .resolve(type_str)
-        .or_else(|| registry.resolve_short_name(type_str))?;
+    // 3. Try registry lookup (full URN, referencing package short name, or unique short name)
+    let (resolved_urn, def) = registry.resolve_entry_in_package(type_str, current_package)?;
+    let nested_package = package_prefix_of(resolved_urn);
 
     if def.fields.is_empty() {
         // A primitive-backed type (`std/core/v1/String`, `Bytes`, ...) maps to
@@ -210,7 +227,13 @@ fn resolve_field_type(
         .fields
         .iter()
         .map(|f| {
-            let dt = resolve_field_type(&f.r#type, registry, depth + 1, budget)?;
+            let dt = resolve_field_type_in_package(
+                &f.r#type,
+                registry,
+                nested_package,
+                depth + 1,
+                budget,
+            )?;
             Some(Field::new(&f.name, dt, f.nullable))
         })
         .collect::<Option<Vec<_>>>()?;
@@ -670,6 +693,7 @@ const PACKAGES: &[(&str, &str)] = &[
     ),
     ("std/media/v1", include_str!("../types/std/media/v1.yml")),
     ("std/vision/v1", include_str!("../types/std/vision/v1.yml")),
+    ("std/tensor/v1", include_str!("../types/std/tensor/v1.yml")),
 ];
 
 impl TypeRegistry {
@@ -698,10 +722,25 @@ impl TypeRegistry {
     /// here. Lenient by design — it accepts primitive-backed std types (e.g.
     /// `std/core/v1/Bytes`) and only rejects genuinely-unknown names.
     pub fn field_type_resolves(&self, type_str: &str) -> bool {
-        self.field_type_resolves_depth(type_str, 0)
+        self.field_type_resolves_in_package(type_str, None)
     }
 
-    fn field_type_resolves_depth(&self, type_str: &str, depth: u8) -> bool {
+    /// Same as [`field_type_resolves`](Self::field_type_resolves), preferring a
+    /// match in `current_package` when `type_str` is a short name.
+    pub fn field_type_resolves_in_package(
+        &self,
+        type_str: &str,
+        current_package: Option<&str>,
+    ) -> bool {
+        self.field_type_resolves_depth(type_str, current_package, 0)
+    }
+
+    fn field_type_resolves_depth(
+        &self,
+        type_str: &str,
+        current_package: Option<&str>,
+        depth: u8,
+    ) -> bool {
         // bound the `List<…>` recursion: this runs on untrusted shipped-type
         // field bodies (only the URN key is charset-checked), and a 1 MiB
         // manifest can nest `List<` deep enough to overflow the stack. Match
@@ -714,9 +753,75 @@ impl TypeRegistry {
             return true;
         }
         if let Some(inner) = t.strip_prefix("List<").and_then(|s| s.strip_suffix('>')) {
-            return self.field_type_resolves_depth(inner, depth + 1);
+            return self.field_type_resolves_depth(inner, current_package, depth + 1);
         }
-        self.resolve(t).is_some() || self.resolve_short_name(t).is_some()
+        self.resolve_entry_in_package(t, current_package).is_some()
+    }
+
+    fn resolve_entry(&self, urn: &str) -> Option<(&str, &TypeDef)> {
+        if let Some((k, v)) = self.types.get_key_value(urn) {
+            return Some((k.as_str(), v));
+        }
+        if let Some(parsed) = parse_urn(urn)
+            && parsed.base != urn
+        {
+            return self
+                .types
+                .get_key_value(&parsed.base)
+                .map(|(k, v)| (k.as_str(), v));
+        }
+        None
+    }
+
+    fn resolve_short_name_unique(
+        &self,
+        name: &str,
+        non_std_only: bool,
+    ) -> Option<(&str, &TypeDef)> {
+        let suffix = format!("/{name}");
+        let mut found = None;
+        for (urn, def) in &self.types {
+            if non_std_only && urn.starts_with("std/") {
+                continue;
+            }
+            if urn.ends_with(&suffix) {
+                if found.is_some() {
+                    return None; // ambiguous
+                }
+                found = Some((urn.as_str(), def));
+            }
+        }
+        found
+    }
+
+    fn resolve_entry_in_package(
+        &self,
+        type_str: &str,
+        current_package: Option<&str>,
+    ) -> Option<(&str, &TypeDef)> {
+        if let Some(entry) = self.resolve_entry(type_str) {
+            return Some(entry);
+        }
+        if let Some(pkg) = current_package
+            && !type_str.contains('/')
+            && let Some(entry) = self.resolve_entry(&format!("{pkg}/{type_str}"))
+        {
+            return Some(entry);
+        }
+        if let Some(entry) = self.resolve_short_name_unique(type_str, false) {
+            return Some(entry);
+        }
+        if current_package.is_some_and(|pkg| !pkg.starts_with("std/")) {
+            return self.resolve_short_name_unique(type_str, true);
+        }
+        None
+    }
+
+    /// Build an Arrow `Schema` for `urn`, preferring short-name field matches
+    /// in `urn`'s own package before falling back to globally unique short names.
+    pub fn schema_for_urn(&self, urn: &str) -> Option<Schema> {
+        let (resolved_urn, def) = self.resolve_entry(urn)?;
+        def.to_arrow_schema_in_package(self, package_prefix_of(resolved_urn))
     }
 
     /// Resolve a type URN to its definition.
@@ -1434,10 +1539,10 @@ mod tests {
 
     // --- resolve_field_type tests ---
 
-    /// [`super::resolve_field_type`] with a full budget.
+    /// [`super::resolve_field_type_in_package`] with a full budget.
     fn resolve_field_type(type_str: &str, registry: &TypeRegistry, depth: u8) -> Option<DataType> {
         let mut budget = MAX_SCHEMA_FIELDS;
-        super::resolve_field_type(type_str, registry, depth, &mut budget)
+        super::resolve_field_type_in_package(type_str, registry, None, depth, &mut budget)
     }
 
     #[test]
@@ -1707,6 +1812,9 @@ mod tests {
             "std/vision/v1/BoundingBox",
             "std/vision/v1/Detection",
             "std/vision/v1/Segmentation",
+            "std/tensor/v1/Tensor",
+            "std/tensor/v1/Embedding",
+            "std/tensor/v1/Logits",
         ];
         for urn in struct_types {
             let def = reg.resolve(urn).unwrap_or_else(|| panic!("missing {urn}"));
@@ -1906,5 +2014,138 @@ mod tests {
             schema.fields()[1].data_type(),
             DataType::LargeList(_)
         ));
+    }
+
+    #[test]
+    fn tensor_types_resolve_and_build_schemas() {
+        let reg = TypeRegistry::new();
+        for urn in [
+            "std/tensor/v1/Tensor",
+            "std/tensor/v1/Tensor[dtype=f32,rank=1]",
+            "std/tensor/v1/Embedding",
+            "std/tensor/v1/Embedding[dtype=f32,rank=1]",
+            "std/tensor/v1/Logits",
+            "std/tensor/v1/Logits[dtype=f32,rank=2]",
+        ] {
+            let def = reg.resolve(urn).unwrap_or_else(|| panic!("missing {urn}"));
+            let schema = def
+                .to_arrow_schema_with_registry(&reg)
+                .unwrap_or_else(|| panic!("{urn} should resolve to an Arrow Struct schema"));
+            assert_eq!(schema.fields().len(), 3);
+            assert_eq!(schema.field(0).name(), "dtype");
+            assert_eq!(schema.field(0).data_type(), &DataType::Utf8);
+            assert!(!schema.field(0).is_nullable());
+            assert_eq!(schema.field(1).name(), "shape");
+            assert_eq!(
+                schema.field(1).data_type(),
+                &DataType::LargeList(Arc::new(Field::new("item", DataType::UInt64, true)))
+            );
+            assert!(!schema.field(1).is_nullable());
+            assert_eq!(schema.field(2).name(), "data");
+            assert_eq!(schema.field(2).data_type(), &DataType::LargeBinary);
+            assert!(!schema.field(2).is_nullable());
+        }
+
+        assert!(reg.resolve_short_name("Tensor").is_some());
+        assert!(reg.resolve_short_name("Embedding").is_some());
+        assert!(reg.resolve_short_name("Logits").is_some());
+        // Struct-backed tensor types skip primitive runtime checks (same as Image/AudioFrame)
+        assert_eq!(reg.resolve_arrow_type("std/tensor/v1/Tensor"), None);
+    }
+
+    #[test]
+    fn tensor_param_matching_and_no_implicit_widening() {
+        assert!(types_match(
+            "std/tensor/v1/Tensor[dtype=f32,rank=1]",
+            "std/tensor/v1/Tensor"
+        ));
+        assert!(types_match(
+            "std/tensor/v1/Tensor[dtype=f32,rank=1]",
+            "std/tensor/v1/Tensor[dtype=f32]"
+        ));
+        assert!(!types_match(
+            "std/tensor/v1/Tensor[dtype=f32,rank=1]",
+            "std/tensor/v1/Tensor[dtype=f16,rank=1]"
+        ));
+        assert!(!types_match(
+            "std/tensor/v1/Tensor[dtype=f32,rank=1]",
+            "std/tensor/v1/Tensor[dtype=f32,rank=2]"
+        ));
+
+        let g = CompatibilityGraph::new(&[]);
+        assert!(g.is_compatible(
+            "std/tensor/v1/Embedding[dtype=f32,rank=1]",
+            "std/tensor/v1/Embedding[dtype=f32]"
+        ));
+        assert!(!g.is_compatible("std/tensor/v1/Embedding", "std/tensor/v1/Tensor"));
+        assert!(!g.is_compatible("std/tensor/v1/Logits", "std/tensor/v1/Tensor"));
+        assert!(!g.is_compatible("std/tensor/v1/Embedding", "std/tensor/v1/Logits"));
+        assert!(g.is_compatible("std/tensor/v1/Tensor", "std/core/v1/Bytes"));
+    }
+
+    #[test]
+    fn user_package_short_name_takes_precedence_over_std_tensor() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("acme").join("ml");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("v1.yml"),
+            "types:\n  Tensor:\n    arrow: Struct\n    fields:\n      - name: data\n        type: LargeBinary\n  Batch:\n    arrow: Struct\n    fields:\n      - name: items\n        type: List<Tensor>\n",
+        )
+        .unwrap();
+        let mut reg = TypeRegistry::new();
+        reg.load_from_dir(dir.path()).unwrap();
+
+        // Global short name remains ambiguous across acme/ml/v1 and std/tensor/v1
+        assert!(reg.resolve_short_name("Tensor").is_none());
+        // Package-scoped field resolution resolves List<Tensor> to acme/ml/v1/Tensor
+        assert!(reg.field_type_resolves_in_package("List<Tensor>", Some("acme/ml/v1")));
+        let schema = reg.schema_for_urn("acme/ml/v1/Batch").unwrap();
+        assert_eq!(schema.fields().len(), 1);
+        assert_eq!(schema.field(0).name(), "items");
+    }
+
+    #[test]
+    fn cross_package_user_short_name_prefers_unique_non_std_over_std_tensor() {
+        let dir = tempfile::tempdir().unwrap();
+        let ml_dir = dir.path().join("acme").join("ml");
+        let vision_dir = dir.path().join("acme").join("vision");
+        std::fs::create_dir_all(&ml_dir).unwrap();
+        std::fs::create_dir_all(&vision_dir).unwrap();
+        std::fs::write(
+            ml_dir.join("v1.yml"),
+            "types:\n  Tensor:\n    arrow: Struct\n    fields:\n      - name: data\n        type: LargeBinary\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vision_dir.join("v1.yml"),
+            "types:\n  Det:\n    arrow: Struct\n    fields:\n      - name: t\n        type: Tensor\n",
+        )
+        .unwrap();
+        let mut reg = TypeRegistry::new();
+        reg.load_from_dir(dir.path()).unwrap();
+
+        assert!(reg.field_type_resolves_in_package("Tensor", Some("acme/vision/v1")));
+        let schema = reg.schema_for_urn("acme/vision/v1/Det").unwrap();
+        assert_eq!(schema.fields().len(), 1);
+        assert_eq!(schema.field(0).name(), "t");
+    }
+
+    #[test]
+    fn std_package_does_not_resolve_to_user_type_on_short_name_tie() {
+        let dir = tempfile::tempdir().unwrap();
+        let geo_dir = dir.path().join("acme").join("geo");
+        std::fs::create_dir_all(&geo_dir).unwrap();
+        std::fs::write(
+            geo_dir.join("v1.yml"),
+            "types:\n  Vector3:\n    arrow: Struct\n    fields:\n      - name: data\n        type: LargeBinary\n",
+        )
+        .unwrap();
+        let mut reg = TypeRegistry::new();
+        reg.load_from_dir(dir.path()).unwrap();
+
+        // A user Vector3 must not hijack std/control/v1/Twist's linear/angular fields
+        assert!(!reg.field_type_resolves_in_package("Vector3", Some("std/control/v1")));
+        assert!(reg.schema_for_urn("std/control/v1/Twist").is_none());
     }
 }
