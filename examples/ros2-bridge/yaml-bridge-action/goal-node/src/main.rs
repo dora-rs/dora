@@ -42,19 +42,30 @@ fn main() -> eyre::Result<()> {
                     println!("Feedback: sequence={values:?}");
                 }
                 "result" => {
-                    let struct_array = data
-                        .as_array()
-                        .as_any()
-                        .downcast_ref::<StructArray>()
-                        .expect("expected struct array for result");
+                    let goal_status = metadata
+                        .parameters
+                        .get(dora_node_api::GOAL_STATUS)
+                        .and_then(|p| match p {
+                            dora_node_api::Parameter::String(s) => Some(s.as_str()),
+                            _ => None,
+                        });
+                    let Some(struct_array) = data.as_array().as_any().downcast_ref::<StructArray>()
+                    else {
+                        eprintln!(
+                            "Warning: received non-struct result (goal_status={goal_status:?})"
+                        );
+                        continue;
+                    };
                     if struct_array.len() == 0 {
-                        eprintln!("Warning: received empty result array");
+                        eprintln!(
+                            "Warning: received empty result array (goal_status={goal_status:?})"
+                        );
                         continue;
                     }
                     // example_interfaces/action/Fibonacci result contains {sequence: int32[]}.
                     let values =
                         int32_list_values(struct_array, "sequence").expect("invalid result array");
-                    println!("Result: sequence={values:?}");
+                    println!("Result (goal_status={goal_status:?}): sequence={values:?}");
                 }
                 other => eprintln!("Ignoring unexpected input `{other}`"),
             },
