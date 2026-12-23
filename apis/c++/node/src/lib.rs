@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::{
     any::Any,
     collections::{BTreeMap, VecDeque},
@@ -330,6 +332,9 @@ mod ffi {
         /// Arrow C Data Interface structs behind `array_ptr` /
         /// `schema_ptr` exactly like `send_arrow_output` does, including
         /// rejecting an already-released struct with an error.
+        ///
+        /// Both pointers must meet the same requirements as for
+        /// `send_arrow_output`.
         unsafe fn send_arrow_service_request(
             output_sender: &mut Box<OutputSender>,
             output_id: String,
@@ -449,7 +454,14 @@ mod ffi {
         /// path (the caller's copies are zeroed), including when an error
         /// is returned. An already-released struct (`release == NULL`),
         /// for example one resent after a failed call, is rejected with an
-        /// error.
+        /// error. If either pointer is null, an error is returned and
+        /// neither struct is touched.
+        ///
+        /// Non-null pointers must point to an initialized, valid
+        /// `ArrowArray` / `ArrowSchema` pair describing the same array,
+        /// readable and writable, aligned to the structs' natural alignment
+        /// (8 on 64-bit targets), and not overlapping. The array contents
+        /// are not fully validated on import.
         unsafe fn send_arrow_output(
             output_sender: &mut Box<OutputSender>,
             id: String,
@@ -457,6 +469,8 @@ mod ffi {
             schema_ptr: *mut u8,
         ) -> DoraResult;
 
+        /// Overload of `send_arrow_output` that also attaches `metadata`.
+        /// Same pointer and ownership contract.
         #[cxx_name = "send_arrow_output"]
         unsafe fn send_arrow_output_with_metadata(
             output_sender: &mut Box<OutputSender>,
@@ -466,12 +480,26 @@ mod ffi {
             metadata: Box<Metadata>,
         ) -> DoraResult;
 
+        /// Export an input event's Arrow data into the Arrow C Data
+        /// Interface structs behind `out_array` / `out_schema`. Consumes
+        /// the event.
+        ///
+        /// `out_array` / `out_schema` must point to writable, non-overlapping
+        /// storage for one `ArrowArray` / `ArrowSchema`, aligned to the
+        /// structs' natural alignment (8 on 64-bit targets). The storage may
+        /// be uninitialized: on success it is overwritten without calling
+        /// `release` (a live struct there is leaked), and the caller then
+        /// owns both structs and must release them. On error (not an input
+        /// event, a null pointer, or an export failure) the storage is left
+        /// untouched.
         unsafe fn event_as_arrow_input(
             event: Box<DoraEvent>,
             out_array: *mut u8,
             out_schema: *mut u8,
         ) -> DoraResult;
 
+        /// Like `event_as_arrow_input`, but also returns the input id and
+        /// metadata. Same pointer and ownership contract.
         unsafe fn event_as_arrow_input_with_info(
             event: Box<DoraEvent>,
             out_array: *mut u8,
@@ -838,6 +866,15 @@ fn dataflow_descriptor_json(output_sender: &Box<OutputSender>) -> eyre::Result<S
         .map_err(|e| eyre!("failed to serialize dataflow descriptor: {e}"))
 }
 
+/// Implementation of the `event_as_arrow_input` bridge function.
+///
+/// # Safety
+///
+/// If non-null, `out_array` and `out_schema` must each be valid for writes of
+/// one `FFI_ArrowArray` / `FFI_ArrowSchema`, properly aligned for that type,
+/// and must not overlap. Any previous contents are overwritten without being
+/// released. On success the caller owns the written structs and is
+/// responsible for releasing them.
 #[allow(clippy::boxed_local)] // `Box<DoraEvent>` is mandated by the cxx bridge signature.
 unsafe fn event_as_arrow_input(
     event: Box<DoraEvent>,
@@ -869,6 +906,12 @@ unsafe fn event_as_arrow_input(
 
     match arrow::ffi::to_ffi(&array_data) {
         Ok((ffi_array, ffi_schema)) => {
+            // SAFETY: both pointers are non-null (checked above) and, per the
+            // `# Safety` contract, aligned, valid for writes and
+            // non-overlapping. `ptr::write` does not drop the old contents,
+            // which the contract allows. Ownership of the exported structs
+            // moves to the caller; their buffers are kept alive by the
+            // structs' own private data, independent of `event`.
             unsafe {
                 std::ptr::write(out_array, ffi_array);
                 std::ptr::write(out_schema, ffi_schema);
@@ -1165,6 +1208,15 @@ impl Metadata {
     }
 }
 
+/// Implementation of the `event_as_arrow_input_with_info` bridge function.
+///
+/// # Safety
+///
+/// If non-null, `out_array` and `out_schema` must each be valid for writes of
+/// one `FFI_ArrowArray` / `FFI_ArrowSchema`, properly aligned for that type,
+/// and must not overlap. Any previous contents are overwritten without being
+/// released. On success the caller owns the written structs and is
+/// responsible for releasing them.
 #[allow(clippy::boxed_local)] // `Box<DoraEvent>` is mandated by the cxx bridge signature.
 unsafe fn event_as_arrow_input_with_info(
     event: Box<DoraEvent>,
@@ -1206,6 +1258,12 @@ unsafe fn event_as_arrow_input_with_info(
 
     match arrow::ffi::to_ffi(&array_data) {
         Ok((ffi_array, ffi_schema)) => {
+            // SAFETY: both pointers are non-null (checked above) and, per the
+            // `# Safety` contract, aligned, valid for writes and
+            // non-overlapping. `ptr::write` does not drop the old contents,
+            // which the contract allows. Ownership of the exported structs
+            // moves to the caller; their buffers are kept alive by the
+            // structs' own private data, independent of `event`.
             unsafe {
                 std::ptr::write(out_array, ffi_array);
                 std::ptr::write(out_schema, ffi_schema);
@@ -1411,6 +1469,11 @@ fn send_service_request(
     finish_request(request_id, result)
 }
 
+/// Implementation of the `send_arrow_service_request` bridge function.
+///
+/// # Safety
+///
+/// Same contract as [`send_arrow_output_impl`].
 unsafe fn send_arrow_service_request(
     sender: &mut Box<OutputSender>,
     output_id: String,
@@ -1420,6 +1483,8 @@ unsafe fn send_arrow_service_request(
 ) -> ffi::DoraRequestId {
     let request_id = insert_request_id(&mut metadata.parameters);
 
+    // SAFETY: the pointers are forwarded unchanged; the caller upholds
+    // `send_arrow_output_impl`'s contract, which this function shares.
     let result =
         unsafe { send_arrow_output_impl(sender, output_id, array_ptr, schema_ptr, Some(metadata)) };
     finish_request(request_id, result)
@@ -1666,15 +1731,28 @@ pub struct MergedEvents {
 fn new_metadata() -> Box<Metadata> {
     Box::new(Metadata::empty())
 }
+/// Implementation of the `send_arrow_output` bridge function.
+///
+/// # Safety
+///
+/// Same contract as [`send_arrow_output_impl`].
 unsafe fn send_arrow_output(
     sender: &mut Box<OutputSender>,
     id: String,
     array_ptr: *mut u8,
     schema_ptr: *mut u8,
 ) -> ffi::DoraResult {
+    // SAFETY: the pointers are forwarded unchanged; the caller upholds
+    // `send_arrow_output_impl`'s contract, which this function shares.
     unsafe { send_arrow_output_impl(sender, id, array_ptr, schema_ptr, None) }
 }
 
+/// Implementation of the metadata overload of the `send_arrow_output` bridge
+/// function.
+///
+/// # Safety
+///
+/// Same contract as [`send_arrow_output_impl`].
 unsafe fn send_arrow_output_with_metadata(
     sender: &mut Box<OutputSender>,
     id: String,
@@ -1682,9 +1760,26 @@ unsafe fn send_arrow_output_with_metadata(
     schema_ptr: *mut u8,
     metadata: Box<Metadata>,
 ) -> ffi::DoraResult {
+    // SAFETY: the pointers are forwarded unchanged; the caller upholds
+    // `send_arrow_output_impl`'s contract, which this function shares.
     unsafe { send_arrow_output_impl(sender, id, array_ptr, schema_ptr, Some(metadata)) }
 }
 
+/// Import the Arrow C Data Interface structs behind `array_ptr` /
+/// `schema_ptr` and send them on output `id`.
+///
+/// Unless a pointer is null (then nothing is touched), both structs are moved
+/// out and the caller's copies are zeroed (marked released) before any other
+/// check, so they are consumed on every path.
+///
+/// # Safety
+///
+/// If both pointers are non-null, they must point to an initialized
+/// `FFI_ArrowArray` / `FFI_ArrowSchema` that are valid for reads and writes,
+/// properly aligned for their types, and not overlapping. Unless released
+/// (`release == NULL`), they must form a valid Arrow C Data Interface pair
+/// describing the same array; the buffer contents are not fully validated on
+/// import.
 unsafe fn send_arrow_output_impl(
     sender: &mut Box<OutputSender>,
     id: String,
@@ -1701,9 +1796,19 @@ unsafe fn send_arrow_output_impl(
         };
     }
 
+    // SAFETY: both pointers are non-null (checked above) and, per the
+    // `# Safety` contract, aligned and point to initialized structs. This
+    // bitwise move is paired with the overwrite below so the caller's copies
+    // never release the same data again.
     let array = unsafe { std::ptr::read(array_ptr) };
+    // SAFETY: as for `array_ptr` above.
     let schema = unsafe { std::ptr::read(schema_ptr) };
 
+    // SAFETY: both pointers are non-null, aligned and valid for writes per
+    // the `# Safety` contract. An all-zero `FFI_ArrowArray` /
+    // `FFI_ArrowSchema` is a valid released struct (integers, raw pointers
+    // and `Option<fn>` fields, so `release` is `None`), and writing it does
+    // not drop the old contents, which were moved out above.
     unsafe {
         std::ptr::write(array_ptr, std::mem::zeroed());
         std::ptr::write(schema_ptr, std::mem::zeroed());
@@ -1721,6 +1826,10 @@ unsafe fn send_arrow_output_impl(
         };
     }
 
+    // SAFETY: neither struct is released (checked above), and the `# Safety`
+    // contract requires a live pair to be a valid C Data Interface array and
+    // schema describing the same array. This is the caller's obligation, not
+    // something checked here: `from_ffi` does not fully validate the buffers.
     match unsafe { arrow::ffi::from_ffi(array, &schema) } {
         Ok(array_data) => {
             let arrow_array = arrow::array::make_array(array_data);
@@ -2463,6 +2572,8 @@ mod tests {
         array: &mut arrow::ffi::FFI_ArrowArray,
         schema: &mut arrow::ffi::FFI_ArrowSchema,
     ) -> ffi::DoraResult {
+        // SAFETY: both pointers come from live, distinct `&mut` references to
+        // properly aligned, initialized structs.
         unsafe {
             send_arrow_output(
                 sender,
