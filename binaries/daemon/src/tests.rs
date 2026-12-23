@@ -422,6 +422,77 @@ async fn add_and_replace_reject_dynamic_node_without_listener() {
     }
 }
 
+/// Regression test for dora-rs/dora#4583: `Build` and `Spawn` with a missing
+/// `local_working_dir` must report `TriggerBuildResult(Err)` /
+/// `TriggerSpawnResult(Err)` on `reply_tx` and keep the daemon event loop
+/// running (`RunStatus::Continue`), rather than propagating `Err` out of
+/// `handle_coordinator_event`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn build_and_spawn_return_reply_error_when_local_working_dir_missing() {
+    use dora_message::{
+        BuildId, SessionId,
+        coordinator_to_daemon::{BuildDataflowNodes, SpawnDataflowNodes},
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = daemon_reporting_to(coordinator_sender, Arc::new(HLC::default())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_dir = tmp.path().join("does-not-exist");
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let status = daemon
+        .handle_coordinator_event(
+            DaemonCoordinatorEvent::Build(BuildDataflowNodes {
+                build_id: BuildId::generate(),
+                session_id: SessionId::generate(),
+                local_working_dir: Some(missing_dir.clone()),
+                git_sources: BTreeMap::new(),
+                prev_git_sources: BTreeMap::new(),
+                dataflow_descriptor: Descriptor::new(vec![]),
+                nodes_on_machine: BTreeSet::new(),
+                uv: false,
+            }),
+            reply_tx,
+        )
+        .await
+        .expect("Build must not fail the daemon loop");
+    assert!(matches!(status, RunStatus::Continue));
+    match reply_rx.await.expect("a reply must be sent") {
+        Some(DaemonCoordinatorReply::TriggerBuildResult(Err(err))) => {
+            assert!(err.contains("working directory does not exist"), "{err}");
+        }
+        other => panic!("expected TriggerBuildResult(Err), got {other:?}"),
+    }
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let status = daemon
+        .handle_coordinator_event(
+            DaemonCoordinatorEvent::Spawn(SpawnDataflowNodes {
+                build_id: None,
+                session_id: SessionId::generate(),
+                dataflow_id: Uuid::new_v4(),
+                local_working_dir: Some(missing_dir),
+                nodes: BTreeMap::new(),
+                dataflow_descriptor: Descriptor::new(vec![]),
+                spawn_nodes: BTreeSet::new(),
+                uv: false,
+                write_events_to: None,
+                artifact_base_url: None,
+            }),
+            reply_tx,
+        )
+        .await
+        .expect("Spawn must not fail the daemon loop");
+    assert!(matches!(status, RunStatus::Continue));
+    match reply_rx.await.expect("a reply must be sent") {
+        Some(DaemonCoordinatorReply::TriggerSpawnResult(Err(err))) => {
+            assert!(err.contains("working directory does not exist"), "{err}");
+        }
+        other => panic!("expected TriggerSpawnResult(Err), got {other:?}"),
+    }
+}
+
 /// Same for an operator id that is not a valid `DataId` segment: the daemon
 /// would panic in `DataId::from` building the runtime node's input/output ids.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
