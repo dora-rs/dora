@@ -790,8 +790,15 @@ NON_POSTCARD_MODULES = {
 # `DynamicNodePeering`) are checked by their own module's rules only.
 DEFAULT_REQUIRED_MODULES = {"node_config"}
 # The same rule for single types elsewhere; for an enum it applies to the
-# fields of its struct variants.
-DEFAULT_REQUIRED_TYPES = {"dynamic_node::DynamicNodeConfigReplyV2"}
+# fields of its struct variants. The `*WireFields` structs and
+# `CoordinatorCapabilities` carry keys that an older peer leaves out and that
+# the writer omits when empty, so their fields must stay optional too.
+DEFAULT_REQUIRED_TYPES = {
+    "dynamic_node::DynamicNodeConfigReplyV2",
+    "cli_to_coordinator::DataflowWireFields",
+    "cli_to_coordinator::NodeWireFields",
+    "coordinator_to_cli::CoordinatorCapabilities",
+}
 
 # A type that replaced an older type with the same serialized shape. Until a
 # release carries the new type, the baseline only has its predecessor, which

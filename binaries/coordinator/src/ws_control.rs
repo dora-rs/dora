@@ -250,23 +250,12 @@ pub(crate) async fn handle_control_ws(
                                 let reply = ControlRequestReply::HelloOk {
                                     dora_version: current_crate_version(),
                                 };
-                                match serde_json::to_value(&reply) {
-                                    Ok(mut val) => {
-                                        // Additive capability flag on the wire JSON object;
-                                        // older 1.x CLIs ignore unknown fields on `HelloOk`,
-                                        // while newer CLIs detect old coordinators that would
-                                        // silently drop `user_configs` / `user_config`.
-                                        if let Some(obj) = val
-                                            .get_mut("HelloOk")
-                                            .and_then(serde_json::Value::as_object_mut)
-                                        {
-                                            obj.insert(
-                                                "supports_node_config".into(),
-                                                serde_json::Value::Bool(true),
-                                            );
-                                        }
-                                        WsResponse::ok(req.id, val)
-                                    }
+                                // `to_wire_value` adds this coordinator's
+                                // capabilities, so a newer CLI can tell an
+                                // older coordinator that would silently drop
+                                // `user_configs` / `user_config`.
+                                match reply.to_wire_value() {
+                                    Ok(val) => WsResponse::ok(req.id, val),
                                     Err(e) => WsResponse::err(
                                         req.id,
                                         format!("failed to serialize HelloOk: {e}"),

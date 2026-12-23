@@ -133,6 +133,54 @@ pub enum ControlRequestReply {
     ParamDeleted,
 }
 
+/// What a coordinator can do beyond the 1.0 protocol, sent beside the
+/// fields of [`ControlRequestReply::HelloOk`] in its JSON form.
+///
+/// An older coordinator sends none of these, so every one reads as `false`
+/// there, and an older CLI ignores them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct CoordinatorCapabilities {
+    /// The coordinator delivers per-node `config:` blocks (the `user_configs`
+    /// and `user_config` fields of the control requests). One that does not
+    /// would silently drop them.
+    #[serde(default)]
+    pub supports_node_config: bool,
+}
+
+impl CoordinatorCapabilities {
+    /// The capabilities of a coordinator built from this crate.
+    pub fn current() -> Self {
+        Self {
+            supports_node_config: true,
+        }
+    }
+}
+
+impl ControlRequestReply {
+    /// Encode a reply for the WebSocket boundary. A `HelloOk` also carries
+    /// [`CoordinatorCapabilities::current`]; every other reply is its plain
+    /// serde form.
+    pub fn to_wire_value(&self) -> Result<serde_json::Value, serde_json::Error> {
+        let mut value = serde_json::to_value(self)?;
+        if let Self::HelloOk { .. } = self {
+            crate::wire_fields::add(&mut value, &CoordinatorCapabilities::current())?;
+        }
+        Ok(value)
+    }
+
+    /// The capabilities a JSON `HelloOk` reply carries; all `false` for any
+    /// other reply, and for the reply of a coordinator that predates them.
+    pub fn hello_ok_capabilities(
+        value: &serde_json::Value,
+    ) -> Result<CoordinatorCapabilities, serde_json::Error> {
+        if value.get("HelloOk").is_none() {
+            return Ok(CoordinatorCapabilities::default());
+        }
+        crate::wire_fields::read(value)
+    }
+}
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct NodeInfo {
     pub dataflow_id: Uuid,
@@ -276,5 +324,63 @@ impl std::fmt::Display for DataflowIdAndName {
         } else {
             write!(f, "[<unnamed>] {}", self.uuid)
         }
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    fn hello_ok() -> ControlRequestReply {
+        ControlRequestReply::HelloOk {
+            dora_version: "1.2.0".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn hello_ok_carries_current_capabilities() {
+        let value = hello_ok().to_wire_value().unwrap();
+        assert_eq!(value["HelloOk"]["supports_node_config"], true);
+        assert_eq!(
+            ControlRequestReply::hello_ok_capabilities(&value).unwrap(),
+            CoordinatorCapabilities::current()
+        );
+        // An older CLI reads the reply as the plain variant.
+        let decoded: ControlRequestReply = serde_json::from_value(value).unwrap();
+        assert!(matches!(decoded, ControlRequestReply::HelloOk { .. }));
+    }
+
+    #[test]
+    fn older_coordinator_reply_has_no_capabilities() {
+        let old = serde_json::to_value(hello_ok()).unwrap();
+        assert_eq!(
+            ControlRequestReply::hello_ok_capabilities(&old).unwrap(),
+            CoordinatorCapabilities::default()
+        );
+        assert!(!CoordinatorCapabilities::default().supports_node_config);
+    }
+
+    #[test]
+    fn other_replies_keep_their_json_shape() {
+        for reply in [
+            ControlRequestReply::ParamDeleted,
+            ControlRequestReply::DataflowSpawned {
+                uuid: Uuid::new_v4(),
+            },
+        ] {
+            let value = reply.to_wire_value().unwrap();
+            assert_eq!(value, serde_json::to_value(&reply).unwrap());
+            assert_eq!(
+                ControlRequestReply::hello_ok_capabilities(&value).unwrap(),
+                CoordinatorCapabilities::default()
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_capabilities_are_an_error() {
+        let mut value = hello_ok().to_wire_value().unwrap();
+        value["HelloOk"]["supports_node_config"] = "yes".into();
+        assert!(ControlRequestReply::hello_ok_capabilities(&value).is_err());
     }
 }
