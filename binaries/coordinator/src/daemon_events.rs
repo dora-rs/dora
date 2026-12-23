@@ -114,8 +114,12 @@ impl Coordinator {
         // Also drives expired-stopped-node cleanup so dataflows
         // with no live nodes (and therefore no NodeMetrics push)
         // still eventually shed their zombie rows.
+        let now = tokio::time::Instant::now();
         for dataflow in self.running_dataflows.values_mut() {
             expire_stopped_nodes(dataflow);
+            for subscriber in dataflow.topic_subscribers.values_mut() {
+                subscriber.flush_drop_warning_if_due(now);
+            }
         }
         let mut disconnected = BTreeSet::new();
         // Send the per-daemon heartbeats concurrently rather than
