@@ -6,6 +6,11 @@ mod cxx;
 mod python;
 mod rust;
 
+/// Release tag that generated C/C++ projects build the dora node API from.
+///
+/// Matches this CLI, like the version requirement in the Rust template.
+const DORA_GIT_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 /// Validates a `dora new` project/node name.
 ///
 /// `kind` is a short label ("node" or "dataflow") used only to give the
@@ -102,6 +107,37 @@ mod tests {
         let normalized = normalize_for_cmake(r"C:\Users\example\dora");
         assert_eq!(normalized, "C:/Users/example/dora");
         assert!(!normalized.contains('\\'));
+    }
+
+    #[test]
+    fn c_and_cxx_projects_build_dora_from_the_cli_release_tag() {
+        for lang in [crate::Lang::C, crate::Lang::Cxx] {
+            for kind in [crate::Kind::Dataflow, crate::Kind::Node] {
+                let dir = tempfile::tempdir().expect("failed to create temp dir");
+                let target = dir.path().join("target");
+                let args = crate::CommandNew {
+                    kind,
+                    lang,
+                    name: "my_project".into(),
+                    path: Some(target.clone()),
+                };
+                super::create(args, false).unwrap();
+
+                let mut cmake_files = vec![target.join("CMakeLists.txt")];
+                if let crate::Kind::Dataflow = kind {
+                    cmake_files.push(target.join("talker_1").join("CMakeLists.txt"));
+                }
+                for path in cmake_files {
+                    let cmake = std::fs::read_to_string(&path).unwrap();
+                    let expected = format!("GIT_TAG v{}\n", env!("CARGO_PKG_VERSION"));
+                    assert!(
+                        cmake.replace("\r\n", "\n").contains(&expected),
+                        "`{}` does not pin dora to this CLI's release",
+                        path.display()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
