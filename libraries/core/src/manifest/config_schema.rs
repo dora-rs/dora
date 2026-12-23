@@ -399,7 +399,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("external.json");
         std::fs::write(&target, r#"{"type": "string"}"#).unwrap();
-        let file_url = format!("file://{}", target.display());
+        // Not `format!("file://{}")`: Windows paths contain backslashes, which are
+        // invalid in a URL, so the schema would be rejected before the loader runs.
+        let file_url = url::Url::from_file_path(&target).unwrap().to_string();
 
         // `NoExternalRefs` must block `file:///` even when the target exists on
         // disk, and must block remote HTTP(S) URLs as well.
