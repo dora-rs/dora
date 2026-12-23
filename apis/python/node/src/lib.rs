@@ -502,7 +502,8 @@ impl Node {
     /// the metadata. Returns the generated request ID (UUID v7).
     ///
     /// This is a convenience wrapper around :meth:`send_output` for the
-    /// request/reply pattern.
+    /// request/reply pattern. Unlike ``send_output``, it raises an error if the
+    /// output is not declared or already closed.
     ///
     /// :param output_id: The output port to send on
     /// :type output_id: str
@@ -520,6 +521,12 @@ impl Node {
         py: Python,
     ) -> eyre::Result<String> {
         let mut parameters = pydict_to_metadata(metadata)?;
+        let data_id = parse_output_id(&output_id)?;
+        if !self.node.run(py, |node| node.validate_output(&data_id)) {
+            eyre::bail!(
+                "service request not sent: output `{data_id}` is not declared or already closed"
+            )
+        }
         if parameters.contains_key(dora_message::metadata::REQUEST_ID) {
             tracing::warn!(
                 "send_service_request: overwriting caller-provided 'request_id' \
@@ -1769,6 +1776,27 @@ mod tests {
             assert!(empty);
             assert_eq!(drained, Some(0));
             assert!(matches!(received, Some(TryRecvError::Empty)));
+        });
+    }
+
+    // A request on a closed output is never sent, so it must raise instead of
+    // returning an id to wait for. `send_output` keeps ignoring the output.
+    #[test]
+    fn send_service_request_rejects_a_closed_output() {
+        let (tx, _rx) = dora_node_api::integration_testing::output_channel();
+        let node = testing_node_with_output(TestingOutput::ToChannel(tx));
+        Python::attach(|py| {
+            let data = || PyBytes::new(py, b"x").into_any().unbind();
+            node.send_service_request("request".into(), data(), None, py)
+                .unwrap();
+            let closed = node.node.get_mut().close_outputs(vec!["request".into()]);
+            closed.unwrap();
+            let err = node
+                .send_service_request("request".into(), data(), None, py)
+                .expect_err("the request was not sent");
+            assert!(err.to_string().contains("already closed"), "{err}");
+            node.send_output("request".into(), data(), None, py)
+                .unwrap();
         });
     }
 

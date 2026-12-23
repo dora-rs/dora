@@ -113,6 +113,7 @@ pub fn new_request_id() -> String
 pub fn new_goal_id() -> String   // alias for new_request_id
 
 // Send a service request. Injects a `request_id` into parameters and returns it.
+// Fails if the output is not declared or already closed (send_output ignores it).
 pub fn send_service_request(
     &mut self,
     output_id: DataId,

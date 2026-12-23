@@ -321,6 +321,9 @@ mod ffi {
         /// Send a service request, injecting a freshly generated
         /// `request_id` into `metadata`, and return that id. Any
         /// `request_id` already present in `metadata` is replaced.
+        ///
+        /// Unlike `send_output`, this fails if the output is not declared
+        /// or already closed: no response could ever arrive.
         fn send_service_request(
             output_sender: &mut Box<OutputSender>,
             output_id: String,
@@ -1459,13 +1462,11 @@ fn send_service_request(
     let mut parameters = (*metadata).into_parameters();
     let request_id = insert_request_id(&mut parameters);
 
-    let result = send_output_locked(
-        &sender.0,
-        "send_service_request",
-        output_id,
-        data,
-        parameters,
-    );
+    let result = match lock_node(&sender.0, "send_service_request") {
+        Ok(mut node) => check_request_output(&mut node, &output_id)
+            .unwrap_or_else(|| send_output_internal(&mut node, output_id, data, parameters)),
+        Err(error) => ffi::DoraResult { error },
+    };
     finish_request(request_id, result)
 }
 
@@ -1485,9 +1486,35 @@ unsafe fn send_arrow_service_request(
 
     // SAFETY: the pointers are forwarded unchanged; the caller upholds
     // `send_arrow_output_impl`'s contract, which this function shares.
-    let result =
-        unsafe { send_arrow_output_impl(sender, output_id, array_ptr, schema_ptr, Some(metadata)) };
+    let result = unsafe {
+        send_arrow_output_impl(
+            sender,
+            output_id,
+            array_ptr,
+            schema_ptr,
+            Some(metadata),
+            true,
+        )
+    };
     finish_request(request_id, result)
+}
+
+/// The error for a request on an output that is invalid, not declared or
+/// already closed. The plain sends ignore the last two, which would leave the
+/// caller waiting for a response to a request that was never sent.
+fn check_request_output(
+    node: &mut dora_node_api::DoraNode,
+    output_id: &str,
+) -> Option<ffi::DoraResult> {
+    let output_id = match parse_output_id(output_id) {
+        Ok(parsed) => parsed,
+        Err(err) => return Some(err),
+    };
+    (!node.validate_output(&output_id)).then(|| ffi::DoraResult {
+        error: format!(
+            "service request not sent: output `{output_id}` is not declared or already closed"
+        ),
+    })
 }
 
 /// Overwrite `parameters`'s `request_id` with a fresh UUID v7 and return
@@ -1744,7 +1771,7 @@ unsafe fn send_arrow_output(
 ) -> ffi::DoraResult {
     // SAFETY: the pointers are forwarded unchanged; the caller upholds
     // `send_arrow_output_impl`'s contract, which this function shares.
-    unsafe { send_arrow_output_impl(sender, id, array_ptr, schema_ptr, None) }
+    unsafe { send_arrow_output_impl(sender, id, array_ptr, schema_ptr, None, false) }
 }
 
 /// Implementation of the metadata overload of the `send_arrow_output` bridge
@@ -1762,7 +1789,7 @@ unsafe fn send_arrow_output_with_metadata(
 ) -> ffi::DoraResult {
     // SAFETY: the pointers are forwarded unchanged; the caller upholds
     // `send_arrow_output_impl`'s contract, which this function shares.
-    unsafe { send_arrow_output_impl(sender, id, array_ptr, schema_ptr, Some(metadata)) }
+    unsafe { send_arrow_output_impl(sender, id, array_ptr, schema_ptr, Some(metadata), false) }
 }
 
 /// Import the Arrow C Data Interface structs behind `array_ptr` /
@@ -1786,6 +1813,7 @@ unsafe fn send_arrow_output_impl(
     array_ptr: *mut u8,
     schema_ptr: *mut u8,
     metadata: Option<Box<Metadata>>,
+    is_request: bool,
 ) -> ffi::DoraResult {
     let array_ptr = array_ptr as *mut arrow::ffi::FFI_ArrowArray;
     let schema_ptr = schema_ptr as *mut arrow::ffi::FFI_ArrowSchema;
@@ -1844,6 +1872,9 @@ unsafe fn send_arrow_output_impl(
                 Ok(node) => node,
                 Err(error) => return ffi::DoraResult { error },
             };
+            if is_request && let Some(error) = check_request_output(&mut node, &id) {
+                return error;
+            }
             let result = node.send_output(output_id, parameters, arrow_array);
             match result {
                 Ok(()) => ffi::DoraResult {
@@ -2357,6 +2388,53 @@ mod tests {
             rx,
             events,
         )
+    }
+
+    /// A request on a closed output is never sent, so both variants must report
+    /// an error and no id. The plain send keeps ignoring such an output.
+    #[test]
+    fn service_requests_fail_on_a_closed_output() {
+        use arrow::array::Array;
+        use dora_node_api::integration_testing::drain_outputs;
+
+        let (mut sender, mut rx, _events) = testing_output_sender();
+        let send_both = |sender: &mut Box<OutputSender>| {
+            let bytes = send_service_request(sender, "request".into(), b"x", new_metadata());
+            let data = arrow::array::UInt8Array::from(vec![1u8]).into_data();
+            let (mut array, mut schema) = arrow::ffi::to_ffi(&data).unwrap();
+            // SAFETY: both pointers come from live, distinct local structs, the
+            // valid pair that `to_ffi` just returned.
+            let arrow = unsafe {
+                send_arrow_service_request(
+                    sender,
+                    "request".into(),
+                    (&raw mut array).cast(),
+                    (&raw mut schema).cast(),
+                    new_metadata(),
+                )
+            };
+            assert!(array.is_released(), "the Arrow structs are consumed");
+            [bytes, arrow]
+        };
+
+        for request in send_both(&mut sender) {
+            assert_eq!(request.error, "");
+            assert!(!request.request_id.is_empty());
+        }
+        let closed = sender
+            .0
+            .lock()
+            .unwrap()
+            .close_outputs(vec!["request".into()]);
+        closed.unwrap();
+        for request in send_both(&mut sender) {
+            assert!(request.error.contains("`request`"), "{}", request.error);
+            assert_eq!(request.request_id, "");
+        }
+        assert_eq!(send_output(&mut sender, "request".into(), b"x").error, "");
+
+        drop(sender);
+        assert_eq!(drain_outputs(&mut rx).len(), 2);
     }
 
     /// The property the whole wrapper exists for: several threads inside

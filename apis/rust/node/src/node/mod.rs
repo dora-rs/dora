@@ -2585,6 +2585,11 @@ impl DoraNode {
     ///
     /// # Errors
     ///
+    /// Returns [`NodeError::Output`] if `output_id` is not declared as an output
+    /// of this node or is already closed. [`send_output`](Self::send_output)
+    /// ignores such an output, but here the caller would wait for a response to
+    /// a request that was never sent.
+    ///
     /// Propagates any error from [`send_output`](Self::send_output).
     ///
     /// # Example
@@ -2611,6 +2616,11 @@ impl DoraNode {
         mut parameters: MetadataParameters,
         data: impl IntoArrow,
     ) -> NodeResult<String> {
+        if !self.validate_output(&output_id) {
+            return Err(NodeError::Output(format!(
+                "service request not sent: output `{output_id}` is not declared or already closed"
+            )));
+        }
         if parameters.contains_key(dora_message::metadata::REQUEST_ID) {
             tracing::warn!("send_service_request: caller-provided request_id will be overwritten");
         }
@@ -4452,6 +4462,30 @@ mod tests {
 
         drop(node);
         drop(events);
+    }
+
+    /// A request on an output that is not declared or already closed is never
+    /// sent, so it must fail instead of returning an id to wait for.
+    #[test]
+    fn send_service_request_rejects_undeclared_and_closed_outputs() {
+        let (mut node, events, mut rx) = test_node();
+        // The testing node accepts any output id; make it enforce declarations.
+        node.interactive = false;
+        let declared: DataId = "request".into();
+        node.node_config.outputs.insert(declared.clone());
+
+        let result = node.send_service_request("undeclared".into(), Default::default(), ());
+        assert!(matches!(result, Err(NodeError::Output(_))), "{result:?}");
+
+        node.send_service_request(declared.clone(), Default::default(), ())
+            .unwrap();
+        node.close_outputs(vec![declared.clone()]).unwrap();
+        let result = node.send_service_request(declared, Default::default(), ());
+        assert!(matches!(result, Err(NodeError::Output(_))), "{result:?}");
+
+        drop(node);
+        drop(events);
+        assert_eq!(drain_outputs(&mut rx).len(), 1);
     }
 
     #[test]
