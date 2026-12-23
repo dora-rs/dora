@@ -189,8 +189,8 @@ pub(crate) use node_exit::{
     is_sigterm_like_exit, startup_timeout_should_kill,
 };
 pub(crate) use running_dataflow::{
-    FinishDataflowWhen, InputDeadline, ProcessHandle, ProcessOperation, RunningDataflow,
-    RunningNode,
+    FinishDataflowWhen, InputDeadline, ProcessHandle, ProcessOperation, ProcessState,
+    RunningDataflow, RunningNode,
 };
 pub use zenoh_bind::ZenohOptions;
 pub(crate) use zenoh_bind::{
