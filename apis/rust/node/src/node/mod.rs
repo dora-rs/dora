@@ -4474,7 +4474,7 @@ mod tests {
         let declared: DataId = "request".into();
         node.node_config.outputs.insert(declared.clone());
 
-        let result = node.send_service_request("reqest".into(), Default::default(), ());
+        let result = node.send_service_request("undeclared".into(), Default::default(), ());
         assert!(matches!(result, Err(NodeError::Output(_))), "{result:?}");
 
         node.send_service_request(declared.clone(), Default::default(), ())
