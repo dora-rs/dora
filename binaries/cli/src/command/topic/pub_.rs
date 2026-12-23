@@ -45,7 +45,11 @@ pub struct Pub {
     topic: String,
 
     /// JSON data to publish
-    #[clap(value_name = "DATA", required_unless_present = "file")]
+    #[clap(
+        value_name = "DATA",
+        required_unless_present = "file",
+        allow_negative_numbers = true
+    )]
     data: Option<String>,
 
     /// Read data from a JSON file instead of command line
@@ -141,5 +145,29 @@ fn publish(
         ControlRequestReply::TopicPublished => Ok(()),
         ControlRequestReply::Error(err) => bail!("{err}"),
         other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::Pub;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        publish: Pub,
+    }
+
+    #[test]
+    fn negative_number_data_parses_without_separator() {
+        for data in ["-7", "-0.5", "-1e3"] {
+            let cli = Cli::try_parse_from(["dora", "node/out", data]).unwrap();
+            assert_eq!(cli.publish.data.as_deref(), Some(data));
+        }
+        let cli = Cli::try_parse_from(["dora", "node/out", "-1", "--count", "2"]).unwrap();
+        assert_eq!(cli.publish.data.as_deref(), Some("-1"));
+        assert_eq!(cli.publish.count, 2);
     }
 }
