@@ -1266,8 +1266,22 @@ fn redact_serde_yaml_error(raw: &str) -> String {
         "integer ",
         "boolean ",
         "character ",
-        "byte array ",
-        "bytes ",
+    ];
+    // Kinds that carry no value, spelled as `serde::de::Unexpected` displays
+    // them: `invalid type: unit value, expected u32` (a YAML null),
+    // `invalid type: sequence, expected ...`, and so on.
+    const VALUE_FREE_KINDS: &[&str] = &[
+        "unit value,",
+        "Option value,",
+        "byte array,",
+        "newtype struct,",
+        "sequence,",
+        "map,",
+        "enum,",
+        "unit variant,",
+        "newtype variant,",
+        "tuple variant,",
+        "struct variant,",
     ];
 
     for marker in ["invalid type: ", "invalid value: "] {
@@ -1289,19 +1303,7 @@ fn redact_serde_yaml_error(raw: &str) -> String {
                     return "invalid value or type in node config".to_owned();
                 }
             }
-            // Value-free kinds such as `invalid type: sequence, expected ...` or
-            // `invalid type: map, expected ...` / `unit` / `null`.
-            if [
-                "sequence,",
-                "map,",
-                "unit,",
-                "null,",
-                "option,",
-                "newtype struct,",
-            ]
-            .iter()
-            .any(|k| after_marker.starts_with(k))
-            {
+            if VALUE_FREE_KINDS.iter().any(|k| after_marker.starts_with(k)) {
                 return raw.to_owned();
             }
             return "invalid value or type in node config".to_owned();
@@ -3510,6 +3512,42 @@ debug:
             "custom parse error must not leak value: {err}"
         );
         assert!(err.contains("at /motors/1/addr:"), "{err}");
+
+        // Value-free kinds keep serde's message, so a field left empty in the
+        // YAML still tells the user it was null and what type was expected.
+        for (yaml, kind) in [
+            ("rate_hz:", "unit value"),
+            ("rate_hz: ~", "unit value"),
+            ("rate_hz: [1]", "sequence"),
+            ("rate_hz: {a: 1}", "map"),
+        ] {
+            let cfg = NodeUserConfig::from_yaml_text(yaml).unwrap();
+            let err = cfg.deserialize_into::<Cfg>().unwrap_err().to_string();
+            assert!(err.contains("at /rate_hz:"), "{yaml}: {err}");
+            assert!(
+                err.contains(&format!("invalid type: {kind}, expected u32")),
+                "{yaml}: {err}"
+            );
+        }
+        // Every value-free kind, formatted by serde itself so a change in its
+        // wording fails here instead of silently redacting these messages.
+        use serde::de::Unexpected;
+        for kind in [
+            Unexpected::Unit,
+            Unexpected::Option,
+            Unexpected::Bytes(b"hunter2-secret"),
+            Unexpected::NewtypeStruct,
+            Unexpected::Seq,
+            Unexpected::Map,
+            Unexpected::Enum,
+            Unexpected::UnitVariant,
+            Unexpected::NewtypeVariant,
+            Unexpected::TupleVariant,
+            Unexpected::StructVariant,
+        ] {
+            let raw = format!("invalid type: {kind}, expected u32");
+            assert_eq!(redact_serde_yaml_error(&raw), raw);
+        }
 
         // Unrecognized custom error messages fail closed without leaking values.
         assert_eq!(

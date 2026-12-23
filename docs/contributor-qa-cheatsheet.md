@@ -4,7 +4,7 @@ Short version: run the smallest validation that proves your change is correct, t
 
 See also:
 
-- [Contributing Guide](../CONTRIBUTING.md)
+- [Contributing Guide](../.github/CONTRIBUTING.md)
 - [QA Runbook](qa-runbook.md)
 - [Agentic QA Policy](agentic-qa-policy.md)
 
