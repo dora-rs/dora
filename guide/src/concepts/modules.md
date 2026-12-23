@@ -124,6 +124,15 @@ Reference a module in a dataflow node using the `module:` field instead of `path
 
 The module node's `inputs:` map wires parent outputs to module input ports. External nodes reference module outputs as `<module_id>/<output_name>` (e.g., `nav_stack/cmd_vel`).
 
+The path is expanded against the environment of the `dora` CLI that loads the dataflow: `$VAR`, `${VAR}` and `${VAR:-default}` are replaced, so one dataflow can pick between implementations of a role at start time:
+
+```yaml
+- id: nav_stack
+  module: modules/${NAV_IMPL:-navigation}.module.yml
+```
+
+Only environment variables are expanded here. `$MODULE_DIR` and module `params:` are not substituted in a `module:` path, and a relative path already resolves against the file that references it. The expanded path then goes through the same resolution as a literal one: it is relative to the file that references it or absolute, and the module file must exist at the result.
+
 ## Parameters
 
 Pass configuration values to modules via `params:`:

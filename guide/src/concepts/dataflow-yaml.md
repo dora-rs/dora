@@ -62,7 +62,7 @@ A node's executable comes from a local path, a git repository, a module referenc
 | Field | Type | Description |
 |-------|------|-------------|
 | `path` | string | Path to executable or script. Can also be a URL (legacy) |
-| `module` | string | Path to a module definition file (mutually exclusive with `path`). See [Modules Guide](modules.md) |
+| `module` | string | Path to a module definition file (mutually exclusive with `path`). Environment variables in the path are expanded at load time. See [Modules Guide](modules.md#using-modules) |
 | `git` | string | Git repo URL. `dora build` clones it and uses the clone dir as working directory |
 | `branch` | string | Branch to checkout (requires `git`, mutually exclusive with `tag`/`rev`) |
 | `tag` | string | Tag to checkout (requires `git`, mutually exclusive with `branch`/`rev`) |
