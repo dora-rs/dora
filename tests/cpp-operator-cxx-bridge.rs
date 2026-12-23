@@ -127,7 +127,10 @@ fn cxx_bridge_dispatches_input_parse_error() {
     let send_output = noop_send_output();
 
     // SAFETY: operator_context is live (just returned by init), event and
-    // send_output outlive this call.
+    // send_output outlive this call. `data_array` and `schema` deliberately don't
+    // form a valid Arrow pair, which `dora_on_event` normally requires. This is
+    // fine here because `from_ffi` rejects the null values buffer with an error
+    // before it reads any data.
     let OnEventResult { result, status } =
         unsafe { on_event_sym(&mut event, &send_output, operator_context) };
 
