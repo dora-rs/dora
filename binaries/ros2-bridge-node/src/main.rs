@@ -716,29 +716,31 @@ fn run_zenoh_action_client(
                 ) else {
                     continue;
                 };
-                let Some(response) = value_or_warn(
-                    futures::executor::block_on(
-                        client.send_goal.call(request, ACTION_GOAL_TIMEOUT),
-                    ),
-                    "Zenoh action send-goal failed",
-                ) else {
-                    continue;
-                };
-                let Some(response): Option<SendGoalResponse> = value_or_warn(
-                    deserialize_cdr(&response),
-                    "invalid Zenoh action send-goal response",
-                ) else {
-                    continue;
-                };
-                if !response.accepted {
-                    tracing::warn!("action goal was rejected by server");
-                    continue;
-                }
-                let result_client = client.clone();
+                let send_client = client.clone();
                 let result_tx = tx.clone();
                 let result_info = result_type_info.clone();
                 std::thread::spawn(move || {
                     let _permit = permit;
+                    let response = match futures::executor::block_on(
+                        send_client.send_goal.call(request, ACTION_GOAL_TIMEOUT),
+                    ) {
+                        Ok(response) => response,
+                        Err(error) => {
+                            tracing::warn!("Zenoh action send-goal failed: {error}");
+                            return;
+                        }
+                    };
+                    let response: SendGoalResponse = match deserialize_cdr(&response) {
+                        Ok(response) => response,
+                        Err(error) => {
+                            tracing::warn!("invalid Zenoh action send-goal response: {error}");
+                            return;
+                        }
+                    };
+                    if !response.accepted {
+                        tracing::warn!("action goal was rejected by server");
+                        return;
+                    }
                     let request = match serialize_cdr(&GetResultRequest { goal_id }) {
                         Ok(request) => request,
                         Err(error) => {
@@ -746,7 +748,7 @@ fn run_zenoh_action_client(
                             return;
                         }
                     };
-                    let response = futures::executor::block_on(result_client.get_result.call(
+                    let response = futures::executor::block_on(send_client.get_result.call(
                         request,
                         dora_ros2_bridge::transport::action::zenoh::GET_RESULT_TIMEOUT,
                     ));
@@ -778,6 +780,7 @@ fn run_zenoh_action_client(
             MergedEvent::External(ActionEvent::Result(data)) => {
                 node.send_output("result".into(), Default::default(), StructArray::from(data))?
             }
+            MergedEvent::External(ActionEvent::FatalError(err)) => return Err(err),
         }
     }
     Ok(())
@@ -1983,6 +1986,109 @@ fn run_action_client(
     // background threads detect the closed channel and exit.
     let (tx, rx) = flume::bounded::<ActionEvent>(MAX_CONCURRENT_GOALS * 2);
 
+    // Serialize `async_send_goal` on a single worker thread so the `MergedEvent`
+    // loop never blocks for `ACTION_GOAL_TIMEOUT` while also avoiding
+    // concurrent reads on `ros2_client`'s shared `my_goal_client` stream.
+    let (goal_tx, goal_rx) =
+        flume::bounded::<(ArrayData, dora_ros2_bridge::GoalPermit)>(MAX_CONCURRENT_GOALS);
+    {
+        let client_ref = client.clone();
+        let event_tx = tx.clone();
+        let goal_info = goal_type_info.clone();
+        let fb_info = feedback_type_info.clone();
+        let res_info = result_type_info.clone();
+        std::thread::spawn(move || {
+            let _goal_guard = TypeInfoGuard::serialize(goal_info);
+            while let Ok((array_data, permit)) = goal_rx.recv() {
+                let send_result = futures::executor::block_on(async {
+                    let send = client_ref.async_send_goal(BridgeMessage(Some(array_data)));
+                    futures::pin_mut!(send);
+                    let timeout = futures_timer::Delay::new(ACTION_GOAL_TIMEOUT);
+                    match futures::future::select(send, timeout).await {
+                        futures::future::Either::Left((result, _)) => {
+                            result.map_err(DdsCallFailure::from)
+                        }
+                        futures::future::Either::Right(_) => {
+                            Err(DdsCallFailure::TimedOut(ACTION_GOAL_TIMEOUT))
+                        }
+                    }
+                });
+                let (goal_id, send_goal_response) =
+                    match dds_call_or_warn(send_result, "failed to send ROS2 action goal") {
+                        Ok(Some(res)) => res,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            let _ = event_tx.send(ActionEvent::FatalError(e));
+                            break;
+                        }
+                    };
+
+                if !send_goal_response.accepted {
+                    tracing::warn!("action goal was rejected by server");
+                    continue;
+                }
+
+                // Spawn feedback reader thread
+                let feedback_tx = event_tx.clone();
+                let fb_type_info = fb_info.clone();
+                let fb_client = client_ref.clone();
+                std::thread::spawn(move || {
+                    let _guard = TypeInfoGuard::deserialize(fb_type_info);
+                    let stream = fb_client.feedback_stream(goal_id);
+                    futures::pin_mut!(stream);
+                    futures::executor::block_on(async {
+                        while let Some(item) = stream.next().await {
+                            match item {
+                                Ok(msg) => {
+                                    if let Some(data) = msg.0 {
+                                        if feedback_tx.send(ActionEvent::Feedback(data)).is_err() {
+                                            break;
+                                        }
+                                    } else {
+                                        tracing::warn!("action feedback contained no data");
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!("action feedback error: {e:?}");
+                                }
+                            }
+                        }
+                    });
+                });
+
+                // Spawn result reader thread
+                let result_tx = event_tx.clone();
+                let res_type_info = res_info.clone();
+                let res_client = client_ref.clone();
+                std::thread::spawn(move || {
+                    let _permit = permit;
+                    let _guard = TypeInfoGuard::deserialize(res_type_info);
+                    let result = futures::executor::block_on(async {
+                        let recv = res_client.async_request_result(goal_id);
+                        futures::pin_mut!(recv);
+                        let timeout = futures_timer::Delay::new(ACTION_RESULT_TIMEOUT);
+                        match futures::future::select(recv, timeout).await {
+                            futures::future::Either::Left((result, _)) => Some(result),
+                            futures::future::Either::Right(_) => {
+                                tracing::warn!("action result timed out");
+                                None
+                            }
+                        }
+                    });
+                    if let Some(Ok((_status, msg))) = result {
+                        if let Some(data) = msg.0 {
+                            let _ = result_tx.send(ActionEvent::Result(data));
+                        } else {
+                            tracing::warn!("action result contained no data");
+                        }
+                    } else if let Some(Err(e)) = result {
+                        tracing::warn!("action result error: {e:?}");
+                    }
+                });
+            }
+        });
+    }
+
     let rx_stream = rx.into_stream();
     let merged = dora_events.merge_external(Box::pin(rx_stream));
     let mut waited_for_server = false;
@@ -2027,93 +2133,9 @@ fn run_action_client(
                 };
 
                 let array_data = data.as_array().to_data();
-
-                // Send goal with timeout (guard clears thread-local on drop)
-                let _guard = TypeInfoGuard::serialize(goal_type_info.clone());
-                // As for service calls, a goal the server does not answer in
-                // time fails only that goal, not the whole action bridge.
-                let Some((goal_id, send_goal_response)) = dds_call_or_warn(
-                    futures::executor::block_on(async {
-                        let send = client.async_send_goal(BridgeMessage(Some(array_data)));
-                        futures::pin_mut!(send);
-                        let timeout = futures_timer::Delay::new(ACTION_GOAL_TIMEOUT);
-                        match futures::future::select(send, timeout).await {
-                            futures::future::Either::Left((result, _)) => {
-                                result.map_err(DdsCallFailure::from)
-                            }
-                            futures::future::Either::Right(_) => {
-                                Err(DdsCallFailure::TimedOut(ACTION_GOAL_TIMEOUT))
-                            }
-                        }
-                    }),
-                    "failed to send ROS2 action goal",
-                )?
-                else {
-                    continue;
-                };
-
-                if !send_goal_response.accepted {
-                    tracing::warn!("action goal was rejected by server");
-                    continue;
+                if let Err(err) = goal_tx.try_send((array_data, permit)) {
+                    tracing::warn!("action goal sender queue full or closed, dropping goal: {err}");
                 }
-
-                // Spawn feedback reader thread
-                let feedback_tx = tx.clone();
-                let fb_type_info = feedback_type_info.clone();
-                let client_ref = client.clone();
-                std::thread::spawn(move || {
-                    let _guard = TypeInfoGuard::deserialize(fb_type_info);
-                    let stream = client_ref.feedback_stream(goal_id);
-                    futures::pin_mut!(stream);
-                    futures::executor::block_on(async {
-                        while let Some(item) = stream.next().await {
-                            match item {
-                                Ok(msg) => {
-                                    if let Some(data) = msg.0 {
-                                        if feedback_tx.send(ActionEvent::Feedback(data)).is_err() {
-                                            break;
-                                        }
-                                    } else {
-                                        tracing::warn!("action feedback contained no data");
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("action feedback error: {e:?}");
-                                }
-                            }
-                        }
-                    });
-                });
-
-                // Spawn result reader thread
-                let result_tx = tx.clone();
-                let res_type_info = result_type_info.clone();
-                let client_ref = client.clone();
-                std::thread::spawn(move || {
-                    let _permit = permit;
-                    let _guard = TypeInfoGuard::deserialize(res_type_info);
-                    let result = futures::executor::block_on(async {
-                        let recv = client_ref.async_request_result(goal_id);
-                        futures::pin_mut!(recv);
-                        let timeout = futures_timer::Delay::new(ACTION_RESULT_TIMEOUT);
-                        match futures::future::select(recv, timeout).await {
-                            futures::future::Either::Left((result, _)) => Some(result),
-                            futures::future::Either::Right(_) => {
-                                tracing::warn!("action result timed out");
-                                None
-                            }
-                        }
-                    });
-                    if let Some(Ok((_status, msg))) = result {
-                        if let Some(data) = msg.0 {
-                            let _ = result_tx.send(ActionEvent::Result(data));
-                        } else {
-                            tracing::warn!("action result contained no data");
-                        }
-                    } else if let Some(Err(e)) = result {
-                        tracing::warn!("action result error: {e:?}");
-                    }
-                });
             }
             MergedEvent::Dora(Event::Stop(_)) => break,
             MergedEvent::Dora(_) => {}
@@ -2128,6 +2150,7 @@ fn run_action_client(
                 ActionEvent::Result(data) => {
                     node.send_output("result".into(), Default::default(), StructArray::from(data))?;
                 }
+                ActionEvent::FatalError(err) => return Err(err),
             },
         }
     }
@@ -2138,6 +2161,7 @@ fn run_action_client(
 enum ActionEvent {
     Feedback(ArrayData),
     Result(ArrayData),
+    FatalError(eyre::Report),
 }
 
 enum ServerEvent {
@@ -2191,6 +2215,43 @@ fn run_action_server(
     let cancel_tx = tx.clone();
     if handler_decides {
         spawn_ticker(tx.clone(), || ServerEvent::Tick);
+    }
+
+    // Serialize `send_result_response` on a single bounded worker thread so the
+    // `MergedEvent` loop never blocks for `ACTION_RESULT_TIMEOUT` (300 s) and
+    // concurrent results never race on `AsyncActionServer::result_requests`.
+    let (result_tx, result_rx) = flume::bounded::<ResultJob>(MAX_CONCURRENT_GOALS * 2);
+    let (result_done_tx, result_done_rx) = std::sync::mpsc::channel();
+    {
+        let server_ref = server.clone();
+        let res_type_info = result_type_info.clone();
+        std::thread::spawn(move || {
+            let _guard = TypeInfoGuard::serialize(res_type_info);
+            while let Ok(job) = result_rx.recv() {
+                let (status, result) = match job.result {
+                    Some(array_data) => sendable_result_or_abort(
+                        job.status,
+                        BridgeMessage(Some(array_data)),
+                        &job.goal_id,
+                    ),
+                    None => (
+                        ros2_client::action::GoalEndStatus::Aborted,
+                        default_result_message(),
+                    ),
+                };
+                let send_result = server_ref.send_result_response(job.handle, status, result);
+                match block_on_result_timeout(send_result) {
+                    Some(Err(e)) => {
+                        tracing::warn!("failed to send result for goal {}: {e:?}", job.goal_id);
+                    }
+                    None => {
+                        tracing::warn!("result response timed out for goal {}", job.goal_id);
+                    }
+                    Some(Ok(())) => {}
+                }
+            }
+            let _ = result_done_tx.send(());
+        });
     }
 
     // Background thread: receive goals from ROS2 clients, auto-accept and
@@ -2362,24 +2423,18 @@ fn run_action_server(
                                 },
                                 None => ros2_client::action::GoalEndStatus::Succeeded,
                             };
-                            let _guard = TypeInfoGuard::serialize(result_type_info.clone());
-                            let (status, result) = sendable_result_or_abort(
-                                status,
-                                BridgeMessage(Some(array_data)),
-                                &goal_id,
-                            );
-                            let send_result = server.send_result_response(handle, status, result);
-                            let result = block_on_result_timeout(send_result);
-                            match result {
-                                Some(Err(e)) => {
-                                    tracing::warn!(
-                                        "failed to send result for goal {goal_id}: {e:?}"
-                                    );
-                                }
-                                None => {
-                                    tracing::warn!("result response timed out for goal {goal_id}");
-                                }
-                                _ => {}
+                            if result_tx
+                                .try_send(ResultJob {
+                                    handle,
+                                    goal_id,
+                                    status,
+                                    result: Some(array_data),
+                                })
+                                .is_err()
+                            {
+                                tracing::warn!(
+                                    "action result worker queue full or closed, dropping result"
+                                );
                             }
                         } else {
                             tracing::warn!("result for unknown goal_id: {goal_id}");
@@ -2441,7 +2496,7 @@ fn run_action_server(
                     }
                     ServerEvent::Dropped(goal_id) => Some(goal_id),
                     ServerEvent::AbortGoal { goal_id, handle } => {
-                        abort_executing_goal(&server, &result_type_info, handle, &goal_id);
+                        abort_executing_goal(&result_tx, handle, &goal_id);
                         Some(goal_id)
                     }
                     ServerEvent::Cancel(handle) => {
@@ -2463,14 +2518,14 @@ fn run_action_server(
                                 "max concurrent goals ({MAX_CONCURRENT_GOALS}) reached, \
                                  aborting goal {goal_id}"
                             );
-                            abort_executing_goal(&server, &result_type_info, handle, &goal_id);
+                            abort_executing_goal(&result_tx, handle, &goal_id);
                         } else if let Err(e) = node.send_output(
                             "goal".into(),
                             goal_parameters(&goal_id),
                             StructArray::from(data),
                         ) {
                             tracing::warn!("failed to send goal {goal_id} to handler: {e}");
-                            abort_executing_goal(&server, &result_type_info, handle, &goal_id);
+                            abort_executing_goal(&result_tx, handle, &goal_id);
                         } else {
                             executing_goals.insert(goal_id.clone(), handle)?;
                         }
@@ -2494,7 +2549,26 @@ fn run_action_server(
     for (goal_id, handle) in pending.drain() {
         reject_new_goal(&server, handle, &goal_id);
     }
+    // Drain any quick in-flight result/abort sends without blocking shutdown
+    // for 300s if a client never asks for GetResult.
+    drain_worker_bounded(result_tx, result_done_rx, Duration::from_secs(2));
     Ok(())
+}
+
+struct ResultJob {
+    handle: ros2_client::action::ExecutingGoalHandle<BridgeMessage>,
+    goal_id: String,
+    status: ros2_client::action::GoalEndStatus,
+    result: Option<ArrayData>,
+}
+
+fn drain_worker_bounded<T>(
+    tx: flume::Sender<T>,
+    done_rx: std::sync::mpsc::Receiver<()>,
+    timeout: Duration,
+) {
+    drop(tx);
+    let _ = done_rx.recv_timeout(timeout);
 }
 
 /// Reject a DDS goal that the handler did not accept.
@@ -2548,27 +2622,23 @@ fn answer_cancel(
     }
 }
 
-/// Send an Aborted result response for an executing goal so the ROS2 client
-/// doesn't hang indefinitely.
+/// Enqueue an Aborted result response for an executing goal so the ROS2 client
+/// doesn't hang indefinitely, without blocking the event loop.
 fn abort_executing_goal(
-    server: &ros2_client::action::AsyncActionServer<BridgeMessage, BridgeMessage, BridgeMessage>,
-    result_type_info: &TypeInfo<'static>,
+    result_tx: &flume::Sender<ResultJob>,
     handle: ros2_client::action::ExecutingGoalHandle<BridgeMessage>,
     goal_id: &str,
 ) {
-    let _guard = TypeInfoGuard::serialize(result_type_info.clone());
-    let send = server.send_result_response(
-        handle,
-        ros2_client::action::GoalEndStatus::Aborted,
-        default_result_message(),
-    );
-    // `send_result_response` first waits for the client's GetResult
-    // request, so bound it like the regular result path: a client that never
-    // asks must not wedge this event loop forever.
-    match block_on_result_timeout(send) {
-        Some(Err(e)) => tracing::warn!("failed to send abort for goal {goal_id}: {e:?}"),
-        None => tracing::warn!("abort result response timed out for goal {goal_id}"),
-        Some(Ok(())) => {}
+    if result_tx
+        .try_send(ResultJob {
+            handle,
+            goal_id: goal_id.to_owned(),
+            status: ros2_client::action::GoalEndStatus::Aborted,
+            result: None,
+        })
+        .is_err()
+    {
+        tracing::warn!("action result worker queue full or closed, dropping abort for {goal_id}");
     }
 }
 
@@ -4143,5 +4213,46 @@ mod domain_and_qos_tests {
 
         assert_eq!(qos.history, History::KeepLast { depth: 3 });
         assert_eq!(qos.durability, Durability::TransientLocal);
+    }
+}
+
+#[cfg(test)]
+mod action_worker_tests {
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn drain_worker_bounded_waits_for_quick_jobs_and_bounds_stuck_jobs() {
+        let (tx, rx) = flume::bounded::<u32>(4);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            while let Ok(item) = rx.recv() {
+                let _ = seen_tx.send(item);
+            }
+            let _ = done_tx.send(());
+        });
+
+        tx.try_send(1).unwrap();
+        tx.try_send(2).unwrap();
+        super::drain_worker_bounded(tx, done_rx, Duration::from_secs(2));
+        assert_eq!(seen_rx.try_recv().unwrap(), 1);
+        assert_eq!(seen_rx.try_recv().unwrap(), 2);
+
+        // Stuck worker: `drain_worker_bounded` must return after the timeout.
+        let (tx2, rx2) = flume::bounded::<()>(2);
+        let (done_tx2, done_rx2) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if rx2.recv().is_ok() {
+                let _ = release_rx.recv();
+            }
+            let _ = done_tx2.send(());
+        });
+        tx2.try_send(()).unwrap();
+        let start = Instant::now();
+        super::drain_worker_bounded(tx2, done_rx2, Duration::from_millis(50));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let _ = release_tx.send(());
     }
 }
