@@ -422,6 +422,43 @@ async fn add_and_replace_reject_dynamic_node_without_listener() {
     }
 }
 
+/// Regression test for dora-rs/dora#4604: an error during
+/// `DaemonNodeEvent::SendOut` (such as a failed remote Zenoh publisher
+/// declaration) must be logged and ignored rather than propagating out of
+/// `handle_node_event` and tearing down the daemon event loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn send_out_error_does_not_tear_down_handle_node_event() {
+    let clock = Arc::new(HLC::default());
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = daemon_reporting_to(coordinator_sender, clock.clone()).await;
+
+    let dataflow_id = Uuid::new_v4();
+    let node_id = NodeId::from("pub".to_string());
+    let output_id = DataId::from("out".to_string());
+    let mut df = test_dataflow();
+    df.open_external_mappings
+        .insert(OutputId(node_id.clone(), output_id.clone()));
+    daemon.running.insert(dataflow_id, df);
+
+    // Close the Zenoh session so `control_publisher` fails when `send_out`
+    // attempts to declare a remote control publisher for the external mapping.
+    daemon.zenoh_session.close().await.unwrap();
+
+    daemon
+        .handle_node_event(
+            DaemonNodeEvent::SendOut {
+                output_id,
+                metadata: metadata::Metadata::new(clock.new_timestamp()),
+                data: None,
+                deferred_reply: None,
+            },
+            dataflow_id,
+            node_id,
+        )
+        .await
+        .expect("SendOut failure must not fail handle_node_event");
+}
+
 /// Same for an operator id that is not a valid `DataId` segment: the daemon
 /// would panic in `DataId::from` building the runtime node's input/output ids.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
