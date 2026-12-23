@@ -56,7 +56,13 @@ fn has_nested_offset(data: &ArrayData) -> bool {
 /// offset twice for a child that is a struct, and then panics
 /// (apache/arrow-rs#7750, fixed in Arrow 60). With the offset already on the
 /// children, there is nothing left for it to slice.
+///
+/// Panics if `offset + len` is greater than the length of `data`.
 fn slice_data(data: &ArrayData, offset: usize, len: usize) -> ArrayData {
+    assert!(
+        offset.checked_add(len).is_some_and(|end| end <= data.len()),
+        "slice is out of bounds"
+    );
     if data.child_data().is_empty() {
         return data.slice(offset, len);
     }
@@ -88,7 +94,8 @@ fn slice_data(data: &ArrayData, offset: usize, len: usize) -> ArrayData {
     });
     let slice = slice.child_data(children.collect());
     // SAFETY: this describes a part of `data`, which is valid: the same buffers
-    // and children, limited to the elements from `offset` to `offset + len`.
+    // and children, limited to the elements from `offset` to `offset + len`,
+    // which the assertion above keeps in bounds.
     unsafe { slice.build_unchecked() }
 }
 
@@ -248,5 +255,17 @@ mod tests {
         let x = &data.child_data()[0].child_data()[0];
         assert_eq!(x.buffer::<i32>(0)[..x.len()], [3, 4, 5, 6, 7, 8, 9]);
         assert_eq!(x.buffer::<i32>(0).as_ptr(), first.wrapping_add(3));
+    }
+
+    #[test]
+    #[should_panic(expected = "slice is out of bounds")]
+    fn slice_past_the_end_of_a_list_panics() {
+        let list = ListArray::new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            OffsetBuffer::from_lengths([1, 2]),
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            None,
+        );
+        slice_data(&list.to_data(), 0, 3);
     }
 }
