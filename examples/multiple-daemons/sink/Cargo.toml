@@ -10,3 +10,6 @@ publish = false
 [dependencies]
 dora-node-api = { workspace = true, features = ["tracing"] }
 eyre = { workspace = true }
+
+[lints]
+workspace = true

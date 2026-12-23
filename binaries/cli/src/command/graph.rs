@@ -64,8 +64,8 @@ fn create(dataflow: std::path::PathBuf, mermaid: bool, open: bool) -> eyre::Resu
         file.write_all(html.as_bytes())?;
 
         println!(
-            "View graph by opening the following in your browser:\n  file://{}",
-            path.display()
+            "View graph by opening the following in your browser:\n  {}",
+            file_url(&path)
         );
 
         if open {
@@ -77,6 +77,15 @@ fn create(dataflow: std::path::PathBuf, mermaid: bool, open: bool) -> eyre::Resu
         }
     }
     Ok(())
+}
+
+/// A `file://` URL for an absolute `path`. Pasting the path behind `file://`
+/// breaks on Windows (`file://C:\...`) and on a path with `#`, `?`, `%` or a
+/// space in it, which a browser reads as part of the URL syntax.
+fn file_url(path: &Path) -> String {
+    url::Url::from_file_path(path)
+        .map(String::from)
+        .unwrap_or_else(|()| format!("file://{}", path.display()))
 }
 
 pub fn visualize_as_html(dataflow: &Path) -> eyre::Result<String> {
@@ -99,4 +108,19 @@ pub fn visualize_as_mermaid(dataflow: &Path) -> eyre::Result<String> {
         .context("failed to visualize descriptor")?;
 
     Ok(visualized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_url;
+
+    #[test]
+    fn file_url_points_at_the_file() {
+        let path = std::env::temp_dir().join("proj #1?").join("my graph.html");
+        let url = url::Url::parse(&file_url(&path)).expect("a valid URL");
+        assert_eq!(url.scheme(), "file");
+        assert_eq!(url.fragment(), None);
+        assert_eq!(url.query(), None);
+        assert_eq!(url.to_file_path(), Ok(path));
+    }
 }

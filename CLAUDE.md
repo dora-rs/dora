@@ -217,7 +217,7 @@ The deeper QA gates — `make qa-full`, `make qa-deep`, `make qa-nightly`, `make
 - MSRV check (`cargo-hack`)
 - Plus the integration smokes: record/replay, cluster (lifecycle smoke + ssh end-to-end), topic-and-top, cpu-affinity, redb-backend, daemon-reconnect, state-reconstruction, the Kani formal-verification proofs (`kani-proofs`), and Miri on the curated unsafe-hotspot tests (`miri`, `scripts/qa/miri.sh`, pinned nightly)
 
-**Label automation:** two API-only workflows (no runner build) keep the PR queue labels honest.
+**Label automation:** two API-only workflows (no runner build) keep the PR queue labels honest. They hear about PR activity through the unprivileged `pr-activity.yml` relay and `workflow_run`, because GitHub blocks `pull_request_target` on public repos by default; they must never check out or run PR code, since their token can write.
 - `needs-rebase.yml` keeps `needs-rebase` in sync with GitHub's merge-conflict state: it labels a PR when it conflicts with `main` and removes the label as soon as it stops conflicting — on the PR's own pushes, on every push to `main` (which rescans all open PRs, so a conflict resolved by someone else's merge clears too), and via a daily sweep as a safety net.
 - `waiting-for-review.yml` swaps `waiting-for-author` for `waiting-for-review` when a PR moves again: new commits on the head branch (whoever pushed them), or a comment from the PR author. The swap is one-directional — `waiting-for-author` stays a manual maintainer decision, a PR that does not already carry it is left untouched, and a draft keeps it until `ready_for_review`.
 

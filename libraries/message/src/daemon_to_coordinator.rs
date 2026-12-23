@@ -100,6 +100,15 @@ pub struct DaemonRegisterRequest {
     /// Missing means no loopback advertisement, as in 1.0.x.
     #[serde(default)]
     pub zenoh_loopback_listen_endpoint: Option<String>,
+    /// Whether this daemon delivers per-node `config:` blocks from
+    /// [`crate::descriptor::ResolvedNode::config`] to spawned nodes.
+    ///
+    /// `#[serde(default)]` makes this `false` for a daemon built before
+    /// per-node `config:` delivery existed, so the coordinator can refuse to
+    /// route a configured node to it with a clear error instead of silently
+    /// dropping the node's config.
+    #[serde(default)]
+    supports_node_config: bool,
 }
 
 impl DaemonRegisterRequest {
@@ -126,6 +135,8 @@ impl DaemonRegisterRequest {
             metadata_version: Metadata::CURRENT_VERSION,
             zenoh_listen_endpoint,
             zenoh_loopback_listen_endpoint,
+            // a daemon built from this crate understands per-node `config:`
+            supports_node_config: true,
         }
     }
 
@@ -133,6 +144,12 @@ impl DaemonRegisterRequest {
     /// (carrying `subdir` / `hub` provenance).
     pub fn supports_hub_sources(&self) -> bool {
         self.supports_hub_sources
+    }
+
+    /// Whether the registering daemon understands per-node `config:` blocks on
+    /// [`crate::descriptor::ResolvedNode::config`].
+    pub fn supports_node_config(&self) -> bool {
+        self.supports_node_config
     }
 
     pub fn check_version(&self) -> Result<(), String> {
@@ -202,6 +219,7 @@ mod register_version_tests {
             metadata_version: Metadata::CURRENT_VERSION,
             zenoh_listen_endpoint: None,
             zenoh_loopback_listen_endpoint: None,
+            supports_node_config: true,
         }
     }
 
@@ -289,6 +307,15 @@ mod register_version_tests {
         let legacy = r#"{"dora_version":"1.0.0-rc1","machine_id":null,"labels":{}}"#;
         let decoded: DaemonRegisterRequest = serde_json::from_str(legacy).unwrap();
         assert!(!decoded.supports_hub_sources());
+    }
+
+    #[test]
+    fn node_config_capability_is_advertised_by_current_daemons_and_defaults_off() {
+        assert!(DaemonRegisterRequest::new(None, Default::default()).supports_node_config());
+
+        let legacy = r#"{"dora_version":"1.2.0","machine_id":null,"labels":{}}"#;
+        let decoded: DaemonRegisterRequest = serde_json::from_str(legacy).unwrap();
+        assert!(!decoded.supports_node_config());
     }
 }
 

@@ -36,7 +36,7 @@ pub struct Set {
     pub key: String,
 
     /// Parameter value (JSON)
-    #[clap(value_name = "VALUE")]
+    #[clap(value_name = "VALUE", allow_negative_numbers = true)]
     pub value: String,
 
     /// Filter by dataflow name or UUID
@@ -79,5 +79,29 @@ impl Executable for Set {
             }
             other => bail!("unexpected reply: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::Set;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        set: Set,
+    }
+
+    #[test]
+    fn negative_number_values_parse_without_separator() {
+        for value in ["-7", "-0.5", "-1e3"] {
+            let cli = Cli::try_parse_from(["dora", "node", "key", value]).unwrap();
+            assert_eq!(cli.set.value, value);
+        }
+        let cli = Cli::try_parse_from(["dora", "node", "key", "-1", "-d", "flow"]).unwrap();
+        assert_eq!(cli.set.value, "-1");
+        assert_eq!(cli.set.dataflow.as_deref(), Some("flow"));
     }
 }

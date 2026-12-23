@@ -15,6 +15,8 @@ on:
       # This file is in the filter so edits to it are exercised by the very
       # runs they change.
       - "docker/**"
+      # The ROS2 interop compose files live here too but don't touch the image.
+      - "!docker/docker-compose.*.yml"
       - ".github/workflows/docker-image.yml"
   pull_request:
     types:
@@ -24,6 +26,7 @@ on:
       - ready_for_review
     paths:
       - "docker/**"
+      - "!docker/docker-compose.*.yml"
       - ".github/workflows/docker-image.yml"
   # Nothing above reruns unless one of those paths changes, but what the image
   # installs comes from PyPI and moves on its own. A manual trigger re-checks

@@ -1,0 +1,101 @@
+/* Styles for the overview embedded in docs/blog/2026-12-04-dora-1.2.md, scoped to its container.
+   Dark is the default because the website's default themes are dark; html[data-theme="light"] switches. */
+#dora-1-2-overview { --bg: #141019; --surface: #1d1724; --fg: #ece6f2; --muted: #a89cb6; --line: #322a3c;
+  --accent: #cfa3f2; --accent-soft: #2f2241; --good: #5fd39c; --good-soft: #16342a; --sec: #ff8a7a; --sec-soft: #3d1d1a;
+  --warn: #f0c060; --warn-soft: #3a2e12; --neutral-soft: #2a2333;
+  --band: #2a1838; --band-fg: #f6effa; --band-muted: #bba8ca; --band-accent: #f0cf78; color-scheme: dark;
+  --mono: var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace);
+  container-type: inline-size; display: grid; gap: 22px; margin-block: 2rem;
+  color: var(--fg); font-size: 18px; line-height: 1.45; overflow-wrap: normal; }
+html[data-theme="light"] #dora-1-2-overview { --bg: #f6f4f8; --surface: #ffffff; --fg: #1e1626; --muted: #645b6e; --line: #e4dfea;
+  --accent: #6d2e8c; --accent-soft: #f1e6f7; --good: #1f7a55; --good-soft: #e0f2e9; --sec: #b42a1e; --sec-soft: #fbe6e3;
+  --warn: #8a5a00; --warn-soft: #f8ecd2; --neutral-soft: #eeebf2;
+  --band: #2b1838; --band-fg: #f6effa; --band-muted: #c3b2d0; --band-accent: #e7c46a;
+  --mono: var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace); color-scheme: light; }
+#dora-1-2-overview :is(p, ul, ol, dl, dd, h3, h4) { margin: 0; color: inherit; line-height: inherit; font-weight: inherit; }
+#dora-1-2-overview :is(h3, h4) { line-height: 1.15; }
+#dora-1-2-overview li { margin-block: 0; }
+#dora-1-2-overview code { color: inherit; }
+#dora-1-2-overview a { color: inherit; }
+#dora-1-2-overview code { font-family: var(--mono); font-size: .86em; overflow-wrap: anywhere; }
+#dora-1-2-overview .band { display: grid; gap: 22px; background: var(--band); color: var(--band-fg); border-radius: 12px; padding: 28px clamp(18px, 3vw, 36px); }
+#dora-1-2-overview .band .title small,#dora-1-2-overview .band .stat span { color: var(--band-muted); }
+#dora-1-2-overview .band .stat b { color: var(--band-accent); }
+#dora-1-2-overview .band .stats { gap: 18px 44px; padding-top: 18px; border-top: 1px solid color-mix(in srgb, var(--band-fg) 18%, transparent); }
+#dora-1-2-overview .title { font-weight: 700; font-size: clamp(34px, 4.2vw, 54px); line-height: 1.05; margin: 0; letter-spacing: -0.01em; text-wrap: balance; }
+#dora-1-2-overview .title small { display: block; font-weight: 500; font-size: 20px; color: var(--muted); letter-spacing: 0; margin-top: 6px; }
+#dora-1-2-overview .stats { display: flex; gap: 28px; flex-wrap: wrap; }
+#dora-1-2-overview .stat b { display: block; font-size: 40px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1; }
+#dora-1-2-overview .stat span { font-size: 15px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+#dora-1-2-overview h3 { font-size: 30px; font-weight: 700; margin: 0; }
+#dora-1-2-overview .sec-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding-bottom: 8px; border-bottom: 3px solid var(--accent); }
+#dora-1-2-overview .sec-head h3 { color: var(--accent); }
+#dora-1-2-overview .sec-head .meta { color: var(--muted); font-size: 18px; }
+#dora-1-2-overview .hl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+@container (max-width: 1300px) {
+#dora-1-2-overview .hl { grid-template-columns: 1fr; }
+}
+#dora-1-2-overview .card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; display: grid; gap: 10px; align-content: start; min-width: 0; }
+#dora-1-2-overview .card h4 { font-size: 25px; font-weight: 700; margin: 0; line-height: 1.15; text-wrap: balance; }
+#dora-1-2-overview .card p { margin: 0; font-size: 18px; color: var(--muted); }
+#dora-1-2-overview .card p b { color: var(--fg); font-weight: 600; }
+#dora-1-2-overview .card .more { font-size: 16px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 8px; }
+#dora-1-2-overview .card .before { font-size: 17px; }
+#dora-1-2-overview .hl .card ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 7px; }
+#dora-1-2-overview .hl .card li { font-size: 18px; padding-left: 18px; position: relative; }
+#dora-1-2-overview .hl .card li::before { content: ""; position: absolute; left: 2px; top: .62em; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+#dora-1-2-overview .pr { font-family: var(--mono); font-size: 14.5px; font-weight: 500; text-decoration: none; color: var(--accent); background: var(--accent-soft); border-radius: 4px; padding: 0 4px; white-space: nowrap; margin-left: 3px; }
+#dora-1-2-overview .pr.iss { background: transparent; outline: 1px dashed var(--accent); outline-offset: -1px; }
+#dora-1-2-overview .pr:hover,#dora-1-2-overview .pr:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 0; }
+#dora-1-2-overview .col { display: grid; gap: 12px; min-width: 0; }
+#dora-1-2-overview .more-links { margin: 0; font-size: 18px; color: var(--muted); }
+#dora-1-2-overview .more-links a { color: var(--accent); }
+#dora-1-2-overview /* Changelog: groups flow in columns; group colour = kind of change. */
+.log { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px 6px; columns: 3 340px; column-gap: 32px; }
+#dora-1-2-overview .grp { break-inside: avoid; margin-bottom: 18px; --c: var(--fg); --soft: var(--neutral-soft); }
+#dora-1-2-overview .grp.chg { --c: var(--warn); --soft: var(--warn-soft); }
+#dora-1-2-overview .log.changed { columns: auto; padding-bottom: 18px; }
+#dora-1-2-overview .log.changed .grp { margin: 0; }
+#dora-1-2-overview .log.changed .sub { margin: 6px 0 8px; font-size: 14px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--c); }
+#dora-1-2-overview .log.changed .sub ~ .sub { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line); }
+#dora-1-2-overview .log.changed .feat { margin: 10px 0 5px; font-size: 16px; font-weight: 600; color: var(--fg); }
+#dora-1-2-overview .log.changed .q { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--c); border: 1px solid var(--c); border-radius: 4px; padding: 0 5px; margin-left: 4px; white-space: nowrap; }
+#dora-1-2-overview .ba { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 4px 0 6px; font-size: 15.5px; }
+#dora-1-2-overview .ba dt { font-size: 12.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); padding-top: 2px; }
+#dora-1-2-overview .ba dd { margin: 0; min-width: 0; color: var(--fg); }
+#dora-1-2-overview .log.changed ul.rare li { font-size: 15.5px; }
+#dora-1-2-overview .log.changed .feat span { font-weight: 400; font-size: 14px; color: var(--muted); margin-left: 6px; }
+#dora-1-2-overview .changes { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); align-items: start; }
+@container (min-width: 1100px) {
+#dora-1-2-overview .changes { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); }
+}
+#dora-1-2-overview .changes > .log.side { columns: 2 300px; }
+#dora-1-2-overview .changes > .log.bottom { grid-column: 1 / -1; columns: 3 340px; }
+#dora-1-2-overview .grp.fix { break-inside: auto; }
+#dora-1-2-overview .grp.fix li,#dora-1-2-overview .grp.fix .tail { break-inside: avoid; }
+#dora-1-2-overview .grp.new { --c: var(--accent); --soft: var(--accent-soft); }
+#dora-1-2-overview .grp.fast { --c: var(--good); --soft: var(--good-soft); }
+#dora-1-2-overview .grp.sec { --c: var(--sec); --soft: var(--sec-soft); }
+#dora-1-2-overview .grp h4 { display: inline-block; font-size: 19px; font-weight: 700; color: var(--c); background: var(--soft); border-radius: 5px; padding: 1px 10px; margin: 0 0 8px; }
+#dora-1-2-overview .grp h4 small { font-weight: 500; font-size: 15px; margin-left: 6px; }
+#dora-1-2-overview .grp ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 5px; }
+#dora-1-2-overview .grp li { font-size: 16.5px; color: var(--muted); padding: 2px 0 2px 16px; position: relative; }
+#dora-1-2-overview .grp li::before { content: ""; position: absolute; left: 2px; top: .7em; width: 7px; height: 7px; border-radius: 50%; background: var(--c); }
+#dora-1-2-overview .grp li b { color: var(--fg); font-weight: 600; }
+#dora-1-2-overview .grp .tail { font-size: 15px; color: var(--muted); padding: 4px 0 0 16px; }
+#dora-1-2-overview .status { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+@container (max-width: 1100px) {
+#dora-1-2-overview .status { grid-template-columns: 1fr; }
+}
+#dora-1-2-overview .status .card h4 { font-size: 21px; }
+#dora-1-2-overview .status ul { margin: 0; padding: 0 0 0 18px; display: grid; gap: 6px; font-size: 16.5px; color: var(--muted); }
+#dora-1-2-overview .status li b { color: var(--fg); font-weight: 600; }
+#dora-1-2-overview .legend { font-size: 14px; color: var(--muted); }
+#dora-1-2-overview .thanks { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; display: grid; gap: 14px; }
+#dora-1-2-overview .thanks p { margin: 0; font-size: 18px; color: var(--muted); max-width: 70ch; }
+#dora-1-2-overview .people { display: flex; flex-wrap: wrap; gap: 8px 10px; margin: 0; padding: 0; list-style: none; }
+#dora-1-2-overview .people a { display: inline-flex; align-items: baseline; gap: 7px; text-decoration: none; font-size: 17px; font-weight: 500; color: var(--fg); background: var(--neutral-soft); border-radius: 6px; padding: 3px 10px; }
+#dora-1-2-overview .people a:hover,#dora-1-2-overview .people a:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 0; }
+#dora-1-2-overview .people a span { font-family: var(--mono); font-size: 13.5px; color: var(--muted); }
+#dora-1-2-overview .people a.first { background: var(--accent-soft); }
+#dora-1-2-overview .people a.first::after { content: "first PR"; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--accent); }

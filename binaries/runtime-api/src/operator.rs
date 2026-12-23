@@ -191,6 +191,10 @@ mod tests {
             released: released.clone(),
             _backing: backing,
         });
+        // SAFETY: `ptr` points to the 4096 initialized bytes of `backing`. A
+        // `Vec`'s heap allocation does not move when the `Vec` moves into
+        // `owner`, and `owner` keeps it alive for as long as the buffer; the
+        // bytes are never written while the buffer exists.
         let buffer = unsafe { Buffer::from_custom_allocation(ptr, 4096, owner) };
         let array = dora_node_api::DoraArray::from_array(arrow::array::make_array(
             arrow::array::ArrayData::builder(dora_node_api::arrow_v59::datatypes::DataType::UInt8)

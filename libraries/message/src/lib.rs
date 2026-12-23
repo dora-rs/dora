@@ -6,6 +6,7 @@
 //! the protocol — see [`metadata::Metadata::CURRENT_VERSION`] for how an
 //! incompatible peer is detected.
 //!
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 /// The version of the dora-message crate
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -173,6 +174,7 @@ pub mod daemon_to_daemon;
 
 pub mod daemon_to_node;
 pub mod dynamic_node;
+pub mod node_config;
 pub mod node_to_daemon;
 
 pub mod cli_to_coordinator;

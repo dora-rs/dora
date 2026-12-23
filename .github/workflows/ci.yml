@@ -111,7 +111,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt
@@ -122,7 +122,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
@@ -159,6 +159,15 @@ jobs:
         run: >
           cargo clippy -p dora-tensor-pool --features daemon --all-targets -- -D warnings
           && cargo clippy -p dora-daemon --features tensor-pool --all-targets -- -D warnings
+      # Crates that deny `clippy::undocumented_unsafe_blocks` but whose
+      # unsafe code the workspace run above never compiles:
+      # dora-operator-api-python is a PyO3 crate, which that run excludes,
+      # and all of dora-arrow-convert's unsafe is in `ffi_bridge`, behind the
+      # `arrow-v58` feature that no workspace member enables.
+      - name: Clippy (crates with lint ratchets the workspace run misses)
+        run: >
+          cargo clippy -p dora-operator-api-python --all-targets -- -D warnings
+          && cargo clippy -p dora-arrow-convert --features arrow-v58 --all-targets -- -D warnings
 
   # Cheap compile gate on every PR. `cargo check` skips codegen/link,
   # so it's much faster than the full `test` job below. Exposed as the
@@ -178,7 +187,7 @@ jobs:
       # squash-merge of another repo's history (#2194).
       - name: Check for committed credential files
         run: make qa-secret-files
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - name: Pin toolchain set for a stable rust-cache key (see header)
@@ -263,7 +272,7 @@ jobs:
     if: github.event_name != 'pull_request'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - name: Pin toolchain set for a stable rust-cache key (see header)
@@ -433,7 +442,7 @@ jobs:
     if: github.event_name != 'pull_request'
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - name: Pin toolchain set for a stable rust-cache key (see header)
@@ -495,7 +504,10 @@ jobs:
       - name: Run daemon coordinator-reconnect E2E
         run: >
           cargo test -p dora-examples --test daemon-reconnect-e2e -- --test-threads=1
-        timeout-minutes: 15
+        # The two-daemon coordinator-restart case (#4515) added ~3 min: two
+        # daemons come up, the coordinator is killed and restarted on the same
+        # store, and the producer keeps emitting across the outage.
+        timeout-minutes: 20
       # Regression for #2938: a node added to a running *distributed*
       # dataflow used to hang forever in `Node()` init. Spawns a real
       # coordinator + two named daemons. Same `dora-examples` exclusion.
@@ -587,7 +599,7 @@ jobs:
       MATURIN_PEP517_ARGS: "--profile dev"
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - name: Pin toolchain set for a stable rust-cache key (see header)
@@ -647,7 +659,7 @@ jobs:
         # implementation detail (LD_LIBRARY_PATH only adds a search path).
         env:
           LD_LIBRARY_PATH: ${{ env.pythonLocation }}/lib
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
       - name: Set up Python venv
@@ -709,7 +721,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - name: Pin toolchain set for a stable rust-cache key (see header)
@@ -788,7 +800,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
+      - uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
 
   # ===== Fast supply-chain gates =====
   # Only the cheap, deterministic QA gates run remotely. The deeper
@@ -801,7 +813,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: taiki-e/install-action@v2
@@ -926,7 +938,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - name: Pin toolchain set for a stable rust-cache key (see header)
@@ -942,6 +954,6 @@ jobs:
           env-vars: ImageOS
           # Save only on `main`; PRs restore-only (see clippy job note).
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo install cargo-lichking
+      - run: cargo install cargo-lichking --locked --version 0.9.0
       - name: Check dependency licenses
         run: cargo lichking check

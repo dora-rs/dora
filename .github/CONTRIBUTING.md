@@ -33,9 +33,9 @@ cargo fmt --all
 3. **Review**: Run `cargo clippy` and `cargo fmt` before submitting
 4. **Commit**: Use conventional commit format: `type(scope): description`
    - Types: `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `perf`, `ci`
-5. **Changelog**: Don't edit [`Changelog.md`](Changelog.md) in your PR; the maintainers write the entries when they prepare a release. If users can notice the change, say in the PR description what changed for them and anything they have to do, so the entry can be written from it.
+5. **Changelog**: Don't edit [`Changelog.md`](../Changelog.md) in your PR; the maintainers write the entries when they prepare a release. If users can notice the change, say in the PR description what changed for them and anything they have to do, so the entry can be written from it.
 
-See [docs/testing-guide.md](docs/testing-guide.md) for detailed testing patterns.
+See [docs/testing-guide.md](../docs/testing-guide.md) for detailed testing patterns.
 
 ## Continuous Integration (CI)
 
@@ -60,8 +60,18 @@ We use a custom Github Action to help manage issue assignments. You can interact
 - `@dora-bot unassign me` - Removes yourself from the issue assignment.
 
 For maintainers only:
-- `dora-bot unassign @username` - Allows maintainers to unassign other contributors
-Note: All issue assignments will be removed automatically after 2 weeks of inactivity.
+- `@dora-bot unassign @username` - Allows maintainers to unassign other contributors
+
+#### Weekly check-in
+
+To keep issues from being blocked by stalled work, dora-bot checks in with assignees once a week (Mondays).
+If you haven't been active on an assigned issue for a week, it asks you for a short status update in a comment.
+If you don't reply within a week of that, you're unassigned so that others can pick the issue up; you can always reassign yourself later.
+
+Any of the following count as activity: being assigned, commenting on the issue, pushing a commit that references the issue, or updating a pull request of yours that references the issue.
+While you have an open pull request that references the issue, you won't be pinged at all.
+
+Maintainers are never pinged, and issues labelled `keep-assigned` or `blocked` are skipped.
 
 ## Style
 

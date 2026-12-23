@@ -26,3 +26,6 @@ opentelemetry-system-metrics = { version = "0.32.0" }
 # the Rust Semantic Review page shows its breaking changes as allowed.
 [package.metadata.rust-semantic-review]
 allow-breaking-changes = true
+
+[lints]
+workspace = true

@@ -36,6 +36,7 @@ arrow-v59 = ["dora-arrow-convert/arrow-v59"]
 dora-core = { workspace = true, features = ["zenoh"] }
 dora-message = { workspace = true }
 eyre = { workspace = true }
+serde = { workspace = true }
 serde_yaml = { workspace = true }
 tracing = { workspace = true }
 flume = { workspace = true }
@@ -74,7 +75,7 @@ uuid = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
-criterion = { version = "6", package = "codspeed-criterion-compat" }
+criterion = { version = "0.8", features = ["html_reports"] }
 # The bench and `tests/copy_count.rs` exercise the *public* encoder surface,
 # which is now `DoraArray`-typed. They build the payload arrays themselves, so
 # they need the Arrow 59 accessors — enabled here rather than on the library so
@@ -87,3 +88,6 @@ proptest = { workspace = true }
 [[bench]]
 name = "arrow_framing"
 harness = false
+
+[lints]
+workspace = true

@@ -289,7 +289,7 @@ fn read_local_logs(args: &LogsArgs) -> Result<()> {
     for path in &log_files {
         all_messages.extend(read_log_file(path)?);
     }
-    all_messages.sort_by_key(|a| a.timestamp);
+    retain_node_messages_by_time(&mut all_messages, args.node.as_ref());
     let display = filter_and_tail(
         all_messages,
         args.since,
@@ -347,7 +347,7 @@ fn follow_local_logs(args: &LogsArgs) -> Result<()> {
         all_messages.extend(messages);
         follow_state.insert(path.clone(), state);
     }
-    all_messages.sort_by_key(|a| a.timestamp);
+    retain_node_messages_by_time(&mut all_messages, args.node.as_ref());
     let display = filter_and_tail(
         all_messages,
         args.since,
@@ -432,7 +432,7 @@ fn follow_local_logs(args: &LogsArgs) -> Result<()> {
         retain_unlisted_state(&follow_state, &mut next_state, &carried_from);
         follow_state = next_state;
 
-        new_messages.sort_by_key(|a| a.timestamp);
+        retain_node_messages_by_time(&mut new_messages, args.node.as_ref());
         // Select the lines to print through the shared helper, so this poll
         // applies the same `--since`/`--until` window as the initial batch and
         // the coordinator follow path (see `select_follow_messages`).
@@ -874,7 +874,23 @@ fn is_node_log_suffix(rest: &str) -> bool {
             .is_some_and(|idx| !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Drop the lines another node wrote when `--node` is set, then sort by time.
+///
+/// A file name cannot always tell two nodes apart: node ids may contain dots,
+/// so `log_cam.1.jsonl` is both `cam`'s first rotated file and `cam.1`'s current
+/// one. Each JSONL line records its node, so filter on that. A line without a
+/// node id (legacy `.txt`) cannot be told apart and is kept.
+fn retain_node_messages_by_time(messages: &mut Vec<LogMessage>, node: Option<&NodeId>) {
+    if let Some(node) = node {
+        messages.retain(|msg| msg.node_id.as_ref().is_none_or(|id| id == node));
+    }
+    messages.sort_by_key(|msg| msg.timestamp);
+}
+
 /// Find all log files for a node (including rotated), oldest first.
+///
+/// The result can include another node's file whose name is ambiguous; callers
+/// filter the parsed lines with [`retain_node_messages_by_time`].
 fn find_node_log_files(dataflow_dir: &Path, node: &NodeId) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let node_str = node.to_string();
@@ -1787,6 +1803,52 @@ mod tests {
                 .map(String::from)
                 .collect()
         );
+    }
+
+    #[test]
+    fn local_node_logs_exclude_a_dotted_numeric_sibling() {
+        use tempfile::tempdir;
+
+        // `cam.1` is a valid node id, so node `cam.1`'s current file
+        // `log_cam.1.jsonl` has the same name as node `cam`'s first rotated
+        // file. Its lines must not be shown for `--node cam`.
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("log_cam.jsonl"),
+            r#"{"ts":"2025-01-01T00:00:00Z","level":"info","node":"cam","msg":"from cam"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("log_cam.1.jsonl"),
+            r#"{"ts":"2025-01-01T00:00:01Z","level":"info","node":"cam.1","msg":"from cam.1"}"#,
+        )
+        .unwrap();
+
+        let node = NodeId::from("cam".to_string());
+        let mut messages = Vec::new();
+        for path in find_node_log_files(dir.path(), &node).unwrap() {
+            messages.extend(read_log_file(&path).unwrap());
+        }
+        retain_node_messages_by_time(&mut messages, Some(&node));
+        let texts: Vec<_> = messages.iter().map(|m| m.message.as_str()).collect();
+        assert_eq!(texts, ["from cam"]);
+    }
+
+    #[test]
+    fn retain_node_messages_by_time_keeps_lines_without_a_node_id() {
+        let ts = Utc::now();
+        let mut messages = vec![
+            make_msg("mine", Some("cam"), None, ts),
+            make_msg("sibling", Some("cam.1"), None, ts),
+            make_msg("legacy", None, None, ts),
+        ];
+        retain_node_messages_by_time(&mut messages, Some(&NodeId::from("cam".to_string())));
+        let texts: Vec<_> = messages.iter().map(|m| m.message.as_str()).collect();
+        assert_eq!(texts, ["mine", "legacy"]);
+
+        let mut unfiltered = vec![make_msg("sibling", Some("cam.1"), None, ts)];
+        retain_node_messages_by_time(&mut unfiltered, None);
+        assert_eq!(unfiltered.len(), 1);
     }
 
     #[test]

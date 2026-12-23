@@ -11,3 +11,6 @@ publish = false
 dora-node-api = { workspace = true }
 eyre = { workspace = true }
 rand = "0.10.2"
+
+[lints]
+workspace = true

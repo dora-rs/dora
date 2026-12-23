@@ -40,7 +40,7 @@ jobs:
       - name: Install Rust toolchain
         # SHA-pinned like the rest. The v1 tree makes `toolchain` a required
         # input (the @stable *branch* defaulted it), hence naming it here.
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -55,10 +55,17 @@ jobs:
 
       - name: Install cross
         if: matrix.use_cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
+        # Pinned: this builds release archives, and the default branch moves.
+        # This is the revision that built v1.2.0.
+        run: cargo install cross --locked --git https://github.com/cross-rs/cross --rev a9301e91f72bba3850460512685f6b16062015ff
 
       - name: Build all C/C++ libraries
         shell: bash
+        env:
+          # The image holds the compiler and sysroot, and its `main` tag is
+          # rebuilt, so pin the one that built v1.2.0. Overrides Cross.toml,
+          # which the nightly cross-check keeps using.
+          CROSS_TARGET_AARCH64_UNKNOWN_LINUX_GNU_IMAGE: ghcr.io/cross-rs/aarch64-unknown-linux-gnu@sha256:150a58228574013be64f2897e3f37092cde6f577b3a217423e300a8cccf089e9
         run: |
           BUILD_CMD="cargo"
           if [ "${{ matrix.use_cross }}" = "true" ]; then

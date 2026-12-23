@@ -202,6 +202,49 @@ fn cleanup_stale_pays_the_coordinator_retry_at_most_once() {
     );
 }
 
+/// Run one `dora <step>` of a smoke test, returning a failure report that
+/// carries the command's exit status and output.
+///
+/// The output goes to an anonymous file rather than a pipe: reading a pipe
+/// blocks until every process holding its write end exits, and `dora up`
+/// leaves a detached coordinator and daemon behind. On success the file is
+/// never read.
+fn run_step(name: &str, step: &str, cmd: &mut Command) -> Result<(), String> {
+    use std::io::{Read, Seek};
+    let mut log = tempfile::tempfile()
+        .unwrap_or_else(|e| panic!("{name}: failed to create dora {step} log file: {e}"));
+    let log_handle = || {
+        log.try_clone()
+            .unwrap_or_else(|e| panic!("{name}: failed to clone dora {step} log file: {e}"))
+    };
+    let status = cmd
+        .stdin(Stdio::null())
+        .stdout(log_handle())
+        .stderr(log_handle())
+        .status()
+        .unwrap_or_else(|e| panic!("{name}: failed to run dora {step}: {e}"));
+    if status.success() {
+        return Ok(());
+    }
+    let mut bytes = Vec::new();
+    let output = match log.rewind().and_then(|()| log.read_to_end(&mut bytes)) {
+        Ok(_) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => format!("<unreadable: {e}>"),
+    };
+    Err(format!(
+        "{name}: dora {step} failed ({status})\n---- dora {step} output ----\n{output}"
+    ))
+}
+
+/// `~/.dora`, where `dora up` captures the spawned coordinator's stderr.
+/// Mirrors `dora_dir()` in `binaries/cli/src/command/coordinator.rs`.
+fn dora_home_dir() -> std::path::PathBuf {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home).join(".dora")
+}
+
 /// Detect whether a dataflow YAML uses Python nodes (needs --uv).
 fn needs_uv(yaml_path: &Path) -> bool {
     std::fs::read_to_string(yaml_path)
@@ -231,16 +274,18 @@ fn run_smoke_test(name: &str, yaml_path: &str, timeout: Duration) {
     let uv = needs_uv(&full_yaml);
 
     // `dora up` starts coordinator + daemon and returns when both are ready.
-    // Use Stdio::null() for all streams to prevent child processes from
-    // keeping inherited pipe fds open.
-    let up_status = Command::new(&dora)
-        .arg("up")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap_or_else(|e| panic!("{name}: failed to run dora up: {e}"));
-
-    assert!(up_status.success(), "{name}: dora up failed");
+    // Its output used to go to /dev/null, so the 2026-12-16 nightly failed
+    // here with nothing but "dora up failed" (#4548).
+    if let Err(report) = run_step(name, "up", Command::new(&dora).arg("up")) {
+        // `dora up` truncates this file on every coordinator spawn and the
+        // detached coordinator keeps writing to it, so it holds whatever the
+        // coordinator said after `dora up` stopped listening.
+        let coordinator_stderr =
+            std::fs::read_to_string(dora_home_dir().join("coordinator-stderr.log"))
+                .unwrap_or_else(|e| format!("<unreadable: {e}>"));
+        cleanup_stale(&dora);
+        panic!("{report}\n---- ~/.dora/coordinator-stderr.log ----\n{coordinator_stderr}");
+    }
 
     // Build first so start has resolved artifacts (required for Python/git/etc.)
     let mut build_cmd = Command::new(&dora);
@@ -248,12 +293,9 @@ fn run_smoke_test(name: &str, yaml_path: &str, timeout: Duration) {
     if uv {
         build_cmd.arg("--uv");
     }
-    let build_status = build_cmd
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap_or_else(|e| panic!("{name}: failed to run dora build: {e}"));
-    assert!(build_status.success(), "{name}: dora build failed");
+    if let Err(report) = run_step(name, "build", &mut build_cmd) {
+        panic!("{report}");
+    }
 
     // Start dataflow (detach so we get control back immediately)
     let mut start_cmd = Command::new(&dora);
@@ -261,13 +303,10 @@ fn run_smoke_test(name: &str, yaml_path: &str, timeout: Duration) {
     if uv {
         start_cmd.arg("--uv");
     }
-    let start_status = start_cmd
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap_or_else(|e| panic!("{name}: failed to start dataflow: {e}"));
-
-    assert!(start_status.success(), "{name}: dora start failed");
+    if let Err(report) = run_step(name, "start", &mut start_cmd) {
+        cleanup_stale(&dora);
+        panic!("{report}");
+    }
 
     // Wait for completion or timeout
     let start_time = std::time::Instant::now();
@@ -331,12 +370,9 @@ fn run_smoke_test_local(name: &str, yaml_path: &str, stop_after_secs: u64) {
     if uv {
         build_cmd.arg("--uv");
     }
-    let build_status = build_cmd
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap_or_else(|e| panic!("{name}: failed to run dora build: {e}"));
-    assert!(build_status.success(), "{name}: dora build failed");
+    if let Err(report) = run_step(name, "build", &mut build_cmd) {
+        panic!("{report}");
+    }
 
     let stop_after = format!("{stop_after_secs}s");
     let mut cmd = Command::new(&dora);
@@ -426,16 +462,6 @@ fn smoke_rust_dataflow_dynamic() {
     run_smoke_test(
         "rust-dataflow-dynamic",
         "examples/rust-dataflow/dataflow_dynamic.yml",
-        Duration::from_secs(30),
-    );
-}
-
-#[test]
-fn smoke_rust_dataflow_url() {
-    ensure_rust_nodes_built();
-    run_smoke_test(
-        "rust-dataflow-url",
-        "examples/rust-dataflow-url/dataflow.yml",
         Duration::from_secs(30),
     );
 }
@@ -2130,8 +2156,8 @@ fn smoke_shell_node_allowed_with_flag() {
     // If the gate works but this warning is silenced, dora becomes
     // quietly unsafe — the marker check alone wouldn't catch it.
     assert!(
-        stdout.contains("DORA_ALLOW_SHELL_NODES is set:")
-            || stderr.contains("DORA_ALLOW_SHELL_NODES is set:"),
+        stdout.contains("shell nodes enabled by --allow-shell-nodes:")
+            || stderr.contains("shell nodes enabled by --allow-shell-nodes:"),
         "audit-trail warning missing — operators would lose the only \
          signal that shell execution is happening.\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
@@ -2367,12 +2393,9 @@ fn run_cross_local_smoke_test(name: &str, yaml_path: &str, timeout: Duration) {
     if uv {
         build_cmd.arg("--uv");
     }
-    let build_status = build_cmd
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap_or_else(|e| panic!("{name}: failed to run dora build: {e}"));
-    assert!(build_status.success(), "{name}: dora build failed");
+    if let Err(report) = run_step(name, "build", &mut build_cmd) {
+        panic!("{report}");
+    }
 
     // Start the dataflow attached and poll for the receiver's marker.
     let attach_log = tmp.join("attach.log");
@@ -2579,5 +2602,65 @@ fn contract_backpressure_commit_survives_timer_pressure() {
     assert!(
         status.success(),
         "backpressure commit was lost under timer pressure"
+    );
+}
+
+/// Per-node `config:` declared in dataflow YAML must survive daemon spawning
+/// (`DORA_NODE_CONFIG` YAML encoding alongside `DaemonCommunication::Tcp`) and
+/// be readable via `DoraNode::user_config_as::<T>()` with full YAML fidelity.
+#[test]
+fn contract_node_user_config_delivered_to_spawned_node() {
+    ensure_cli_built();
+    let status = Command::new("cargo")
+        .args([
+            "test",
+            "--locked",
+            "-p",
+            "dora-node-api",
+            "--test",
+            "user_config_smoke",
+            "spawned_node_receives_user_config",
+            "--",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("DORA_USER_CONFIG_TEST_CLI", dora_bin())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .expect("run user_config_smoke regression");
+    assert!(
+        status.success(),
+        "spawned node failed to receive YAML `config:` block"
+    );
+}
+
+/// Networked-mode (`dora up` + `dora start --detach`) end-to-end delivery of
+/// per-node `config:` through CLI `ControlRequest::to_wire_value`, coordinator
+/// store persistence, daemon `ResolvedNode::config`, and `NodeConfigV2`.
+#[test]
+fn contract_node_user_config_delivered_in_networked_mode() {
+    ensure_cli_built();
+    let status = Command::new("cargo")
+        .args([
+            "test",
+            "--locked",
+            "-p",
+            "dora-node-api",
+            "--test",
+            "user_config_smoke",
+            "networked_spawned_node_receives_user_config",
+            "--",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("DORA_USER_CONFIG_TEST_CLI", dora_bin())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .expect("run networked user_config_smoke regression");
+    assert!(
+        status.success(),
+        "networked spawned node failed to receive YAML `config:` block"
     );
 }

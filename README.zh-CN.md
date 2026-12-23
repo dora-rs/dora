@@ -421,7 +421,6 @@ examples/               # 示例数据流
 | [python-drain](examples/python-drain) | Python | 事件排空模式 |
 | [multiple-daemons](examples/multiple-daemons) | Rust | 分布式多守护进程部署 |
 | [rust-dataflow-git](examples/rust-dataflow-git) | Rust | 基于 Git 的数据流加载 |
-| [rust-dataflow-url](examples/rust-dataflow-url) | Rust | 基于 URL 的数据流加载 |
 
 ### 日志
 
@@ -508,7 +507,7 @@ cargo run --example benchmark --release
 
 ## 贡献
 
-我们欢迎各经验水平的贡献者。请参见[贡献指南](CONTRIBUTING.md)以开始。
+我们欢迎各经验水平的贡献者。请参见[贡献指南](.github/CONTRIBUTING.md)以开始。
 
 ### 交流
 

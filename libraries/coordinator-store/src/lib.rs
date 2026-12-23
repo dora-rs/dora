@@ -107,15 +107,35 @@ pub struct DataflowRecord {
     /// Serialized `Descriptor` as JSON -- kept as a string so the store
     /// crate does not depend on the full descriptor type.
     pub descriptor_json: String,
+    /// Per-node `config:` blocks serialized as YAML text, keyed by node id.
+    ///
+    /// Stored out of band from `descriptor_json` so YAML-only values (`.inf`,
+    /// `.nan`, custom tags, non-string map keys) persist losslessly across
+    /// coordinator restarts instead of failing `serde_json` serialization.
+    ///
+    /// Note: MUST NOT use `skip_serializing_if` — `RedbStore` encodes
+    /// `DataflowRecord` with positional `postcard`, where skipping a field
+    /// shifts/truncates the wire representation and breaks decoding.
+    #[serde(default)]
+    pub user_configs_yaml: BTreeMap<String, String>,
     pub status: DataflowStatus,
     pub daemon_ids: Vec<DaemonId>,
     /// Per-node daemon assignment: node_id -> the assigned daemon's
     /// `DaemonId` display string (`<machine_id>-<uuid>`, or a bare uuid for
     /// an unnamed daemon), not its machine id.
     ///
-    /// Informational only: recovery after a coordinator restart rebuilds the
-    /// assignment from the nodes each reconnecting daemon reports, not from
-    /// this field.
+    /// Recovery after a coordinator restart or an orphan reclaim rebuilds the
+    /// live assignment from the nodes each reconnecting daemon reports, but
+    /// this field is still read wherever no daemon has reported a node:
+    ///
+    /// - to place the nodes no reconnecting daemon reported (for example ones
+    ///   that already exited), which decides the daemons to wait for before
+    ///   giving up on them, whether the dataflow runs on a single machine,
+    ///   and the daemon an upstream node last ran on;
+    /// - to find the daemon that owns a `path: dynamic` node when a resent
+    ///   finish report settles a recovered dataflow;
+    /// - to route `dora logs` for a recovered dataflow after it finishes, to
+    ///   the daemon holding each node's log file.
     #[serde(default)]
     pub node_to_daemon: BTreeMap<String, String>,
     /// Whether the dataflow was started with Python UV support.

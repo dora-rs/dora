@@ -45,6 +45,7 @@ serde_yaml = { workspace = true }
 shellexpand = "2.1.2"
 postcard = { workspace = true }
 serde_json = { workspace = true }
+serde_path_to_error = "0.1.20"
 chrono = { version = "0.4", features = ["serde"] }
 getrandom = "0.4"
 dirs = "6"
@@ -54,7 +55,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = { workspace = true }
-criterion = { version = "6", package = "codspeed-criterion-compat" }
+criterion = { version = "0.8", features = ["html_reports"] }
 proptest = { workspace = true }
 # `Uuid::new_v4` is used only by the `#[cfg(test)]` modules, so `v4` is
 # dev-only. It used to arrive by accident through feature unification: uhlc 0.5

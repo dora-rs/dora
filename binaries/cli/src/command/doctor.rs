@@ -12,7 +12,6 @@ use crate::{
     ws_client::WsSession,
 };
 use dora_message::{cli_to_coordinator::ControlRequest, coordinator_to_cli::DataflowStatus};
-use eyre::Context;
 
 /// Run comprehensive system diagnostics.
 ///
@@ -655,12 +654,7 @@ fn tally_node_status(
 
 fn validate_dataflow(path: &std::path::Path) -> eyre::Result<()> {
     use dora_core::descriptor::{Descriptor, DescriptorExt};
-    let working_dir = path
-        .canonicalize()
-        .context("failed to canonicalize dataflow path")?
-        .parent()
-        .ok_or_else(|| eyre::eyre!("dataflow path has no parent dir"))?
-        .to_owned();
+    let working_dir = crate::common::canonicalize_working_dir(None, path)?;
     Descriptor::blocking_read(path)?.check(&working_dir)?;
     Ok(())
 }

@@ -251,7 +251,22 @@ pub(crate) async fn handle_control_ws(
                                     dora_version: current_crate_version(),
                                 };
                                 match serde_json::to_value(&reply) {
-                                    Ok(val) => WsResponse::ok(req.id, val),
+                                    Ok(mut val) => {
+                                        // Additive capability flag on the wire JSON object;
+                                        // older 1.x CLIs ignore unknown fields on `HelloOk`,
+                                        // while newer CLIs detect old coordinators that would
+                                        // silently drop `user_configs` / `user_config`.
+                                        if let Some(obj) = val
+                                            .get_mut("HelloOk")
+                                            .and_then(serde_json::Value::as_object_mut)
+                                        {
+                                            obj.insert(
+                                                "supports_node_config".into(),
+                                                serde_json::Value::Bool(true),
+                                            );
+                                        }
+                                        WsResponse::ok(req.id, val)
+                                    }
                                     Err(e) => WsResponse::err(
                                         req.id,
                                         format!("failed to serialize HelloOk: {e}"),

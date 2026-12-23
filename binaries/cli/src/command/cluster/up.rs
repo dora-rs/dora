@@ -1,5 +1,5 @@
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -12,7 +12,7 @@ use crate::{
     common::{connect_to_coordinator, coordinator_rejected},
 };
 
-use super::config::ClusterConfig;
+use super::config::{ClusterConfig, CoordinatorConfig};
 use super::{
     format_daemon_port_arg, format_labels_arg, format_zenoh_peer_arg, query_connected_daemons,
     resolve_zenoh_mesh_args, run_ssh, ssh_target,
@@ -52,12 +52,8 @@ impl Executable for Up {
                 // Shared with `dora up` so the two cannot drift apart again;
                 // the wildcard bind is what makes the coordinator reachable
                 // from the machines we are about to ssh into.
-                let startup = up::spawn_coordinator(up::CoordinatorSpawn {
-                    interface: Some(std::net::Ipv4Addr::UNSPECIFIED.into()),
-                    port: Some(config.coordinator.port),
-                    auth: false,
-                })
-                .wrap_err("failed to start dora coordinator")?;
+                let startup = up::spawn_coordinator(coordinator_spawn_for(&config.coordinator))
+                    .wrap_err("failed to start dora coordinator")?;
                 up::wait_for_coordinator_start(coordinator_addr, config.coordinator.port, startup)?
             }
         };
@@ -203,6 +199,53 @@ fn report_missing_daemon_logs(config: &ClusterConfig, missing: &[String]) {
         eprintln!("  --- last log lines from `{machine_id}` ---");
         if run_ssh(&ssh_target(machine), machine.port, &cmd).is_err() {
             eprintln!("  (could not read the log — ssh to `{machine_id}` failed)");
+        }
+    }
+}
+
+/// Build [`up::CoordinatorSpawn`] options for `dora cluster up`.
+///
+/// Binds the wildcard interface matching `coordinator.addr`'s IP family
+/// (`0.0.0.0` for IPv4, `::` for IPv6) so remote daemons can reach the
+/// coordinator even when `coordinator.addr` is a VIP or NAT address not
+/// assigned directly to a local interface. IPv4-mapped IPv6 addresses
+/// (`::ffff:a.b.c.d`) are canonicalized so they continue binding `0.0.0.0`
+/// on hosts with `IPV6_V6ONLY` enabled.
+fn coordinator_spawn_for(coordinator: &CoordinatorConfig) -> up::CoordinatorSpawn {
+    let interface = match coordinator.addr.to_canonical() {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    up::CoordinatorSpawn {
+        interface: Some(interface),
+        port: Some(coordinator.port),
+        auth: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `cluster.yml` accepts both IPv4 and IPv6 `coordinator.addr`, so the
+    /// `CoordinatorSpawn` built for `dora cluster up` must carry the matching
+    /// wildcard family (`0.0.0.0` for IPv4, `::` for IPv6) along with the
+    /// configured port. Hardcoding `0.0.0.0` leaves an IPv6 coordinator
+    /// unreachable from both `wait_for_coordinator_start` and remote daemons.
+    #[test]
+    fn coordinator_spawn_matches_address_family() {
+        for (addr, expected_iface, port) in [
+            ("10.0.0.1", IpAddr::V4(Ipv4Addr::UNSPECIFIED), 53290),
+            ("::1", IpAddr::V6(Ipv6Addr::UNSPECIFIED), 53290),
+            ("::ffff:192.0.2.1", IpAddr::V4(Ipv4Addr::UNSPECIFIED), 53290),
+        ] {
+            let coordinator = CoordinatorConfig {
+                addr: addr.parse().unwrap(),
+                port,
+            };
+            let spawn = coordinator_spawn_for(&coordinator);
+            assert_eq!(spawn.interface, Some(expected_iface));
+            assert_eq!(spawn.port, Some(port));
         }
     }
 }

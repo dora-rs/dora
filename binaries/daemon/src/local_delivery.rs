@@ -5,7 +5,6 @@ use crate::{
     CONTROL_EVENT_HEADROOM, FaultToleranceStats, InputDeadline, NODE_EVENT_CHANNEL_CAPACITY,
     OutputId, RunningDataflow, runtime_node_inputs, send_timestamped, send_with_timestamp,
 };
-use aligned_vec::{AVec, ConstAlign};
 use dora_core::{
     config::{DataId, Input, NodeId},
     descriptor::{CoreNodeKind, ResolvedNode},
@@ -502,7 +501,7 @@ pub(crate) async fn send_output_to_local_receivers(
     ft_stats: Option<&FaultToleranceStats>,
     need_data_bytes: bool,
     mut deferred: Option<&mut Vec<DeferredDelivery>>,
-) -> Result<Option<AVec<u8, ConstAlign<128>>>, eyre::ErrReport> {
+) -> Result<Option<Arc<DataMessage>>, eyre::ErrReport> {
     let timestamp = metadata.timestamp();
     let empty_set = BTreeSet::new();
     let local_receivers = dataflow.mappings.get(output_id).unwrap_or(&empty_set);
@@ -696,21 +695,11 @@ pub(crate) async fn send_output_to_local_receivers(
     for id in closed {
         dataflow.subscribe_channels.remove(id);
     }
-    let data_bytes = if need_data_bytes {
-        // If no local receiver kept a reference (pure remote topology), the
-        // Arc is uniquely owned and the payload can be moved out instead of
-        // copied.
-        data.map(|arc| match Arc::try_unwrap(arc) {
-            Ok(DataMessage::Vec(v)) => v,
-            Err(arc) => {
-                let DataMessage::Vec(v) = arc.as_ref();
-                v.clone()
-            }
-        })
-    } else {
-        None
-    };
-    Ok(data_bytes)
+    // Hand the shared payload back rather than an owned copy: the remote
+    // path encodes straight from it, and in a mixed local/remote topology the
+    // local receivers still hold references, so taking ownership would mean
+    // copying the whole payload once more before the encode copies it again.
+    Ok(if need_data_bytes { data } else { None })
 }
 
 /// Refuses a node entering a running dataflow (`dora node add`/`replace`)

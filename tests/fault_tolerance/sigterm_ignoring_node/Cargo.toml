@@ -33,3 +33,6 @@ eyre = { workspace = true }
 # and trips `clippy::unnecessary_cast` there.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[lints]
+workspace = true

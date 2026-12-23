@@ -38,3 +38,6 @@ pyo3-build-config = { workspace = true }
 [dev-dependencies]
 pyo3 = { workspace = true, features = ["auto-initialize"] }
 serde_assert = "0.8.0"
+
+[lints]
+workspace = true

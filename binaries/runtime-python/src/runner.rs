@@ -302,7 +302,6 @@ struct SendOutputCallback {
     handle: super::RuntimeHandle,
 }
 
-#[allow(unsafe_op_in_unsafe_fn)]
 mod callback_impl {
 
     use super::SendOutputCallback;

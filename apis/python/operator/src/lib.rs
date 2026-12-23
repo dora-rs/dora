@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
@@ -9,7 +11,7 @@ use dora_node_api::{
     DoraNode, Event, EventStream, Metadata, MetadataParameters, Parameter, StopCause,
     merged::{MergeExternalSend, MergedEvent},
 };
-use eyre::{Context, Result};
+use eyre::{Context, ContextCompat, Result};
 use futures::{Stream, StreamExt};
 use futures_concurrency::stream::Merge as _;
 use pyo3::{
@@ -270,6 +272,9 @@ impl Detached {
     /// The calling thread must hold the GIL, and must not call into Python or
     /// PyO3 until this is dropped.
     unsafe fn new() -> Self {
+        // SAFETY: `PyEval_SaveThread` requires the calling thread to hold the
+        // GIL, which this function's caller guarantees (see `# Safety`). The
+        // returned thread state is restored exactly once, in `Drop`.
         Self(unsafe { pyo3::ffi::PyEval_SaveThread() })
     }
 
@@ -566,20 +571,13 @@ pub fn pydict_to_metadata(dict: Option<Bound<'_, PyDict>>) -> Result<MetadataPar
                         .extract()
                         .context("Failed to extract timestamp from datetime")?;
 
-                    // Convert to chrono::DateTime<Utc>
-                    // timestamp() returns seconds since epoch as float
-                    // Convert to SystemTime first, then to DateTime<Utc>
-                    let system_time = if timestamp_float >= 0.0 {
-                        let duration = std::time::Duration::try_from_secs_f64(timestamp_float)
-                            .context("Failed to convert timestamp to Duration")?;
-                        UNIX_EPOCH + duration
-                    } else {
-                        let duration = std::time::Duration::try_from_secs_f64(-timestamp_float)
-                            .context("Failed to convert timestamp to Duration")?;
-                        UNIX_EPOCH.checked_sub(duration).unwrap_or(UNIX_EPOCH)
-                    };
-
-                    let dt = DateTime::<Utc>::from(system_time);
+                    // `timestamp()` returns a float that can be slightly below the
+                    // exact time. Round it to the whole microseconds a Python
+                    // datetime has: `metadata_to_pydict` cuts finer digits off, so
+                    // the time would come back one microsecond early.
+                    let microseconds = (timestamp_float * 1_000_000.0).round() as i64;
+                    let dt = DateTime::<Utc>::from_timestamp_micros(microseconds)
+                        .context("Failed to convert timestamp to DateTime")?;
 
                     parameters.insert(key, Parameter::Timestamp(dt))
                 } else {
@@ -774,6 +772,47 @@ mod tests {
         assert_roundtrip(&list_array).context("ListArray roundtrip failed")?;
 
         Ok(())
+    }
+
+    /// A `datetime` in the metadata comes back unchanged. Nodes that pass on
+    /// `event["metadata"]` send its `timestamp` this way, so an error here
+    /// adds up from node to node.
+    #[test]
+    fn datetime_metadata_round_trips_to_the_microsecond() {
+        use dora_node_api::{Metadata, dora_core::uhlc::HLC};
+        use pyo3::{prelude::*, types::PyDict};
+
+        Python::initialize();
+        Python::attach(|py| {
+            let datetime = super::datetime_module(py).unwrap();
+            let utc = datetime
+                .getattr("timezone")
+                .unwrap()
+                .getattr("utc")
+                .unwrap();
+            for year in [1900, 2026] {
+                for microsecond in (0..1_000_000).step_by(997) {
+                    let sent = datetime
+                        .call_method1("datetime", (year, 12, 23, 1, 2, 3, microsecond, &utc))
+                        .unwrap();
+                    let dict = PyDict::new(py);
+                    dict.set_item("timestamp", &sent).unwrap();
+
+                    let parameters = super::pydict_to_metadata(Some(dict)).unwrap();
+                    let metadata =
+                        Metadata::from_parameters(HLC::default().new_timestamp(), parameters);
+                    let received = super::metadata_to_pydict(&metadata, py)
+                        .unwrap()
+                        .get_item("timestamp")
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        received.eq(&sent).unwrap(),
+                        "{sent} came back as {received}"
+                    );
+                }
+            }
+        });
     }
 
     /// A Rust thread holds a value while another thread, holding the GIL,

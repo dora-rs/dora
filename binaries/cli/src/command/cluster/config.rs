@@ -6,7 +6,8 @@ use std::{
 };
 
 use dora_core::topics::{
-    DORA_COORDINATOR_PORT_WS_DEFAULT, DORA_ZENOH_LISTEN_PORT_DEFAULT, zenoh_endpoint,
+    DORA_COORDINATOR_PORT_WS_DEFAULT, DORA_ZENOH_LISTEN_PORT_DEFAULT, validate_zenoh_listen,
+    zenoh_endpoint,
 };
 
 #[derive(Debug, serde::Deserialize)]
@@ -78,12 +79,14 @@ impl MachineConfig {
     ///
     /// A hostname in `host` yields `None`: `--zenoh-listen` needs an address to
     /// *bind*, which only the remote machine could resolve, and dora will not
-    /// guess on its behalf.
+    /// guess on its behalf. Neither does an address the daemon would refuse to
+    /// listen on (`validate_zenoh_listen`), such as a wildcard `host`.
     fn dialable_addr(&self) -> Option<IpAddr> {
-        match &self.zenoh_addr {
-            Some(addr) => addr.parse().ok(),
-            None => self.host.parse().ok(),
-        }
+        let addr: IpAddr = match &self.zenoh_addr {
+            Some(addr) => addr.parse().ok()?,
+            None => self.host.parse().ok()?,
+        };
+        validate_zenoh_listen(addr).ok().map(|()| addr)
     }
 }
 
@@ -102,6 +105,11 @@ impl ClusterConfig {
     fn validate(&self) -> eyre::Result<()> {
         if self.machines.is_empty() {
             bail!("cluster config must define at least one machine");
+        }
+        // Port 0 would bind an ephemeral port on `cluster up`, while the CLI
+        // and remote daemons still dial `:0`.
+        if self.coordinator.port == 0 {
+            bail!("coordinator port must not be 0");
         }
         // `zenoh_peer` is interpolated verbatim into the same remote command
         // (`dora daemon --zenoh-peer {ep}`), so it needs the same guard as the
@@ -156,6 +164,10 @@ impl ClusterConfig {
             if let Some(user) = &m.user {
                 validate_no_leading_dash(&format!("machine `{}` user", m.id), user)?;
             }
+            // Port 0 is not a valid SSH/SCP destination port (`-p 0` / `-P 0`).
+            if m.port == Some(0) {
+                bail!("machine `{}` port must not be 0", m.id);
+            }
             // Reject daemon_port = 0: the daemon would bind an ephemeral port
             // but exports DORA_DAEMON_LOCAL_LISTEN_PORT=0 to spawned nodes
             // (binaries/cli/src/command/daemon.rs), so they fail to connect.
@@ -170,7 +182,7 @@ impl ClusterConfig {
                     &format!("machine `{}` zenoh_addr `{addr}`", m.id),
                     addr,
                 )?;
-                if addr.parse::<IpAddr>().is_err() {
+                let Ok(ip) = addr.parse::<IpAddr>() else {
                     bail!(
                         "machine `{}` zenoh_addr `{addr}` is not an IP address. \
                          Peers dial the address the daemon binds, and only an \
@@ -179,6 +191,12 @@ impl ClusterConfig {
                          from here.",
                         m.id
                     );
+                };
+                // The remote `dora daemon` rejects a wildcard `--zenoh-listen`
+                // at argument parsing, where `dora cluster up` only sees the
+                // daemon never register. Reject it here, with the reason.
+                if let Err(err) = validate_zenoh_listen(ip) {
+                    bail!("machine `{}` zenoh_addr: {err}", m.id);
                 }
             }
             // Port 0 would bind an ephemeral port, leaving peers dialing `:0`.
@@ -229,8 +247,8 @@ impl ClusterConfig {
         for machine in &self.machines {
             let Some(addr) = machine.dialable_addr() else {
                 return ZenohMesh::Unavailable(format!(
-                    "machine `{}` has no dialable zenoh address (`host` is not an \
-                     IP address and `zenoh_addr` is unset)",
+                    "machine `{}` has no dialable zenoh address (`host` is not a \
+                     concrete IP address and `zenoh_addr` is unset)",
                     machine.id
                 ));
             };
@@ -310,7 +328,14 @@ pub enum ZenohMesh<'a> {
 /// after `{k}=` inside the token, so a leading `-` there (e.g. `priority: "-1"`)
 /// is harmless and must stay allowed. (Sibling of dora-rs/dora#3135, which
 /// guards the `host`/`user` fields on the ssh-target side.)
+///
+/// An empty value is rejected at a token start too: an empty label key becomes
+/// `--labels =v`, which the remote daemon refuses, so it would never start.
+/// An empty label value (`k=`) is valid.
 fn validate_shell_safe(what: &str, value: &str, at_token_start: bool) -> eyre::Result<()> {
+    if at_token_start && value.is_empty() {
+        bail!("{what} must not be empty");
+    }
     if let Some(ch) = value
         .chars()
         .find(|c| !c.is_ascii_alphanumeric() && *c != '_' && *c != '-' && *c != '.')
@@ -450,6 +475,24 @@ mod tests {
     }
 
     #[test]
+    fn reject_zero_machine_port() {
+        let f = write_yaml(
+            "coordinator:\n  addr: 10.0.0.1\nmachines:\n  - id: a\n    host: 10.0.0.2\n    port: 0\n",
+        );
+        let err = ClusterConfig::load(f.path()).unwrap_err();
+        assert!(err.to_string().contains("machine `a` port must not be 0"));
+    }
+
+    #[test]
+    fn reject_zero_coordinator_port() {
+        let f = write_yaml(
+            "coordinator:\n  addr: 10.0.0.1\n  port: 0\nmachines:\n  - id: a\n    host: 10.0.0.2\n",
+        );
+        let err = ClusterConfig::load(f.path()).unwrap_err();
+        assert!(err.to_string().contains("coordinator port must not be 0"));
+    }
+
+    #[test]
     fn parse_full() {
         let f = write_yaml(
             "coordinator:\n  addr: 10.0.0.1\n  port: 7000\nmachines:\n  - id: a\n    host: 10.0.0.2\n    user: bob\n    labels:\n      gpu: \"true\"\n      arch: arm64\n  - id: b\n    host: 10.0.0.3\n",
@@ -553,6 +596,20 @@ mod tests {
         assert!(
             err.contains("must not start with `-`") && err.contains("label key"),
             "label key with leading dash should be rejected, got: {err}"
+        );
+    }
+
+    #[test]
+    fn reject_empty_label_key() {
+        // An empty key becomes `--labels =v` on the remote command line, which
+        // the daemon's `parse_labels` rejects, so it must fail at load time.
+        let f = write_yaml(
+            "coordinator:\n  addr: 10.0.0.1\nmachines:\n  - id: a\n    host: h\n    labels:\n      \"\": \"v\"\n",
+        );
+        let err = ClusterConfig::load(f.path()).unwrap_err().to_string();
+        assert!(
+            err.contains("label key") && err.contains("must not be empty"),
+            "empty label key should be rejected, got: {err}"
         );
     }
 
@@ -838,10 +895,30 @@ mod tests {
         assert!(matches!(config.zenoh_mesh_args(), ZenohMesh::NotNeeded));
     }
 
+    // A wildcard `host` is not dialable either: deriving `--zenoh-listen
+    // 0.0.0.0:5456` from it would make the remote daemon exit at startup.
+    #[test]
+    fn wildcard_host_is_not_a_mesh_address() {
+        let f = write_yaml(
+            "coordinator:\n  addr: 100.64.0.1\nmachines:\n  \
+             - id: a\n    host: 0.0.0.0\n  - id: b\n    host: 100.64.0.3\n",
+        );
+        let config = ClusterConfig::load(f.path()).unwrap();
+        let ZenohMesh::Unavailable(reason) = config.zenoh_mesh_args() else {
+            panic!("a wildcard host must not yield a zenoh mesh");
+        };
+        assert!(
+            reason.contains("machine `a`"),
+            "unexpected reason: {reason}"
+        );
+    }
+
     #[test]
     fn reject_unusable_zenoh_fields() {
         for (yaml, expected) in [
             ("    zenoh_addr: jetson.local\n", "not an IP address"),
+            ("    zenoh_addr: 0.0.0.0\n", "wildcard"),
+            ("    zenoh_addr: \"::\"\n", "wildcard"),
             ("    zenoh_port: 0\n", "must not be 0"),
             (
                 "    zenoh_addr: \"1.2.3.4; rm -rf /\"\n",

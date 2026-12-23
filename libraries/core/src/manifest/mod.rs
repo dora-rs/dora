@@ -6,6 +6,7 @@
 //! `Cargo.toml`) and is copied verbatim into a hub index entry at publish
 //! time, so discovery never needs to fetch source.
 
+pub mod config_schema;
 pub mod inject;
 pub mod validate;
 
@@ -20,8 +21,15 @@ use crate::types::TypeDef;
 /// Conventional file name of a node manifest.
 pub const MANIFEST_FILENAME: &str = "dora-node.yml";
 
-/// The manifest schema version this library reads and writes.
-pub const MANIFEST_API_VERSION: u64 = 1;
+/// Minimum manifest schema version supported by this library.
+pub const MIN_MANIFEST_API_VERSION: u64 = 1;
+
+/// Current manifest schema version this library reads and writes.
+///
+/// Bumped from `1` to `2` when `config_schema` was introduced so older CLIs
+/// (whose `NodeManifest` uses `deny_unknown_fields`) fail clearly on v2
+/// manifests rather than silently ignoring schema validation.
+pub const MANIFEST_API_VERSION: u64 = 2;
 
 /// A node manifest (`dora-node.yml`).
 ///
@@ -31,7 +39,7 @@ pub const MANIFEST_API_VERSION: u64 = 1;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodeManifest {
-    /// Manifest schema version. Currently always `1`.
+    /// Manifest schema version (`1` for base manifests, `2` when using `config_schema`).
     #[serde(rename = "apiVersion")]
     pub api_version: u64,
 
@@ -105,6 +113,11 @@ pub struct NodeManifest {
     /// info` and at build start, never auto-installed.
     #[serde(default, skip_serializing_if = "Requirements::is_empty")]
     pub requirements: Requirements,
+
+    /// Optional JSON Schema validating the node's `config:` block in dataflow
+    /// YAML during `dora validate` / `dora build`. Requires `apiVersion: 2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_schema: Option<serde_json::Value>,
 
     /// Example dataflow snippet shown by `dora hub info` (YAML node list).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -68,3 +68,6 @@ telemetry = [
     "dep:dora-tracing",
     "dep:tracing-opentelemetry",
 ]
+
+[lints]
+workspace = true

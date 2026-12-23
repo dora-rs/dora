@@ -495,6 +495,15 @@ impl Coordinator {
                     )
                 })
                 .map_err(|e| e.wrap_err(format!("cannot place node in dataflow {dataflow_id}")))?;
+                if resolved_node.config.is_some()
+                    && !self.daemon_connections.supports_node_config(&daemon_id)
+                {
+                    eyre::bail!(
+                        "node `{node_id}` sets `config:`, but daemon `{daemon_id}` is too old to \
+                         deliver per-node `config:` blocks. Upgrade that daemon to a dora build \
+                         with `node.config` support."
+                    );
+                }
                 let event = DaemonCoordinatorEvent::AddNode {
                     dataflow_id,
                     node: resolved_node.clone(),
@@ -547,13 +556,26 @@ impl Coordinator {
                             )
                         })?;
                 let (node_id, resolved_node) = resolve_single_node(node, &dataflow.descriptor)?;
+                if resolved_node.config.is_some()
+                    && !self.daemon_connections.supports_node_config(&daemon_id)
+                {
+                    eyre::bail!(
+                        "node `{node_id}` sets `config:`, but daemon `{daemon_id}` is too old to \
+                         deliver per-node `config:` blocks. Upgrade that daemon to a dora build \
+                         with `node.config` support."
+                    );
+                }
+                let mut wire_unresolved_node = original_node.clone();
+                wire_unresolved_node.path_fallback = None;
+                wire_unresolved_node.config = None;
                 let event = DaemonCoordinatorEvent::ReplaceNode {
                     dataflow_id,
                     node: resolved_node.clone(),
-                    // Ship the original YAML-shape node so the daemon can
-                    // assign the descriptor entry wholesale, mirroring the
-                    // `*existing = original_node` commit.
-                    unresolved_node: original_node.clone(),
+                    // Ship the original YAML-shape node (without wire-excluded
+                    // per-node `config:` / `path_fallback`) so the daemon can
+                    // assign the descriptor entry wholesale without exposing
+                    // per-node `config:` to sibling nodes or older daemons.
+                    unresolved_node: wire_unresolved_node,
                     uv: dataflow.uv,
                     grace_duration,
                 };

@@ -324,6 +324,7 @@ mod tests {
             uuid,
             name: Some("test".into()),
             descriptor_json: "{}".into(),
+            user_configs_yaml: Default::default(),
             status: DataflowStatus::Pending,
             daemon_ids: vec![],
             generation: 0,

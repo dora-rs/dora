@@ -121,23 +121,35 @@ pub fn validate_git_url(url: &str) -> eyre::Result<()> {
     // would look like an option flag to a bare `git` subprocess. All current
     // callers use libgit2 or a `--` separator, but the validator is documented
     // as the single pre-subprocess chokepoint (CVE-2017-1000117 shape).
-    let host = if let Some(rest) = url
+    //
+    // Every '@'-separated part of the authority is checked, not only the
+    // host: `ssh://-oProxyCommand=…@host/r` puts the dash in the userinfo,
+    // which ends up at the front of the `user@host` argument. A leading '['
+    // (bracketed host, e.g. an IPv6 literal) is skipped so `[-o…]` is caught.
+    let authority = if let Some(rest) = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("ssh://"))
         .or_else(|| url.strip_prefix("file://"))
     {
-        // authority = everything before the first '/'; strip optional userinfo
-        let authority = rest.split('/').next().unwrap_or(rest);
-        let after_at = authority.rsplit('@').next().unwrap_or(authority);
-        after_at.split(':').next().unwrap_or(after_at)
+        // authority = everything before the first '/'
+        rest.split('/').next().unwrap_or(rest)
     } else if let Some(rest) = url.strip_prefix("git@") {
+        // scp-style: the host ends at the first ':'
         rest.split(':').next().unwrap_or(rest)
     } else {
         ""
     };
-    if host.starts_with('-') {
+    let dash_led = authority.split('@').any(|part| {
+        let part = part.strip_prefix('[').unwrap_or(part);
+        // drop a port (host) or password (userinfo) after the first ':'
+        let part = part.split(':').next().unwrap_or(part);
+        // git URL-decodes the host and user of a URL before using them, so
+        // `%2D` reaches it as '-'
+        part.starts_with('-') || part.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("%2d"))
+    });
+    if dash_led {
         eyre::bail!(
-            "invalid git URL `{}`: host component starts with '-' (option injection risk)",
+            "invalid git URL `{}`: host or user component starts with '-' (option injection risk)",
             url.chars().filter(|c| !c.is_control()).collect::<String>()
         );
     }
@@ -265,7 +277,21 @@ mod tests {
         assert!(validate_git_url("ssh://-oProxyCommand=touch /tmp/x/path").is_err());
         assert!(validate_git_url("https://-evil.example.com/r").is_err());
         assert!(validate_git_url("git@-evil.example.com:o/r.git").is_err());
-        // normal URLs are unaffected
+        // a bracketed host keeps its '[' after the cut at ':', and a dash in
+        // the userinfo used to be dropped with everything before the '@'
+        assert!(validate_git_url("ssh://[-oProxyCommand=x]:22/r").is_err());
+        assert!(validate_git_url("git@[-oProxyCommand=x]:o/r").is_err());
+        assert!(validate_git_url("https://[-oProxyCommand=x]/r").is_err());
+        assert!(validate_git_url("ssh://-oProxyCommand=x@host/r").is_err());
+        assert!(validate_git_url("ssh://git@-oProxyCommand=x@host/r").is_err());
+        // git percent-decodes the authority, so an encoded dash is the same
+        assert!(validate_git_url("ssh://%2DoProxyCommand=x@host/r").is_err());
+        assert!(validate_git_url("ssh://%2doProxyCommand=x/r").is_err());
+        assert!(validate_git_url("ssh://[%2DoProxyCommand=x]:22/r").is_err());
+        // normal URLs are unaffected, including bracketed IPv6 hosts
+        assert!(validate_git_url("ssh://git@[::1]:22/o/r").is_ok());
+        assert!(validate_git_url("https://[2001:db8::1]/o/r.git").is_ok());
+        assert!(validate_git_url("https://user:pa-ss@example.com/o/r.git").is_ok());
         assert!(validate_git_url("ssh://git@github.com/o/r").is_ok());
         assert!(validate_git_url("https://github.com/o/r.git").is_ok());
         assert!(validate_git_url("git@github.com:o/r.git").is_ok());
