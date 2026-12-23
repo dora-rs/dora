@@ -290,7 +290,8 @@ module's inner nodes.
 
 ## Security
 
-- **Path confinement**: Module file paths must resolve with lexical containment in the project root, plus physical containment in the root or in the target of an in-tree symlink. Absolute paths and directory traversal (`../`) that escape these boundaries are rejected.
+- **Relative module paths**: `module:` paths (top-level and nested) must be relative (absolute paths are rejected). Relative traversal (`../`) is allowed so dataflows in subdirectories can reference shared `modules/` folders; inner node and operator relative paths are rewritten to remain relative to the dataflow file's directory.
+- **Symlinks**: A `..` after a symlink in a `module:` path is rejected when it names a different file than the path as written. Inner paths resolve lexically, next to the link.
 - **File size limit**: Module files are capped at 1 MB.
 - **Depth limit**: Recursive nesting is capped at 8 levels.
 - **Param key validation**: Parameter keys must be alphanumeric with underscores only.
