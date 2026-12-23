@@ -152,9 +152,11 @@ impl SharedLibraryOperator<'_> {
             } = output;
             let parameters = output_parameters(&open_telemetry_context);
 
-            // SAFETY: `dora_send_operator_output` and the Rust operator API export
-            // `data_array` and `schema` together from one Arrow array, and `Output`
-            // is opaque to C, so the two match. Arrow does not validate this.
+            // SAFETY: we trust the loaded library to pass a matching `data_array`
+            // and `schema`, as documented on `Output`. Neither arrow nor we check it.
+            // `dora_send_operator_output` and `DoraOutputSender` uphold it by
+            // exporting both from one array, but a library that builds an `Output`
+            // itself can break it without `unsafe` (dora-rs/dora#4704).
             let arrow_array = match unsafe { arrow::ffi::from_ffi(data_array, &schema) } {
                 Ok(a) => dora_node_api::DoraArray::from_array(arrow::array::make_array(a)),
                 Err(err) => return DoraResult::from_error(err.to_string()),

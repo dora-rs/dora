@@ -128,6 +128,13 @@ pub struct SendOutput {
     pub send_output: ArcDynFn1<DoraResult, Output>,
 }
 
+/// An output that an operator hands to the runtime through [`SendOutput`].
+///
+/// `data_array` and `schema` must form a matching Arrow C Data Interface pair. The
+/// runtime imports them without validating the buffers against the schema, so a
+/// mismatched pair makes it read out of bounds. [`dora_send_operator_output`] and
+/// the Rust operator API uphold this. Code that builds an `Output` itself must
+/// ensure it, even though the compiler does not ask for `unsafe` there.
 #[derive_ReprC]
 #[repr(opaque)]
 #[derive(Debug)]
