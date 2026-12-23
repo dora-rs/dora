@@ -2392,6 +2392,7 @@ dependencies = [
  "chrono",
  "cxx",
  "cxx-build",
+ "dora-arrow-convert",
  "dora-core",
  "dora-node-api",
  "dora-ros2-bridge",
@@ -2410,6 +2411,7 @@ version = "1.2.0"
 dependencies = [
  "arrow 59.3.3",
  "chrono",
+ "dora-arrow-convert",
  "dora-cli",
  "dora-download",
  "dora-message",
@@ -2615,6 +2617,7 @@ name = "dora-ros2-bridge-python"
 version = "1.2.0"
 dependencies = [
  "arrow 59.3.3",
+ "dora-arrow-convert",
  "dora-message",
  "dora-ros2-bridge",
  "dora-ros2-bridge-arrow",
@@ -2679,6 +2682,7 @@ name = "dora-runtime-python"
 version = "1.2.0"
 dependencies = [
  "arrow 59.3.3",
+ "dora-arrow-convert",
  "dora-core",
  "dora-download",
  "dora-node-api",

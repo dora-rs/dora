@@ -31,6 +31,7 @@ ros2-kilted = ["dora-ros2-bridge-python/ros2-kilted"]
 
 [dependencies]
 dora-node-api = { workspace = true  }
+dora-arrow-convert = { workspace = true }
 dora-message = { workspace = true }
 dora-operator-api-python = { workspace = true }
 dora-runtime-python = { workspace = true }

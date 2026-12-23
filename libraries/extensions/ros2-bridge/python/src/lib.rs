@@ -32,6 +32,7 @@ use arrow::{
     array::{ArrayData, make_array},
     pyarrow::{FromPyArrow, ToPyArrow},
 };
+use dora_arrow_convert::internal::{array_ref, from_array_data};
 use dora_ros2_bridge_arrow::{
     deserialize_cdr, deserialize_raw_cdr, serialize_cdr, serialize_raw_cdr,
 };
@@ -3701,7 +3702,10 @@ fn pyarrow_to_array_data(data: &Bound<'_, PyAny>) -> eyre::Result<ArrayData> {
         data
     };
 
-    Ok(ArrayData::from_pyarrow_bound(&data)?)
+    // Not the imported data itself: `make_array` panics on some slices of nested
+    // messages, e.g. `poses[3:4]`.
+    let data = from_array_data(ArrayData::from_pyarrow_bound(&data)?);
+    Ok(array_ref(&data).to_data())
 }
 
 pub fn create_dora_ros2_bridge_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
