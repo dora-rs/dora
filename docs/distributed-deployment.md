@@ -353,7 +353,9 @@ dora daemon --machine-id edge-01 --coordinator-addr 10.0.0.1   --zenoh-config-ov
 
 ### Zenoh Transport Timeouts
 
-By default, dora bounds the Zenoh unicast transport open timeout (`transport/unicast/open_timeout`) to **1000 ms** (1 s) to prevent slow teardown hangs when peers are unreachable. On high-latency WAN links (for example, behind ~200 ms RTT where TCP handshake and Zenoh session initiation require roughly 3 round-trips), 1 s leaves little headroom under packet loss.
+By default, dora bounds the Zenoh unicast transport open timeout (`transport/unicast/open_timeout`) of nodes to **1000 ms** (1 s) to prevent slow teardown hangs when peers are unreachable. On high-latency WAN links (for example, behind ~200 ms RTT where TCP handshake and Zenoh session initiation require roughly 3 round-trips), 1 s leaves little headroom under packet loss.
+
+Daemons use **3000 ms** (3 s). In zenoh 1.10, a dial whose deadline fires just as its handshake completes leaves a link that sends but never receives. Nothing repairs it, so traffic from the other daemon is lost for good ([#4610](https://github.com/dora-rs/dora/issues/4610)). The longer deadline keeps that well clear of how long a handshake takes, even on a loaded host. It has a cost on multi-homed hosts: when daemons find each other by multicast scouting, zenoh dials each locator a peer advertises in turn, and a locator that silently drops packets (a VPN interface, a firewalled NIC, a filtered IPv6 address) holds up linking that peer for the full deadline. If that delays a dataflow started right after `dora up`, lower the deadline, or better, restrict what each daemon advertises with `--zenoh-listen`. Nodes can hit the same zenoh behavior, but they keep 1 s because their teardown has a 3 s deadline and a node that misses it is force-killed.
 
 Operators can raise this timeout without writing a JSON5 overlay file by setting:
 
@@ -361,9 +363,11 @@ Operators can raise this timeout without writing a JSON5 overlay file by setting
 DORA_ZENOH_OPEN_TIMEOUT_MS=3000
 ```
 
-The value must be a positive whole number of milliseconds. `0` or a value that does not parse is ignored with a warning, and the 1000 ms default applies.
+The value must be a positive whole number of milliseconds. `0` or a value that does not parse is ignored with a warning, and the default applies.
 
 Or by specifying `transport.unicast.open_timeout` in a `--zenoh-config-overlay` JSON5 file.
+
+Either setting replaces **both** defaults: it applies to daemons and nodes alike, and a daemon passes both the variable and its overlay on to the nodes it spawns. A value below 3000 therefore shortens the daemons' deadline too, and brings back the risk above.
 
 ## Cluster Commands Reference
 
