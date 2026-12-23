@@ -252,7 +252,8 @@ class Node:
         the metadata. Returns the generated request ID (UUID v7).
 
         This is a convenience wrapper around :meth:`send_output` for the
-        request/reply pattern."""
+        request/reply pattern. Unlike ``send_output``, it raises an error if the
+        output is not declared or already closed."""
 
     def send_service_response(
         self, output_id: str, data: typing.Union[pyarrow.Array, bytes], metadata: dict
