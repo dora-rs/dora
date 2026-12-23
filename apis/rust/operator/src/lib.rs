@@ -8,17 +8,64 @@
 //! It is composed of an `on_event` method that defines the behaviour
 //! of the operator when there is an event such as receiving an input for example.
 //!
-//! Try it out with:
-//!
-//! ```bash
-//! dora new op --kind operator
-//! ```
+//! See [`register_operator!`] for a complete operator, and
+//! `examples/multiple-daemons/operator` in the dora repository for one used
+//! in a dataflow.
 //!
 
 #![allow(clippy::missing_safety_doc)]
 
 use dora_arrow_convert::internal::array_ref;
 pub use dora_arrow_convert::{DoraArray, IntoArrow, into_vec};
+/// Exports a [`DoraOperator`] type as a shared-library operator.
+///
+/// The dataflow runtime loads an operator's shared library and calls the
+/// C functions `dora_init_operator`, `dora_on_event` and `dora_drop_operator`
+/// in it. Invoke this macro once, at the top level of the crate, with the
+/// operator type, to generate them:
+///
+/// - `dora_init_operator` creates the operator with [`Default::default`],
+/// - `dora_on_event` passes each [`Event`] to [`DoraOperator::on_event`],
+/// - `dora_drop_operator` drops the operator when the runtime is done with it.
+///
+/// On Windows it also marks the three functions for export from a DLL.
+///
+/// The crate must be built as a `cdylib` (`crate-type = ["cdylib"]` in its
+/// `Cargo.toml`), and the dataflow lists the built library under a node's
+/// `operators`, as `shared-library: <path>`.
+///
+/// The functions have fixed, unmangled names, so a library holds only one
+/// operator: invoking the macro twice in a crate fails to compile.
+///
+/// # Example
+///
+/// ```
+/// use dora_operator_api::{
+///     DoraOperator, DoraOutputSender, DoraStatus, Event, register_operator,
+/// };
+///
+/// #[derive(Default)]
+/// struct Passthrough;
+///
+/// impl DoraOperator for Passthrough {
+///     fn on_event(
+///         &mut self,
+///         event: &Event,
+///         output_sender: &mut DoraOutputSender,
+///     ) -> Result<DoraStatus, String> {
+///         match event {
+///             Event::Input { id, data, .. } if *id == "in" => {
+///                 output_sender.send("out", data.clone())?;
+///                 Ok(DoraStatus::Continue)
+///             }
+///             Event::Stop => Ok(DoraStatus::Stop),
+///             _ => Ok(DoraStatus::Continue),
+///         }
+///     }
+/// }
+///
+/// register_operator!(Passthrough);
+/// ```
 pub use dora_operator_api_macros::register_operator;
 pub use dora_operator_api_types as types;
 pub use types::DoraStatus;
