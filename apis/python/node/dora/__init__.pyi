@@ -879,7 +879,8 @@ class Ros2ActionClient:
         """Request and block for the terminal result of `goal_id`.
 
         Returns `(status_str, result_array)` on completion, or `None` on timeout
-        (the goal is kept so the caller can retry). Default timeout 300s."""
+        or when the server's request queue is full (the goal is kept so the
+        caller can retry). Default timeout 300s."""
 
     def cancel(self, goal_id: str = None, timeout_s: float = None) -> int:
         """Cancel a goal, or all goals when `goal_id` is `None`.

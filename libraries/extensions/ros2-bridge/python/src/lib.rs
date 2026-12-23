@@ -2050,7 +2050,8 @@ impl Ros2ActionClient {
     }
 
     /// Request and block for the terminal result of `goal_id`. Returns
-    /// (status_str, result_array), or None on timeout (slot kept for retry).
+    /// (status_str, result_array), or None on timeout or when the server's
+    /// request queue is full (slot kept for retry).
     #[pyo3(signature = (goal_id, timeout_s=None))]
     pub fn take_result(
         &mut self,
@@ -2083,16 +2084,13 @@ impl Ros2ActionClient {
                         serialize_cdr(&ros2_client::action::GetResultRequest { goal_id: gid })?;
                     let response =
                         futures::executor::block_on(client.get_result.call(request, timeout));
-                    match response {
-                        Ok(payload) => {
+                    match zenoh_result_or_retry(response)? {
+                        Some(payload) => {
                             let response: ros2_client::action::GetResultResponse<BridgeMessage> =
                                 deserialize_cdr(&payload)?;
                             Ok(Some((response.status, response.result)))
                         }
-                        Err(dora_ros2_bridge::transport::zenoh::service::ServiceError::Timeout) => {
-                            Ok(None)
-                        }
-                        Err(error) => Err(error.into()),
+                        None => Ok(None),
                     }
                 }
             }
@@ -2541,6 +2539,47 @@ fn remember_finished_goal(finished: &mut VecDeque<ZenohServerGoal>, goal: ZenohS
         finished.pop_front();
     }
     finished.push_back(goal);
+}
+
+/// `take_result` on Zenoh: `None` means "no result yet, try again", for a
+/// timeout and for a server whose request queue was full (it did not handle
+/// the request, so the goal is still there).
+fn zenoh_result_or_retry(
+    response: Result<Vec<u8>, dora_ros2_bridge::transport::zenoh::service::ServiceError>,
+) -> eyre::Result<Option<Vec<u8>>> {
+    use dora_ros2_bridge::transport::zenoh::service::ServiceError;
+    match response {
+        Ok(payload) => Ok(Some(payload)),
+        Err(ServiceError::Timeout) => Ok(None),
+        Err(error) if error.is_queue_full() => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod zenoh_result_retry_tests {
+    use super::zenoh_result_or_retry;
+    use dora_ros2_bridge::transport::zenoh::service::{QUEUE_FULL_REPLY, ServiceError};
+
+    /// A full server queue is a "try again", like a timeout, as the
+    /// `take_result` docs promise; any other remote error still raises.
+    #[test]
+    fn a_full_queue_is_a_retry_like_a_timeout() {
+        assert_eq!(zenoh_result_or_retry(Ok(vec![1])).unwrap(), Some(vec![1]));
+        assert_eq!(
+            zenoh_result_or_retry(Err(ServiceError::Timeout)).unwrap(),
+            None
+        );
+        assert_eq!(
+            zenoh_result_or_retry(Err(ServiceError::Remote(QUEUE_FULL_REPLY.into()))).unwrap(),
+            None
+        );
+        let other = zenoh_result_or_retry(Err(ServiceError::Remote("bad goal".into())));
+        assert_eq!(
+            other.unwrap_err().to_string(),
+            "remote service error: bad goal"
+        );
+    }
 }
 
 #[cfg(test)]

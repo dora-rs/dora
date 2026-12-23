@@ -46,6 +46,17 @@ pub enum ServiceError {
     Zenoh(String),
 }
 
+/// The error reply a server sends to a request it has no room for.
+pub const QUEUE_FULL_REPLY: &str = "service request queue full";
+
+impl ServiceError {
+    /// The server had no room for the request: it was not handled, so the
+    /// same request can be sent again later.
+    pub fn is_queue_full(&self) -> bool {
+        matches!(self, ServiceError::Remote(message) if message == QUEUE_FULL_REPLY)
+    }
+}
+
 pub fn request_id_from_attachment(bytes: Option<&[u8]>) -> Result<RequestId, ServiceError> {
     let attachment = Attachment::decode(bytes.ok_or(ServiceError::MalformedAttachment)?)
         .map_err(|_| ServiceError::MalformedAttachment)?;
@@ -180,7 +191,7 @@ impl RawServiceServer {
                             Err(_) => false,
                         };
                         if full {
-                            let _ = query.reply_err("service request queue full").wait();
+                            let _ = query.reply_err(QUEUE_FULL_REPLY).wait();
                         }
                     }
                     _ => {
