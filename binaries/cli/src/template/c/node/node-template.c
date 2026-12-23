@@ -42,9 +42,15 @@ int main()
             char out_id[] = "foo";
             char out_data[] = "bar";
             dora_send_output(dora_context, out_id, strlen(out_id), out_data, strlen(out_data));
-
-            free_dora_event(event); // do not use `id` or `data` pointer after freeing
         }
+        else if (ty == DoraEventType_Stop)
+        {
+            printf("[c node] received stop event\n");
+            free_dora_event(event);
+            break;
+        }
+
+        free_dora_event(event); // do not use `id` or `data` pointer after freeing
     }
 
     free_dora_context(dora_context);
