@@ -1,0 +1,29 @@
+# A node waiting for input that has not arrived yet must not be killed by
+# its health check (`health_check_timeout_spares_node_waiting_for_input`).
+#
+# `silent-source` stays alive on its timer but never sends `value`, so the
+# daemon has nothing to deliver to `observer`: its `NextEvent` waits, and it
+# sends no other request. The same holds for a sink fed over the direct
+# zenoh path, whose data never passes through the daemon. With checks every
+# 0.2 s, a watchdog that counted that wait as silence would kill `observer`
+# about 1 s in, long before `stop_after`.
+health_check_interval: 0.2
+
+nodes:
+  - id: silent-source
+    build: cargo build -p silent-source-node
+    path: ../../target/debug/silent-source-node
+    inputs:
+      tick: dora/timer/millis/50
+    outputs:
+      - value
+
+  - id: observer
+    build: cargo build -p input-closed-observer-node
+    path: ../../target/debug/input-closed-observer-node
+    restart_policy: never
+    health_check_timeout: 1.0
+    env:
+      DORA_TEST_MARKER_FILE: /tmp/dora-health-check-idle-input.log
+    inputs:
+      value: silent-source/value

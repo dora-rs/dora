@@ -108,17 +108,19 @@ pub(crate) fn health_check_should_kill(
 }
 
 /// The instant a connected node's silence is counted from, or `None` while its
-/// dataflow has not started (#4198).
+/// dataflow has not started (#4198) or its `NextEvent` waits on the daemon.
 ///
 /// A subscribed node sends nothing while it is parked at the startup barrier,
 /// which a slow node on another daemon can hold for longer than
-/// `health_check_timeout`. That wait is not silence.
+/// `health_check_timeout`, nor while the daemon has no event for it yet
+/// (`node_communication::Parked`). Neither wait is silence.
 pub(crate) fn health_check_silence_since(
     dataflow_started: bool,
+    parked: bool,
     last_activity_millis: u64,
     started_at_millis: u64,
 ) -> Option<u64> {
-    dataflow_started.then(|| last_activity_millis.max(started_at_millis))
+    (dataflow_started && !parked).then(|| last_activity_millis.max(started_at_millis))
 }
 
 /// Grace period before the finish-straggler watchdog escalates a stuck node, or
@@ -231,14 +233,27 @@ mod health_check_tests {
     fn a_node_parked_at_the_startup_barrier_is_not_checked() {
         // Connected (subscribed) 10 s ago, but the dataflow has not started:
         // a node on another daemon has not subscribed yet.
-        assert_eq!(super::health_check_silence_since(false, 1_000, 0), None);
+        assert_eq!(
+            super::health_check_silence_since(false, false, 1_000, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn a_node_waiting_for_its_next_event_is_not_checked() {
+        // Last request long ago, but its `NextEvent` is still waiting for an
+        // event the daemon does not have: it is waiting, not hung.
+        assert_eq!(
+            super::health_check_silence_since(true, true, 1_000, 0),
+            None
+        );
     }
 
     #[test]
     fn silence_is_counted_from_the_barrier_release() {
         // Last request at subscribe (1 s), barrier released at 9 s: at 9.5 s
         // the node has been silent for 0.5 s, not 8.5 s.
-        let since = super::health_check_silence_since(true, 1_000, 9_000).unwrap();
+        let since = super::health_check_silence_since(true, false, 1_000, 9_000).unwrap();
         assert!(!health_check_should_kill(
             true,
             since,
@@ -256,7 +271,7 @@ mod health_check_tests {
     #[test]
     fn later_activity_is_used_after_start() {
         assert_eq!(
-            super::health_check_silence_since(true, 12_000, 9_000),
+            super::health_check_silence_since(true, false, 12_000, 9_000),
             Some(12_000)
         );
     }
