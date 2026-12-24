@@ -20,11 +20,10 @@ services:
     # and is unnecessary when dora + ROS2 are co-located.
     environment:
       QT_QPA_PLATFORM: offscreen
-      # Do NOT set ROS_DOMAIN_ID. dora's ros2_client::Context::new() defaults to
-      # domain 0 and does not read ROS_DOMAIN_ID, while the CLI-spawned ROS2
-      # nodes (turtlesim, minimal-service) would honor it — a mismatch breaks DDS
-      # discovery. Leaving it unset keeps both sides on domain 0, matching CI.
-      # The container is isolated anyway, so domain 0 is collision-free.
+      # ROS_DOMAIN_ID is left unset, so dora's bridges and the CLI-spawned ROS2
+      # nodes (turtlesim, minimal-service) both use domain 0, matching CI. Both
+      # read ROS_DOMAIN_ID, so setting it here moves them together. The container
+      # is isolated anyway, so domain 0 is collision-free.
     volumes:
       - ..:/work
       # Persist the cargo registry + build cache across runs. The target volume
