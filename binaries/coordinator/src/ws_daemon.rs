@@ -132,11 +132,12 @@ pub(crate) async fn handle_daemon_ws(
             }
             // Coordinator replaced, removed, or dropped this DaemonConnection
             // (including `DaemonConnections::drain()`): break on both `Ok` and
-            // `Err` so the loop never busy-spins, and clear the backlog to
-            // deliberately skip the post-loop drain for this stale socket (#4721).
+            // `Err` so the loop stops reading new frames and never busy-spins.
+            // Keep the backlog so one-shot reports already read before the
+            // reconnect still drain; connection-state events remain guarded by
+            // `DaemonScoped` / `connection_id` (#4721).
             _ = close_rx.wait_for(|&closed| closed), if tracked_daemon_id.is_some() => {
                 tracing::info!("daemon WS connection superseded or dropped for `{:?}`", tracked_daemon_id);
-                backlog.clear();
                 break;
             }
             // Outgoing commands from coordinator to daemon
@@ -748,10 +749,24 @@ fn translate_daemon_event(
             None
         }
     };
-    translated.map(|event| Event::DaemonScoped {
-        daemon_id: scoped_id,
-        connection_id,
-        event: Box::new(event),
+    let scoped = matches!(
+        translated,
+        Some(
+            Event::DaemonHeartbeat { .. }
+                | Event::DaemonStatusReport { .. }
+                | Event::DaemonStateCatchUpAck { .. }
+        )
+    );
+    translated.map(|event| {
+        if scoped {
+            Event::DaemonScoped {
+                daemon_id: scoped_id,
+                connection_id,
+                event: Box::new(event),
+            }
+        } else {
+            event
+        }
     })
 }
 
