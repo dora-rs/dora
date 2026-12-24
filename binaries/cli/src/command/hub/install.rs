@@ -18,7 +18,8 @@ impl Executable for Install {
              hint: reference the package in your dataflow YAML:\n\n    \
              - id: my-node\n      hub: <name>@<version-req>\n\n  \
              then `dora build dataflow.yml` fetches and builds it.\n  \
-             To pre-populate caches for offline use, run `dora hub fetch dataflow.yml`."
+             To mirror the pinned sources of a locked dataflow, run `dora hub fetch dataflow.yml`\n  \
+             (`dora build` does not reuse the mirror yet)."
         )
     }
 }
