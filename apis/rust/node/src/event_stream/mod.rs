@@ -1586,11 +1586,13 @@ impl EventStream {
     /// [`StreamExt::next`](futures::StreamExt::next) method with a custom timeout future instead
     /// ([`EventStream`] implements the [`Stream`] trait).
     pub async fn recv_async_timeout(&mut self, dur: Duration) -> Option<Event> {
-        match select(Delay::new(dur), pin!(self.recv_async())).await {
-            Either::Left((_elapsed, _)) => Some(Self::convert_event_item(EventItem::TimeoutError(
-                eyre!("Receiver timed out"),
-            ))),
-            Either::Right((event, _)) => event,
+        // `select` polls its first argument first, so an event that is ready
+        // wins over a timer that has already elapsed.
+        match select(pin!(self.recv_async()), Delay::new(dur)).await {
+            Either::Left((event, _)) => event,
+            Either::Right((_elapsed, _)) => Some(Self::convert_event_item(
+                EventItem::TimeoutError(eyre!("Receiver timed out")),
+            )),
         }
     }
 
@@ -5515,6 +5517,27 @@ mod tests {
     fn recv_timeout_inside_a_tokio_task_sees_every_event() {
         let seen = inputs_seen_in_tokio_task(|e| e.recv_timeout(Duration::from_secs(1)));
         assert_eq!(seen, COOP_TEST_INPUTS);
+    }
+
+    /// A timeout only applies while no event is ready, so polling a stream
+    /// with an elapsed timer still drains what is buffered.
+    #[test]
+    fn a_buffered_event_wins_over_an_elapsed_timeout() {
+        let (_node, mut events) = test_event_stream();
+        let mut timeouts = 0;
+        for _ in 0..20_000 {
+            events.buffer_passthrough(Event::Reload { operator_id: None });
+            match events.recv_timeout(Duration::ZERO) {
+                Some(Event::Reload { .. }) => {}
+                Some(Event::Error(_)) => {
+                    timeouts += 1;
+                    // The event is still buffered: take it out again.
+                    assert!(matches!(events.recv(), Some(Event::Reload { .. })));
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert_eq!(timeouts, 0, "timed out with an event buffered");
     }
 
     #[test]
