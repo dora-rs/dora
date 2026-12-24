@@ -25,10 +25,13 @@ _DTYPE_MAP = {
     "<f8": torch.float64,
     "<f2": torch.float16,
     "<u1": torch.uint8,
+    "<i1": torch.int8,
+    "|i1": torch.int8,
     "|b1": torch.bool,
     "int64": torch.int64,
     "int32": torch.int32,
     "int16": torch.int16,
+    "int8": torch.int8,
     "float32": torch.float32,
     "float64": torch.float64,
     "float16": torch.float16,
@@ -113,7 +116,24 @@ def tensor_from_info(tensor_info: dict) -> torch.Tensor:
     device = tensor_info.get("device", "cpu")
     size = tensor_info.get("size", 0)
 
-    dtype = _DTYPE_MAP.get(dtype_str, torch.int64)
+    dtype = _DTYPE_MAP.get(dtype_str)
+    if dtype is None:
+        # Never guess: defaulting an unrecognised dtype (e.g.
+        # "torch.complex64" or "torch.uint16" from a peer's header) to
+        # int64 silently reinterprets the buffer's bits as the wrong
+        # type instead of surfacing the mismatch.
+        raise ValueError(f"Unsupported dtype: {dtype_str!r}")
+
+    # Reject negative dimensions on both paths: the CUDA size check
+    # below uses a plain running product, which a negative dim makes
+    # negative so `expected_bytes > size` would be False and the guard
+    # silently bypassed; on the CPU path numpy reshape instead treats
+    # -1 as "infer this dimension", accepting a corrupted header. A
+    # zero dim is a legitimate empty tensor and passes.
+    if any(dim < 0 for dim in shape):
+        raise ValueError(
+            f"tensor shape {shape} has a negative dimension — header may be corrupted"
+        )
 
     if device.startswith("cuda"):
         # CUDA tensor — zero-copy via __cuda_array_interface__
@@ -126,17 +146,7 @@ def tensor_from_info(tensor_info: dict) -> torch.Tensor:
         # claims a large shape over a small buffer would produce an
         # out-of-bounds GPU tensor (the CPU path is saved by numpy
         # reshape, but the GPU path has no equivalent backstop).
-        #
-        # Reject negative dimensions first: the size check below uses a
-        # plain running product, and a negative dim makes that product
-        # negative, so `expected_bytes > size` would be False and the
-        # guard would be silently bypassed — exactly the malformed
-        # (peer-controlled) header it exists to reject. A zero dim is a
-        # legitimate empty tensor and passes the size check as 0 <= size.
-        if any(dim < 0 for dim in shape):
-            raise ValueError(
-                f"tensor shape {shape} has a negative dimension — header may be corrupted"
-            )
+        # Negative dimensions are rejected above, before this product.
         expected_bytes = np.dtype(np_dtype).itemsize
         for dim in shape:
             expected_bytes *= dim
