@@ -34,6 +34,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
     sync::{mpsc, oneshot},
 };
+use tokio_util::task::AbortOnDropHandle;
 
 /// Encode `array` as a self-describing Arrow IPC stream into a 128-byte-aligned
 /// daemon `DataMessage`, paired with metadata carrying the `arrow-ipc` framing
@@ -331,7 +332,24 @@ impl PreparedNode {
         self.node.kind.dynamic()
     }
 
-    pub async fn spawn(self, mut logger: NodeLogger<'static>) -> eyre::Result<RunningNode> {
+    /// Spawns the node, always from a worker thread.
+    ///
+    /// On Linux a child process inherits the scheduling policy, nice level and
+    /// CPU mask of the thread that spawns it. `dora daemon --rt`, `chrt -p` and
+    /// `taskset -p` change those for the daemon's main thread only, which is
+    /// where `dora node add` and `dora node replace` are handled.
+    ///
+    /// Dropping the returned future cancels the spawn. Ctrl-C does that.
+    pub async fn spawn(self, logger: NodeLogger<'static>) -> eyre::Result<RunningNode> {
+        AbortOnDropHandle::new(tokio::spawn(self.spawn_on_current_thread(logger)))
+            .await
+            .wrap_err("node spawn task failed")?
+    }
+
+    async fn spawn_on_current_thread(
+        self,
+        mut logger: NodeLogger<'static>,
+    ) -> eyre::Result<RunningNode> {
         let (op_tx, op_rx) = flume::bounded(2);
         let (finished_tx, finished_rx) = oneshot::channel();
         let (registered_tx, registered_rx) = oneshot::channel();

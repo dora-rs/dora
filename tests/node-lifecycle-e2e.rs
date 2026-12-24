@@ -1539,6 +1539,75 @@ fn replace_swaps_running_node_without_blaming_successor() {
     );
 }
 
+/// On Linux a child process inherits the scheduling policy, nice level and
+/// CPU mask of the *thread* that spawns it. `dora node add` and `dora node
+/// replace` used to spawn from the daemon's main thread, so under `dora daemon
+/// --rt` their nodes ran at real-time priority. The nice level stands in for
+/// that priority here, because raising it takes no privileges.
+#[test]
+#[cfg(target_os = "linux")]
+fn added_node_does_not_inherit_from_the_daemon_main_thread() {
+    let _guard = LIFECYCLE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let name = "rustlc-inherit";
+    let added = write_stop_delay_yml("inherit-added", 0, 0);
+    let replacement = write_stop_delay_yml("inherit-replacement", 0, 0);
+    let dora = start_hot_swap_fixture(name);
+    let _cleanup = CleanupGuard { dora: &dora };
+    let ps = |field: &str, pid: &str| {
+        let (ok, stdout, _) = run_capture(Command::new("ps").args(["-o", field, "-p", pid]), "ps");
+        assert!(ok, "`ps -o {field}` found no process {pid}");
+        stdout.trim().to_owned()
+    };
+
+    let list_out = wait_for_list(&dora, name, Duration::from_secs(10), |_| true);
+    let started_pid = &parse_node_list(&list_out)["sender"].1;
+    let expected_nice = ps("ni=", started_pid);
+    let daemon_pid = ps("ppid=", started_pid);
+
+    // The pid of a process is also the id of its main thread, and that thread
+    // is all that `renice` changes.
+    let (ok, _, stderr) = run_capture(
+        Command::new("renice").args(["-n", "19", "-p", &daemon_pid]),
+        "renice",
+    );
+    assert!(ok, "renice failed.\nstderr:\n{stderr}");
+    assert_ne!(ps("ni=", &daemon_pid), expected_nice, "renice did nothing");
+
+    let added_pid = add_filter_and_wait(&dora, name, &added.yml, "dora node add filter");
+    assert_eq!(
+        ps("ni=", &added_pid),
+        expected_nice,
+        "`dora node add` must spawn the node with the nice level that `dora start` gives it"
+    );
+
+    let (ok, _, stderr) = run_capture(
+        Command::new(&dora).args([
+            "node",
+            "replace",
+            "--dataflow",
+            name,
+            "filter",
+            "--from-yaml",
+            replacement.yml.to_str().unwrap(),
+        ]),
+        "dora node replace filter",
+    );
+    assert!(ok, "dora node replace failed.\nstderr:\n{stderr}");
+    // A late metrics report can still show the old process for a moment.
+    let list_out = wait_for_list(&dora, name, Duration::from_secs(10), |nodes| {
+        nodes
+            .get("filter")
+            .is_some_and(|(status, pid, _)| status == "Running" && *pid != added_pid)
+    });
+    let replaced_pid = &parse_node_list(&list_out)["filter"].1;
+    assert_ne!(*replaced_pid, added_pid, "replace must spawn a new process");
+    assert_eq!(
+        ps("ni=", replaced_pid),
+        expected_nice,
+        "`dora node replace` must spawn the node with the nice level that `dora start` gives it"
+    );
+}
+
 /// The core hot-swap promise (dora-rs/dora#2927): replacing a producer
 /// must not disturb its consumers. The outgoing incarnation's graceful
 /// shutdown emits close-outputs/outputs-done under the shared node id;
