@@ -168,12 +168,13 @@ pub fn check_dataflow(dataflow: &Descriptor, working_dir: &Path) -> eyre::Result
 
     // A dataflow with a node pinned to a machine or labels runs every node in a
     // directory the daemon makes, not the dataflow's (as the CLI decides in
-    // `local_working_dir`), so its paths keep the full lookup.
-    let in_dataflow_dir = !dataflow.nodes.iter().any(|node| {
+    // `local_working_dir`); see `resolve_path`.
+    let pinned = dataflow.nodes.iter().any(|node| {
         node.deploy
             .as_ref()
             .is_some_and(|d| d.machine.is_some() || !d.labels.is_empty())
     });
+    let dataflow_dir = (!pinned).then_some(working_dir);
 
     // check that nodes and operators exist
     for node in nodes.values() {
@@ -192,7 +193,7 @@ pub fn check_dataflow(dataflow: &Descriptor, working_dir: &Path) -> eyre::Result
                                 source,
                                 custom.path_fallback.as_deref(),
                                 working_dir,
-                                in_dataflow_dir,
+                                dataflow_dir,
                             )
                             .wrap_err_with(|| format!("Could not find source path `{source}`"))?;
                         };

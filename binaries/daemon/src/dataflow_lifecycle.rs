@@ -180,7 +180,7 @@ impl Daemon {
         build_id: Option<BuildId>,
         dataflow_id: DataflowId,
         base_working_dir: PathBuf,
-        in_dataflow_dir: bool,
+        dataflow_dir: Option<PathBuf>,
         nodes: BTreeMap<NodeId, ResolvedNode>,
         dataflow_descriptor: Descriptor,
         spawn_nodes: BTreeSet<NodeId>,
@@ -226,7 +226,7 @@ impl Daemon {
             .await
             .context("failed to clone logger")?;
         let mut dataflow = RunningDataflow::new(dataflow_id, dataflow_descriptor.clone());
-        dataflow.in_dataflow_dir = in_dataflow_dir;
+        dataflow.dataflow_dir = dataflow_dir.clone();
         // Read from the descriptor, which is the one copy that survives
         // everything a dataflow outlives: auto-recovery re-spawn,
         // coordinator restart with state reconstruction, and `dora
@@ -556,7 +556,7 @@ impl Daemon {
             machine_id: self.machine_id.clone(),
             bind_nodes_to_parent: self.bind_nodes_to_parent,
             env_options: self.env_options.clone(),
-            in_dataflow_dir,
+            dataflow_dir,
         };
 
         // Startup-handshake routing, from actual placement (`spawn_nodes`):

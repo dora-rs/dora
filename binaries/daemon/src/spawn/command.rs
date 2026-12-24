@@ -3,7 +3,8 @@ use clonable_command::Command;
 use dora_core::{
     build::managed_python_interpreter,
     descriptor::{
-        DYNAMIC_SOURCE, SHELL_SOURCE, resolve_node_path, resolve_path_confined, source_is_url,
+        DYNAMIC_SOURCE, SHELL_SOURCE, resolve_node_path_noting_fallback, resolve_path_confined,
+        source_is_url,
     },
     get_python_path,
 };
@@ -22,7 +23,7 @@ pub(super) async fn path_spawn_command(
     node: &dora_core::descriptor::CustomNode,
     permit_url: bool,
     allow_shell_nodes: bool,
-    in_dataflow_dir: bool,
+    dataflow_dir: Option<&Path>,
 ) -> eyre::Result<Option<Command>> {
     let cmd = match node.path.as_str() {
         DYNAMIC_SOURCE => return Ok(None),
@@ -134,13 +135,19 @@ pub(super) async fn path_spawn_command(
                         None
                     }
                 });
-                resolve_node_path(
+                let (resolved, deprecation) = resolve_node_path_noting_fallback(
                     source.as_ref(),
                     node.path_fallback.as_deref(),
                     working_dir,
-                    in_dataflow_dir,
+                    dataflow_dir,
                 )
-                .wrap_err_with(|| format!("failed to resolve node source `{source}`"))?
+                .wrap_err_with(|| format!("failed to resolve node source `{source}`"))?;
+                if let Some(deprecation) = deprecation {
+                    logger
+                        .log(LogLevel::Warn, Some("spawner".into()), deprecation)
+                        .await;
+                }
+                resolved
             };
 
             // If extension is .py, use python to run the script
@@ -323,7 +330,7 @@ mod tests {
             &node,
             true,
             true,
-            true,
+            None,
         )
         .await
         .expect("config flag allows shell nodes");
@@ -341,7 +348,7 @@ mod tests {
                 &node,
                 true,
                 false,
-                true,
+                None,
             )
             .await
             .expect_err("denied without flag or env var");

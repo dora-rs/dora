@@ -334,9 +334,10 @@ pub struct RunningDataflow {
     /// configuration request; see `spawn::build_peering_plan` and
     /// `dynamic_peering`.
     pub(crate) zenoh_peering: Arc<BTreeMap<NodeId, crate::spawn::NodeZenohPeering>>,
-    /// Nodes run in the dataflow's own directory, not one the daemon made for
-    /// a dataflow without a local working dir; see `resolve_path` (#4726).
-    pub(crate) in_dataflow_dir: bool,
+    /// The dataflow's own directory, when its nodes run there (`None`: a
+    /// directory the daemon made, for a dataflow without a local working dir).
+    /// A relative node `path:` is looked up there; see `resolve_path` (#4726).
+    pub(crate) dataflow_dir: Option<std::path::PathBuf>,
     /// Keeps this daemon answering other daemons' node-endpoint queries (and
     /// probing for the ones it could not reach) for as long as the dataflow
     /// runs. Dropped with the dataflow; see `spawn::endpoint_exchange`.
@@ -530,7 +531,7 @@ impl RunningDataflow {
         Self {
             id: dataflow_id,
             zenoh_peering: Arc::new(BTreeMap::new()),
-            in_dataflow_dir: true,
+            dataflow_dir: None,
             endpoint_exchange: None,
             pending_nodes: PendingNodes::new(dataflow_id),
             dataflow_started: false,
