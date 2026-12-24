@@ -38,6 +38,8 @@ pub(crate) async fn handle_daemon_ws(
 
     // Channel for coordinator -> daemon commands
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<String>(64);
+    let (close_tx, mut close_rx) = oneshot::channel::<()>();
+    let mut close_tx = Some(close_tx);
     let pending_replies: Arc<Mutex<HashMap<Uuid, oneshot::Sender<String>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -111,6 +113,7 @@ pub(crate) async fn handle_daemon_ws(
                         &mut dropped_debug_frames,
                         &clock,
                         &cmd_tx,
+                        &mut close_tx,
                         &pending_replies,
                         &store,
                         &mut tracked_daemon_id,
@@ -126,6 +129,13 @@ pub(crate) async fn handle_daemon_ws(
                     // Response to coordinator command
                     handle_daemon_response(&text, &pending_replies).await;
                 }
+            }
+            // Coordinator replaced or removed this DaemonConnection: clear any
+            // queued events from the superseded socket and close it (#4721).
+            _ = &mut close_rx, if tracked_daemon_id.is_some() => {
+                tracing::info!("daemon WS connection superseded for `{:?}`", tracked_daemon_id);
+                backlog.clear();
+                break;
             }
             // Outgoing commands from coordinator to daemon
             Some(cmd_json) = cmd_rx.recv() => {
@@ -394,6 +404,7 @@ async fn handle_daemon_request(
     dropped_debug_frames: &mut DroppedEvents,
     clock: &HLC,
     cmd_tx: &mpsc::Sender<String>,
+    close_tx: &mut Option<oneshot::Sender<()>>,
     pending_replies: &Arc<Mutex<HashMap<Uuid, oneshot::Sender<String>>>>,
     store: &Arc<dyn CoordinatorStore>,
     tracked_daemon_id: &mut Option<DaemonId>,
@@ -455,6 +466,7 @@ async fn handle_daemon_request(
             // the registry — the next daemon's register reply, built later on
             // the same serial event loop, therefore already contains it.
             connection.zenoh_listen_endpoint = zenoh_listen_endpoint;
+            connection.close_signal = close_tx.take();
             // Capture the connection_id before moving `connection` into the event.
             let connection_id = connection.connection_id;
             let (daemon_id_tx, daemon_id_rx) = oneshot::channel();
@@ -619,7 +631,8 @@ fn translate_daemon_event(
     event: DaemonEvent,
     connection_id: Uuid,
 ) -> Option<Event> {
-    match event {
+    let scoped_id = daemon_id.clone();
+    let translated = match event {
         DaemonEvent::AllNodesReady {
             dataflow_id,
             exited_before_subscribe,
@@ -645,16 +658,20 @@ fn translate_daemon_event(
             endpoint,
             loopback_endpoint,
             ..
-        } => Some(Event::DaemonZenohEndpoint {
-            daemon_id,
-            connection_id,
-            endpoint: accept_reported_zenoh_endpoint(endpoint, loopback_endpoint, "connected"),
-        }),
+        } => {
+            return Some(Event::DaemonZenohEndpoint {
+                daemon_id,
+                connection_id,
+                endpoint: accept_reported_zenoh_endpoint(endpoint, loopback_endpoint, "connected"),
+            });
+        }
         DaemonEvent::Log(message) => Some(Event::Log(message)),
-        DaemonEvent::Exit => Some(Event::DaemonExit {
-            daemon_id,
-            connection_id,
-        }),
+        DaemonEvent::Exit => {
+            return Some(Event::DaemonExit {
+                daemon_id,
+                connection_id,
+            });
+        }
         DaemonEvent::NodeMetrics {
             dataflow_id,
             metrics,
@@ -716,7 +733,12 @@ fn translate_daemon_event(
             tracing::debug!("ignoring unrecognized daemon event from `{daemon_id}`");
             None
         }
-    }
+    };
+    translated.map(|event| Event::DaemonScoped {
+        daemon_id: scoped_id,
+        connection_id,
+        event: Box::new(event),
+    })
 }
 
 async fn handle_daemon_response(

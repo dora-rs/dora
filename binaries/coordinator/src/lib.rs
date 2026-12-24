@@ -506,6 +506,25 @@ async fn start_inner(
         if event.log() {
             tracing::trace!("Handling event {event:?}");
         }
+        let event = match event {
+            Event::DaemonScoped {
+                daemon_id,
+                connection_id,
+                event,
+            } => {
+                if coordinator.daemon_connections.connection_id_of(&daemon_id)
+                    != Some(connection_id)
+                {
+                    tracing::debug!(
+                        "ignoring stale `{}` event from superseded connection `{connection_id}` for `{daemon_id}`",
+                        event.kind()
+                    );
+                    continue;
+                }
+                *event
+            }
+            other => other,
+        };
         match event {
             Event::Daemon(event) => coordinator.handle_daemon_request(event).await?,
             Event::Dataflow { uuid, event } => {
@@ -604,6 +623,7 @@ async fn start_inner(
                     .handle_daemon_node_stopped(daemon_id, dataflow_id, node_id, clean_stop)
                     .await?
             }
+            Event::DaemonScoped { .. } => unreachable!("unwrapped above"),
             Event::TopologyReply {
                 dataflow_id,
                 change_id,

@@ -386,6 +386,10 @@ pub(crate) struct DaemonConnection {
     /// replies to a concurrent replay. Per connection, so writes to different
     /// daemons never wait on each other.
     pub(crate) param_write_lock: Arc<Mutex<()>>,
+    /// Dropped when this connection is replaced or removed from
+    /// `DaemonConnections`, waking its `handle_daemon_ws` task to close the
+    /// superseded socket (dora-rs/dora#4721).
+    pub(crate) close_signal: Option<oneshot::Sender<()>>,
 }
 
 /// A request queued to a daemon by [`DaemonConnection::send_request`] whose
@@ -493,6 +497,7 @@ impl DaemonConnection {
             zenoh_listen_endpoint: None,
             consecutive_heartbeat_send_timeouts: 0,
             param_write_lock: Default::default(),
+            close_signal: None,
         }
     }
 
