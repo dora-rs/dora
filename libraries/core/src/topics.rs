@@ -98,8 +98,10 @@ pub const DORA_RUN_PARENT_PID_ENV: &str = "DORA_RUN_PARENT_PID";
 /// [`open_zenoh_session_with_listen`].
 ///
 /// Takes precedence over every `DORA_ZENOH_*` variable: when it is set the
-/// session is built entirely from the named file, so the connect/listen plan
-/// and the multicast decision are never read. That makes it a full bypass of
+/// session is built from the named file, so the connect/listen plan and the
+/// multicast decision are never read. Dora still forces
+/// `transport/shared_memory/transport_optimization/enabled` to `false` on the
+/// loaded config for memory safety (dora-rs/dora#4707). That makes it a full bypass of
 /// the daemon's node wiring, which is why the daemon refuses it from a
 /// descriptor's `env:` (#2944) while still honoring it from its own
 /// environment — the documented way to point a whole deployment at a custom
@@ -470,6 +472,43 @@ pub(crate) struct BuiltZenohConfig {
     pub multicast_scouting_off: bool,
 }
 
+/// Turn off zenoh's implicit shared memory (dora-rs/dora#4707).
+///
+/// Zenoh 1.10 copies heap messages of 3072 bytes or more into a pool of its
+/// own, and may reuse such a buffer while a stalled receiver still reads it.
+/// Dora's receivers alias SHM payloads as immutable Arrow buffers, so only
+/// buffers that dora allocates itself may travel as shared memory.
+#[cfg(feature = "zenoh")]
+fn disable_implicit_shm(config: &mut zenoh::Config) -> eyre::Result<()> {
+    config
+        .insert_json5(
+            "transport/shared_memory/transport_optimization/enabled",
+            "false",
+        )
+        .map_err(|e| eyre::eyre!("failed to disable zenoh's implicit shared memory: {e}"))
+}
+
+/// Load a `ZENOH_CONFIG` file and enforce [`disable_implicit_shm`].
+#[cfg(feature = "zenoh")]
+fn load_zenoh_config_from_file(path: &str) -> eyre::Result<zenoh::Config> {
+    use eyre::{Context, eyre};
+
+    let mut zenoh_config = zenoh::Config::from_file(path)
+        .map_err(|e| eyre!(e))
+        .wrap_err_with(|| format!("failed to read zenoh config from {path}"))?;
+    disable_implicit_shm(&mut zenoh_config)?;
+    Ok(zenoh_config)
+}
+
+/// Build the fallback default config used when opening the tuned config fails,
+/// with [`disable_implicit_shm`] still enforced.
+#[cfg(feature = "zenoh")]
+fn fallback_zenoh_config() -> eyre::Result<zenoh::Config> {
+    let mut zenoh_config = zenoh::Config::default();
+    disable_implicit_shm(&mut zenoh_config)?;
+    Ok(zenoh_config)
+}
+
 /// Build the Zenoh configuration for a session based on parameters, environment variables, and optional overlay.
 ///
 /// This shared helper builds the configuration deterministically without opening any network ports,
@@ -489,6 +528,8 @@ pub(crate) fn build_zenoh_config(
     } = *params;
 
     let mut zenoh_config = zenoh::Config::default();
+    // Before the overlay, so that an operator's explicit setting still wins.
+    disable_implicit_shm(&mut zenoh_config)?;
 
     // Bound unicast transport open timeout so unreachable peers don't hang teardown (#2776).
     //
@@ -569,6 +610,9 @@ pub(crate) fn build_zenoh_config(
     // API keeps working, but SHM buffers silently get serialized as plain
     // bytes onto the wire (i.e. copied) instead of sent as a ~16-byte
     // descriptor.
+    //
+    // Its `transport_optimization` sub-feature is off: see
+    // `disable_implicit_shm` above.
 
     // Build the connect-endpoint list from three sources:
     //   1. DORA_ZENOH_CONNECT env var — daemon-bootstrapped local
@@ -861,9 +905,7 @@ pub async fn open_zenoh_session_with_listen(
                     DORA_ZENOH_CONFIG_OVERLAY_ENV,
                 );
             }
-            let zenoh_config = zenoh::Config::from_file(&path)
-                .map_err(|e| eyre!(e))
-                .wrap_err_with(|| format!("failed to read zenoh config from {path}"))?;
+            let zenoh_config = load_zenoh_config_from_file(&path)?;
             zenoh::open(zenoh_config)
                 .await
                 .map_err(|e| eyre!(e))
@@ -980,7 +1022,7 @@ pub async fn open_zenoh_session_with_listen(
                     // Default fallback has no listener; `effective_listen_endpoint`
                     // stays `None` so peers don't try to reach a bind that isn't
                     // there (#1856).
-                    let zenoh_config = zenoh::Config::default();
+                    let zenoh_config = fallback_zenoh_config()?;
                     zenoh::open(zenoh_config)
                         .await
                         .map_err(|e| eyre!(e))
@@ -1810,6 +1852,141 @@ mod tests {
             assert!(
                 err.contains(expected),
                 "unexpected error for `{bad}`: {err}"
+            );
+        }
+    }
+
+    /// Publish 3500-byte heap payloads between two sessions built from dora's
+    /// config, and count how many arrive as shared memory.
+    #[cfg(feature = "zenoh")]
+    async fn shm_arrivals(overlay: Option<&str>) -> (usize, usize) {
+        use zenoh::Wait;
+
+        let overlay = overlay.map(|o| ZenohOverlay::parse(o).expect("valid overlay"));
+        let endpoint = reserve_loopback_zenoh_endpoint().expect("free port");
+        let listen = build_zenoh_config(
+            &ZenohSessionParams {
+                listen_endpoint: Some(&endpoint),
+                multicast: MulticastScouting::Disabled,
+                ..Default::default()
+            },
+            overlay.as_ref(),
+        )
+        .expect("listener config");
+        // An explicit loopback listener: the default one needs IPv6.
+        let own_endpoint = reserve_loopback_zenoh_endpoint().expect("free port");
+        let connect = build_zenoh_config(
+            &ZenohSessionParams {
+                listen_endpoint: Some(&own_endpoint),
+                connect_endpoints: std::slice::from_ref(&endpoint),
+                multicast: MulticastScouting::Disabled,
+                ..Default::default()
+            },
+            overlay.as_ref(),
+        )
+        .expect("connector config");
+        let receiver = zenoh::open(listen.config).await.expect("open receiver");
+        let sender = zenoh::open(connect.config).await.expect("open sender");
+        let sub = receiver
+            .declare_subscriber("test/implicit-shm")
+            .wait()
+            .expect("subscriber");
+
+        let (mut received, mut shm) = (0, 0);
+        // Zenoh creates its implicit pool lazily, on a background thread: the
+        // first messages travel as plain bytes even when the pool is enabled.
+        // Give the positive control extra headroom under parallel test load,
+        // and stop as soon as SHM is observed.
+        let max_puts = if overlay.is_some() { 300 } else { 100 };
+        for _ in 0..max_puts {
+            sender
+                .put("test/implicit-shm", vec![0u8; 3500])
+                .wait()
+                .expect("put");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            while let Ok(Some(sample)) = sub.try_recv() {
+                received += 1;
+                shm += usize::from(sample.payload().as_shm().is_some());
+            }
+            if shm > 0 {
+                break;
+            }
+        }
+        (received, shm)
+    }
+
+    #[cfg(feature = "zenoh")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heap_payloads_do_not_travel_as_implicit_shm() {
+        let (received, shm) = shm_arrivals(None).await;
+        assert!(received > 0, "nothing arrived, the test proves nothing");
+        assert_eq!(shm, 0, "{shm} of {received} payloads arrived as SHM");
+    }
+
+    /// Positive control: the same harness does see implicit SHM when it is on.
+    #[cfg(feature = "zenoh")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overlay_can_turn_implicit_shm_back_on() {
+        let (received, shm) = shm_arrivals(Some(
+            r#"{ transport: { shared_memory: { transport_optimization: { enabled: true } } } }"#,
+        ))
+        .await;
+        assert!(shm > 0, "{shm} of {received} payloads arrived as SHM");
+    }
+
+    #[cfg(feature = "zenoh")]
+    #[test]
+    fn implicit_shm_is_disabled_in_default_fallback_and_file_configs() {
+        let params = ZenohSessionParams::default();
+        let built = build_zenoh_config(&params, None).expect("builds default config");
+        assert!(
+            *built.config.transport().shared_memory().enabled(),
+            "explicit SHM transport must stay enabled"
+        );
+        assert!(
+            !*built
+                .config
+                .transport()
+                .shared_memory()
+                .transport_optimization()
+                .enabled(),
+            "implicit SHM must be disabled in default config"
+        );
+
+        let fallback = fallback_zenoh_config().expect("builds fallback config");
+        assert!(*fallback.transport().shared_memory().enabled());
+        assert!(
+            !*fallback
+                .transport()
+                .shared_memory()
+                .transport_optimization()
+                .enabled(),
+            "implicit SHM must be disabled in fallback config"
+        );
+
+        for (label, contents) in [
+            ("file omitting transport_optimization", "{}"),
+            (
+                "file explicitly enabling transport_optimization",
+                r#"{ transport: { shared_memory: { transport_optimization: { enabled: true } } } }"#,
+            ),
+        ] {
+            let file = tempfile::Builder::new()
+                .suffix(".json5")
+                .tempfile()
+                .expect("temp zenoh config");
+            std::fs::write(file.path(), contents).expect("write config");
+            let loaded =
+                load_zenoh_config_from_file(file.path().to_str().expect("utf-8 temp path"))
+                    .expect(label);
+            assert!(*loaded.transport().shared_memory().enabled(), "{label}");
+            assert!(
+                !*loaded
+                    .transport()
+                    .shared_memory()
+                    .transport_optimization()
+                    .enabled(),
+                "implicit SHM must be forced off for {label}"
             );
         }
     }
