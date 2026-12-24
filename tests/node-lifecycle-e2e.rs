@@ -2037,6 +2037,73 @@ fn crash_before_subscribe_does_not_kill_the_startup_cohort() {
     );
 }
 
+/// `dora logs <name>` must find a dataflow that has already ended, with and
+/// without `--node`.
+///
+/// The logs matter most after a node failed, and by then the dataflow is no
+/// longer running. Without `--node`, the CLI falls back to the local `out/`
+/// directory, which is organized by UUID instead of by name.
+///
+/// The node is a plain script, not a dora node: it prints a line and exits, and
+/// the daemon captures its output like that of any other node.
+#[test]
+#[cfg(unix)]
+fn logs_finds_ended_dataflow_by_name() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = LIFECYCLE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let name = "logs-ended";
+    let line = "last words of the node";
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    let node = dir.path().join("node.sh");
+    fs::write(&node, format!("#!/bin/sh\necho '{line}'\nexit 1\n")).unwrap();
+    fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+    let dataflow = dir.path().join("dataflow.yml");
+    fs::write(&dataflow, "nodes:\n  - id: failing\n    path: node.sh\n").unwrap();
+
+    ensure_cli_built();
+    let dora = dora_bin();
+    cleanup_stale(&dora);
+    let _cleanup = CleanupGuard { dora: &dora };
+    let run = |args: &[&str]| {
+        run_capture(
+            Command::new(&dora).args(args).current_dir(dir.path()),
+            &format!("dora {}", args.join(" ")),
+        )
+    };
+
+    let (ok, _, stderr) = run(&["up"]);
+    assert!(ok, "dora up failed.\nstderr:\n{stderr}");
+    // The node can fail before `dora start` returns, so don't check the result.
+    let (_, start_out, start_err) = run(&["start", "dataflow.yml", "--detach", "--name", name]);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let (_, list, _) = run(&["list"]);
+        if list
+            .lines()
+            .any(|l| l.contains(name) && l.contains("Failed"))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dataflow did not fail within 30s; list:\n{list}\n\
+             start stdout:\n{start_out}\nstart stderr:\n{start_err}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    for args in [&["logs", name, "--node", "failing"][..], &["logs", name]] {
+        let (ok, stdout, stderr) = run(args);
+        assert!(
+            ok && stdout.contains(line),
+            "`dora {}` did not show the output of the node.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            args.join(" ")
+        );
+    }
+}
+
 /// dora-rs/dora#2918: a node whose `path:` is a virtualenv interpreter
 /// must actually run inside that venv.
 ///
