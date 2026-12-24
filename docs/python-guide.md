@@ -214,6 +214,16 @@ nodes:
 
 Also available: `dora/timer/hz/30` for 30 Hz.
 
+## Which Python Runs a Node
+
+Without `--uv`, dora runs Python nodes and operators with the first of these that it finds:
+
+1. The virtual or conda environment that `uv python find` reports, if `uv` is installed. That is the activated environment, or a `.venv` in the directory dora was started from.
+2. `python` on `PATH`. A `build: pip install ...` uses the `pip` on `PATH`, so both normally belong to the same Python.
+3. Any other Python that `uv python find` reports, then `python3` on `PATH`.
+
+If a node fails with `ModuleNotFoundError` for a package that you installed, look for the `spawning` line in the output, which shows the interpreter. Activate the environment that has the package before you start dora, or use `--uv`.
+
 ## Reproducible Dependencies with `--uv`
 
 For Python nodes with a `build:` block, pass `--uv` to `dora build` / `dora start` / `dora run`:
