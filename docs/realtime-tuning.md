@@ -318,10 +318,9 @@ required.
 
 `--rt` applies mlockall + SCHED_FIFO to the **daemon process itself**
 (see `binaries/cli/src/command/daemon.rs`). It does **not** propagate
-SCHED_FIFO to spawned node processes — the spawn path at
-`binaries/daemon/src/spawn/prepared.rs:422` only applies `cpu_affinity`
-in the `pre_exec` hook; there is no `sched_setscheduler` call on the
-child.
+SCHED_FIFO to spawned node processes: a process inherits the policy of
+the thread that spawns it, and the daemon spawns nodes from its worker
+threads, which `--rt` leaves at `SCHED_OTHER`.
 
 This is by design: real-time scheduling on arbitrary user code is
 risky (a tight non-yielding loop under SCHED_FIFO can lock up a core
