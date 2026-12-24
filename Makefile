@@ -48,9 +48,8 @@
 #                                        excludes dora-examples tests to
 #                                        keep per-commit budgets tight.
 #
-#   make qa-test-python      ~1 min warm unit tests of the three PyO3 crates,
-#                                        which every other qa-* target
-#                                        excludes. Needs a Python >= 3.11
+#   make qa-test-python      ~1 min warm PyO3 unit tests and Python CLI
+#                                        uninstall tests. Needs Python >= 3.11
 #                                        with a shared libpython; run it
 #                                        after touching apis/python/* or
 #                                        libraries/extensions/ros2-bridge/
@@ -212,6 +211,9 @@ qa-test:
 # `dora-tensor-pool-python` is here for the same reason as the three core
 # PyO3 crates: it is excluded from every bulk `cargo test` (its tests start an
 # interpreter), so this target is the only job that runs them.
+#
+# The workspace tests build the standalone CLI. Run the uninstall integration
+# tests separately with the Python wheel's feature enabled to cover both builds.
 qa-test-python:
 	@cargo test --lib \
 		-p dora-cli-api-python \
@@ -220,6 +222,7 @@ qa-test-python:
 		-p dora-ros2-bridge-python \
 		-p dora-runtime-python \
 		-p dora-tensor-pool-python
+	@cargo test -p dora-cli --features python --test self_uninstall
 
 # Python-level unit tests of the `dora` package under apis/python/node/tests/
 # (the `dora` compat shim, the `dora.builder` API, and `dora.testing.MockNode`).
