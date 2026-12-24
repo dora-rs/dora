@@ -616,8 +616,16 @@ pub fn source_is_url(source: &str) -> bool {
 /// is then searched, in order:
 ///
 /// 1. under `working_dir` (the dataflow's directory),
-/// 2. the `uv`-managed environment, when `uv` is on the host,
+/// 2. the `uv`-managed environment of `working_dir`, when `uv` is on the host,
 /// 3. the ambient system `$PATH`.
+///
+/// When `working_dir` is the dataflow's own directory (`in_dataflow_dir`),
+/// steps 2 and 3 are only for a bare command name: a relative path with a
+/// separator (`build/my-node`) is only looked for under `working_dir`, because
+/// `uv` and `$PATH` would resolve it from the current directory, so the same
+/// dataflow would run a different file depending on where dora was started
+/// (#4726). A node pinned to a machine runs in a directory the daemon makes,
+/// not the dataflow's, so it keeps the full lookup.
 ///
 /// The resolved path is absolutized but symlinks are **not** resolved (the
 /// binary is spawned at the path it was found). Unlike
@@ -625,7 +633,7 @@ pub fn source_is_url(source: &str) -> bool {
 /// confine the result to any root — it is the resolution used for local,
 /// trusted dataflow files, whereas confined resolution is for untrusted `hub:`
 /// nodes.
-pub fn resolve_path(source: &str, working_dir: &Path) -> Result<PathBuf> {
+pub fn resolve_path(source: &str, working_dir: &Path, in_dataflow_dir: bool) -> Result<PathBuf> {
     let path = with_exe_extension(source);
 
     // Search path within current working directory. A folder that cannot be
@@ -633,10 +641,16 @@ pub fn resolve_path(source: &str, working_dir: &Path) -> Result<PathBuf> {
     let joined = working_dir.join(&path);
     if is_spawnable(&joined) {
         absolutize_preserving_symlinks(&joined)
+    } else if in_dataflow_dir && path.is_relative() && path.components().count() > 1 {
+        bail!(
+            "Could not find an executable at {} (source path {} is relative to the dataflow directory)",
+            joined.display(),
+            path.display()
+        )
     // Otherwise resolve against the `uv`-managed environment first (when `uv`
     // is available), then fall back to the system `$PATH`.
     } else if which::which("uv").is_ok() {
-        or_on_system_path(resolve_path_via_uv(&path), &path)
+        or_on_system_path(resolve_path_via_uv(&path, working_dir), &path)
     } else if let Ok(abs_path) = which::which(&path) {
         Ok(abs_path)
     } else {
@@ -677,15 +691,16 @@ pub fn resolve_node_path(
     path: &str,
     fallback: Option<&str>,
     working_dir: &Path,
+    in_dataflow_dir: bool,
 ) -> Result<PathBuf> {
     let Some(fallback) = fallback else {
-        return resolve_path(path, working_dir);
+        return resolve_path(path, working_dir, in_dataflow_dir);
     };
     let local = working_dir.join(with_exe_extension(path));
     if local.is_file() {
         return absolutize_preserving_symlinks(&local);
     }
-    resolve_path(fallback, working_dir).wrap_err_with(|| {
+    resolve_path(fallback, working_dir, in_dataflow_dir).wrap_err_with(|| {
         format!("Could not find source path {path}, nor its `path_fallback` `{fallback}`")
     })
 }
@@ -814,12 +829,15 @@ fn absolutize_preserving_symlinks(path: &Path) -> Result<PathBuf> {
 /// the captured location exists — without resolving symlinks, which
 /// would reintroduce the venv bypass fixed for the working-dir branch
 /// (dora-rs/dora#2918).
-fn resolve_path_via_uv(path: &Path) -> Result<PathBuf> {
+fn resolve_path_via_uv(path: &Path, working_dir: &Path) -> Result<PathBuf> {
     let which = if cfg!(windows) { "where" } else { "which" };
+    // From `working_dir`, so uv picks the dataflow's environment, not the one
+    // of the directory dora was started from.
     let output = Command::new("uv")
         .arg("run")
         .arg(which)
         .arg(path)
+        .current_dir(working_dir)
         .output()
         .with_context(|| format!("failed to run `uv run {which}`"))?;
     if !output.status.success() {
@@ -1438,7 +1456,11 @@ nodes:
         // binary must surface as an `Err`, and any successful resolution
         // must be an absolute path.
         let working_dir = std::env::current_dir().expect("cwd");
-        let result = resolve_path("dora_nonexistent_binary_2016_regression", &working_dir);
+        let result = resolve_path(
+            "dora_nonexistent_binary_2016_regression",
+            &working_dir,
+            true,
+        );
         assert!(
             result.is_err(),
             "expected Err for a binary that exists nowhere, got {result:?}"
@@ -1464,7 +1486,7 @@ nodes:
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         // relative source resolved against the working dir
-        let resolved = resolve_path("venv-python.bin", tmp.path()).unwrap();
+        let resolved = resolve_path("venv-python.bin", tmp.path(), true).unwrap();
         assert!(resolved.is_absolute());
         assert!(
             resolved.ends_with("venv-python.bin"),
@@ -1475,7 +1497,7 @@ nodes:
         );
 
         // absolute source (the shape from the issue: `path: /…/.venv/bin/python`)
-        let resolved = resolve_path(link.to_str().unwrap(), Path::new("/")).unwrap();
+        let resolved = resolve_path(link.to_str().unwrap(), Path::new("/"), true).unwrap();
         assert!(
             resolved.ends_with("venv-python.bin"),
             "absolute symlink path was canonicalized: {}",
@@ -1487,7 +1509,7 @@ nodes:
         // shell-matching semantic. A lexical "cleanup" that collapses
         // them would resolve differently through symlinked dirs.
         std::fs::create_dir(tmp.path().join("sub")).unwrap();
-        let resolved = resolve_path("sub/../venv-python.bin", tmp.path()).unwrap();
+        let resolved = resolve_path("sub/../venv-python.bin", tmp.path(), true).unwrap();
         assert!(
             resolved.ends_with("sub/../venv-python.bin"),
             "`..` was normalized away: {}",
@@ -1508,7 +1530,7 @@ nodes:
         let link = tmp.path().join("dangling-2918-regression.bin");
         std::os::unix::fs::symlink(tmp.path().join("no-such-target"), &link).unwrap();
 
-        let result = resolve_path("dangling-2918-regression.bin", tmp.path());
+        let result = resolve_path("dangling-2918-regression.bin", tmp.path(), true);
         assert!(
             result.is_err(),
             "a dangling symlink must not resolve (nothing on uv/$PATH matches \
@@ -1529,7 +1551,7 @@ nodes:
         );
         std::fs::create_dir(tmp.path().join(&name)).unwrap();
 
-        let result = resolve_path(&name, tmp.path());
+        let result = resolve_path(&name, tmp.path(), true);
         assert!(
             result.is_err(),
             "a directory must not resolve (nothing on uv/$PATH matches this \
@@ -1547,7 +1569,7 @@ nodes:
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("__main__.py"), "").unwrap();
 
-        let resolved = resolve_path(&name, tmp.path()).unwrap();
+        let resolved = resolve_path(&name, tmp.path(), true).unwrap();
         assert_eq!(resolved, absolutize_preserving_symlinks(&dir).unwrap());
     }
 
@@ -1679,14 +1701,14 @@ nodes:
         assert_eq!(Path::new(&path), Path::new("modules").join("worker-3826"));
         assert_eq!(fallback, Some("worker-3826"));
         assert_eq!(
-            resolve_node_path(&path, fallback, dir).unwrap(),
+            resolve_node_path(&path, fallback, dir, true).unwrap(),
             dir.join(&file)
         );
 
         // A file next to the module still wins, as on main.
         std::fs::write(dir.join("modules").join(&file), "").unwrap();
         assert_eq!(
-            resolve_node_path(&path, fallback, dir).unwrap(),
+            resolve_node_path(&path, fallback, dir, true).unwrap(),
             dir.join("modules").join(&file)
         );
     }
@@ -1704,7 +1726,7 @@ nodes:
 
         let path = Path::new("modules").join("my-node");
         assert_eq!(
-            resolve_node_path(path.to_str().unwrap(), Some("my-node"), dir).unwrap(),
+            resolve_node_path(path.to_str().unwrap(), Some("my-node"), dir, true).unwrap(),
             dir.join(&file)
         );
     }
@@ -1810,7 +1832,7 @@ nodes:
             return;
         }
         let path = Path::new("dora_nonexistent_binary_2016_regression");
-        let result = resolve_path_via_uv(path);
+        let result = resolve_path_via_uv(path, &std::env::temp_dir());
         assert!(
             result.is_err(),
             "expected Err from `uv run which` for a missing binary, got {result:?}"

@@ -166,6 +166,15 @@ pub fn check_dataflow(dataflow: &Descriptor, working_dir: &Path) -> eyre::Result
 
     let mut has_python_operator = false;
 
+    // A dataflow with a node pinned to a machine or labels runs every node in a
+    // directory the daemon makes, not the dataflow's (as the CLI decides in
+    // `local_working_dir`), so its paths keep the full lookup.
+    let in_dataflow_dir = !dataflow.nodes.iter().any(|node| {
+        node.deploy
+            .as_ref()
+            .is_some_and(|d| d.machine.is_some() || !d.labels.is_empty())
+    });
+
     // check that nodes and operators exist
     for node in nodes.values() {
         match &node.kind {
@@ -179,10 +188,13 @@ pub fn check_dataflow(dataflow: &Descriptor, working_dir: &Path) -> eyre::Result
                         } else if custom.build.is_some() {
                             info!("skipping path check for node with build command");
                         } else {
-                            resolve_node_path(source, custom.path_fallback.as_deref(), working_dir)
-                                .wrap_err_with(|| {
-                                    format!("Could not find source path `{source}`")
-                                })?;
+                            resolve_node_path(
+                                source,
+                                custom.path_fallback.as_deref(),
+                                working_dir,
+                                in_dataflow_dir,
+                            )
+                            .wrap_err_with(|| format!("Could not find source path `{source}`"))?;
                         };
                     }
                 },

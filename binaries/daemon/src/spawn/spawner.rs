@@ -660,6 +660,8 @@ pub struct Spawner {
     /// Settings passed in place of environment variables. The ones nodes
     /// used to inherit from the daemon's environment are exported to them.
     pub env_options: crate::EnvOptions,
+    /// Nodes run in the dataflow's own directory; see `resolve_path` (#4726).
+    pub in_dataflow_dir: bool,
 }
 
 impl Spawner {
@@ -918,6 +920,7 @@ impl Spawner {
                     n,
                     true,
                     self.env_options.allow_shell_nodes,
+                    self.in_dataflow_dir,
                 )
                 .await?;
 
@@ -1056,6 +1059,7 @@ mod tests {
             // The `dora run` shape is covered by its own test below.
             bind_nodes_to_parent: false,
             env_options: Default::default(),
+            in_dataflow_dir: true,
         }
     }
 

@@ -217,6 +217,9 @@ impl Daemon {
                 write_events_to,
                 artifact_base_url: _,
             }) => {
+                // Without a local working dir, nodes run in a directory the
+                // daemon makes (`base_working_dir`), not the dataflow's.
+                let in_dataflow_dir = local_working_dir.is_some();
                 let base_working_dir = self.base_working_dir(local_working_dir, session_id)?;
 
                 // A duplicate spawn bails on the existing entry, which belongs
@@ -227,6 +230,7 @@ impl Daemon {
                         build_id,
                         dataflow_id,
                         base_working_dir,
+                        in_dataflow_dir,
                         nodes,
                         dataflow_descriptor,
                         spawn_nodes,
@@ -670,6 +674,7 @@ impl Daemon {
                         bind_nodes_to_parent: self.bind_nodes_to_parent,
                         machine_id: self.machine_id.clone(),
                         env_options: self.env_options.clone(),
+                        in_dataflow_dir: dataflow.in_dataflow_dir,
                     };
                     let mut logger = self
                         .logger
@@ -1207,6 +1212,7 @@ impl Daemon {
                         bind_nodes_to_parent: self.bind_nodes_to_parent,
                         machine_id: self.machine_id.clone(),
                         env_options: self.env_options.clone(),
+                        in_dataflow_dir: dataflow.in_dataflow_dir,
                     };
                     let mut logger = self
                         .logger

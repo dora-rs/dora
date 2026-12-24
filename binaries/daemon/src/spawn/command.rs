@@ -22,6 +22,7 @@ pub(super) async fn path_spawn_command(
     node: &dora_core::descriptor::CustomNode,
     permit_url: bool,
     allow_shell_nodes: bool,
+    in_dataflow_dir: bool,
 ) -> eyre::Result<Option<Command>> {
     let cmd = match node.path.as_str() {
         DYNAMIC_SOURCE => return Ok(None),
@@ -133,8 +134,13 @@ pub(super) async fn path_spawn_command(
                         None
                     }
                 });
-                resolve_node_path(source.as_ref(), node.path_fallback.as_deref(), working_dir)
-                    .wrap_err_with(|| format!("failed to resolve node source `{source}`"))?
+                resolve_node_path(
+                    source.as_ref(),
+                    node.path_fallback.as_deref(),
+                    working_dir,
+                    in_dataflow_dir,
+                )
+                .wrap_err_with(|| format!("failed to resolve node source `{source}`"))?
             };
 
             // If extension is .py, use python to run the script
@@ -317,6 +323,7 @@ mod tests {
             &node,
             true,
             true,
+            true,
         )
         .await
         .expect("config flag allows shell nodes");
@@ -334,6 +341,7 @@ mod tests {
                 &node,
                 true,
                 false,
+                true,
             )
             .await
             .expect_err("denied without flag or env var");
