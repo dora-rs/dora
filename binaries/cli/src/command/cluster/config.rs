@@ -126,7 +126,7 @@ impl ClusterConfig {
             // `machine.id` and every label key/value are interpolated verbatim
             // into the shell command that `dora cluster up` runs over SSH
             // (`dora daemon --machine-id {id} --labels {k}={v},... >
-            // /tmp/dora-daemon-{id}.log`). A value containing whitespace or shell
+            // $HOME/.dora/logs/daemon-{id}.log`). A value containing whitespace or shell
             // metacharacters would corrupt that command (or, for the id, the log
             // path), so restrict these fields to the same safe identifier charset
             // dora uses for node/data ids (`libraries/message/src/id.rs`).
