@@ -2,13 +2,13 @@ use crate::{
     log_subscriber::{Admission, LogSubscriber},
     run::{SpawnedDataflow, resolve_daemon, spawn_dataflow},
     state::{
-        self, ArchivedDataflow, CachedResult, DaemonConnection, DaemonConnections,
-        PendingDaemonReply, RunningBuild, RunningDataflow,
+        self, ArchivedDataflow, CachedResult, DaemonConnection, DaemonConnections, RunningBuild,
+        RunningDataflow,
     },
     topic_subscriber::{FrameSent, MAX_TOPIC_SUBSCRIBER_STALL, TopicSubscriber},
 };
 use dora_core::{
-    config::{NodeId, OperatorId},
+    config::NodeId,
     descriptor::DescriptorExt,
     uhlc::{self, HLC},
 };
@@ -368,53 +368,6 @@ pub(crate) fn parse_reload_reply(reply_raw: &[u8]) -> eyre::Result<()> {
         other => bail!("unexpected reply after sending reload: {other:?}"),
     }
     Ok(())
-}
-
-/// Queue `ReloadDataflow` to every daemon of `dataflow_id` without awaiting
-/// their replies in the coordinator event loop. The caller waits on the
-/// returned [`PendingDaemonReply`] handles in a spawned task.
-pub(crate) async fn dispatch_reload_dataflow(
-    running_dataflows: &HashMap<Uuid, RunningDataflow>,
-    dataflow_id: Uuid,
-    node_id: NodeId,
-    operator_id: Option<OperatorId>,
-    daemon_connections: &DaemonConnections,
-    timestamp: uhlc::Timestamp,
-) -> eyre::Result<Vec<PendingDaemonReply>> {
-    let Some(dataflow) = running_dataflows.get(&dataflow_id) else {
-        bail!("No running dataflow found with UUID `{dataflow_id}`")
-    };
-    let message = serde_json::to_vec(&Timestamped {
-        inner: DaemonCoordinatorEvent::ReloadDataflow {
-            dataflow_id,
-            node_id,
-            operator_id,
-        },
-        timestamp,
-    })?;
-
-    let mut connections = Vec::with_capacity(dataflow.daemons.len());
-    for machine_id in &dataflow.daemons {
-        let daemon_connection = daemon_connections
-            .get(machine_id)
-            .wrap_err("no daemon connection")?;
-        connections.push(daemon_connection);
-    }
-
-    let mut pending = Vec::with_capacity(connections.len());
-    for daemon_connection in connections {
-        match daemon_connection.send_request(&message).await {
-            Ok(reply) => pending.push(reply),
-            Err(err) => {
-                for queued in pending {
-                    queued.forget().await;
-                }
-                return Err(err).wrap_err("failed to send/receive reload message");
-            }
-        }
-    }
-
-    Ok(pending)
 }
 
 /// Send a single-node command (restart or stop) to the appropriate daemon.

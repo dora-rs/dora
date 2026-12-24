@@ -6,9 +6,8 @@ use crate::{
     ControlEvent, Coordinator, cancel_pending_restart, ensure_delete_param_forward_applied,
     ensure_set_param_forward_applied, handle_get_trace_spans, handle_get_traces,
     handlers::{
-        attach_log_subscriber, build_dataflow, dataflow_result, dispatch_reload_dataflow,
-        handle_destroy, parse_logs_node_id, parse_reload_reply, resolve_name, restart_node,
-        retrieve_logs, start_dataflow, stop_node,
+        attach_log_subscriber, build_dataflow, dataflow_result, handle_destroy, parse_logs_node_id,
+        resolve_name, restart_node, retrieve_logs, start_dataflow, stop_node,
     },
     live_topic_subscriptions,
     log_subscriber::LogSubscriber,
@@ -31,7 +30,7 @@ use dora_message::{
     descriptor::{CoreNodeKind, Descriptor, Node, ResolvedNode},
     id::{DataId, NodeId},
 };
-use eyre::{WrapErr, bail, eyre};
+use eyre::{bail, eyre};
 use petname::petname;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -159,7 +158,7 @@ impl Coordinator {
                         operator_id,
                     } => {
                         self.handle_reload(dataflow_id, node_id, operator_id, reply_sender)
-                            .await?
+                            .await;
                     }
                     ControlRequest::RestartNode {
                         dataflow_id,
@@ -664,60 +663,6 @@ impl Coordinator {
                 let _ = reply_sender.send(Err(err));
             }
         }
-        Ok(())
-    }
-
-    pub(crate) async fn handle_reload(
-        &mut self,
-        dataflow_id: Uuid,
-        node_id: NodeId,
-        operator_id: Option<dora_core::config::OperatorId>,
-        reply_sender: ReplySender,
-    ) -> eyre::Result<()> {
-        let pending = match dispatch_reload_dataflow(
-            &self.running_dataflows,
-            dataflow_id,
-            node_id,
-            operator_id,
-            &self.daemon_connections,
-            self.clock.new_timestamp(),
-        )
-        .await
-        {
-            Ok(pending) => pending,
-            Err(err) => {
-                let _ = reply_sender.send(Err(err));
-                return Ok(());
-            }
-        };
-
-        if pending.is_empty() {
-            tracing::info!("successfully reloaded dataflow `{dataflow_id}`");
-            let _ = reply_sender.send(Ok(ControlRequestReply::DataflowReloaded {
-                uuid: dataflow_id,
-            }));
-            return Ok(());
-        }
-
-        tokio::spawn(async move {
-            let results = futures::future::join_all(
-                pending
-                    .into_iter()
-                    .map(crate::state::PendingDaemonReply::wait),
-            )
-            .await;
-            let reply = results
-                .into_iter()
-                .try_for_each(|res| {
-                    let raw = res.wrap_err("failed to send/receive reload message")?;
-                    parse_reload_reply(&raw)
-                })
-                .map(|()| {
-                    tracing::info!("successfully reloaded dataflow `{dataflow_id}`");
-                    ControlRequestReply::DataflowReloaded { uuid: dataflow_id }
-                });
-            let _ = reply_sender.send(reply);
-        });
         Ok(())
     }
 

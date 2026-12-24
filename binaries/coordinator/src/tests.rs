@@ -10734,7 +10734,7 @@ mod lifecycle_stall {
             events_tx.send(Event::CtrlC).await.unwrap();
             (list_took, during, outcome)
         };
-        let (_c, (list_took, during, outcome)) =
+        let (c, (list_took, during, outcome)) =
             tokio::join!(serial_loop(coordinator, events_rx, topology_rx), driver);
         assert!(
             list_took < Duration::from_secs(1),
@@ -10746,6 +10746,7 @@ mod lifecycle_stall {
             format!("{err:#}").contains("failed to send/receive reload message"),
             "{err:#}"
         );
+        assert!(c.stops.is_idle());
     }
 
     /// Multi-daemon best-effort stop: daemon `a` sorts before `b` and is hung,
@@ -11187,6 +11188,248 @@ mod lifecycle_stall {
         assert!(took < Duration::from_secs(5), "took {took:?}");
         assert!(c.pending_restarts.is_empty());
         assert!(c.stops.is_idle());
+    }
+
+    /// Repeated stops across many dataflows on one hung daemon must hit the
+    /// per-daemon in-flight cap (64) well below `MAX_PENDING_REPLIES` (256),
+    /// leaving reply slots free for unrelated requests on that daemon and still
+    /// delivering best-effort stops to healthy peer daemons.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn in_flight_stops_are_capped_per_daemon_below_pending_reply_limit() {
+        let Fixture {
+            mut coordinator,
+            dataflow_id: df1,
+            a_id,
+            b_id,
+            b_applied,
+            ..
+        } = fixture_with(
+            ReplyPolicy::Never,
+            ReplyPolicy::After(Duration::from_millis(10)),
+        );
+        let df2 = DataflowId::from(Uuid::new_v4());
+        let df3 = DataflowId::from(Uuid::new_v4());
+        let df_multi = DataflowId::from(Uuid::new_v4());
+        coordinator.running_dataflows.insert(
+            df2,
+            test_running_dataflow(df2, a_id.clone(), "sender".to_string().into()),
+        );
+        coordinator.running_dataflows.insert(
+            df3,
+            test_running_dataflow(df3, a_id.clone(), "sender".to_string().into()),
+        );
+        let mut multi = test_running_dataflow(df_multi, a_id.clone(), "sender".to_string().into());
+        multi.daemons.insert(b_id.clone());
+        coordinator.running_dataflows.insert(df_multi, multi);
+
+        // Fill daemon `a`'s per-daemon cap (64 = 32 on df1 + 32 on df2).
+        let mut parked = Vec::new();
+        for df in [df1, df2] {
+            for _ in 0..32 {
+                let (tx, rx) = oneshot::channel();
+                coordinator.handle_stop(df, None, false, tx).await.unwrap();
+                parked.push(rx);
+            }
+        }
+        let pending_on_a = coordinator
+            .daemon_connections
+            .get(&a_id)
+            .unwrap()
+            .pending_replies
+            .lock()
+            .await
+            .len();
+        assert_eq!(pending_on_a, 64);
+
+        // A stop on df3 (single-daemon on `a`) is refused immediately without
+        // consuming another pending-reply slot on `a`.
+        let (df3_tx, df3_rx) = oneshot::channel();
+        coordinator
+            .handle_stop(df3, None, false, df3_tx)
+            .await
+            .unwrap();
+        let df3_err = df3_rx
+            .await
+            .unwrap()
+            .expect_err("stop past per-daemon cap must fail immediately");
+        assert!(
+            format!("{df3_err:#}").contains("too many stop/reload requests"),
+            "{df3_err:#}"
+        );
+
+        // A reload on df3 is also refused immediately by the same per-daemon cap.
+        let (reload_tx, reload_rx) = oneshot::channel();
+        coordinator
+            .handle_reload(df3, "sender".to_string().into(), None, reload_tx)
+            .await;
+        let reload_err = reload_rx
+            .await
+            .unwrap()
+            .expect_err("reload past per-daemon cap must fail immediately");
+        assert!(
+            format!("{reload_err:#}").contains("too many stop/reload requests"),
+            "{reload_err:#}"
+        );
+
+        // A multi-daemon stop on `{a (saturated), b (healthy)}` still reaches
+        // healthy `b` immediately without adding a 65th slot on `a`.
+        let (multi_tx, _multi_rx) = oneshot::channel();
+        coordinator
+            .handle_stop(df_multi, None, false, multi_tx)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            *b_applied.lock().unwrap(),
+            ["StopDataflow"],
+            "healthy peer `b` must still receive StopDataflow when `a` is capped"
+        );
+
+        let pending_after = coordinator
+            .daemon_connections
+            .get(&a_id)
+            .unwrap()
+            .pending_replies
+            .lock()
+            .await
+            .len();
+        assert_eq!(
+            pending_after, 64,
+            "capped stops/reloads must not consume additional pending_replies slots on `a`"
+        );
+
+        // Unrelated requests to `a` still have plenty of reply slots available.
+        let other = coordinator
+            .daemon_connections
+            .get(&a_id)
+            .unwrap()
+            .send_request(b"{}")
+            .await
+            .expect("unrelated requests must still fit in MAX_PENDING_REPLIES");
+        other.forget().await;
+    }
+
+    /// If the owning daemon disconnects while `dora reload` is waiting for its
+    /// reply, the reload must fail immediately rather than waiting out the 30 s
+    /// `TCP_READ_TIMEOUT`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn daemon_disconnect_fails_in_flight_reload_without_waiting_for_timeout() {
+        let Fixture {
+            coordinator,
+            dataflow_id,
+            a_id,
+            a_connection_id,
+            topology_rx,
+            ..
+        } = fixture(ReplyPolicy::Never);
+        let (events_tx, events_rx) = mpsc::channel::<Event>(64);
+        let driver = async {
+            let t0 = tokio::time::Instant::now();
+            let reload_reply = send_control(
+                &events_tx,
+                ControlRequest::Reload {
+                    dataflow_id,
+                    node_id: "sender".to_string().into(),
+                    operator_id: None,
+                },
+            )
+            .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            events_tx
+                .send(Event::DaemonExit {
+                    daemon_id: a_id.clone(),
+                    connection_id: a_connection_id,
+                })
+                .await
+                .unwrap();
+            let outcome = reload_reply.await.unwrap();
+            let took = t0.elapsed();
+            events_tx.send(Event::CtrlC).await.unwrap();
+            (outcome, took)
+        };
+        let (c, (outcome, took)) =
+            tokio::join!(serial_loop(coordinator, events_rx, topology_rx), driver);
+        let err = outcome.expect_err("reload must fail when daemon disconnects");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("failed to send/receive reload message"),
+            "{msg}"
+        );
+        assert!(msg.contains("disconnected before it replied"), "{msg}");
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+        assert!(c.stops.is_idle());
+    }
+
+    /// In a 2-daemon `Reload`, if daemon `a` disconnects while daemon `b` is
+    /// also hung, the reload must fail immediately and clean up `b`'s pending
+    /// reply slot rather than waiting out `b`'s 30 s timeout.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn daemon_disconnect_fails_multi_daemon_reload_even_if_peer_is_slow() {
+        let Fixture {
+            mut coordinator,
+            dataflow_id,
+            a_id,
+            b_id,
+            a_connection_id,
+            topology_rx,
+            ..
+        } = fixture_with(ReplyPolicy::Never, ReplyPolicy::Never);
+        coordinator
+            .running_dataflows
+            .get_mut(&dataflow_id)
+            .unwrap()
+            .daemons
+            .insert(b_id.clone());
+        let (events_tx, events_rx) = mpsc::channel::<Event>(64);
+        let driver = async {
+            let t0 = tokio::time::Instant::now();
+            let reload_reply = send_control(
+                &events_tx,
+                ControlRequest::Reload {
+                    dataflow_id,
+                    node_id: "sender".to_string().into(),
+                    operator_id: None,
+                },
+            )
+            .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            events_tx
+                .send(Event::DaemonExit {
+                    daemon_id: a_id.clone(),
+                    connection_id: a_connection_id,
+                })
+                .await
+                .unwrap();
+            let outcome = reload_reply.await.unwrap();
+            let took = t0.elapsed();
+            events_tx.send(Event::CtrlC).await.unwrap();
+            (outcome, took)
+        };
+        let (c, (outcome, took)) =
+            tokio::join!(serial_loop(coordinator, events_rx, topology_rx), driver);
+        let err = outcome.expect_err("reload must fail when one daemon disconnects");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("failed to send/receive reload message"),
+            "{msg}"
+        );
+        assert!(msg.contains("disconnected before it replied"), "{msg}");
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+        assert!(c.stops.is_idle());
+        // Let `forget_in_background` remove `b`'s abandoned pending-reply entry.
+        tokio::task::yield_now().await;
+        let pending_on_b = c
+            .daemon_connections
+            .get(&b_id)
+            .unwrap()
+            .pending_replies
+            .lock()
+            .await
+            .len();
+        assert_eq!(
+            pending_on_b, 0,
+            "abandoned reload slot on `b` must be forgotten"
+        );
     }
 }
 

@@ -1,18 +1,22 @@
-//! Running `StopDataflow` (for `dora stop` and `dora restart`) without waiting
-//! for daemon replies inside the coordinator's serial event loop.
+//! Running `StopDataflow` (for `dora stop` and `dora restart`) and
+//! `ReloadDataflow` (for `dora reload`) without waiting for daemon replies
+//! inside the coordinator's serial event loop.
 //!
-//! Stopping a dataflow sends `StopDataflow` to every daemon running it and
-//! waits for each daemon's `StopResult` reply. Awaiting those replies inside
-//! the serial event loop stalled every other event for up to `TCP_READ_TIMEOUT`
-//! (30 s) per unreachable daemon — longer than the daemons' 20 s heartbeat
-//! timeout — freezing CLI commands (`dora list`, other stops) and causing
-//! healthy daemons to disconnect.
+//! Stopping, restarting, or reloading a dataflow sends a command to every
+//! daemon running it and waits for each daemon's reply. Awaiting those replies
+//! inside the serial event loop stalled every other event for up to
+//! `TCP_READ_TIMEOUT` (30 s) per unreachable daemon — longer than the daemons'
+//! 20 s heartbeat timeout — freezing CLI commands (`dora list`, other stops)
+//! and causing healthy daemons to disconnect.
 //!
-//! The event loop now only queues `StopDataflow` to every daemon (best-effort,
-//! so one unreachable daemon never prevents healthy daemons from receiving the
-//! stop right away) and hands the waits to a spawned task that joins all
-//! per-daemon replies concurrently and notifies the loop with
-//! [`Event::StopReply`].
+//! The event loop now only queues the command to every daemon (best-effort for
+//! `StopDataflow`, so one unreachable daemon never prevents healthy daemons
+//! from receiving the stop right away) and hands the waits to a spawned task
+//! that joins all per-daemon replies concurrently and notifies the loop with
+//! [`Event::StopReply`]. In-flight dispatches are capped both per dataflow and
+//! per daemon (well below `DaemonConnection::MAX_PENDING_REPLIES`) so repeated
+//! commands against a hung daemon cannot exhaust reply slots needed by other
+//! requests.
 //!
 //! # Interleavings
 //!
@@ -46,6 +50,7 @@ use std::{
 };
 
 use dora_coordinator_store::DataflowStatus as StoreDataflowStatus;
+use dora_core::config::{NodeId, OperatorId};
 use dora_message::{
     DataflowId,
     common::DaemonId,
@@ -59,13 +64,21 @@ use uuid::Uuid;
 use crate::{
     Coordinator, Event,
     control_requests::ReplySender,
-    handlers::{dataflow_result, format_stop_errors, parse_stop_reply, start_dataflow},
+    handlers::{
+        dataflow_result, format_stop_errors, parse_reload_reply, parse_stop_reply, start_dataflow,
+    },
     state::{PendingDaemonReply, PendingRestart},
 };
 
-/// Cap on concurrent in-flight stops per dataflow, so repeated stop calls
+/// Cap on concurrent in-flight stops/reloads per dataflow, so repeated calls
 /// against an unreachable daemon cannot accumulate waiters without bound.
 const MAX_IN_FLIGHT_STOPS_PER_DATAFLOW: usize = 32;
+
+/// Cap on concurrent in-flight stops/restarts/reloads per daemon, kept well
+/// below `DaemonConnection::MAX_PENDING_REPLIES` (256) so repeated calls
+/// across many dataflows on one hung daemon cannot exhaust reply slots needed
+/// by unrelated requests (spawn, logs, topology changes, etc.).
+const MAX_IN_FLIGHT_PER_DAEMON: usize = 64;
 
 /// One daemon's reply slot, shared between the spawned waiter and the loop.
 enum Answer {
@@ -234,6 +247,30 @@ impl StopKind {
     }
 }
 
+enum DispatchKind {
+    Stop(StopKind),
+    Reload { reply_sender: ReplySender },
+}
+
+impl DispatchKind {
+    fn send_err(self, err: eyre::Report) {
+        match self {
+            DispatchKind::Stop(kind) => kind.send_err(err),
+            DispatchKind::Reload { reply_sender } => {
+                let _ = reply_sender.send(Err(err));
+            }
+        }
+    }
+
+    fn is_restart(&self) -> bool {
+        matches!(self, DispatchKind::Stop(StopKind::Restart(_)))
+    }
+
+    fn is_reload(&self) -> bool {
+        matches!(self, DispatchKind::Reload { .. })
+    }
+}
+
 struct AbortOnDrop(tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {
@@ -250,7 +287,7 @@ struct InFlightStop {
     immediate_errors: Vec<(DaemonId, eyre::Report)>,
     daemons: Vec<InFlightDaemonStop>,
     waiter: AbortOnDrop,
-    kind: StopKind,
+    kind: DispatchKind,
     /// Set by `DataflowFinishedOnDaemon` if every daemon reported the dataflow
     /// finished before this stop's daemon replies were settled.
     finished_on_all_daemons: bool,
@@ -286,6 +323,13 @@ impl StopDispatches {
         self.in_flight
             .values()
             .filter(|s| s.dataflow_id == dataflow_id)
+            .count()
+    }
+
+    fn count_for_daemon(&self, daemon_id: &DaemonId) -> usize {
+        self.in_flight
+            .values()
+            .filter(|s| s.daemons.iter().any(|d| d.daemon_id == *daemon_id))
             .count()
     }
 
@@ -422,6 +466,136 @@ impl Coordinator {
         .await;
     }
 
+    /// Dispatch a `dora reload` without awaiting daemon replies in the event
+    /// loop, tracked alongside stops so daemon disconnects fail the caller
+    /// immediately and per-daemon reply slot usage stays bounded.
+    pub(crate) async fn handle_reload(
+        &mut self,
+        dataflow_id: Uuid,
+        node_id: NodeId,
+        operator_id: Option<OperatorId>,
+        reply_sender: ReplySender,
+    ) {
+        if self.stops.count_for(dataflow_id) >= MAX_IN_FLIGHT_STOPS_PER_DATAFLOW {
+            let _ = reply_sender.send(Err(eyre!(
+                "too many stop/reload requests are already in flight for dataflow `{dataflow_id}` \
+                 ({MAX_IN_FLIGHT_STOPS_PER_DATAFLOW}); retry once they have completed"
+            )));
+            return;
+        }
+
+        let Some(daemons) = self
+            .running_dataflows
+            .get(&dataflow_id)
+            .map(|df| df.daemons.iter().cloned().collect::<Vec<_>>())
+        else {
+            let _ = reply_sender.send(Err(eyre!(
+                "No running dataflow found with UUID `{dataflow_id}`"
+            )));
+            return;
+        };
+
+        for daemon_id in &daemons {
+            if self.stops.count_for_daemon(daemon_id) >= MAX_IN_FLIGHT_PER_DAEMON {
+                let _ = reply_sender.send(Err(eyre!(
+                    "too many stop/reload requests are already in flight for daemon `{daemon_id}` \
+                     ({MAX_IN_FLIGHT_PER_DAEMON}); retry once they have completed"
+                )));
+                return;
+            }
+        }
+
+        let message = match serde_json::to_vec(&Timestamped {
+            inner: DaemonCoordinatorEvent::ReloadDataflow {
+                dataflow_id,
+                node_id,
+                operator_id,
+            },
+            timestamp: self.clock.new_timestamp(),
+        }) {
+            Ok(msg) => msg,
+            Err(err) => {
+                let _ = reply_sender.send(Err(err.into()));
+                return;
+            }
+        };
+
+        let total_daemons = daemons.len();
+        let mut targets = Vec::with_capacity(total_daemons);
+        for daemon_id in daemons {
+            let Some(conn) = self.daemon_connections.get(&daemon_id) else {
+                let _ = reply_sender.send(Err(eyre!("no daemon connection")));
+                return;
+            };
+            targets.push((daemon_id, conn.connection_id, conn));
+        }
+
+        let mut queued = Vec::with_capacity(targets.len());
+        for (daemon_id, connection_id, conn) in targets {
+            match conn.send_request(&message).await {
+                Ok(pending) => queued.push((daemon_id, connection_id, pending)),
+                Err(err) => {
+                    for (_, _, pending) in queued {
+                        pending.forget().await;
+                    }
+                    let _ = reply_sender
+                        .send(Err(err.wrap_err("failed to send/receive reload message")));
+                    return;
+                }
+            }
+        }
+
+        if queued.is_empty() {
+            tracing::info!("successfully reloaded dataflow `{dataflow_id}`");
+            let _ = reply_sender.send(Ok(ControlRequestReply::DataflowReloaded {
+                uuid: dataflow_id,
+            }));
+            return;
+        }
+
+        let mut in_flight_daemons = Vec::with_capacity(queued.len());
+        let mut waiter_jobs = Vec::with_capacity(queued.len());
+        for (daemon_id, connection_id, pending) in queued {
+            let answer: AnswerSlot = Arc::new(std::sync::Mutex::new(Answer::Waiting(pending)));
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            waiter_jobs.push((answer.clone(), cancel_rx));
+            in_flight_daemons.push(InFlightDaemonStop {
+                daemon_id,
+                connection_id,
+                answer,
+                cancel_tx: Some(cancel_tx),
+            });
+        }
+
+        let stop_id = Uuid::new_v4();
+        let events = self.stops.events.clone();
+        let waiter = AbortOnDrop(
+            tokio::spawn(async move {
+                futures::future::join_all(
+                    waiter_jobs
+                        .into_iter()
+                        .map(|(slot, cancel_rx)| wait_for_answer(slot, cancel_rx)),
+                )
+                .await;
+                let _ = events.send(Event::StopReply { stop_id }).await;
+            })
+            .abort_handle(),
+        );
+
+        self.stops.in_flight.insert(
+            stop_id,
+            InFlightStop {
+                dataflow_id,
+                total_daemons,
+                immediate_errors: Vec::new(),
+                daemons: in_flight_daemons,
+                waiter,
+                kind: DispatchKind::Reload { reply_sender },
+                finished_on_all_daemons: false,
+            },
+        );
+    }
+
     async fn dispatch_stop(
         &mut self,
         dataflow_uuid: Uuid,
@@ -448,6 +622,21 @@ impl Coordinator {
             return;
         };
 
+        // For a restart, reject upfront if any target daemon is already at the
+        // per-daemon cap so we don't partially stop healthy peers only to fail
+        // the restart. Plain stops stay best-effort per daemon below.
+        if kind.is_restart() {
+            for daemon_id in &daemons {
+                if self.stops.count_for_daemon(daemon_id) >= MAX_IN_FLIGHT_PER_DAEMON {
+                    kind.send_err(eyre!(
+                        "too many stop/reload requests are already in flight for daemon `{daemon_id}` \
+                         ({MAX_IN_FLIGHT_PER_DAEMON}); retry once they have completed"
+                    ));
+                    return;
+                }
+            }
+        }
+
         let message = match serde_json::to_vec(&Timestamped {
             inner: DaemonCoordinatorEvent::StopDataflow {
                 dataflow_id: dataflow_uuid,
@@ -472,6 +661,16 @@ impl Coordinator {
         // Best-effort: queue StopDataflow to every daemon even if some fail, so
         // an unreachable daemon never orphans nodes on healthy daemons.
         for daemon_id in daemons {
+            if self.stops.count_for_daemon(&daemon_id) >= MAX_IN_FLIGHT_PER_DAEMON {
+                immediate_errors.push((
+                    daemon_id.clone(),
+                    eyre!(
+                        "too many stop/reload requests are already in flight for daemon `{daemon_id}` \
+                         ({MAX_IN_FLIGHT_PER_DAEMON}); retry once they have completed"
+                    ),
+                ));
+                continue;
+            }
             let Some(conn) = self.daemon_connections.get(&daemon_id) else {
                 immediate_errors.push((daemon_id, eyre!("no daemon connection")));
                 continue;
@@ -528,7 +727,7 @@ impl Coordinator {
                 immediate_errors,
                 daemons: in_flight_daemons,
                 waiter,
-                kind,
+                kind: DispatchKind::Stop(kind),
                 finished_on_all_daemons: false,
             },
         );
@@ -632,6 +831,7 @@ impl Coordinator {
         let mut forgotten: Vec<PendingDaemonReply> = Vec::new();
         for (stop_id, stop) in &mut self.stops.in_flight {
             let mut touched_gone = false;
+            let mut failed_gone = false;
             for d in &mut stop.daemons {
                 if self.daemon_connections.connection_id_of(&d.daemon_id) != Some(d.connection_id) {
                     touched_gone = true;
@@ -639,6 +839,7 @@ impl Coordinator {
                         &d.answer,
                         eyre!("daemon `{}` disconnected before it replied", d.daemon_id),
                     ) {
+                        failed_gone = true;
                         forgotten.push(pending);
                     }
                     // Wake this daemon's branch in the spawned waiter task.
@@ -649,7 +850,20 @@ impl Coordinator {
                 for d in &stop.daemons {
                     let _ = try_capture_answer(&d.answer);
                 }
-                if stop.daemons.iter().all(|d| is_ready(&d.answer)) {
+                if stop.daemons.iter().all(|d| is_ready(&d.answer))
+                    || (failed_gone && stop.kind.is_reload())
+                {
+                    // A reload fails as soon as any daemon disconnects without
+                    // replying; drop any still-waiting peer slots so the caller
+                    // does not wait on another slow daemon.
+                    if failed_gone && stop.kind.is_reload() {
+                        for d in &mut stop.daemons {
+                            if let Some(pending) = extract_waiting(&d.answer) {
+                                forgotten.push(pending);
+                            }
+                            let _ = d.cancel_tx.take();
+                        }
+                    }
                     ready_ids.push(*stop_id);
                 }
             }
@@ -694,6 +908,41 @@ impl Coordinator {
             finished_on_all_daemons,
         } = in_flight;
         drop(waiter);
+
+        let kind = match kind {
+            DispatchKind::Stop(kind) => kind,
+            DispatchKind::Reload { reply_sender } => {
+                let mut first_err: Option<eyre::Report> = None;
+                let mut answered = 0usize;
+                for d in daemons {
+                    let Some(reply) = take_answer(&d.answer) else {
+                        continue;
+                    };
+                    answered += 1;
+                    let result = match reply {
+                        Ok(raw) => parse_reload_reply(&raw),
+                        Err(err) => Err(err.wrap_err("failed to send/receive reload message")),
+                    };
+                    if let Err(err) = result
+                        && first_err.is_none()
+                    {
+                        first_err = Some(err);
+                    }
+                }
+                let reply = match first_err {
+                    Some(err) => Err(err),
+                    None if answered < total_daemons => Err(eyre!(
+                        "failed to send/receive reload message: reload waiter reported without an answer"
+                    )),
+                    None => {
+                        tracing::info!("successfully reloaded dataflow `{dataflow_id}`");
+                        Ok(ControlRequestReply::DataflowReloaded { uuid: dataflow_id })
+                    }
+                };
+                let _ = reply_sender.send(reply);
+                return;
+            }
+        };
 
         for d in daemons {
             let reply = take_answer(&d.answer)
