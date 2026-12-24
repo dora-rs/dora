@@ -130,14 +130,14 @@ pub(crate) async fn handle_daemon_ws(
                     handle_daemon_response(&text, &pending_replies).await;
                 }
             }
-            // Coordinator replaced or removed this DaemonConnection: clear any
-            // queued events from the superseded socket and close it (#4721).
-            res = close_rx.wait_for(|&closed| closed), if tracked_daemon_id.is_some() => {
-                if res.is_ok() {
-                    tracing::info!("daemon WS connection superseded for `{:?}`", tracked_daemon_id);
-                    backlog.clear();
-                    break;
-                }
+            // Coordinator replaced, removed, or dropped this DaemonConnection
+            // (including `DaemonConnections::drain()`): break on both `Ok` and
+            // `Err` so the loop never busy-spins, and clear the backlog to
+            // deliberately skip the post-loop drain for this stale socket (#4721).
+            _ = close_rx.wait_for(|&closed| closed), if tracked_daemon_id.is_some() => {
+                tracing::info!("daemon WS connection superseded or dropped for `{:?}`", tracked_daemon_id);
+                backlog.clear();
+                break;
             }
             // Outgoing commands from coordinator to daemon
             Some(cmd_json) = cmd_rx.recv() => {
@@ -187,13 +187,6 @@ pub(crate) async fn handle_daemon_ws(
     }
 }
 
-/// Hand a daemon event to the main loop, never waiting for it. Returns false
-/// if the connection should close, on the channel it belongs on closing.
-///
-/// A topic debug frame goes on its own channel and is dropped if that is full
-/// (dora-rs/dora#3535). Every other event goes straight to the main loop's
-/// channel when it has room and nothing is queued ahead of it, and otherwise
-/// joins the connection's backlog, which `handle_daemon_ws` drains in order.
 fn unwrap_scoped(event: &Event) -> &Event {
     match event {
         Event::DaemonScoped { event, .. } => event.as_ref(),
@@ -201,6 +194,13 @@ fn unwrap_scoped(event: &Event) -> &Event {
     }
 }
 
+/// Hand a daemon event to the main loop, never waiting for it. Returns false
+/// if the connection should close, on the channel it belongs on closing.
+///
+/// A topic debug frame goes on its own channel and is dropped if that is full
+/// (dora-rs/dora#3535). Every other event goes straight to the main loop's
+/// channel when it has room and nothing is queued ahead of it, and otherwise
+/// joins the connection's backlog, which `handle_daemon_ws` drains in order.
 fn queue_daemon_event(
     event: Event,
     size: usize,
