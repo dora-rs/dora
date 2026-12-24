@@ -21,6 +21,9 @@ pub struct StatusOutput {
     pub coordinator: ComponentStatus,
     pub daemon: ComponentStatus,
     pub active_dataflows: Option<usize>,
+    /// Why the dataflow list query failed, when the coordinator was reachable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataflows_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,7 +31,8 @@ pub struct ComponentStatus {
     pub status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
-    /// Why a running coordinator refused this CLI (only for `"refused"`).
+    /// Why a running coordinator refused this CLI, or why a daemon/dataflow
+    /// query failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -71,25 +75,29 @@ fn collect_status(coordinator_addr: SocketAddr) -> (StatusOutput, bool) {
         }
     };
 
-    let daemon_running = session
-        .as_ref()
-        .map(daemon_running)
-        .transpose()
-        .ok()
-        .flatten();
-
-    let daemon = if daemon_running == Some(true) {
-        ComponentStatus {
-            status: "running",
-            address: None,
-            error: None,
-        }
-    } else if session.is_some() {
-        error_occurred = true;
-        ComponentStatus {
-            status: "not running",
-            address: None,
-            error: None,
+    let daemon = if let Some(session) = session.as_ref() {
+        match daemon_running(session) {
+            Ok(true) => ComponentStatus {
+                status: "running",
+                address: None,
+                error: None,
+            },
+            Ok(false) => {
+                error_occurred = true;
+                ComponentStatus {
+                    status: "not running",
+                    address: None,
+                    error: None,
+                }
+            }
+            Err(err) => {
+                error_occurred = true;
+                ComponentStatus {
+                    status: "check failed",
+                    address: None,
+                    error: Some(format!("{err:#}")),
+                }
+            }
         }
     } else {
         error_occurred = true;
@@ -100,14 +108,25 @@ fn collect_status(coordinator_addr: SocketAddr) -> (StatusOutput, bool) {
         }
     };
 
-    let active_dataflows = session
-        .as_ref()
-        .and_then(|s| query_running_dataflow_count(s).ok());
+    let mut dataflows_error = None;
+    let active_dataflows = if let Some(session) = session.as_ref() {
+        match query_running_dataflow_count(session) {
+            Ok(count) => Some(count),
+            Err(err) => {
+                error_occurred = true;
+                dataflows_error = Some(format!("{err:#}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let output = StatusOutput {
         coordinator,
         daemon,
         active_dataflows,
+        dataflows_error,
     };
 
     (output, error_occurred)
@@ -168,6 +187,21 @@ fn print_status_table(output: &StatusOutput) -> eyre::Result<()> {
             let _ = stdout.reset();
             writeln!(stdout, "Daemon: Not running")?;
         }
+        "check failed" => {
+            let _ = stdout.set_color(ColorSpec::new().set_fg(Some(Color::Red)));
+            write!(stdout, "✗ ")?;
+            let _ = stdout.reset();
+            writeln!(stdout, "Daemon: Check failed")?;
+            if let Some(error) = &output.daemon.error {
+                for line in error.lines() {
+                    if line.is_empty() {
+                        writeln!(stdout)?;
+                    } else {
+                        writeln!(stdout, "  {line}")?;
+                    }
+                }
+            }
+        }
         _ => {
             let _ = stdout.set_color(ColorSpec::new().set_fg(Some(Color::Red)));
             write!(stdout, "✗ ")?;
@@ -184,6 +218,18 @@ fn print_status_table(output: &StatusOutput) -> eyre::Result<()> {
     // Dataflow count
     if let Some(count) = output.active_dataflows {
         writeln!(stdout, "Active dataflows: {count}")?;
+    } else if let Some(error) = &output.dataflows_error {
+        let _ = stdout.set_color(ColorSpec::new().set_fg(Some(Color::Red)));
+        write!(stdout, "✗ ")?;
+        let _ = stdout.reset();
+        writeln!(stdout, "Active dataflows: query failed")?;
+        for line in error.lines() {
+            if line.is_empty() {
+                writeln!(stdout)?;
+            } else {
+                writeln!(stdout, "  {line}")?;
+            }
+        }
     }
 
     Ok(())
