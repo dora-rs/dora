@@ -670,7 +670,7 @@ cargo install typos-cli
 
 ## Contributing
 
-We welcome contributors of all experience levels. See the [contributing guide](CONTRIBUTING.md) to get started.
+We welcome contributors of all experience levels. See the [contributing guide](.github/CONTRIBUTING.md) to get started.
 
 For non-trivial work, discuss the approach in a GitHub issue, discussion, or Discord thread before implementing it. Before opening or updating a PR, run the QA level appropriate for the change and include the validation you ran in the PR description. The [Contributor QA Cheat Sheet](docs/contributor-qa-cheatsheet.md) is the fastest day-to-day reference; the stricter per-change policy lives in [docs/agentic-qa-policy.md](docs/agentic-qa-policy.md).
 

@@ -107,6 +107,17 @@ pub struct DataflowRecord {
     /// Serialized `Descriptor` as JSON -- kept as a string so the store
     /// crate does not depend on the full descriptor type.
     pub descriptor_json: String,
+    /// Per-node `config:` blocks serialized as YAML text, keyed by node id.
+    ///
+    /// Stored out of band from `descriptor_json` so YAML-only values (`.inf`,
+    /// `.nan`, custom tags, non-string map keys) persist losslessly across
+    /// coordinator restarts instead of failing `serde_json` serialization.
+    ///
+    /// Note: MUST NOT use `skip_serializing_if` — `RedbStore` encodes
+    /// `DataflowRecord` with positional `postcard`, where skipping a field
+    /// shifts/truncates the wire representation and breaks decoding.
+    #[serde(default)]
+    pub user_configs_yaml: BTreeMap<String, String>,
     pub status: DataflowStatus,
     pub daemon_ids: Vec<DaemonId>,
     /// Per-node daemon assignment: node_id -> the assigned daemon's

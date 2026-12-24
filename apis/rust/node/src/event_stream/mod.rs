@@ -293,6 +293,7 @@ pub struct EventStream {
     /// Returning `None` here lets the caller exit and drops the
     /// `EventStream`, which signals subscriber shutdown.
     stop_received: bool,
+    manual_stop: tokio::sync::watch::Receiver<bool>,
     /// Testing-mode shutdown flag shared with the in-process daemon thread.
     /// Set in [`Drop`] before `EventStreamDropped` so a scheduled `next_event`
     /// sleep cannot deadlock the close handshake (dora-rs/dora#2855).
@@ -488,6 +489,7 @@ impl EventStream {
                     node_id: node_id.clone(),
                     file,
                     events_buffer: Vec::new(),
+                    observed_manual_stop: Default::default(),
                     poisoned: None,
                     non_finite_params_dropped: 0,
                 })
@@ -926,8 +928,15 @@ impl EventStream {
 
         close_channel.register(dataflow_id, node_id.clone(), clock.new_timestamp())?;
 
-        let thread_handle =
-            thread::init(node_id.clone(), tx, channel, clock.clone(), stop_enqueued)?;
+        let (manual_stop_tx, manual_stop) = tokio::sync::watch::channel(false);
+        let thread_handle = thread::init(
+            node_id.clone(),
+            tx,
+            channel,
+            clock.clone(),
+            stop_enqueued,
+            manual_stop_tx,
+        )?;
 
         Ok(EventStream {
             node_id: node_id.clone(),
@@ -948,8 +957,33 @@ impl EventStream {
             pending_passthrough: KeyedQueue::default(),
             failed_servers: BTreeMap::new(),
             stop_received: false,
+            manual_stop,
             testing_shutdown,
         })
+    }
+
+    /// Wait for an explicit [`StopCause::Manual`] without consuming events.
+    /// The future can be used independently of this
+    /// stream, for example to cancel work while input admission is paused.
+    /// Closure of all inputs or loss of the daemon connection does not wake it.
+    #[doc(hidden)]
+    pub fn manual_stop(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let mut stop = self.manual_stop.clone();
+        let recording = self.write_events_to.as_ref().map(|log| {
+            (
+                log.observed_manual_stop.clone(),
+                self.clock.clone(),
+                self.start_timestamp,
+            )
+        });
+        async move {
+            if stop.wait_for(|stopped| *stopped).await.is_err() {
+                return std::future::pending().await;
+            }
+            if let Some((observed, clock, start)) = recording {
+                observed.get_or_init(|| control_event_json(&clock, &start, "Stop", None));
+            }
+        }
     }
 
     /// Synchronously waits for the next event.
@@ -1395,12 +1429,15 @@ impl EventStream {
         if let Some(write_events_to) = &mut self.write_events_to {
             let event_json = match event {
                 EventItem::NodeEvent { event, .. } => match event {
-                    NodeEvent::Stop => Some(control_event_json(
-                        &self.clock,
-                        &self.start_timestamp,
-                        "Stop",
-                        None,
-                    )),
+                    NodeEvent::Stop => Some(
+                        write_events_to
+                            .observed_manual_stop
+                            .get()
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                control_event_json(&self.clock, &self.start_timestamp, "Stop", None)
+                            }),
+                    ),
                     // Not representable in the replay format (`IncomingEvent`
                     // has no such variants): recording `InputRecovered` or
                     // `NodeRestarted` made the whole `clean` recording fail to
@@ -2239,11 +2276,22 @@ pub enum TryRecvError {
 struct ZBytesAllocation(zenoh::bytes::ZBytes);
 impl std::panic::RefUnwindSafe for ZBytesAllocation {}
 
-/// Wrap a zenoh payload as an Arrow `Buffer` — aliasing the zenoh SHM mapping
-/// for borrowed payloads (zero-copy), owning the materialized `Vec` otherwise.
+/// Wrap a zenoh payload as an Arrow `Buffer` — aliasing a zenoh SHM mapping
+/// (zero-copy), owning the materialized `Vec` for a multi-slice payload, and
+/// copying any other borrowed payload.
+///
+/// A borrowed non-SHM payload is a heap `put` decoded from a single receive
+/// batch, so it points into one of zenoh's pooled batch buffers, shared with
+/// other messages; aliasing it would keep that whole buffer out of the pool
+/// for as long as the decoded input is retained. The copy is bounded by the
+/// batch size (a larger payload is fragmented, reassembled from several
+/// slices and so arrives as `Cow::Owned`), and `Buffer::from` aligns it so
+/// `align_for_decode` does not copy again.
 fn zenoh_payload_to_buffer(payload: zenoh::bytes::ZBytes) -> arrow::buffer::Buffer {
     use std::ptr::NonNull;
+    let copy = payload.as_shm().is_none();
     match payload.to_bytes() {
+        std::borrow::Cow::Borrowed(slice) if copy => arrow::buffer::Buffer::from(slice),
         std::borrow::Cow::Borrowed(slice) => {
             let ptr =
                 NonNull::new(slice.as_ptr() as *mut u8).expect("zenoh SHM payload ptr is null");
@@ -2265,12 +2313,11 @@ fn zenoh_payload_to_buffer(payload: zenoh::bytes::ZBytes) -> arrow::buffer::Buff
 
 /// Copy an `@schema` sample's payload into a buffer the decoder can retain.
 ///
-/// Unlike [`zenoh_payload_to_buffer`], this never borrows: the decoder keeps
-/// schemas for as long as the input lives (up to its retained-set size), and
-/// a view of a heap-`put` sample points into one of zenoh's receive batch
-/// buffers. Retaining that view would keep the whole batch buffer (up to the
-/// link MTU) out of zenoh's pool per schema, for a payload of a few hundred
-/// bytes. `prime_in_band` copies for the same reason.
+/// Unlike [`zenoh_payload_to_buffer`], this never borrows, not even an SHM
+/// payload: the decoder keeps schemas for as long as the input lives (up to
+/// its retained-set size), so a view would pin the sample's backing memory
+/// for that long, for a payload of a few hundred bytes. `prime_in_band`
+/// copies for the same reason.
 fn schema_sample_to_buffer(payload: &zenoh::bytes::ZBytes) -> arrow::buffer::Buffer {
     arrow::buffer::Buffer::from_vec(payload.to_bytes().into_owned())
 }
@@ -2611,6 +2658,9 @@ pub(crate) struct WriteEventsTo {
     node_id: NodeId,
     file: std::fs::File,
     events_buffer: Vec<serde_json::Value>,
+    /// The first Stop observed by the independent waiter, even if the node
+    /// exits without reading the corresponding in-band event.
+    observed_manual_stop: Arc<std::sync::OnceLock<serde_json::Value>>,
     /// `None` while the recording is complete. Becomes `Some(...)` on
     /// the first `record_event` failure; subsequent failures bump the
     /// counter inside. Surfaced in `write_out()` as a top-level
@@ -2683,10 +2733,16 @@ impl WriteEventsTo {
         let Self {
             node_id,
             file,
-            events_buffer,
+            mut events_buffer,
+            observed_manual_stop,
             poisoned,
             non_finite_params_dropped: _,
         } = self;
+        if let Some(stop) = observed_manual_stop.get()
+            && !events_buffer.iter().any(|event| event["type"] == "Stop")
+        {
+            events_buffer.push(stop.clone());
+        }
         let mut inputs_file = serde_json::Map::new();
         inputs_file.insert("id".into(), node_id.to_string().into());
         // Emit `recording_status` for clean recordings too, so consumers
@@ -2804,9 +2860,6 @@ mod tests {
 
         let payload = zenoh::bytes::ZBytes::from(schema.to_vec());
         let backing = payload.to_bytes().as_ptr();
-        // The data path's conversion borrows; that is what makes the copy
-        // necessary here.
-        assert_eq!(zenoh_payload_to_buffer(payload.clone()).as_ptr(), backing);
 
         let mut decoder = InputDecoder::new();
         prime_from_schema_sample(&mut decoder, &payload).unwrap();
@@ -2818,6 +2871,30 @@ mod tests {
             retained.as_ptr(),
             backing,
             "the decoder must not retain a view of the zenoh payload"
+        );
+    }
+
+    /// A heap (non-SHM) zenoh payload points into one of zenoh's receive
+    /// batch buffers; the data path must copy it rather than alias it, or a
+    /// retained input keeps the whole batch buffer out of zenoh's pool.
+    #[test]
+    fn a_heap_zenoh_payload_is_copied_not_aliased() {
+        let payload = zenoh::bytes::ZBytes::from(vec![7u8; 200]);
+        let backing = match payload.to_bytes() {
+            std::borrow::Cow::Borrowed(slice) => slice.as_ptr(),
+            std::borrow::Cow::Owned(_) => panic!("a single-slice payload must borrow"),
+        };
+        let buffer = zenoh_payload_to_buffer(payload.clone());
+        assert_eq!(buffer.as_slice(), &[7u8; 200][..]);
+        assert_ne!(
+            buffer.as_ptr(),
+            backing,
+            "a heap zenoh payload must not be aliased by the decoded buffer"
+        );
+        assert_eq!(
+            buffer.as_ptr().align_offset(8),
+            0,
+            "the copy must already satisfy align_for_decode"
         );
     }
 
@@ -3012,6 +3089,7 @@ mod tests {
             node_id: "test-node".parse().unwrap(),
             file,
             events_buffer: Vec::new(),
+            observed_manual_stop: Default::default(),
             poisoned: None,
             non_finite_params_dropped: 0,
         };
@@ -3387,6 +3465,10 @@ mod tests {
             time_offset_secs: 0.0,
             event: IncomingEvent::Stop,
         });
+        test_event_stream_exact(events)
+    }
+
+    fn test_event_stream_exact(events: Vec<TimedIncomingEvent>) -> (crate::DoraNode, EventStream) {
         let inputs = TestingInput::Input(IntegrationTestInput::new(
             "test-node".parse().unwrap(),
             events,
@@ -3397,6 +3479,60 @@ mod tests {
             skip_output_time_offsets: true,
         };
         crate::DoraNode::init_testing(inputs, outputs, options).unwrap()
+    }
+
+    #[test]
+    fn in_band_manual_stop_wakes_without_consuming_events() {
+        let (_node, mut events) = test_event_stream_with(Vec::new());
+        let stop = std::pin::pin!(events.manual_stop());
+        assert!(matches!(
+            futures::executor::block_on(select(stop, Delay::new(Duration::from_secs(5)))),
+            Either::Left(_)
+        ));
+        assert!(matches!(
+            events.recv(),
+            Some(Event::Stop(StopCause::Manual))
+        ));
+    }
+
+    #[test]
+    fn manual_stop_ignores_input_closure_and_stream_end() {
+        let (_node, mut events) = test_event_stream_exact(vec![TimedIncomingEvent {
+            time_offset_secs: 0.0,
+            event: IncomingEvent::AllInputsClosed,
+        }]);
+        let stop = events.manual_stop();
+        assert!(matches!(
+            events.recv(),
+            Some(Event::Stop(StopCause::AllInputsClosed))
+        ));
+        drop(events);
+        assert!(stop.now_or_never().is_none());
+    }
+
+    #[test]
+    fn manual_stop_records_a_replayable_stop_once() {
+        for also_receive in [false, true] {
+            let (_node, mut events) = test_event_stream_with(Vec::new());
+            let (recording, path) = write_events_to_with_tempfile();
+            events.write_events_to = Some(recording);
+            futures::executor::block_on(events.manual_stop());
+            let observed_by = events
+                .clock
+                .new_timestamp()
+                .get_diff_duration(&events.start_timestamp);
+            if also_receive {
+                assert!(matches!(
+                    events.recv(),
+                    Some(Event::Stop(StopCause::Manual))
+                ));
+            }
+            drop(events);
+            let recording: IntegrationTestInput = serde_json::from_value(read_back(&path)).unwrap();
+            assert_eq!(recording.events.len(), 1);
+            assert!(matches!(recording.events[0].event, IncomingEvent::Stop));
+            assert!(recording.events[0].time_offset_secs <= observed_by.as_secs_f64());
+        }
     }
 
     /// `EventStream::init` must not register the control-event id in the

@@ -848,6 +848,7 @@ pub struct DoraNode {
     large_send_diag_count: u32,
 
     dataflow_descriptor: serde_yaml::Result<Descriptor>,
+    user_config: Result<Option<dora_message::descriptor::NodeUserConfig>, String>,
     warned_unknown_output: BTreeSet<DataId>,
     interactive: bool,
     /// Outputs an `interactive` node closed via `close_outputs`. Such a node
@@ -919,8 +920,9 @@ impl DoraNode {
                 input,
                 output,
                 options,
+                user_config,
             } = *testing_comm;
-            return Self::init_testing(input, output, options);
+            return Self::init_testing_with_config(input, output, options, user_config);
         }
 
         // normal execution (started by dora daemon)
@@ -1181,11 +1183,26 @@ impl DoraNode {
     /// specified `TestingInput`, and outputs are written to the specified `TestingOutput`.
     /// Additional options for the testing mode can be specified through `TestingOptions`.
     ///
+    /// To also supply a per-node `config:` block for [`Self::user_config`], use
+    /// [`Self::init_testing_with_config`].
+    ///
     /// It is recommended to use this function only within test functions.
     pub fn init_testing(
         input: TestingInput,
         output: TestingOutput,
         options: TestingOptions,
+    ) -> NodeResult<(Self, EventStream)> {
+        Self::init_testing_with_config(input, output, options, None)
+    }
+
+    /// Like [`Self::init_testing`], but also supplies a per-node
+    /// [`crate::NodeUserConfig`] returned by [`Self::user_config`] and
+    /// [`Self::user_config_as`].
+    pub fn init_testing_with_config(
+        input: TestingInput,
+        output: TestingOutput,
+        options: TestingOptions,
+        user_config: Option<dora_message::descriptor::NodeUserConfig>,
     ) -> NodeResult<(Self, EventStream)> {
         let node_config = NodeConfig::new(
             DataflowId::new_v4(),
@@ -1201,6 +1218,7 @@ impl DoraNode {
             input,
             output,
             options,
+            user_config,
         };
         let (mut node, events) = Self::init_with_options(node_config, Some(testing_comm), None)?;
         node.interactive = true;
@@ -1209,12 +1227,18 @@ impl DoraNode {
 
     /// Internal initialization routine that should not be used outside of Dora.
     #[doc(hidden)]
-    #[tracing::instrument]
+    #[tracing::instrument(
+        skip(node_config),
+        fields(dataflow_id = %node_config.dataflow_id, node_id = %node_config.node_id)
+    )]
     pub fn init(node_config: NodeConfig) -> NodeResult<(Self, EventStream)> {
         Self::init_with_options(node_config, None, None)
     }
 
-    #[tracing::instrument(skip(testing_communication))]
+    #[tracing::instrument(
+        skip(node_config, testing_communication),
+        fields(dataflow_id = %node_config.dataflow_id, node_id = %node_config.node_id)
+    )]
     fn init_with_options(
         node_config: NodeConfig,
         testing_communication: Option<TestingCommunication>,
@@ -1235,65 +1259,74 @@ impl DoraNode {
             write_events_to,
             restart_count,
             output_routing,
+            user_config: user_config_yaml,
         } = node_config.into_parts();
         let clock = Arc::new(uhlc::HLC::default());
         let input_config = run_config.inputs.clone();
 
-        let (daemon_communication, testing_daemon, testing_shutdown) = match daemon_communication {
-            Some(comm) => (comm.into(), None, None),
-            None => match testing_communication {
-                Some(comm) => {
-                    let TestingCommunication {
-                        input,
-                        output,
-                        options,
-                    } = comm;
-                    let (sender, mut receiver) =
-                        tokio::sync::mpsc::channel(TESTING_DAEMON_CHANNEL_CAPACITY);
-                    let shutdown = Arc::new(AtomicBool::new(false));
-                    let new_communication = DaemonCommunicationWrapper::Testing {
-                        channel: sender,
-                        shutdown: shutdown.clone(),
-                    };
-                    let mut events =
-                        IntegrationTestingEvents::new(input, output, options, shutdown.clone())?;
-                    let shutdown_for_loop = shutdown.clone();
-                    let handle = std::thread::Builder::new()
-                        .name("dora-testing-daemon".into())
-                        .spawn(move || {
-                            while let Some((request, reply_sender)) = receiver.blocking_recv() {
-                                let outputs_done =
-                                    matches!(request.inner, DaemonRequest::OutputsDone);
-                                let reply = events.request(&request);
-                                if reply_sender
-                                    .send(reply.unwrap_or_else(|err| {
-                                        DaemonReply::Result(Err(format!("{err:?}")))
-                                    }))
-                                    .is_err()
-                                {
-                                    eprintln!("failed to send reply");
+        let (daemon_communication, testing_daemon, testing_shutdown, testing_user_config) =
+            match daemon_communication {
+                Some(comm) => (comm.into(), None, None, None),
+                None => match testing_communication {
+                    Some(comm) => {
+                        let TestingCommunication {
+                            input,
+                            output,
+                            options,
+                            user_config,
+                        } = comm;
+                        let (sender, mut receiver) =
+                            tokio::sync::mpsc::channel(TESTING_DAEMON_CHANNEL_CAPACITY);
+                        let shutdown = Arc::new(AtomicBool::new(false));
+                        let new_communication = DaemonCommunicationWrapper::Testing {
+                            channel: sender,
+                            shutdown: shutdown.clone(),
+                        };
+                        let mut events = IntegrationTestingEvents::new(
+                            input,
+                            output,
+                            options,
+                            shutdown.clone(),
+                        )?;
+                        let shutdown_for_loop = shutdown.clone();
+                        let handle = std::thread::Builder::new()
+                            .name("dora-testing-daemon".into())
+                            .spawn(move || {
+                                while let Some((request, reply_sender)) = receiver.blocking_recv() {
+                                    let outputs_done =
+                                        matches!(request.inner, DaemonRequest::OutputsDone);
+                                    let reply = events.request(&request);
+                                    if reply_sender
+                                        .send(reply.unwrap_or_else(|err| {
+                                            DaemonReply::Result(Err(format!("{err:?}")))
+                                        }))
+                                        .is_err()
+                                    {
+                                        eprintln!("failed to send reply");
+                                    }
+                                    // Exit after OutputsDone under shutdown even if
+                                    // EventStream still holds a sender clone — otherwise
+                                    // node-first Drop waits forever on blocking_recv
+                                    // (dora-rs/dora#2855).
+                                    if outputs_done && shutdown_for_loop.load(Ordering::Relaxed) {
+                                        break;
+                                    }
                                 }
-                                // Exit after OutputsDone under shutdown even if
-                                // EventStream still holds a sender clone — otherwise
-                                // node-first Drop waits forever on blocking_recv
-                                // (dora-rs/dora#2855).
-                                if outputs_done && shutdown_for_loop.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                            }
-                        })
-                        .map_err(|e| {
-                            NodeError::Init(format!("failed to spawn testing daemon thread: {e}"))
-                        })?;
-                    (new_communication, Some(handle), Some(shutdown))
-                }
-                None => {
-                    return Err(NodeError::Init(
-                        "no daemon communication method specified".into(),
-                    ));
-                }
-            },
-        };
+                            })
+                            .map_err(|e| {
+                                NodeError::Init(format!(
+                                    "failed to spawn testing daemon thread: {e}"
+                                ))
+                            })?;
+                        (new_communication, Some(handle), Some(shutdown), user_config)
+                    }
+                    None => {
+                        return Err(NodeError::Init(
+                            "no daemon communication method specified".into(),
+                        ));
+                    }
+                },
+            };
 
         // Initialize zenoh session for direct node-to-node data plane.
         // Skip in interactive/testing mode (no daemon, no dataflow topology).
@@ -1481,6 +1514,10 @@ impl DoraNode {
                 .map(|(id, output)| (id.clone(), output.ready.clone()))
                 .collect(),
         );
+        let parsed_descriptor: serde_yaml::Result<Descriptor> =
+            serde_yaml::from_value(dataflow_descriptor);
+        let user_config =
+            Self::resolve_initial_user_config(testing_user_config, user_config_yaml.as_deref());
         let node = Self {
             id: node_id,
             dataflow_id,
@@ -1498,7 +1535,8 @@ impl DoraNode {
                 direct_outputs: Some(direct_outputs),
             },
             large_send_diag_count: 0,
-            dataflow_descriptor: serde_yaml::from_value(dataflow_descriptor),
+            dataflow_descriptor: parsed_descriptor,
+            user_config,
             warned_unknown_output: BTreeSet::new(),
             closed_interactive_outputs: BTreeSet::new(),
             interactive: false,
@@ -2679,6 +2717,49 @@ impl DoraNode {
         }
     }
 
+    fn resolve_initial_user_config(
+        testing_user_config: Option<dora_message::descriptor::NodeUserConfig>,
+        user_config_yaml: Option<&str>,
+    ) -> Result<Option<dora_message::descriptor::NodeUserConfig>, String> {
+        if let Some(config) = testing_user_config {
+            return Ok(Some(config));
+        }
+        match user_config_yaml {
+            Some(yaml) => dora_message::descriptor::NodeUserConfig::from_yaml_text(yaml)
+                .map(Some)
+                .map_err(|err| err.to_string()),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns the arbitrary `config:` block declared on this node, if any.
+    ///
+    /// Returns `Ok(None)` when no `config:` key is set on this node, including
+    /// in interactive mode and in testing mode unless a config was supplied via
+    /// [`Self::init_testing_with_config`] or
+    /// [`crate::integration_testing::setup_integration_testing_with_config`].
+    pub fn user_config(&self) -> NodeResult<Option<&dora_message::descriptor::NodeUserConfig>> {
+        match &self.user_config {
+            Ok(config) => Ok(config.as_ref()),
+            Err(err) => Err(NodeError::Data(format!(
+                "failed to parse node config: {err}"
+            ))),
+        }
+    }
+
+    /// Deserializes this node's `config:` block into `T`.
+    ///
+    /// Returns `Ok(None)` when no `config:` key is set on this node.
+    pub fn user_config_as<T: serde::de::DeserializeOwned>(&self) -> NodeResult<Option<T>> {
+        let Some(config) = self.user_config()? else {
+            return Ok(None);
+        };
+        config
+            .deserialize_into()
+            .map(Some)
+            .map_err(|err| NodeError::Data(err.to_string()))
+    }
+
     /// Store an opaque value in the daemon's dataflow-scoped extension table.
     ///
     /// This is the seam for transports that live outside the dora tree: dora
@@ -3224,15 +3305,19 @@ impl SampleAllocator {
         direct: bool,
     ) -> NodeResult<EncodedSample> {
         let sample = match ipc_encode::PreparedIpc::from_data(array) {
-            Some(prepared) => {
-                // Prepare once: size the sample from the prepared layout, then
-                // encode into it — avoids rebuilding the layout + IPC headers.
-                let mut sample = self.allocate_for_path(prepared.byte_len(), direct)?;
-                prepared
-                    .encode_into(&mut sample)
-                    .map_err(|e| NodeError::Output(format!("Arrow IPC encode: {e}")))?;
-                sample
-            }
+            // Prepare once: size the sample from the prepared layout, then
+            // encode into it — avoids rebuilding the layout + IPC headers.
+            Some(prepared) => match self.try_allocate_shm(prepared.byte_len(), direct) {
+                Some(mut sample) => {
+                    prepared
+                        .encode_into(&mut sample)
+                        .map_err(|e| NodeError::Output(format!("Arrow IPC encode: {e}")))?;
+                    sample
+                }
+                // Append into an empty heap buffer: zero-filling one first
+                // would write the whole payload twice.
+                None => prepared.encode_to_aligned_vec().into(),
+            },
             None => {
                 let bytes = ipc_encode::encode_ipc_to_vec_data(array)
                     .map_err(|e| NodeError::Output(format!("Arrow IPC encode: {e:#}")))?;
@@ -4184,6 +4269,95 @@ mod tests {
         };
         let (node, event_stream) = DoraNode::init_testing(inputs, outputs, options).unwrap();
         (node, event_stream, rx)
+    }
+
+    #[test]
+    fn user_config_returns_ok_none_in_interactive_and_default_testing_mode() {
+        // Interactive mode and legacy daemons omit `user_config`; it must
+        // resolve to `Ok(None)` without touching `dataflow_descriptor`.
+        assert_eq!(DoraNode::resolve_initial_user_config(None, None), Ok(None));
+
+        // Per-node YAML text preserves YAML-native constructs (.inf, .nan,
+        // tags, numeric keys) and malformed YAML surfaces an error.
+        let yaml = "{ kind: shm_ring, rate_hz: .inf, tagged: !secret abc, 1: k }";
+        let expected = dora_message::descriptor::NodeUserConfig::from_yaml_text(yaml).unwrap();
+        assert_eq!(
+            DoraNode::resolve_initial_user_config(None, Some(yaml)),
+            Ok(Some(expected))
+        );
+        assert!(DoraNode::resolve_initial_user_config(None, Some("a: [unclosed")).is_err());
+
+        let (testing_node, _testing_events, _rx) = test_node();
+        assert_eq!(testing_node.user_config().unwrap(), None);
+        assert_eq!(
+            testing_node.user_config_as::<serde_json::Value>().unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn user_config_in_testing_mode_deserializes_and_reports_type_mismatch() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct MyConfig {
+            kind: String,
+            rate_hz: f64,
+        }
+
+        let cfg: crate::NodeUserConfig =
+            serde_yaml::from_str("{ kind: shm_ring, rate_hz: .inf }").unwrap();
+
+        let make_io = || {
+            let inputs = TestingInput::Input(IntegrationTestInput::new(
+                "cfg-node".parse().unwrap(),
+                vec![TimedIncomingEvent {
+                    time_offset_secs: 0.0,
+                    event: IncomingEvent::Stop,
+                }],
+            ));
+            let (tx, _rx) = crate::integration_testing::output_channel();
+            (
+                inputs,
+                TestingOutput::ToChannel(tx),
+                TestingOptions::default(),
+            )
+        };
+
+        // Direct `init_testing_with_config`
+        let (inputs, outputs, options) = make_io();
+        let (node, _events) =
+            DoraNode::init_testing_with_config(inputs, outputs, options, Some(cfg.clone()))
+                .unwrap();
+        assert_eq!(node.user_config().unwrap(), Some(&cfg));
+        assert_eq!(
+            node.user_config_as::<MyConfig>().unwrap(),
+            Some(MyConfig {
+                kind: "shm_ring".into(),
+                rate_hz: f64::INFINITY,
+            })
+        );
+        let err = node.user_config_as::<Vec<u8>>().unwrap_err();
+        assert!(
+            matches!(err, NodeError::Data(ref msg) if msg.contains("node config")),
+            "expected NodeError::Data mentioning node config, got: {err:?}"
+        );
+
+        // `setup_integration_testing_with_config` + `init_from_env`
+        let (inputs, outputs, options) = make_io();
+        crate::integration_testing::setup_integration_testing_with_config(
+            inputs,
+            outputs,
+            options,
+            Some(cfg.clone()),
+        );
+        let (node, _events) = DoraNode::init_from_env().unwrap();
+        assert_eq!(node.user_config().unwrap(), Some(&cfg));
+        assert_eq!(
+            node.user_config_as::<MyConfig>().unwrap(),
+            Some(MyConfig {
+                kind: "shm_ring".into(),
+                rate_hz: f64::INFINITY,
+            })
+        );
     }
 
     /// Comfortably below any multi-second join/sleep budget so node-first Drop

@@ -121,6 +121,7 @@ fn check_dataflow_static_resolved(
 ) -> eyre::Result<()> {
     for node in nodes.values() {
         check_node_timing(node)?;
+        check_node_user_config_size(node)?;
     }
     // dataflow-level `health_check_interval` reaches `Duration::from_secs_f64`
     // in the same way (`binaries/daemon/src/lib.rs`). A zero interval must also
@@ -262,6 +263,43 @@ pub fn check_node_timing(node: &ResolvedNode) -> eyre::Result<()> {
         bail!(
             "dynamic node `{}` cannot specify `startup_timeout` (dynamic nodes connect out-of-band and are not managed by the startup watchdog)",
             node.id
+        );
+    }
+    Ok(())
+}
+
+/// Maximum serialized YAML size (in bytes) allowed for a single node's
+/// `config:` block.
+///
+/// Linux caps any single `NAME=value` environment entry at `MAX_ARG_STRLEN`
+/// (128 KiB). Keeping each node's `config:` within 64 KiB leaves room for the
+/// rest of the node's startup envelope and YAML quoting overhead, and fails
+/// fast with a clear message naming the node instead of `E2BIG` at spawn time.
+pub const MAX_NODE_USER_CONFIG_BYTES: usize = 64 * 1024;
+
+/// Reject a node whose `config:` block serializes to more than
+/// [`MAX_NODE_USER_CONFIG_BYTES`] bytes of YAML.
+///
+/// Called both by [`check_dataflow_static_resolved`] (`dora validate`) and by
+/// descriptor resolution (`dora start`, `dora node add/replace`), and again by
+/// the daemon at spawn time.
+pub fn check_node_user_config_size(node: &ResolvedNode) -> eyre::Result<()> {
+    let Some(config) = &node.config else {
+        return Ok(());
+    };
+    let yaml = config.to_yaml_text().with_context(|| {
+        format!(
+            "node `{}` has a `config:` block that could not be serialized to YAML",
+            node.id
+        )
+    })?;
+    if yaml.len() > MAX_NODE_USER_CONFIG_BYTES {
+        bail!(
+            "node `{}` has a `config:` block of {} bytes, exceeding the {}-byte limit; \
+             store large configurations in a file and pass its path instead",
+            node.id,
+            yaml.len(),
+            MAX_NODE_USER_CONFIG_BYTES
         );
     }
     Ok(())
@@ -610,27 +648,7 @@ fn parse_byte_size(s: &str) -> eyre::Result<u64> {
 }
 
 fn parse_log_level(s: &str) -> eyre::Result<dora_message::common::LogLevelOrStdout> {
-    match s.to_lowercase().as_str() {
-        "error" => Ok(dora_message::common::LogLevelOrStdout::LogLevel(
-            log::Level::Error,
-        )),
-        "warn" => Ok(dora_message::common::LogLevelOrStdout::LogLevel(
-            log::Level::Warn,
-        )),
-        "info" => Ok(dora_message::common::LogLevelOrStdout::LogLevel(
-            log::Level::Info,
-        )),
-        "debug" => Ok(dora_message::common::LogLevelOrStdout::LogLevel(
-            log::Level::Debug,
-        )),
-        "trace" => Ok(dora_message::common::LogLevelOrStdout::LogLevel(
-            log::Level::Trace,
-        )),
-        "stdout" => Ok(dora_message::common::LogLevelOrStdout::Stdout),
-        _ => bail!(
-            "invalid min_log_level: '{s}', expected one of: error, warn, info, debug, trace, stdout"
-        ),
-    }
+    s.parse().map_err(|e| eyre!("min_log_level: {e}"))
 }
 
 fn check_input(
@@ -1671,6 +1689,35 @@ nodes:
     #[test]
     fn runtime_node_with_one_operator_passes_the_operator_count_check() {
         check_runtime_operator_count(&runtime_node()).unwrap();
+    }
+
+    #[test]
+    fn node_user_config_size_accepts_within_limit_and_rejects_oversized() {
+        let small_yaml =
+            "nodes:\n  - id: ok_node\n    path: ./node\n    config:\n      rate_hz: 100\n";
+        let small: Descriptor = serde_yaml::from_str(small_yaml).unwrap();
+        check_dataflow_static(&small).unwrap();
+
+        let big_payload = "x".repeat(MAX_NODE_USER_CONFIG_BYTES + 128);
+        let big_yaml = format!(
+            "nodes:\n  - id: huge_node\n    path: ./node\n    config:\n      blob: {big_payload}\n"
+        );
+        let big: Descriptor = serde_yaml::from_str(&big_yaml).unwrap();
+
+        let resolve_err = big
+            .resolve_aliases_and_set_defaults()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            resolve_err.contains("huge_node") && resolve_err.contains("config:"),
+            "resolve error should name node and config limit: {resolve_err}"
+        );
+
+        let validate_err = check_dataflow_static(&big).unwrap_err().to_string();
+        assert!(
+            validate_err.contains("huge_node") && validate_err.contains("config:"),
+            "validate error should name node and config limit: {validate_err}"
+        );
     }
 
     fn custom_node() -> dora_message::descriptor::CustomNode {

@@ -377,6 +377,11 @@ fn generate_default_impls(create_cxx_bridge: bool) -> proc_macro2::TokenStream {
         pub struct ActionGoalIdBoxed {
             inner: Box<ActionGoalId>,
         }
+
+        // Package bridges use `U16String` only through an alias, and cxx
+        // implements `Vec<T>` only in the bridge that defines `T`, so a
+        // `wstring[]` field needs this explicit `Vec` here.
+        impl Vec<U16String> {}
     };
     let cxx_ros2_impl = quote! {
         pub struct Ros2Context{
@@ -939,6 +944,15 @@ mod tests {
         assert!(generated.contains("ZenohHumble"));
         assert!(generated.contains("ZenohRep2016"));
         assert!(generated.contains("dora_ros2_bridge :: transport :: Context"));
+    }
+
+    // Without the explicit `Vec<U16String>` in the bridge that defines
+    // `U16String`, a `wstring[]` field anywhere broke the whole C++ build.
+    #[test]
+    fn the_cxx_bridge_implements_vec_of_u16string() {
+        let vec_impl = "impl Vec < U16String > { }";
+        assert!(generate_default_impls(true).to_string().contains(vec_impl));
+        assert!(!generate_default_impls(false).to_string().contains(vec_impl));
     }
 
     #[test]

@@ -306,8 +306,8 @@ jobs:
           path: release-assets/
       - name: Copy install scripts to release assets
         run: |
-          cp install.sh release-assets/dora-cli-installer.sh
-          cp install.ps1 release-assets/dora-cli-installer.ps1
+          cp scripts/install.sh release-assets/dora-cli-installer.sh
+          cp scripts/install.ps1 release-assets/dora-cli-installer.ps1
       - name: Generate changelog
         uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4.9.1
         id: cliff

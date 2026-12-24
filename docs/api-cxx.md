@@ -98,7 +98,7 @@ DoraEventType event_type(const rust::Box<DoraEvent>& event);
 DoraInput event_as_input(rust::Box<DoraEvent> event);
 
 // Downcast to an Arrow FFI input (writes Arrow C Data Interface structs).
-// out_array and out_schema must point to valid ArrowArray / ArrowSchema structs.
+// Consumes the event. See "Arrow input contract" below for the pointer rules.
 // Returns DoraResult with empty error on success.
 DoraResult event_as_arrow_input(
     rust::Box<DoraEvent> event,
@@ -110,7 +110,32 @@ ArrowInputInfo event_as_arrow_input_with_info(
     rust::Box<DoraEvent> event,
     uint8_t* out_array,
     uint8_t* out_schema);
+```
 
+#### Arrow input contract
+
+`event_as_arrow_input` and `event_as_arrow_input_with_info` export the input's
+Arrow data into two Arrow C Data Interface structs supplied by the caller:
+
+- `out_array` must point to writable storage for one `struct ArrowArray`, and
+  `out_schema` to writable storage for one `struct ArrowSchema`, each aligned
+  to `alignof(struct ArrowArray)` / `alignof(struct ArrowSchema)` (8 bytes on
+  common 64-bit targets). The `uint8_t*` parameter type hides this
+  requirement; a misaligned pointer is undefined behavior. The two must not
+  overlap.
+- The storage may be uninitialized. On success its previous contents are
+  **overwritten without calling `release`**, so passing a struct that still
+  owns data (one whose `release` is non-NULL) leaks that data. Release or
+  move it first.
+- On success (empty `error`), the caller owns both exported structs and must
+  eventually release them, for example by handing them to
+  `arrow::ImportArray`, or by calling their `release` callbacks. The exported
+  buffers stay valid after the event is gone.
+- On failure (not an input event, a NULL pointer, or an export error) the
+  storage is left untouched and nothing needs to be released.
+- In every case the `rust::Box<DoraEvent>` is consumed.
+
+```cpp
 // Downcast to a NodeFailed payload. Throws if the event is not NodeFailed.
 DoraNodeFailed event_as_node_failed(rust::Box<DoraEvent> event);
 
@@ -232,7 +257,9 @@ DoraResult send_output_with_metadata(
 
 #### send_arrow_output
 
-Send an Arrow array via the C Data Interface. The pointers must reference valid `ArrowArray` and `ArrowSchema` structs. Ownership of the Arrow data transfers to Rust on success.
+Send an Arrow array via the C Data Interface. `array_ptr` and `schema_ptr` must point to an initialized, valid `struct ArrowArray` / `struct ArrowSchema` pair describing the same array (for example from `arrow::ExportArray`), aligned to `alignof(struct ArrowArray)` / `alignof(struct ArrowSchema)` (8 bytes on common 64-bit targets) and readable and writable. The two must not overlap. The array contents are not fully validated on import, so malformed buffers (bad offsets, invalid UTF-8) are undefined behavior.
+
+Ownership: unless one of the pointers is NULL, Rust takes ownership of **both** structs on **every** path, including when an error is returned. Before any other check, both structs are moved out and the caller's copies are zeroed (so their `release` is NULL). After the call, do not release them, and do not keep a bitwise copy to release after a failure, as that would double-free. An already-released struct (`release == NULL`), such as one resent after a failed call, is rejected with an error; the other struct of the pair is still consumed and released. If either pointer is NULL, an error is returned and neither struct is touched, so the caller still owns them. `send_arrow_service_request` follows the same rules.
 
 ```cpp
 DoraResult send_arrow_output(
@@ -845,6 +872,6 @@ cmake --build .
 - All Rust opaque types (`Events`, `OutputSender`, `DoraEvent`, `Metadata`, `MergedEvents`, `MergedDoraEvent`) are accessed through `rust::Box<T>`.
 - `rust::String`, `rust::Vec<T>`, and `rust::Slice<const T>` are CXX bridge types that interoperate with their C++ standard library counterparts. See the [CXX type reference](https://cxx.rs/binding/box.html).
 - Functions that return `Result<T>` in Rust throw C++ exceptions on the error path.
-- Arrow FFI functions (`event_as_arrow_input`, `send_arrow_output`) are `unsafe` on the Rust side. The caller must pass valid pointers to `ArrowArray` / `ArrowSchema` structs cast to `uint8_t*`.
+- Arrow FFI functions (`event_as_arrow_input*`, `send_arrow_output`, `send_arrow_service_request`) are `unsafe` on the Rust side. The caller passes pointers to `ArrowArray` / `ArrowSchema` structs cast to `uint8_t*`; they must keep the structs' natural alignment. See [Arrow input contract](#arrow-input-contract) and [send_arrow_output](#send_arrow_output) for the ownership rules.
 - The node library is a static archive (`staticlib`). Link it into your executable with `-ldora_node_api_cxx`.
 - The operator library is also a static archive. Link it into your shared library with `-ldora_operator_api_cxx`.

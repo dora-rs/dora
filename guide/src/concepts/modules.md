@@ -247,7 +247,7 @@ This checks:
 - Every declared output is produced by some inner node (counting `operator:`/`operators:` and legacy `custom:` outputs)
 - No duplicate node IDs
 - Internal wiring is consistent
-- Nested module files exist, are relative paths, are acyclic, and stay within the nesting depth limit
+- Nested module files exist, are acyclic, and stay within the nesting depth limit
 
 Every check above runs recursively: a nested module file is validated in full,
 not just read for its declared outputs.
@@ -294,20 +294,25 @@ binaries and clients can continue reading them.
 
 Two consequences worth knowing:
 
-- A resolved path that escapes the dataflow directory is rejected. A module
-  cannot reach a sibling project via `python: ../shared/op.py`, and the
-  `../../target/debug/<bin>` idiom used by the example dataflows cannot be
-  used from inside a module.
+- A resolved relative path that traverses outside the dataflow directory
+  (for example, `python: ../shared/op.py` or `../../target/debug/<bin>`) is
+  rewritten to remain relative to the dataflow directory using `..` segments.
+  Resolution is lexical: if the module file or its directory is a symlink,
+  inner paths resolve next to the link, not next to its target. `$MODULE_DIR`
+  is the directory of the target. Inside a module referenced by an absolute
+  path, and any module it nests, resolved paths stay absolute instead.
 - `build:` commands still run with the **dataflow** directory as their working
   directory. An artifact a build produces must therefore be referenced from
   where the build put it, which is not the module directory --- so
   `build: cargo build -p my-op` paired with `shared-library: target/debug/my-op`
   inside a module resolves to `modules/target/debug/my-op` and will not be
-  found. Use an absolute path or keep such nodes in the top-level dataflow.
+  found. Point at the build's output instead (`../target/debug/my-op` from a
+  module in `modules/`).
 
 ## Security
 
-- **Path confinement**: Module file paths must resolve with lexical containment in the project root, plus physical containment in the root or in the target of an in-tree symlink. Absolute paths and directory traversal (`../`) that escape these boundaries are rejected.
+- **No path confinement**: Module paths are not confined, just like a node's `path:`, which can already run any executable. Treat a module file like any other code you run.
+- **Symlinks**: A `..` after a symlink in a `module:` path is rejected when it names a different file than the path as written. Inner paths resolve lexically, next to the link.
 - **File size limit**: Module files are capped at 1 MB.
 - **Depth limit**: Recursive nesting is capped at 8 levels.
 - **Param key validation**: Parameter keys must be alphanumeric with underscores only.

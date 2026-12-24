@@ -2983,9 +2983,8 @@ async fn data_bytes_returned_with_and_without_local_receivers() {
     let sender: NodeId = "sender".to_string().into();
     let output: DataId = "output".to_string().into();
 
-    // Without local receivers the data Arc is uniquely owned; the payload
-    // is moved out (no copy) but must still be returned for the remote
-    // forwarding path.
+    // Without local receivers the payload must still be returned for the
+    // remote forwarding path.
     let mut df = test_dataflow();
     let metadata = metadata::Metadata::new(clock.new_timestamp());
     let data = DataMessage::Vec(AVec::from_slice(128, &payload));
@@ -3002,10 +3001,10 @@ async fn data_bytes_returned_with_and_without_local_receivers() {
     )
     .await
     .unwrap();
-    assert_eq!(result.as_deref(), Some(&payload[..]));
+    assert_eq!(payload_bytes(result.as_deref()), Some(&payload[..]));
 
-    // With a local receiver holding a reference, the bytes are cloned and
-    // must match the payload delivered to the receiver.
+    // With a local receiver holding a reference, the remote path gets the
+    // very payload the receiver was handed, not a copy of it.
     let mut df = test_dataflow();
     let receiver: NodeId = "receiver".to_string().into();
     let input: DataId = "input".to_string().into();
@@ -3030,10 +3029,21 @@ async fn data_bytes_returned_with_and_without_local_receivers() {
     )
     .await
     .unwrap();
-    assert_eq!(result.as_deref(), Some(&payload[..]));
+    assert_eq!(payload_bytes(result.as_deref()), Some(&payload[..]));
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 1);
-    assert!(matches_event(&events[0], "Input"));
+    let NodeEvent::Input {
+        data: Some(delivered),
+        ..
+    } = &events[0]
+    else {
+        panic!("expected an Input with data, got {:?}", events[0]);
+    };
+    assert!(Arc::ptr_eq(delivered, result.as_ref().unwrap()));
+}
+
+fn payload_bytes(data: Option<&DataMessage>) -> Option<&[u8]> {
+    data.map(|DataMessage::Vec(v)| v.as_slice())
 }
 
 /// A `--debug` dataflow, as `send_out` sees it: a daemon running one
@@ -4910,4 +4920,59 @@ async fn output_closed_waits_for_a_full_publish_queue() {
         matches!(event.inner, InterDaemonEvent::OutputClosed { output_id: ref o, .. } if *o == output_id.1),
         "unexpected event"
     );
+}
+
+/// Dynamic nodes receive only their own `config:` block as YAML text in
+/// `DynamicNodeConfigReplyV2` (`NodeConfigV2::user_config`), so YAML-native
+/// constructs (`.inf`, `.nan`, tags, numeric keys) survive the JSON handshake
+/// untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn dynamic_node_handshake_delivers_per_node_user_config_yaml() {
+    use crate::local_listener::DynamicNodeEventWrapper;
+    use dora_message::descriptor::NodeUserConfig;
+    use dora_message::dynamic_node::DynamicNodeConfigReplyV2;
+    use dora_message::node_to_daemon::DynamicNodeEvent;
+
+    let (sender, _sent) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = daemon_reporting_to(sender, Arc::new(HLC::default())).await;
+    let df_id = Uuid::new_v4();
+    let node_id = NodeId::from("dyn_bridge".to_string());
+    let rich =
+        NodeUserConfig::from_yaml_text("{ gain: .nan, limit: -.inf, tagged: !secret abc, 1: k }")
+            .unwrap();
+    let yaml_text = rich.to_yaml_text().unwrap();
+
+    let mut running = test_running_node();
+    running.node_config.node_id = node_id.clone();
+    running.node_config.dynamic = true;
+    running.node_config.user_config = Some(yaml_text);
+
+    let mut dataflow = test_dataflow();
+    dataflow.running_nodes.insert(node_id.clone(), running);
+    daemon.running.insert(df_id, dataflow);
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    daemon
+        .handle_dynamic_node_event(DynamicNodeEventWrapper {
+            event: DynamicNodeEvent::NodeConfig {
+                node_id: node_id.clone(),
+            },
+            reply_tx,
+        })
+        .await
+        .unwrap();
+
+    let reply = reply_rx.await.unwrap().expect("reply");
+    let raw = serde_json::to_vec(&reply).unwrap();
+    let decoded: DynamicNodeConfigReplyV2 = serde_json::from_slice(&raw).unwrap();
+    let DynamicNodeConfigReplyV2::NodeConfig {
+        result: Ok(node_config),
+        ..
+    } = decoded
+    else {
+        panic!("expected Ok v2 reply, got {decoded:?}");
+    };
+    let parsed =
+        NodeUserConfig::from_yaml_text(node_config.user_config.as_deref().unwrap()).unwrap();
+    assert_eq!(parsed, rich);
 }

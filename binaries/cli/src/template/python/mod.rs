@@ -173,3 +173,17 @@ fn create_dataflow(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::PYPROJECT_TOML;
+
+    /// setuptools deprecated the `license = { text = ... }` table and stops
+    /// building projects that use it after 2027-02-18; it wants an SPDX string.
+    #[test]
+    fn node_template_license_is_an_spdx_string() {
+        let pyproject: toml::Table = PYPROJECT_TOML.parse().expect("valid TOML");
+        let license = &pyproject["project"]["license"];
+        assert_eq!(license.as_str(), Some("MIT"), "got {license:?}");
+    }
+}

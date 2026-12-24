@@ -22,7 +22,7 @@ set -euo pipefail
 cd "$(mktemp -d)"
 
 # Report the pair the image shipped, and then use it exactly as shipped.
-# `dora-rs-cli` depends on `dora-rs >= 0.3.9` -- an open range resolved at build
+# `dora-rs-cli` depends on `dora-rs >= 1.0.0` -- an open range resolved at build
 # time, so the CLI and the Python bindings can come from different releases.
 # Deliberately not pinned or reinstalled here: what a user gets is the whole
 # subject of a deployment smoke, and the 1.x guarantee says the pair has to

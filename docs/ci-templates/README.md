@@ -8,7 +8,7 @@ Copy the workflow file(s) you need into your project's `.github/workflows/` dire
 
 ```bash
 mkdir -p .github/workflows
-cp ci-templates/rust-node-ci.yml .github/workflows/
+cp docs/ci-templates/rust-node-ci.yml .github/workflows/
 ```
 
 ## Available Templates

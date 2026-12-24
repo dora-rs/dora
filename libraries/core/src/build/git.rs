@@ -606,7 +606,7 @@ async fn cleanup_failed_clone(logger: &mut impl BuildLogger, dir: &Path) {
 
 /// A unique temp path (a sibling of `target`) that a write arm clones, copies,
 /// or renames into before atomically promoting it (see `promote_clone`). The
-/// name is `.<target-basename>.partial-<pid>-<counter>`: it sits alongside
+/// name is `.<basename-prefix>.partial-<pid>-<counter>`: it sits alongside
 /// `target` so the promoting rename stays on one filesystem, begins with a dot
 /// so it's visually distinct from real clone dirs, and can never collide with a
 /// sibling commit-hash dir. The `pid` keeps it distinct across processes sharing
@@ -614,6 +614,13 @@ async fn cleanup_failed_clone(logger: &mut impl BuildLogger, dir: &Path) {
 /// same commit apart. That uniqueness (rather than a fixed `.partial` name) is
 /// what keeps this cross-process safe -- no build ever writes into, or reclaims,
 /// another live build's temp dir.
+///
+/// The basename is cut so that the temp name is as long as the target name.
+/// On Windows, libgit2 refuses to open a repo whose path is too long (#4689). A
+/// longer temp name would reject clones that fit at `target`. A shorter one
+/// would allow clones that can no longer be opened after the promoting rename.
+/// The name keeps at least 8 characters of the basename, so it is longer than
+/// the target name for an abbreviated commit hash.
 fn partial_clone_path(target: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -622,7 +629,9 @@ fn partial_clone_path(target: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy())
         .unwrap_or_default();
-    target.with_file_name(format!(".{name}.partial-{pid}-{n}"))
+    let suffix = format!(".partial-{pid}-{n}");
+    let prefix_len = name.len().saturating_sub(1 + suffix.len()).max(8);
+    target.with_file_name(format!(".{name:.prefix_len$}{suffix}"))
 }
 
 /// Atomically move a fully-prepared clone from `tmp` into `target`, so `target`
@@ -1436,22 +1445,16 @@ mod tests {
         checkout_tree(&repository, &head_commit.to_string()).unwrap();
     }
 
-    // The prefix `partial_clone_path` gives a target's temp siblings, recomputed
-    // independently so a drift in the naming scheme trips the assertions below.
-    fn partial_prefix(target: &Path) -> String {
-        format!(
-            ".{}.partial-",
-            target.file_name().unwrap().to_string_lossy()
-        )
+    fn is_partial_name(name: &str) -> bool {
+        name.starts_with('.') && name.contains(".partial-")
     }
 
-    // True if any temp sibling for `target` survives in its parent dir.
+    // Whether a clone into `target` left a temp dir next to it.
     fn has_partial_leftover(target: &Path) -> bool {
-        let prefix = partial_prefix(target);
         std::fs::read_dir(target.parent().unwrap())
             .unwrap()
-            .filter_map(|e| e.ok())
-            .any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .filter_map(Result::ok)
+            .any(|e| is_partial_name(&e.file_name().to_string_lossy()))
     }
 
     // Clone `origin` into `dest` so `dest` carries an `origin` remote that
@@ -1472,7 +1475,7 @@ mod tests {
     }
 
     // A partial-clone temp path is a sibling of the target (not the target
-    // itself), carries the target's basename, and every call is unique -- so it
+    // itself), is recognizable by its name, and every call is unique -- so it
     // is never picked up by `clone_dir_ready`/Reuse and never collides with a
     // concurrent clone of the same commit.
     #[test]
@@ -1485,7 +1488,29 @@ mod tests {
         assert_ne!(p1, p2, "each call must produce a distinct temp path");
         assert_eq!(p1.parent(), target.parent(), "temp must be a sibling");
         let name = p1.file_name().unwrap().to_string_lossy();
-        assert!(name.starts_with(&partial_prefix(&target)));
+        assert!(is_partial_name(&name), "{name}");
+    }
+
+    // See `partial_clone_path` for why the lengths must match (#4689).
+    #[test]
+    fn partial_clone_path_is_as_long_as_the_target() {
+        for hash_len in [40, 64] {
+            let target = Path::new("/base/localhost/org/repo").join("a".repeat(hash_len));
+            let tmp = partial_clone_path(&target);
+            assert_eq!(tmp.as_os_str().len(), target.as_os_str().len(), "{tmp:?}");
+        }
+    }
+
+    // An abbreviated commit hash is too short to hold the unique suffix. The
+    // name must still contain the suffix and tell different commits apart.
+    #[test]
+    fn partial_clone_path_stays_unique_for_a_short_commit_hash() {
+        let target = Path::new("/base/localhost/org/repo/abcd");
+        let p1 = partial_clone_path(target);
+        let p2 = partial_clone_path(target);
+        assert_ne!(p1, p2);
+        let name = p1.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with(".abcd.partial-"), "{name}");
     }
 
     // `promote_clone` moves the temp dir onto an absent target with a single
@@ -1762,7 +1787,9 @@ mod tests {
         use dora_message::common::GitSource;
 
         let base = tempfile::tempdir().unwrap();
-        let origin = base.path().join("origin");
+        // The clone path contains the temp dir twice, so keep the names short to
+        // stay below libgit2's path limit on Windows (#4689).
+        let origin = base.path().join("o");
         let prev_commit = init_repo_with_commit(&origin);
         let commit_a = commit_on_branch(&origin, "a", b"a");
         let commit_b = commit_on_branch(&origin, "b", b"b");

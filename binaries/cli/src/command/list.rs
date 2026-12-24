@@ -73,6 +73,7 @@ struct OutputEntry {
     status: DataflowStatus,
     nodes: usize,
     cpu: f64,
+    /// Total memory of the dataflow's nodes, in decimal GB.
     memory: f64,
 }
 
@@ -122,11 +123,7 @@ fn list(
                 (
                     m.node_count,
                     if m.total_cpu >= 0.1 { m.total_cpu } else { 0.0 },
-                    if m.total_memory_mb >= 0.1 {
-                        m.total_memory_mb / 1024.0
-                    } else {
-                        0.0
-                    },
+                    memory_gb_from_mb(m.total_memory_mb),
                 )
             } else {
                 (0, 0.0, 0.0)
@@ -225,14 +222,43 @@ fn list(
     Ok(())
 }
 
+/// Decimal megabytes per gigabyte. The coordinator reports node memory in
+/// decimal megabytes (`bytes / 1000 / 1000`), so converting with 1024 here
+/// would produce a value that is neither GB nor GiB.
+const MB_PER_GB: f64 = 1000.0;
+
+/// Convert summed node memory to GB, treating sub-0.1 MB noise as zero.
+fn memory_gb_from_mb(mb: f64) -> f64 {
+    if mb >= 0.1 { mb / MB_PER_GB } else { 0.0 }
+}
+
 /// Format a memory value (in GB) with auto-selected unit.
 fn format_memory_gb(gb: f64) -> String {
-    let mb = gb * 1024.0;
+    let mb = gb * MB_PER_GB;
     if mb < 1.0 {
         format!("{:.1} MB", mb)
     } else if gb < 1.0 {
         format!("{:.0} MB", mb)
     } else {
         format!("{:.1} GB", gb)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_memory_gb_uses_decimal_units() {
+        // 6 000 decimal MB (two nodes `dora node list` shows as 3000 MB)
+        // is 6.0 GB, not 5.9.
+        let show = |mb| format_memory_gb(memory_gb_from_mb(mb));
+        assert_eq!(show(6000.0), "6.0 GB");
+        assert_eq!(show(999.0), "999 MB");
+        // The GB unit starts at 1000 MB, not 1024.
+        assert_eq!(show(1000.0), "1.0 GB");
+        assert_eq!(show(1023.0), "1.0 GB");
+        assert_eq!(show(0.5), "0.5 MB");
+        assert_eq!(show(0.05), "0.0 MB");
     }
 }

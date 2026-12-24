@@ -69,8 +69,10 @@ jobs:
           elif [[ "$COMMENT_BODY" =~ ^@dora-bot\ unassign\ @?([a-zA-Z0-9_-]+)$ && "${BASH_REMATCH[1]}" != "me" ]]; then
             TARGET_USER="${BASH_REMATCH[1]}"
 
-            # Checking that the comment author has proper permissions
-            if [[ "$AUTHOR_ASSOCIATION" == "NONE" || "$AUTHOR_ASSOCIATION" == "CONTRIBUTOR" ]]; then
+            # Checking that the comment author has proper permissions. An allowlist,
+            # since GitHub has more associations for outsiders than NONE and
+            # CONTRIBUTOR (FIRST_TIMER, FIRST_TIME_CONTRIBUTOR, MANNEQUIN).
+            if [[ "$AUTHOR_ASSOCIATION" != "OWNER" && "$AUTHOR_ASSOCIATION" != "MEMBER" && "$AUTHOR_ASSOCIATION" != "COLLABORATOR" ]]; then
               echo "Unauthorized unassign command by $COMMENT_AUTHOR. Only maintainers or collaborators may unassign others."
               exit 1
             fi

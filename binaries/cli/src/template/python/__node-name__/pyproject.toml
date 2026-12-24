@@ -3,11 +3,11 @@ name = "__node-name__"
 version = "0.0.0"
 authors = [{ name = "Your Name", email = "email@email.com" }]
 description = "Node Name"
-license = { text = "MIT" }
+license = "MIT"
 readme = "README.md"
 requires-python = ">=3.11"
 
-dependencies = ["dora-rs >= 0.2.0"]
+dependencies = ["dora-rs >= 1.0.0"]
 
 [dependency-groups]
 dev = ["pytest >=8.1.1", "ruff >=0.9.1"]
