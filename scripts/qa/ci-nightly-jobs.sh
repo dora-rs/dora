@@ -11,7 +11,7 @@
 # `cargo test -p dora-examples --test example-smoke` (run by qa-nightly's
 # example-smoke step)
 # covers 4 of them (smoke-suite + log-sinks + service-action + streaming).
-# This script covers 22 of the rest -- hub-smoke has
+# This script covers 23 of the rest -- hub-smoke has
 # no entry here, and one local cli-tests run covers both cli-tests halves -- with
 # platform-aware dispatch -- on macOS dev machines it runs the macOS subset,
 # on Linux it runs the Linux subset, etc. (#1716).
@@ -33,6 +33,8 @@
 #   - daemon-reconnect-smoke    Linux-only. SIGSTOP+watchdog+SIGCONT reconnect (#254).
 #   - multi-daemon-late-subscriber  node added after startup on a 2-daemon
 #                                   dataflow is answered, not parked (#2999).
+#   - topic-relay-stress        Linux-only. Short run of the topic relay stress
+#                               test, for its assertions only (#4578).
 #   - state-reconstruction-smoke Running -> Recovering on coord restart (#255, partial).
 #
 #   Moved from ci.yml in #1716 (now only run in nightly):
@@ -137,7 +139,7 @@ assert_clean_dataflow_run() {
 
 known_job() {
   case "$1" in
-    record-replay|cluster-smoke|cluster-e2e|cluster-record-replay|topic-and-top-smoke|cpu-affinity-smoke|redb-backend-smoke|daemon-reconnect-smoke|state-reconstruction-smoke|multi-daemon-late-subscriber|test-cross-platform|examples|cli-tests|bench-example|msrv|cross-check|ros2-bridge|ros2-zenoh-humble|ros2-zenoh-kilted|ros2-dds-humble|ros2-dds-kilted|kani-proofs)
+    record-replay|cluster-smoke|cluster-e2e|cluster-record-replay|topic-and-top-smoke|cpu-affinity-smoke|redb-backend-smoke|daemon-reconnect-smoke|state-reconstruction-smoke|multi-daemon-late-subscriber|topic-relay-stress|test-cross-platform|examples|cli-tests|bench-example|msrv|cross-check|ros2-bridge|ros2-zenoh-humble|ros2-zenoh-kilted|ros2-dds-humble|ros2-dds-kilted|kani-proofs)
       return 0
       ;;
     *)
@@ -164,6 +166,7 @@ Supported jobs:
   daemon-reconnect-smoke
   state-reconstruction-smoke
   multi-daemon-late-subscriber
+  topic-relay-stress
   test-cross-platform
   examples
   cli-tests
@@ -1589,13 +1592,26 @@ job_multi_daemon_late_subscriber() {
     SKIPPED+=("multi-daemon-late-subscriber: non-Linux ($OS)")
     return 0
   fi
-  local failed=0
-  timeout 2400s cargo test -p dora-examples --test multi-daemon-e2e -- --test-threads=1 || failed=1
-  # The short topic relay stress run, for its assertions only.
+  timeout 2400s cargo test -p dora-examples --test multi-daemon-e2e -- --test-threads=1
+}
+
+# ---------------------------------------------------------------------------
+# Job: topic-relay-stress
+#
+# Mirrors the `topic-relay-stress` job in nightly.yml: a short run of the topic
+# relay stress test, for its assertions only. It spawns its own coordinator and
+# daemons on free ports.
+# ---------------------------------------------------------------------------
+job_topic_relay_stress() {
+  # Linux-only, like the GHA job (see job_multi_daemon_late_subscriber).
+  if [ "$OS" != "Linux" ]; then
+    echo "SKIP: topic-relay-stress runs on Linux in nightly CI"
+    SKIPPED+=("topic-relay-stress: non-Linux ($OS)")
+    return 0
+  fi
   DORA_STRESS_PROFILE=debug DORA_STRESS_PHASE_SECS=5 DORA_STRESS_TICK_MS=100 \
     timeout 2400s cargo test -p dora-examples --test topic-relay-stress-e2e -- \
-    --include-ignored --nocapture --test-threads=1 || failed=1
-  return "$failed"
+    --include-ignored --nocapture --test-threads=1
 }
 
 # -----------------------------------------------------------------------------
@@ -2165,6 +2181,7 @@ run_job "redb-backend-smoke"        job_redb_backend
 run_job "daemon-reconnect-smoke"    job_daemon_reconnect
 run_job "state-reconstruction-smoke" job_state_reconstruction
 run_job "multi-daemon-late-subscriber" job_multi_daemon_late_subscriber
+run_job "topic-relay-stress"        job_topic_relay_stress
 run_job "test-cross-platform"       job_test_cross_platform
 run_job "examples"                  job_examples
 run_job "cli-tests"                 job_cli_tests

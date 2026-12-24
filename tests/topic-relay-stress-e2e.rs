@@ -423,11 +423,14 @@ fn dataflow_yaml(tmp: &Path, daemons: usize, payload_bytes: usize, tick_ms: u64)
 
 /// The samples of one phase: round trips in milliseconds, and when each
 /// daemon's heartbeats reached the coordinator.
-#[derive(Default)]
 struct Samples {
+    /// When the sampling started. The first sample's ages reach back before
+    /// it, by up to a heartbeat interval.
+    started: Instant,
     machines_rtt: Vec<f64>,
     list_rtt: Vec<f64>,
-    /// Each daemon's heartbeat arrivals, oldest first.
+    /// Each daemon's heartbeat arrivals, oldest first. The first one is
+    /// usually from before `started` (see [`heartbeat_delays`]).
     heartbeats: BTreeMap<String, Vec<HeartbeatArrival>>,
     /// Each daemon's heartbeat age in the last sample.
     last_age: BTreeMap<String, u64>,
@@ -443,6 +446,16 @@ struct HeartbeatArrival {
 }
 
 impl Samples {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            machines_rtt: Vec::new(),
+            list_rtt: Vec::new(),
+            heartbeats: BTreeMap::new(),
+            last_age: BTreeMap::new(),
+        }
+    }
+
     fn push(&mut self, sample: Sample) {
         self.machines_rtt.push(sample.machines_rtt);
         self.list_rtt.push(sample.list_rtt);
@@ -469,8 +482,8 @@ impl Samples {
     }
 }
 
-/// How late each heartbeat of the idle and the loaded phase reached the
-/// coordinator, in ms.
+/// How late each heartbeat that arrived during the sampling of the idle and the
+/// loaded phase reached the coordinator, in ms.
 ///
 /// A daemon sends a heartbeat on a fixed 5 s schedule (a `tokio` interval,
 /// which keeps its schedule when a tick is late), and the coordinator's age
@@ -480,6 +493,11 @@ impl Samples {
 /// schedule, of both phases, is the best estimate of the schedule itself. Both
 /// phases are measured from it, which puts them on the same footing: a delay
 /// is never negative, and includes whatever even the fastest heartbeat took.
+///
+/// A phase's first sample also sees the heartbeat before the sampling, which
+/// may have arrived during `dora start` or before there were any subscribers.
+/// It says nothing about the phase, so its delay is left out, but it is on the
+/// same schedule and still helps to find it.
 ///
 /// A loaded heartbeat almost a whole interval late (see `tolerance`) can't be
 /// told from one that came slightly before the idle ones, and one later than
@@ -516,8 +534,15 @@ fn heartbeat_delays(idle: &Samples, loaded: &Samples) -> (Vec<f64>, Vec<f64>) {
             .map(after_idle_earliest)
             .fold(f64::INFINITY, f64::min);
         let delay = |arrival: &HeartbeatArrival| after_idle_earliest(arrival) - earliest;
-        idle_delays.extend(idle_arrivals.iter().map(delay));
-        loaded_delays.extend(loaded_arrivals.iter().map(delay));
+        let sampled = |arrivals: &[HeartbeatArrival], started: Instant| -> Vec<f64> {
+            arrivals
+                .iter()
+                .filter(|arrival| arrival.at >= started)
+                .map(delay)
+                .collect()
+        };
+        idle_delays.extend(sampled(idle_arrivals, idle.started));
+        loaded_delays.extend(sampled(loaded_arrivals, loaded.started));
     }
     (idle_delays, loaded_delays)
 }
@@ -612,6 +637,7 @@ fn sample_control_plane(
 fn collect_samples(deployment: &Deployment, duration: Duration) -> Samples {
     let addr = deployment.coordinator_addr();
     let daemons = deployment.daemons;
+    let mut samples = Samples::new(Instant::now());
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let sampler = std::thread::spawn({
@@ -619,7 +645,6 @@ fn collect_samples(deployment: &Deployment, duration: Duration) -> Samples {
         move || sample_control_plane(addr, daemons, stop, tx)
     });
 
-    let mut samples = Samples::default();
     let deadline = Instant::now() + duration;
     loop {
         if Instant::now() >= deadline {
@@ -672,7 +697,7 @@ struct Phase {
     /// left out, as the sources end somewhere in it.
     before_stop: Duration,
     sent_before_stop: u64,
-    /// How late each heartbeat reached the coordinator, in ms. Needs the
+    /// How late each heartbeat sampled reached the coordinator, in ms. Needs the
     /// heartbeats of both phases to find their schedule, so set once both ran.
     heartbeat_delay: Vec<f64>,
 }
@@ -1025,7 +1050,7 @@ fn heartbeat_arrivals_come_from_the_fastest_sample() {
         list_rtt: 1.0,
         heartbeat_ages: vec![("M0".to_owned(), age)],
     };
-    let mut samples = Samples::default();
+    let mut samples = Samples::new(base);
     // Two samples of the heartbeat that arrived at 1000 ms, the second one
     // faster and a millisecond more exact.
     samples.push(sample(1500, 4.0, 499));
@@ -1039,7 +1064,8 @@ fn heartbeat_arrivals_come_from_the_fastest_sample() {
     assert_eq!(arrivals, [1000.0, 6010.0]);
 }
 
-/// Samples in which `M0`'s heartbeats arrived at these times after `base`.
+/// Samples from `base` on in which `M0`'s heartbeats arrived at these times
+/// after it.
 fn heartbeats_at(base: Instant, arrivals_ms: &[u64]) -> Samples {
     Samples {
         heartbeats: BTreeMap::from([(
@@ -1052,7 +1078,7 @@ fn heartbeats_at(base: Instant, arrivals_ms: &[u64]) -> Samples {
                 })
                 .collect(),
         )]),
-        ..Samples::default()
+        ..Samples::new(base)
     }
 }
 
@@ -1084,6 +1110,34 @@ fn heartbeat_schedule_is_anchored_on_the_earliest_arrival_of_both_phases() {
 }
 
 #[test]
+fn heartbeats_from_before_the_sampling_only_help_find_the_schedule() {
+    let base = Instant::now();
+    let at = |ms: u64| base + Duration::from_millis(ms);
+    // Samples from `started_ms` on, each taken at a time with a heartbeat age.
+    let samples = |started_ms: u64, ages: &[(u64, u64)]| {
+        let mut samples = Samples::new(at(started_ms));
+        for &(taken_at_ms, age) in ages {
+            samples.push(Sample {
+                taken_at: at(taken_at_ms),
+                machines_rtt: 1.0,
+                list_rtt: 1.0,
+                heartbeat_ages: vec![("M0".to_owned(), age)],
+            });
+        }
+        samples
+    };
+    // On a schedule of k * 5 s. The first idle sample sees a heartbeat that
+    // `dora start` held up by 110 ms, the next one a heartbeat 2 ms late.
+    let idle = samples(3000, &[(3100, 2990), (5102, 100)]);
+    // The first loaded sample sees one from before the load, right on time,
+    // the next one a heartbeat 30 ms late.
+    let loaded = samples(14000, &[(14100, 4100), (15130, 100)]);
+    // Neither early one is reported, but the delays are measured from the one
+    // that was on time.
+    assert_eq!(heartbeat_delays(&idle, &loaded), (vec![2.0], vec![30.0]));
+}
+
+#[test]
 fn a_source_shortfall_is_told_from_the_window_ends() {
     let offered = offered_frames(3, Duration::from_secs(18), 20);
     assert_eq!(offered, 2700);
@@ -1097,7 +1151,7 @@ fn a_source_shortfall_is_told_from_the_window_ends() {
 fn unaccounted_frames_are_what_no_count_explains() {
     let loaded = Phase {
         name: "loaded",
-        samples: Samples::default(),
+        samples: Samples::new(Instant::now()),
         stop: Duration::ZERO,
         received: vec![60, 55],
         client_dropped: vec![0, 5],
