@@ -791,13 +791,8 @@ impl Ros2Node {
                     &type_name,
                     &TypeDescriptionResolver::from_ament_prefix_path(),
                 )?;
-                let key = DataKey::new(node.domain(), service_name, &identity)?;
-                let token = TopicToken {
-                    name: service_name.into(),
-                    type_name: identity.dds_name.clone(),
-                    type_hash: identity.key_hash_component(),
-                    qos: ZenohQosMapping::from_ros_qos(&neutral_qos).to_string(),
-                };
+                let (key, token) =
+                    zenoh_service_endpoint(node.domain(), service_name, &identity, &neutral_qos)?;
                 let client = futures::executor::block_on(NodeServiceClient::declare(
                     node,
                     key.as_str(),
@@ -911,13 +906,8 @@ impl Ros2Node {
                     &type_name,
                     &TypeDescriptionResolver::from_ament_prefix_path(),
                 )?;
-                let key = DataKey::new(node.domain(), service_name, &identity)?;
-                let token = TopicToken {
-                    name: service_name.into(),
-                    type_name: identity.dds_name.clone(),
-                    type_hash: identity.key_hash_component(),
-                    qos: ZenohQosMapping::from_ros_qos(&neutral_qos).to_string(),
-                };
+                let (key, token) =
+                    zenoh_service_endpoint(node.domain(), service_name, &identity, &neutral_qos)?;
                 ServiceServerBackend::Zenoh(futures::executor::block_on(
                     NodeServiceServer::declare(
                         node,
@@ -1764,6 +1754,33 @@ fn action_type_infos(
     ))
 }
 
+/// The name a Zenoh service or action announces and builds its data key
+/// from: absolute, with a relative name put at the root (`add_two_ints` ->
+/// `/add_two_ints`), as rmw_zenoh announces names and as the YAML bridge does.
+fn zenoh_absolute_name(name: &str) -> eyre::Result<String> {
+    ros2_client::Name::parse(&format!("/{}", name.trim_start_matches('/')))
+        .map(|name| name.to_string())
+        .map_err(|e| eyre!("invalid ROS 2 name `{name}`: {e}"))
+}
+
+/// The data key and graph token of a Zenoh service named `name`.
+fn zenoh_service_endpoint(
+    domain: usize,
+    name: &str,
+    identity: &dora_ros2_bridge::transport::zenoh::compatibility::RosTypeIdentity,
+    qos: &dora_ros2_bridge::transport::Ros2Qos,
+) -> eyre::Result<(DataKey, TopicToken)> {
+    let name = zenoh_absolute_name(name)?;
+    let key = DataKey::new(domain, &name, identity)?;
+    let token = TopicToken {
+        name,
+        type_name: identity.dds_name.clone(),
+        type_hash: identity.key_hash_component(),
+        qos: ZenohQosMapping::from_ros_qos(qos).to_string(),
+    };
+    Ok((key, token))
+}
+
 fn zenoh_action_entities(
     domain: usize,
     compatibility: dora_message::descriptor::RmwZenohCompatibility,
@@ -1786,8 +1803,9 @@ fn zenoh_action_entities(
     let feedback = find("_FeedbackMessage")?;
     let cancel = resolve_service(compatibility, "action_msgs", "CancelGoal", &resolver)?;
     let status = resolve_message(compatibility, "action_msgs", "GoalStatusArray", &resolver)?;
+    let action_name = zenoh_absolute_name(action_name)?;
     let endpoints = dora_ros2_bridge::transport::action::ActionEndpoints::new(
-        action_name,
+        &action_name,
         package,
         action_type,
     );
@@ -2541,6 +2559,62 @@ fn remember_finished_goal(finished: &mut VecDeque<ZenohServerGoal>, goal: ZenohS
         finished.pop_front();
     }
     finished.push_back(goal);
+}
+
+#[cfg(test)]
+mod zenoh_name_tests {
+    use super::{
+        TypeDescriptionResolver, resolve_service, zenoh_absolute_name, zenoh_action_entities,
+        zenoh_service_endpoint,
+    };
+    use dora_message::descriptor::RmwZenohCompatibility::Humble;
+
+    /// A relative Zenoh service or action name is announced with its leading
+    /// `/`, as rmw_zenoh and the YAML bridge announce it, so a Python client
+    /// finds a server on `/add_two_ints` and the other way round. These are
+    /// the functions the service client/server and action client/server build
+    /// their keys and tokens with.
+    #[test]
+    fn a_relative_zenoh_service_or_action_name_is_announced_absolute() {
+        let qos = dora_ros2_bridge::transport::Ros2Qos::default();
+        let resolver = TypeDescriptionResolver::from_prefixes([]);
+        let service =
+            resolve_service(Humble, "example_interfaces", "AddTwoInts", &resolver).unwrap();
+        let (absolute_key, absolute_token) =
+            zenoh_service_endpoint(7, "/add_two_ints", &service, &qos).unwrap();
+        let (key, token) = zenoh_service_endpoint(7, "add_two_ints", &service, &qos).unwrap();
+        assert_eq!(token.name, "/add_two_ints");
+        assert_eq!(token, absolute_token);
+        assert_eq!(key.as_str(), absolute_key.as_str());
+
+        let (keys, tokens) = zenoh_action_entities(
+            7,
+            Humble,
+            "fibonacci",
+            "example_interfaces",
+            "Fibonacci",
+            &qos,
+        )
+        .unwrap();
+        let (absolute_keys, _) = zenoh_action_entities(
+            7,
+            Humble,
+            "/fibonacci",
+            "example_interfaces",
+            "Fibonacci",
+            &qos,
+        )
+        .unwrap();
+        assert_eq!(tokens.send_goal.name, "/fibonacci/_action/send_goal");
+        assert_eq!(tokens.status.name, "/fibonacci/_action/status");
+        assert_eq!(keys.send_goal, absolute_keys.send_goal);
+
+        assert_eq!(
+            zenoh_absolute_name("camera/image_raw").unwrap(),
+            "/camera/image_raw"
+        );
+        assert!(zenoh_absolute_name("/a//b").is_err());
+    }
 }
 
 #[cfg(test)]
