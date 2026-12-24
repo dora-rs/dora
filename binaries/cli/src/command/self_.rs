@@ -1,3 +1,4 @@
+#[cfg(not(feature = "python"))]
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
@@ -14,9 +15,9 @@ pub enum SelfSubCommand {
         #[clap(long)]
         check_only: bool,
     },
-    /// Remove The Dora CLI from the system
+    /// Remove the standalone CLI or show how to uninstall the Python package
     Uninstall {
-        /// Force uninstallation without confirmation
+        /// Skip confirmation for the standalone CLI
         #[clap(long)]
         force: bool,
     },
@@ -338,6 +339,18 @@ impl Executable for SelfSubCommand {
                     }
                 }
             }
+            // The installer on PATH may belong to a different Python environment
+            // and can report success even when it skipped the package.
+            #[cfg(feature = "python")]
+            SelfSubCommand::Uninstall { .. } => {
+                bail!(
+                    "this dora CLI was installed from the `dora-rs-cli` Python package. \
+                     In the environment that owns this CLI, use the original installer. Run \
+                     `python -m pip uninstall dora-rs-cli`, `uv pip uninstall dora-rs-cli`, \
+                     `uv tool uninstall dora-rs-cli` or `pipx uninstall dora-rs-cli`"
+                );
+            }
+            #[cfg(not(feature = "python"))]
             SelfSubCommand::Uninstall { force } => {
                 if !force && !std::io::stdin().is_terminal() {
                     bail!("use --force for non-interactive uninstall");
@@ -356,44 +369,12 @@ impl Executable for SelfSubCommand {
                 }
 
                 println!("Uninstalling Dora CLI...");
-                #[cfg(feature = "python")]
-                {
-                    println!("Detected Python installation...");
-
-                    // Try uv pip uninstall first
-                    let uv_status = std::process::Command::new("uv")
-                        .args(["pip", "uninstall", "dora-rs-cli"])
-                        .status();
-
-                    if let Ok(status) = uv_status
-                        && status.success()
-                    {
-                        println!("Dora CLI has been successfully uninstalled via uv pip.");
-                        return Ok(());
+                match self_replace::self_delete() {
+                    Ok(_) => {
+                        println!("Dora CLI has been successfully uninstalled.");
                     }
-
-                    // Fall back to regular pip uninstall
-                    println!("Trying with pip...");
-                    let status = std::process::Command::new("pip")
-                        .args(["uninstall", "-y", "dora-rs-cli"])
-                        .status()
-                        .wrap_err("Failed to run pip uninstall")?;
-
-                    if status.success() {
-                        println!("Dora CLI has been successfully uninstalled via pip.");
-                    } else {
-                        bail!("Failed to uninstall Dora CLI via pip.");
-                    }
-                }
-                #[cfg(not(feature = "python"))]
-                {
-                    match self_replace::self_delete() {
-                        Ok(_) => {
-                            println!("Dora CLI has been successfully uninstalled.");
-                        }
-                        Err(e) => {
-                            bail!("Failed to uninstall Dora CLI: {}", e);
-                        }
+                    Err(e) => {
+                        bail!("Failed to uninstall Dora CLI: {}", e);
                     }
                 }
             }

@@ -1472,13 +1472,15 @@ A CLI installed from the `dora-rs-cli` Python package is not replaced in place: 
 
 #### `dora self uninstall`
 
-Remove the CLI from the system.
+Remove the standalone CLI or show how to uninstall the Python package.
 
 ```
 dora self uninstall [--force]
 ```
 
-Without `--force`, prompts for confirmation (requires a TTY). Tries `uv pip uninstall` first, then `pip uninstall`, then binary self-delete.
+The standalone CLI prompts for confirmation in a terminal unless you pass `--force`.
+
+For a Python installation, the command exits with an error and prints instructions even with `--force`. Use the original installer in the environment where you installed the CLI (`python -m pip uninstall dora-rs-cli` or `uv pip uninstall dora-rs-cli`). For a tool installation, use `uv tool uninstall dora-rs-cli` or `pipx uninstall dora-rs-cli`.
 
 ---
 
