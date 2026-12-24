@@ -25,6 +25,7 @@ _DTYPE_MAP = {
     "<f8": torch.float64,
     "<f2": torch.float16,
     "<u1": torch.uint8,
+    "|u1": torch.uint8,
     "<i1": torch.int8,
     "|i1": torch.int8,
     "|b1": torch.bool,

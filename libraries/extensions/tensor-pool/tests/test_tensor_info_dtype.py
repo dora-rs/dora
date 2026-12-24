@@ -29,9 +29,19 @@ class TensorFromInfoValidationTests(unittest.TestCase):
 
     def test_int8_typestr_round_trips(self):
         source = torch.tensor([-5, 2], dtype=torch.int8)
-        info = get_tensor_info(source)
-        info['dtype'] = '<i1'
-        self.assertTrue(torch.equal(tensor_from_info(info), source))
+        for typestr in ('<i1', '|i1'):
+            info = get_tensor_info(source)
+            info['dtype'] = typestr
+            self.assertTrue(torch.equal(tensor_from_info(info), source))
+
+    def test_uint8_canonical_typestr_round_trips(self):
+        # NumPy's canonical single-byte typestr is '|u1'
+        # (np.dtype(np.uint8).str), not '<u1'.
+        source = torch.tensor([0, 255], dtype=torch.uint8)
+        for typestr in ('<u1', '|u1'):
+            info = get_tensor_info(source)
+            info['dtype'] = typestr
+            self.assertTrue(torch.equal(tensor_from_info(info), source))
 
     def test_negative_shape_dim_is_rejected_on_cpu(self):
         # numpy reshape treats -1 as "infer this dimension", so without
