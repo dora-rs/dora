@@ -3,8 +3,8 @@
 use crate::log::DataflowLogger;
 use crate::spawn::Spawner;
 use crate::{
-    CoreNodeKindExt, Daemon, DebugSchemaCache, Event, InputDeadline, OutputId, RunningDataflow,
-    STDERR_LOG_LINES_MAX, node_inputs, output_routing, prepare_debug_topic_frame,
+    CoreNodeKindExt, Daemon, DebugSchemaCache, Event, InputDeadline, InterDaemonEvent, OutputId,
+    RunningDataflow, STDERR_LOG_LINES_MAX, node_inputs, output_routing, prepare_debug_topic_frame,
     retain_published_schema, spawn,
 };
 use crossbeam::queue::ArrayQueue;
@@ -590,6 +590,15 @@ impl Daemon {
             let mut logger = logger.reborrow().for_node(node.id.clone());
             let local = spawn_nodes.contains(&node.id);
             if local {
+                for output_id in outputs_with_local_receivers(dataflow, &node.id) {
+                    subscribe_for_topic_pub(
+                        &self.zenoh_session,
+                        self.remote_daemon_events_tx.as_ref(),
+                        dataflow,
+                        &output_id,
+                    )
+                    .await?;
+                }
                 dataflow.runtime_params.entry(node.id.clone()).or_default();
                 let dynamic_node = node.kind.dynamic();
                 if dynamic_node {
@@ -708,74 +717,15 @@ impl Daemon {
                 dataflow.pending_nodes.set_external_nodes(true);
 
                 // subscribe to all node outputs that are mapped to some local inputs
-                for output_id in dataflow.mappings.keys().filter(|o| o.0 == node.id) {
+                for output_id in outputs_with_local_receivers(dataflow, &node.id) {
                     let tx = self
                         .remote_daemon_events_tx
                         .clone()
                         .wrap_err("no remote_daemon_events_tx channel")?;
-                    let mut finished_rx = dataflow.finished_tx.subscribe();
-                    let subscribe_topic =
-                        zenoh_daemon_control_topic(dataflow.id, &output_id.0, &output_id.1);
-                    tracing::debug!("declaring control subscriber on {subscribe_topic}");
-                    let subscriber = self
-                        .zenoh_session
-                        .declare_subscriber(subscribe_topic)
-                        .await
-                        .map_err(|e| eyre!(e))
-                        .wrap_err_with(|| format!("failed to subscribe to {output_id:?}"))?;
-                    let net_bytes_rx = dataflow.net_bytes_received.clone();
-                    let net_msgs_rx = dataflow.net_messages_received.clone();
-                    tokio::spawn(async move {
-                        let mut finished = pin!(finished_rx.recv());
-                        loop {
-                            let finished_or_next =
-                                futures::future::select(finished, subscriber.recv_async());
-                            match finished_or_next.await {
-                                future::Either::Left((finished, _)) => match finished {
-                                    Err(broadcast::error::RecvError::Closed) => {
-                                        tracing::debug!(
-                                            "dataflow finished, breaking from zenoh subscribe task"
-                                        );
-                                        break;
-                                    }
-                                    other => {
-                                        tracing::warn!(
-                                            "unexpected return value of dataflow finished_rx channel: {other:?}"
-                                        );
-                                        break;
-                                    }
-                                },
-                                future::Either::Right((sample, f)) => {
-                                    finished = f;
-                                    match sample {
-                                        Ok(s) => {
-                                            // Count telemetry for every received control sample.
-                                            net_bytes_rx.fetch_add(
-                                                s.payload().len() as u64,
-                                                std::sync::atomic::Ordering::Relaxed,
-                                            );
-                                            net_msgs_rx
-                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                            let bytes = s.payload().to_bytes();
-                                            let event =
-                                                Timestamped::deserialize_inter_daemon_event(&bytes)
-                                                    .map_err(|e| eyre!(e));
-                                            if tx.send_async(event).await.is_err() {
-                                                // daemon finished
-                                                break;
-                                            }
-                                        }
-                                        Err(e) => {
-                                            if tx.send_async(Err(eyre!(e))).await.is_err() {
-                                                // daemon finished
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    });
+                    if dataflow.control_subscribed.insert(output_id.clone()) {
+                        subscribe_to_control_topic(&self.zenoh_session, tx, dataflow, &output_id)
+                            .await?;
+                    }
                 }
             }
         }
@@ -942,4 +892,114 @@ impl Daemon {
             }
         }
     }
+}
+
+/// The outputs of `producer` that have a receiver on this daemon.
+pub(crate) fn outputs_with_local_receivers(
+    dataflow: &RunningDataflow,
+    producer: &NodeId,
+) -> Vec<OutputId> {
+    dataflow
+        .mappings
+        .keys()
+        .filter(|o| &o.0 == producer)
+        .cloned()
+        .collect()
+}
+
+/// Lets `dora topic pub` reach the local receivers of `output_id`
+/// (dora-rs/dora#4553): the coordinator publishes on the output's control
+/// topic, which this daemon otherwise subscribes to only for outputs of nodes
+/// on other daemons.
+///
+/// Only for a dataflow with `enable_debug_inspection` (the coordinator
+/// refuses `topic pub` otherwise), and not under `dora run`, which has no
+/// coordinator and no `remote_daemon_events_tx`. At most one subscription per
+/// output, shared with the one an output of a remote node already has
+/// (`RunningDataflow::control_subscribed`). This daemon's own control
+/// publishes never reach it (`allowed_destination(Locality::Remote)` in
+/// `node_events::control_publisher`), so local outputs are not delivered
+/// twice.
+pub(crate) async fn subscribe_for_topic_pub(
+    zenoh_session: &zenoh::Session,
+    remote_daemon_events_tx: Option<&flume::Sender<eyre::Result<Timestamped<InterDaemonEvent>>>>,
+    dataflow: &mut RunningDataflow,
+    output_id: &OutputId,
+) -> eyre::Result<()> {
+    let Some(tx) = remote_daemon_events_tx else {
+        return Ok(());
+    };
+    if !dataflow.enable_debug_inspection || dataflow.control_subscribed.contains(output_id) {
+        return Ok(());
+    }
+    subscribe_to_control_topic(zenoh_session, tx.clone(), dataflow, output_id).await?;
+    dataflow.control_subscribed.insert(output_id.clone());
+    Ok(())
+}
+
+/// Subscribes to `output_id`'s control topic and forwards what arrives to
+/// `tx`, until the dataflow finishes.
+async fn subscribe_to_control_topic(
+    zenoh_session: &zenoh::Session,
+    tx: flume::Sender<eyre::Result<Timestamped<InterDaemonEvent>>>,
+    dataflow: &RunningDataflow,
+    output_id: &OutputId,
+) -> eyre::Result<()> {
+    let mut finished_rx = dataflow.finished_tx.subscribe();
+    let subscribe_topic = zenoh_daemon_control_topic(dataflow.id, &output_id.0, &output_id.1);
+    tracing::debug!("declaring control subscriber on {subscribe_topic}");
+    let subscriber = zenoh_session
+        .declare_subscriber(subscribe_topic)
+        .await
+        .map_err(|e| eyre!(e))
+        .wrap_err_with(|| format!("failed to subscribe to {output_id:?}"))?;
+    let net_bytes_rx = dataflow.net_bytes_received.clone();
+    let net_msgs_rx = dataflow.net_messages_received.clone();
+    tokio::spawn(async move {
+        let mut finished = pin!(finished_rx.recv());
+        loop {
+            let finished_or_next = futures::future::select(finished, subscriber.recv_async());
+            match finished_or_next.await {
+                future::Either::Left((finished, _)) => match finished {
+                    Err(broadcast::error::RecvError::Closed) => {
+                        tracing::debug!("dataflow finished, breaking from zenoh subscribe task");
+                        break;
+                    }
+                    other => {
+                        tracing::warn!(
+                            "unexpected return value of dataflow finished_rx channel: {other:?}"
+                        );
+                        break;
+                    }
+                },
+                future::Either::Right((sample, f)) => {
+                    finished = f;
+                    match sample {
+                        Ok(s) => {
+                            // Count telemetry for every received control sample.
+                            net_bytes_rx.fetch_add(
+                                s.payload().len() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            net_msgs_rx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let bytes = s.payload().to_bytes();
+                            let event = Timestamped::deserialize_inter_daemon_event(&bytes)
+                                .map_err(|e| eyre!(e));
+                            if tx.send_async(event).await.is_err() {
+                                // daemon finished
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            if tx.send_async(Err(eyre!(e))).await.is_err() {
+                                // daemon finished
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
 }
