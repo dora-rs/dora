@@ -1993,15 +1993,17 @@ impl EventStream {
             // latter drains `pending_passthrough` first, which would re-hand us
             // the very events we buffer below and livelock the loop (see
             // `recv_from_stream`'s docs).
-            let event = match select(Delay::new(remaining), pin!(self.recv_from_stream())).await {
-                Either::Left((_elapsed, _)) => return Err(PatternError::Timeout),
+            // The stream comes first in `select`, so a reply that is already
+            // queued wins over a timer that has just elapsed.
+            let event = match select(pin!(self.recv_from_stream()), Delay::new(remaining)).await {
+                Either::Right((_elapsed, _)) => return Err(PatternError::Timeout),
                 // A `Stop` does not end the wait by itself: the scheduler hands
                 // it out ahead of any input queued with it, so the reply may
                 // still be waiting behind it. Once `Stop` is read,
                 // `recv_from_stream` drains only the inputs already queued and
                 // then returns `None`, which ends the wait here.
-                Either::Right((None, _)) => return Err(PatternError::StreamEnded),
-                Either::Right((Some(e), _)) => e,
+                Either::Left((None, _)) => return Err(PatternError::StreamEnded),
+                Either::Left((Some(e), _)) => e,
             };
 
             match classify_correlation_event(&event, expected_server, |e| is_match(e, needle)) {
