@@ -220,6 +220,8 @@ dora coordinator --interface 0.0.0.0
 
 Both ports (7447 and 6013) must accept incoming TCP connections from the home networks.
 
+If `zenohd` runs on the same host as a dora daemon or node (in either router layout), set `transport/shared_memory/transport_optimization/enabled` to `false` in the router's zenoh config (`transport: { shared_memory: { transport_optimization: { enabled: false } } }`). Dora disables this on its own sessions, but a co-located router keeps zenoh's default (`true`) and can still forward implicit-SHM buffers whose pool may reuse memory while a stalled receiver reads it.
+
 **Cloud daemons.** Each cloud daemon uses an overlay file with the router address and the region name. It connects to the coordinator at its VPC address. This is also the address that the daemon announces to the other cloud daemons:
 
 ```json5
