@@ -74,7 +74,7 @@ impl Executable for Up {
                 .map(String::as_str)
                 .unwrap_or_default();
             let remote_cmd = format!(
-                "mkdir -p \"{REMOTE_LOG_DIR}\"; nohup dora daemon --machine-id {id} --coordinator-addr {addr} --coordinator-port {port}{daemon_port_arg}{zenoh_peer_arg}{mesh_arg}{labels} --quiet > \"{log}\" 2>&1 &",
+                "(umask 077 && mkdir -p \"{REMOTE_LOG_DIR}\" && chmod 700 \"{REMOTE_LOG_DIR}\"); nohup dora daemon --machine-id {id} --coordinator-addr {addr} --coordinator-port {port}{daemon_port_arg}{zenoh_peer_arg}{mesh_arg}{labels} --quiet > \"{log}\" 2>&1 &",
                 id = machine.id,
                 log = remote_daemon_log(&machine.id),
                 addr = config.coordinator.addr,
@@ -211,6 +211,8 @@ fn report_missing_daemon_logs(config: &ClusterConfig, missing: &[String]) {
 /// expand. Kept under the ssh user's home: a fixed name in the shared `/tmp`
 /// can be created first by another user of that machine, who then either reads
 /// the log or, with `fs.protected_regular`, keeps the daemon from starting.
+/// The directory is made owner-only, like the local `~/.dora`, because a home
+/// directory is often readable by other users.
 const REMOTE_LOG_DIR: &str = "$HOME/.dora/logs";
 
 fn remote_daemon_log(machine_id: &str) -> String {
