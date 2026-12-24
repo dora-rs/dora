@@ -286,6 +286,7 @@ impl Daemon {
             self.running.values(),
         ));
         let dataflow = self.running.entry(dataflow_id).or_insert(dataflow);
+        self.health_check_dirty = true;
 
         let mut stopped = Vec::new();
 

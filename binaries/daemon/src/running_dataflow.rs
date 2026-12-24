@@ -27,6 +27,7 @@ use dora_message::{
 const DEFAULT_STOP_GRACE: Duration = Duration::from_millis(10_000);
 /// Default grace period before force-killing a restarting node.
 const DEFAULT_RESTART_GRACE: Duration = Duration::from_millis(5_000);
+const DEFAULT_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 use crossbeam::queue::ArrayQueue;
 use eyre::eyre;
@@ -328,6 +329,10 @@ pub(crate) fn planned_zenoh_endpoints<'a>(
 pub struct RunningDataflow {
     pub(crate) id: uuid::Uuid,
     pub(crate) descriptor: Descriptor,
+    // Start monitoring before the startup barrier, and keep the deadline
+    // across coordinator reconnects along with the nodes it protects.
+    health_check_interval: Duration,
+    next_health_check_at: tokio::time::Instant,
     /// Per-node zenoh listener + dial-list, so the node↔node links this dataflow
     /// needs are established deterministically rather than left to gossip.
     /// Populated for static nodes at spawn and for dynamic nodes on each
@@ -484,6 +489,12 @@ pub enum FinishDataflowWhen {
     WaitForNodes,
 }
 
+fn health_check_after(now: tokio::time::Instant, interval: Duration) -> tokio::time::Instant {
+    // A valid Duration can still overflow the platform's Instant.
+    now.checked_add(interval)
+        .unwrap_or_else(|| now + DEFAULT_HEALTH_CHECK_INTERVAL)
+}
+
 impl RunningDataflow {
     /// Register `subscription_id` as a `dora topic` watcher of `output_id`.
     pub(crate) fn add_debug_topic_watcher(
@@ -524,8 +535,20 @@ impl RunningDataflow {
     pub(crate) fn new(dataflow_id: uuid::Uuid, dataflow_descriptor: Descriptor) -> RunningDataflow {
         let (finished_tx, _) = broadcast::channel(1);
         let (listener_shutdown_tx, listener_shutdown_rx) = tokio::sync::watch::channel(false);
+        // A coordinator may have skipped descriptor validation. In particular,
+        // a positive sub-nanosecond interval can round down to zero.
+        let health_check_interval = dataflow_descriptor
+            .health_check_interval
+            .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DEFAULT_HEALTH_CHECK_INTERVAL);
         Self {
             id: dataflow_id,
+            health_check_interval,
+            next_health_check_at: health_check_after(
+                tokio::time::Instant::now(),
+                health_check_interval,
+            ),
             zenoh_peering: Arc::new(BTreeMap::new()),
             endpoint_exchange: None,
             pending_nodes: PendingNodes::new(dataflow_id),
@@ -804,6 +827,15 @@ impl RunningDataflow {
         self.dataflow_started = true;
 
         Ok(())
+    }
+
+    pub(crate) fn health_check_deadline(&self) -> tokio::time::Instant {
+        self.next_health_check_at
+    }
+
+    pub(crate) fn reschedule_health_check(&mut self, now: tokio::time::Instant) {
+        // Skip missed sweeps after a slow event or a coordinator reconnect.
+        self.next_health_check_at = health_check_after(now, self.health_check_interval);
     }
 
     /// Drop every `dora/logs` subscription `node_id` holds.
@@ -2298,6 +2330,31 @@ mod tests {
 
     fn empty_descriptor() -> Descriptor {
         Descriptor::new(vec![])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn health_check_interval_is_sanitized_before_scheduling() {
+        let start = tokio::time::Instant::now();
+        for seconds in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(1e-10),
+            Some(f64::MAX),
+            Some(0.1),
+        ] {
+            let mut descriptor = empty_descriptor();
+            descriptor.health_check_interval = seconds;
+            let df = RunningDataflow::new(uuid::Uuid::nil(), descriptor);
+            let expected = if seconds == Some(0.1) {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(5)
+            };
+            assert_eq!(df.health_check_deadline(), start + expected, "{seconds:?}");
+        }
     }
 
     #[test]
