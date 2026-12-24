@@ -817,6 +817,19 @@ pub(crate) fn build_zenoh_config(
     // override them here.
     if let Some(overlay) = overlay {
         overlay.apply(&mut zenoh_config)?;
+        if *zenoh_config
+            .transport()
+            .shared_memory()
+            .transport_optimization()
+            .enabled()
+        {
+            warn!(
+                "zenoh config overlay re-enabled \
+                 `transport/shared_memory/transport_optimization/enabled`; \
+                 zenoh's implicit SHM pool can reuse buffers while a stalled \
+                 receiver still reads them (dora-rs/dora#4707)"
+            );
+        }
     }
 
     Ok(BuiltZenohConfig {
