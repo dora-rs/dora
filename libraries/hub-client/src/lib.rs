@@ -110,6 +110,15 @@ pub fn validate_git_url(url: &str) -> eyre::Result<()> {
     // absolute paths are accepted for local repositories (tests, mirrors) —
     // both Unix (`/repo`) and Windows (`C:\repo`) forms
     let valid = SCHEMES.iter().any(|s| url.starts_with(s)) || is_local_path(url);
+    // `git@` is only a remote when git reads it as scp-style ssh: a ':' with
+    // no '/' before it (git's `url_is_local_not_ssh`). Otherwise git treats
+    // the string as a path relative to the working directory, so `git@x` or
+    // `git@a/b:c` would clone local content past the untrusted-source gate.
+    let valid = valid
+        && url.strip_prefix("git@").is_none_or(|rest| {
+            rest.find(':')
+                .is_some_and(|colon| colon > 0 && !rest[..colon].contains('/'))
+        });
     if !valid || url.contains(|c: char| c.is_control()) {
         eyre::bail!(
             "invalid git URL `{}`: expected a https/ssh/file URL or absolute path",
@@ -203,6 +212,12 @@ mod tests {
         // same gate, not slip through because the check only looked for `/`
         assert!(validate_git_url_untrusted("C:\\Users\\victim\\repo").is_err());
         assert!(validate_git_url_untrusted("c:/repo").is_err());
+        // `git@` strings that git reads as relative local paths, not scp-style
+        // ssh: no ':' at all, a '/' before the first ':', or an empty host
+        assert!(validate_git_url_untrusted("git@x").is_err());
+        assert!(validate_git_url_untrusted("git@a/b:c").is_err());
+        assert!(validate_git_url_untrusted("git@:o/r").is_err());
+        assert!(validate_git_url("git@x").is_err());
         // cleartext still rejected by the underlying validator
         assert!(validate_git_url_untrusted("http://github.com/o/r").is_err());
     }
