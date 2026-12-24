@@ -1225,6 +1225,17 @@ jobs:
           save-if: false
       - name: Run multi-daemon late-subscriber E2E
         run: cargo test -p dora-examples --test multi-daemon-e2e -- --test-threads=1
+      # Assertions only: every relay subscriber received frames and the control
+      # plane kept answering. The phase is too short, the load too light and
+      # the runner too noisy for the numbers to mean anything. In this job
+      # because it needs the same coordinator, daemons and debug build.
+      - name: Run topic relay stress test (short)
+        if: ${{ !cancelled() }}
+        env:
+          DORA_STRESS_PROFILE: debug
+          DORA_STRESS_PHASE_SECS: "5"
+          DORA_STRESS_TICK_MS: "100"
+        run: cargo test -p dora-examples --test topic-relay-stress-e2e -- --include-ignored --nocapture --test-threads=1
 
   repeated-start-stop-routing:
     # Regression anchor for #3201: repeated `dora start`/`dora stop` cycles of
@@ -2489,7 +2500,7 @@ jobs:
                 echo 'dora run examples/streaming-example/dataflow.yml --uv --stop-after 15s'
                 ;;
               multi-daemon-late-subscriber)
-                echo 'cargo test -p dora-examples --test multi-daemon-e2e -- --test-threads=1'
+                printf 'cargo test -p dora-examples --test multi-daemon-e2e -- --test-threads=1\nDORA_STRESS_PROFILE=debug DORA_STRESS_PHASE_SECS=5 DORA_STRESS_TICK_MS=100 cargo test -p dora-examples --test topic-relay-stress-e2e -- --include-ignored --nocapture --test-threads=1\n'
                 ;;
               repeated-start-stop-routing)
                 echo 'cargo test -p dora-examples --test start-stop-cycle-routing-e2e -- --test-threads=1'

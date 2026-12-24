@@ -20,17 +20,20 @@
 //! it also reports where frames were lost on the way to the subscribers: the
 //! relay drops what it cannot keep up with, so the load it actually carried
 //! is set by its own throughput, and a change that lets more frames through
-//! also puts more load on the coordinator. Runs without drops carried all of
-//! the load they were given, and compare directly; the test notes any run
-//! that dropped frames.
+//! also puts more load on the coordinator. The sources pace themselves, so
+//! the load they offer doesn't depend on the daemons under test, and the report
+//! has what they should have sent next to what they did. Runs that sent it all
+//! and dropped nothing carried all of the load they were given, and compare
+//! directly; the test notes any run that fell short or dropped frames.
 //!
 //! It asserts only that the load happened (every subscriber received frames)
 //! and that the control plane answered, not a latency bound: the numbers are
 //! for comparing a change against `main` on the same machine, and a fixed
 //! bound would be flaky on shared runners.
 //!
-//! Heavyweight (about 1.5 minutes), so `#[ignore]`d and not run by CI. Run it
-//! explicitly, with `--nocapture` to see the report:
+//! Heavyweight (about 1.5 minutes), so `#[ignore]`d. Nightly CI runs it with a
+//! short phase and a light load, only for its assertions. Run it explicitly,
+//! with `--nocapture` to see the report:
 //!
 //! ```text
 //! cargo test -p dora-examples --test topic-relay-stress-e2e -- --ignored --nocapture
@@ -40,7 +43,9 @@
 //! brackets): `DORA_STRESS_DAEMONS` [3], `DORA_STRESS_SUBSCRIBERS` [3],
 //! `DORA_STRESS_PAYLOAD_BYTES` [204800], `DORA_STRESS_TICK_MS` [20] and
 //! `DORA_STRESS_PHASE_SECS` [15]. With `DORA_STRESS_REPORT=<path>` the report
-//! is also written there as tab-separated values.
+//! is also written there as tab-separated values. A daemon sends a heartbeat
+//! only every 5 s, so use longer phases (`DORA_STRESS_PHASE_SECS=60`) to
+//! compare heartbeat delays that differ by a few milliseconds.
 //!
 //! The deployment runs a release build unless `DORA_STRESS_PROFILE=debug`.
 //! The relay is mostly JSON encoding and decoding, which an unoptimized build
@@ -223,7 +228,7 @@ struct Drops {
 const DAEMON_DROP: &str = "dropping topic debug frame";
 /// The coordinator warns at most every 5 s, with the count since its last
 /// warning (`ws_daemon.rs` and `topic_subscriber.rs`). Drops after the last
-/// warning are never logged, so its counts are lower bounds.
+/// warning can go unlogged, so its counts are lower bounds.
 const COORDINATOR_QUEUE_DROP: &str =
     "topic debug frame(s): the coordinator's topic debug queue is full";
 const COORDINATOR_FANOUT_DROP: &str = "topic debug frame(s): the CLI subscriber is not keeping up";
@@ -380,7 +385,19 @@ fn sent_between(tmp: &Path, daemons: usize, from: SystemTime, to: SystemTime) ->
         .sum()
 }
 
-/// One payload source per daemon, all ticking at `tick_ms`.
+/// How many frames `daemons` sources should send in `window`, at one every
+/// `tick_ms` each.
+fn offered_frames(daemons: usize, window: Duration, tick_ms: u64) -> u64 {
+    (daemons as f64 * millis(window) / tick_ms as f64).round() as u64
+}
+
+/// Whether the sources sent clearly less than they should have: more than the
+/// few frames by which the ends of the window can be off.
+fn fell_short(sent: u64, offered: u64) -> bool {
+    (sent as f64) < offered as f64 * 0.95
+}
+
+/// One payload source per daemon, each sending every `tick_ms`.
 fn dataflow_yaml(tmp: &Path, daemons: usize, payload_bytes: usize, tick_ms: u64) -> String {
     let source = bin("payload-source-node");
     let mut yaml = String::from("debug:\n  enable_debug_inspection: true\nnodes:\n");
@@ -390,9 +407,9 @@ fn dataflow_yaml(tmp: &Path, daemons: usize, payload_bytes: usize, tick_ms: u64)
             "  - id: source-{i}\n    \
              deploy:\n      machine: M{i}\n    \
              path: {path}\n    \
-             inputs:\n      tick: dora/timer/millis/{tick_ms}\n    \
              outputs:\n      - payload\n    \
              env:\n      DORA_TEST_PAYLOAD_BYTES: \"{payload_bytes}\"\n      \
+             DORA_TEST_INTERVAL_MS: \"{tick_ms}\"\n      \
              DORA_TEST_SENT_LOG: '{sent_log}'\n",
             path = source.display(),
             // Single-quoted, where a backslash in a Windows path is literal
@@ -452,44 +469,57 @@ impl Samples {
     }
 }
 
-/// How late each heartbeat in `phase` reached the coordinator, in ms.
+/// How late each heartbeat of the idle and the loaded phase reached the
+/// coordinator, in ms.
 ///
 /// A daemon sends a heartbeat on a fixed 5 s schedule (a `tokio` interval,
 /// which keeps its schedule when a tick is late), and the coordinator's age
 /// resets when one arrives. So each arrival's offset from that schedule is its
 /// absolute delay, whether the daemon's event loop or the coordinator's held it
-/// up. The schedule is anchored on the idle phase's earliest arrival in it, so
-/// idle delays start at 0 and show the idle jitter. A delay of a whole
-/// interval or more reads as an earlier heartbeat on time.
-fn heartbeat_delays(idle: &Samples, phase: &Samples) -> Vec<f64> {
+/// up. No heartbeat arrives before it was sent, so the arrival earliest in the
+/// schedule, of both phases, is the best estimate of the schedule itself. Both
+/// phases are measured from it, which puts them on the same footing: a delay
+/// is never negative, and includes whatever even the fastest heartbeat took.
+///
+/// A loaded heartbeat almost a whole interval late (see `tolerance`) can't be
+/// told from one that came slightly before the idle ones, and one later than
+/// that reads as the next heartbeat.
+fn heartbeat_delays(idle: &Samples, loaded: &Samples) -> (Vec<f64>, Vec<f64>) {
     let interval = millis(DAEMON_HEARTBEAT_INTERVAL);
-    // Early arrivals by up to this much read as early, not as late by almost
-    // an interval: the estimate is a few ms off either way.
+    // How much earlier in the schedule than every idle arrival a loaded one
+    // may be before it counts as late by almost an interval instead.
     let tolerance = interval / 20.0;
-    let mut delays = Vec::new();
-    for (daemon, arrivals) in &phase.heartbeats {
-        let Some(idle_arrivals) = idle.heartbeats.get(daemon) else {
-            continue;
-        };
+    let (mut idle_delays, mut loaded_delays) = (Vec::new(), Vec::new());
+    for (daemon, idle_arrivals) in &idle.heartbeats {
+        let loaded_arrivals = loaded.heartbeats.get(daemon).map_or(&[][..], Vec::as_slice);
         let reference = idle_arrivals[0].at;
         let offset = |arrival: &HeartbeatArrival| signed_millis(arrival.at, reference);
-        // Each idle arrival's place in the schedule, in (-interval/2, interval/2].
-        let anchor = idle_arrivals
+        // The earliest idle arrival's place in the schedule, with each place in
+        // (-interval/2, interval/2].
+        let idle_earliest = idle_arrivals
             .iter()
             .map(|arrival| {
-                let phase = offset(arrival).rem_euclid(interval);
-                if phase > interval / 2.0 {
-                    phase - interval
+                let place = offset(arrival).rem_euclid(interval);
+                if place > interval / 2.0 {
+                    place - interval
                 } else {
-                    phase
+                    place
                 }
             })
             .fold(f64::INFINITY, f64::min);
-        delays.extend(arrivals.iter().map(|arrival| {
-            (offset(arrival) - anchor + tolerance).rem_euclid(interval) - tolerance
-        }));
+        let after_idle_earliest = |arrival: &HeartbeatArrival| {
+            (offset(arrival) - idle_earliest + tolerance).rem_euclid(interval) - tolerance
+        };
+        let earliest = idle_arrivals
+            .iter()
+            .chain(loaded_arrivals)
+            .map(after_idle_earliest)
+            .fold(f64::INFINITY, f64::min);
+        let delay = |arrival: &HeartbeatArrival| after_idle_earliest(arrival) - earliest;
+        idle_delays.extend(idle_arrivals.iter().map(delay));
+        loaded_delays.extend(loaded_arrivals.iter().map(delay));
     }
-    delays
+    (idle_delays, loaded_delays)
 }
 
 /// `a - b` in milliseconds, negative when `a` is earlier.
@@ -637,8 +667,13 @@ struct Phase {
     client_dropped: Vec<u64>,
     /// Frames the sources sent from the subscribers' start to the stop.
     sent: u64,
-    /// How late each heartbeat reached the coordinator, in ms. Needs the idle
-    /// phase's heartbeats to anchor their schedule, so set once both ran.
+    /// How long the sources ran from the subscribers' start until the stop was
+    /// requested, and the frames they sent in that time. The stop itself is
+    /// left out, as the sources end somewhere in it.
+    before_stop: Duration,
+    sent_before_stop: u64,
+    /// How late each heartbeat reached the coordinator, in ms. Needs the
+    /// heartbeats of both phases to find their schedule, so set once both ran.
     heartbeat_delay: Vec<f64>,
 }
 
@@ -709,6 +744,7 @@ fn run_phase(
 
     // Stop while the subscribers are still reading, so the loaded phase times
     // its stop under load too.
+    let stop_requested = SystemTime::now();
     let started = Instant::now();
     let stop = deployment
         .dora()
@@ -720,6 +756,7 @@ fn run_phase(
         .expect("failed to run dora stop");
     let stop_time = started.elapsed();
     let sent = sent_between(tmp, deployment.daemons, subscribed, SystemTime::now());
+    let sent_before_stop = sent_between(tmp, deployment.daemons, subscribed, stop_requested);
     if !stop.status.success() {
         deployment.fail(format!(
             "dora stop failed: {}",
@@ -758,6 +795,10 @@ fn run_phase(
         received,
         client_dropped,
         sent,
+        before_stop: stop_requested
+            .duration_since(subscribed)
+            .unwrap_or_default(),
+        sent_before_stop,
         heartbeat_delay: Vec::new(),
     }
 }
@@ -820,9 +861,10 @@ fn report(config: &str, phases: &[&Phase], frames: &[(String, i64)]) -> String {
     out
 }
 
-/// The loaded phase's frames: how many the sources sent from the subscribers'
-/// start to the stop, where the relay dropped them, what each subscriber got,
-/// and what is left unaccounted for.
+/// The loaded phase's frames: how many the sources should have sent and did
+/// send until the stop was requested, how many they sent in all from the
+/// subscribers' start to the end of the stop, where the relay dropped them,
+/// what each subscriber got, and what is left unaccounted for.
 ///
 /// A subscriber's unaccounted frames are what the sources sent less what it
 /// received and what the daemons, the coordinator's queue and its own backlog
@@ -830,9 +872,14 @@ fn report(config: &str, phases: &[&Phase], frames: &[(String, i64)]) -> String {
 /// drops after its last warning, and the frames sent between the subscriber's
 /// start and its subscription reaching the daemons. A count well past those
 /// means a drop the test doesn't read, such as a reworded warning.
-fn frame_counts(drops: &Drops, loaded: &Phase) -> Vec<(String, i64)> {
+fn frame_counts(drops: &Drops, loaded: &Phase, offered: u64) -> Vec<(String, i64)> {
     let count = |n: u64| n as i64;
     let mut frames = vec![
+        ("offered_before_stop".to_owned(), count(offered)),
+        (
+            "sent_before_stop".to_owned(),
+            count(loaded.sent_before_stop),
+        ),
         ("sent".to_owned(), count(loaded.sent)),
         ("dropped_daemon".to_owned(), count(drops.daemon)),
         (
@@ -889,8 +936,8 @@ fn control_plane_under_topic_relay_load() {
 
     let mut idle = run_phase(&deployment, tmp.path(), "idle", 0, phase);
     let mut loaded = run_phase(&deployment, tmp.path(), "loaded", subscribers, phase);
-    loaded.heartbeat_delay = heartbeat_delays(&idle.samples, &loaded.samples);
-    idle.heartbeat_delay = heartbeat_delays(&idle.samples, &idle.samples);
+    (idle.heartbeat_delay, loaded.heartbeat_delay) =
+        heartbeat_delays(&idle.samples, &loaded.samples);
 
     // Without frames reaching every subscriber, the loaded phase measured
     // nothing the idle one didn't.
@@ -910,9 +957,17 @@ fn control_plane_under_topic_relay_load() {
     // What the sources sent against where it went: what was dropped sets how
     // much load the relay actually carried.
     let drops = deployment.drops();
-    let frames = frame_counts(&drops, &loaded);
+    let offered = offered_frames(daemons, loaded.before_stop, tick_ms);
+    let frames = frame_counts(&drops, &loaded, offered);
     let report = report(&config, &[&idle, &loaded], &frames);
     println!("{report}");
+    if fell_short(loaded.sent_before_stop, offered) {
+        println!(
+            "note: the sources sent {} of the {offered} frames they should have before the \
+             stop, so the relay was offered less load than configured",
+            loaded.sent_before_stop
+        );
+    }
     if drops.daemon + drops.coordinator_queue + drops.coordinator_fanout > 0
         || loaded.client_dropped.iter().any(|&n| n > 0)
     {
@@ -984,10 +1039,9 @@ fn heartbeat_arrivals_come_from_the_fastest_sample() {
     assert_eq!(arrivals, [1000.0, 6010.0]);
 }
 
-#[test]
-fn heartbeat_delay_is_the_offset_from_the_idle_schedule() {
-    let base = Instant::now();
-    let samples = |arrivals_ms: &[u64]| Samples {
+/// Samples in which `M0`'s heartbeats arrived at these times after `base`.
+fn heartbeats_at(base: Instant, arrivals_ms: &[u64]) -> Samples {
+    Samples {
         heartbeats: BTreeMap::from([(
             "M0".to_owned(),
             arrivals_ms
@@ -999,17 +1053,44 @@ fn heartbeat_delay_is_the_offset_from_the_idle_schedule() {
                 .collect(),
         )]),
         ..Samples::default()
-    };
+    }
+}
+
+#[test]
+fn heartbeat_delay_is_the_offset_from_the_schedule() {
+    let base = Instant::now();
     // Idle: on a schedule of 1000 ms + k * 5 s, with a little jitter.
-    let idle = samples(&[1002, 6000, 11001]);
-    assert_eq!(heartbeat_delays(&idle, &idle), [2.0, 0.0, 1.0]);
+    let idle = heartbeats_at(base, &[1002, 6000, 11001]);
     // Loaded: every heartbeat 300 ms late reads as 300 ms each time, not just
-    // the first, and a slightly early one reads as early.
-    let loaded = samples(&[16300, 21300, 26300, 30990]);
+    // the first.
+    let loaded = heartbeats_at(base, &[16300, 21300, 26300]);
     assert_eq!(
         heartbeat_delays(&idle, &loaded),
-        [300.0, 300.0, 300.0, -10.0]
+        (vec![2.0, 0.0, 1.0], vec![300.0, 300.0, 300.0])
     );
+}
+
+#[test]
+fn heartbeat_schedule_is_anchored_on_the_earliest_arrival_of_both_phases() {
+    let base = Instant::now();
+    // Every idle heartbeat was at least 10 ms late, which only the loaded
+    // phase shows: its second one is the earliest in the schedule.
+    let idle = heartbeats_at(base, &[1012, 6010, 11011]);
+    let loaded = heartbeats_at(base, &[16030, 21000]);
+    assert_eq!(
+        heartbeat_delays(&idle, &loaded),
+        (vec![12.0, 10.0, 11.0], vec![30.0, 0.0])
+    );
+}
+
+#[test]
+fn a_source_shortfall_is_told_from_the_window_ends() {
+    let offered = offered_frames(3, Duration::from_secs(18), 20);
+    assert_eq!(offered, 2700);
+    assert!(!fell_short(2700, offered));
+    assert!(!fell_short(2690, offered));
+    // The 15 to 35 frames/s of 50 seen when ticks came from a busy daemon.
+    assert!(fell_short(1900, offered));
 }
 
 #[test]
@@ -1021,6 +1102,8 @@ fn unaccounted_frames_are_what_no_count_explains() {
         received: vec![60, 55],
         client_dropped: vec![0, 5],
         sent: 100,
+        before_stop: Duration::from_secs(1),
+        sent_before_stop: 90,
         heartbeat_delay: Vec::new(),
     };
     let drops = Drops {
@@ -1028,7 +1111,9 @@ fn unaccounted_frames_are_what_no_count_explains() {
         coordinator_queue: 2,
         coordinator_fanout: 1,
     };
-    let frames: BTreeMap<_, _> = frame_counts(&drops, &loaded).into_iter().collect();
+    let frames: BTreeMap<_, _> = frame_counts(&drops, &loaded, 95).into_iter().collect();
+    assert_eq!(frames["offered_before_stop"], 95);
+    assert_eq!(frames["sent_before_stop"], 90);
     assert_eq!(frames["unaccounted_subscriber_0"], 8);
     assert_eq!(frames["unaccounted_subscriber_1"], 8);
 }

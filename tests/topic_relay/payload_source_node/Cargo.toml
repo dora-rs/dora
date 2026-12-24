@@ -8,7 +8,7 @@ documentation.workspace = true
 license.workspace = true
 publish = false
 
-# Test-only node: on every `tick` input, emits one `payload` output of
+# Test-only node: every `$DORA_TEST_INTERVAL_MS`, emits one `payload` output of
 # `$DORA_TEST_PAYLOAD_BYTES` bytes. The load generator for
 # `tests/topic-relay-stress-e2e.rs` (dora-rs/dora#4578).
 

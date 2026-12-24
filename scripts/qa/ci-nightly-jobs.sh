@@ -1589,7 +1589,13 @@ job_multi_daemon_late_subscriber() {
     SKIPPED+=("multi-daemon-late-subscriber: non-Linux ($OS)")
     return 0
   fi
-  timeout 2400s cargo test -p dora-examples --test multi-daemon-e2e -- --test-threads=1
+  local failed=0
+  timeout 2400s cargo test -p dora-examples --test multi-daemon-e2e -- --test-threads=1 || failed=1
+  # The short topic relay stress run, for its assertions only.
+  DORA_STRESS_PROFILE=debug DORA_STRESS_PHASE_SECS=5 DORA_STRESS_TICK_MS=100 \
+    timeout 2400s cargo test -p dora-examples --test topic-relay-stress-e2e -- \
+    --include-ignored --nocapture --test-threads=1 || failed=1
+  return "$failed"
 }
 
 # -----------------------------------------------------------------------------
