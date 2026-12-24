@@ -30,15 +30,13 @@ _ROS2_EXEMPT = (
 )
 ACCEPTED_SEMVER: dict[str, list[tuple[str, str, str, str]]] = {
     "v1.2.0": [
-        *(
-            (
-                "struct_marked_non_exhaustive",
-                f"struct {name}",
-                "libraries/message/src/descriptor.rs",
-                _ROS2_EXEMPT,
-            )
-            for name in ["Ros2BridgeConfig", "Ros2TopicConfig", "Ros2QosConfig"]
-        ),
+        (
+            "struct_marked_non_exhaustive",
+            f"struct {name}",
+            "libraries/message/src/descriptor.rs",
+            _ROS2_EXEMPT,
+        )
+        for name in ["Ros2BridgeConfig", "Ros2TopicConfig", "Ros2QosConfig"]
     ],
 }
 

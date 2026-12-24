@@ -22,9 +22,7 @@ use dora_core::{
 use dora_message::{
     DataflowId,
     daemon_to_node::{DaemonCommunication, DaemonReply, OutputRouting},
-    dynamic_node::{
-        DaemonCapabilities, DynamicNodeConfigReplyV2 as DynamicNodeConfigReply, DynamicNodePeering,
-    },
+    dynamic_node::{DynamicNodeConfigReplyV2 as DynamicNodeConfigReply, DynamicNodePeering},
     metadata::{
         FIN, FLUSH, FRAMING, FRAMING_ARROW_IPC, Metadata, MetadataParameters, Parameter,
         SCHEMA_HASH, SEGMENT_ID, SEQ, SESSION_ID,
@@ -1222,12 +1220,7 @@ impl DoraNode {
             options,
             user_config,
         };
-        let (mut node, events) = Self::init_with_options(
-            node_config,
-            Some(testing_comm),
-            None,
-            DaemonCapabilities::current(),
-        )?;
+        let (mut node, events) = Self::init_with_options(node_config, Some(testing_comm), None)?;
         node.interactive = true;
         Ok((node, events))
     }
@@ -1239,7 +1232,7 @@ impl DoraNode {
         fields(dataflow_id = %node_config.dataflow_id, node_id = %node_config.node_id)
     )]
     pub fn init(node_config: NodeConfig) -> NodeResult<(Self, EventStream)> {
-        Self::init_with_options(node_config, None, None, DaemonCapabilities::from_env())
+        Self::init_with_options(node_config, None, None)
     }
 
     #[tracing::instrument(
@@ -1250,7 +1243,6 @@ impl DoraNode {
         node_config: NodeConfig,
         testing_communication: Option<TestingCommunication>,
         dynamic_peering: Option<DynamicNodePeering>,
-        capabilities: DaemonCapabilities,
     ) -> NodeResult<(Self, EventStream)> {
         // Before anything that can fail or block: a node spawned by `dora run`
         // must not outlive the CLI even if the rest of this initialization
@@ -1268,6 +1260,7 @@ impl DoraNode {
             restart_count,
             output_routing,
             user_config: user_config_yaml,
+            capabilities,
         } = node_config.into_parts();
         let clock = Arc::new(uhlc::HLC::default());
         let input_config = run_config.inputs.clone();
@@ -2956,9 +2949,8 @@ impl DoraNodeBuilder {
             DynamicNodeConfigReply::NodeConfig {
                 result: Ok(node_config),
                 zenoh,
-                capabilities,
                 ..
-            } => DoraNode::init_with_options(node_config, None, zenoh, capabilities),
+            } => DoraNode::init_with_options(node_config, None, zenoh),
             DynamicNodeConfigReply::NodeConfig {
                 result: Err(error), ..
             } => {

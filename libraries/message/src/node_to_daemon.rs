@@ -87,7 +87,7 @@ pub enum DaemonRequest {
     /// remote peer is offline. See [`NodeHealth`].
     ///
     /// Sent only to a daemon that advertises
-    /// [`DaemonCapabilities::report_health`](crate::dynamic_node::DaemonCapabilities::report_health).
+    /// [`DaemonCapabilities::report_health`](crate::node_config::DaemonCapabilities::report_health).
     ReportHealth(NodeHealth),
 }
 

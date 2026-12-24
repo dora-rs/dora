@@ -1,8 +1,8 @@
 //! End-to-end smoke test for `DoraNode::report_degraded` / `clear_degraded`
-//! across both a spawned node (`DORA_DAEMON_CAPABILITIES`) and an inputless
-//! dynamic node (`DynamicNodeConfigReplyV2` JSON `capabilities`), verifying
-//! live status transitions in `dora node list --format json` including clean
-//! exit (`Stopped`), reconnection (`Degraded`), and abrupt `SIGKILL` crash
+//! across both a spawned node (`DORA_NODE_CONFIG` YAML `capabilities`) and an
+//! inputless dynamic node (`DynamicNodeConfigReplyV2` JSON `NodeConfigV2::capabilities`),
+//! verifying live status transitions in `dora node list --format json` including
+//! clean exit (`Stopped`), reconnection (`Degraded`), and abrupt `SIGKILL` crash
 //! (`Failed`) with zero incoming deliveries.
 //!
 //! Driven by `contract_report_degraded_and_clear_end_to_end` in

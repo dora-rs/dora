@@ -8,8 +8,8 @@ use dora_core::{
 use dora_message::{
     DataflowId,
     daemon_to_node::{DaemonCommunication, DaemonReply},
-    dynamic_node::DaemonCapabilities,
     metadata::Metadata,
+    node_config::DaemonCapabilities,
     node_to_daemon::{DaemonRequest, DataMessage, NodeHealth, Timestamped},
 };
 use eyre::{Context, bail, eyre};

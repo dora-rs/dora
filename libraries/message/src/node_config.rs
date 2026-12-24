@@ -25,6 +25,41 @@ use crate::{
     id::{DataId, NodeId},
 };
 
+/// Requests a daemon handles beyond those every 1.x daemon decodes.
+///
+/// A node checks this before sending such a request: a daemon older than 1.2
+/// never replies to a request it cannot decode, so the node would block
+/// forever. A daemon that predates a capability doesn't advertise it, so the
+/// default is "none".
+///
+/// Carried inside [`NodeConfigV2::capabilities`] (YAML in `DORA_NODE_CONFIG`
+/// for spawned nodes, JSON in [`DynamicNodeConfigReplyV2`](crate::dynamic_node::DynamicNodeConfigReplyV2)
+/// for dynamic nodes). Adding a future capability is a new `bool` field that
+/// defaults to `false`: older nodes ignore it and newer nodes treat it as
+/// unsupported when talking to an older daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct DaemonCapabilities {
+    /// Handles [`DaemonRequest::ReportHealth`](crate::node_to_daemon::DaemonRequest::ReportHealth).
+    pub report_health: bool,
+}
+
+impl DaemonCapabilities {
+    /// Everything a daemon built from this version supports.
+    pub fn current() -> Self {
+        Self {
+            report_health: true,
+        }
+    }
+
+    /// True when no optional capabilities are advertised (matches the legacy
+    /// wire shape where the `capabilities` key is omitted).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// The configuration of one node, passed from the daemon to the node.
 ///
 /// Same serialized shape as
@@ -61,6 +96,12 @@ pub struct NodeConfigV2 {
     /// `None` when talking to an older daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_config: Option<String>,
+    /// Optional requests the spawning/hosting daemon handles beyond the 1.x
+    /// baseline. Omitted on the wire when empty so legacy configs keep their
+    /// exact shape; defaults to empty ("no extra capabilities") when omitted
+    /// by an older daemon.
+    #[serde(default, skip_serializing_if = "DaemonCapabilities::is_empty")]
+    pub capabilities: DaemonCapabilities,
 }
 
 impl std::fmt::Debug for NodeConfigV2 {
@@ -79,6 +120,7 @@ impl std::fmt::Debug for NodeConfigV2 {
                 "user_config",
                 &self.user_config.as_ref().map(|_| "<redacted>"),
             )
+            .field("capabilities", &self.capabilities)
             .finish()
     }
 }
@@ -110,6 +152,7 @@ impl NodeConfigV2 {
             restart_count: 0,
             output_routing: None,
             user_config: None,
+            capabilities: DaemonCapabilities::default(),
         }
     }
 
@@ -131,6 +174,7 @@ impl NodeConfigV2 {
             restart_count,
             output_routing,
             user_config,
+            capabilities,
         } = self;
         NodeConfigV2Parts {
             dataflow_id,
@@ -143,6 +187,7 @@ impl NodeConfigV2 {
             restart_count,
             output_routing,
             user_config,
+            capabilities,
         }
     }
 }
@@ -163,6 +208,7 @@ pub struct NodeConfigV2Parts {
     pub restart_count: u32,
     pub output_routing: Option<BTreeMap<DataId, OutputRouting>>,
     pub user_config: Option<String>,
+    pub capabilities: DaemonCapabilities,
 }
 
 /// The configuration of a runtime node and its operators, passed from the
@@ -280,6 +326,60 @@ mod tests {
         assert!(config.output_routing.is_none());
         assert!(config.write_events_to.is_none());
         assert!(config.user_config.is_none());
+        assert_eq!(config.capabilities, DaemonCapabilities::default());
+    }
+
+    #[test]
+    fn capabilities_default_when_omitted_and_round_trip_yaml_and_json() {
+        // A `NodeConfigV2` encoded without a `capabilities` key (from an older
+        // daemon) decodes to empty / no capabilities in both JSON and YAML.
+        let legacy = v2();
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !legacy_json.contains("capabilities"),
+            "empty capabilities must be omitted on the wire: {legacy_json}"
+        );
+        let decoded_from_json: NodeConfigV2 = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(
+            decoded_from_json.capabilities,
+            DaemonCapabilities::default()
+        );
+        assert!(!decoded_from_json.capabilities.report_health);
+
+        let legacy_yaml = serde_yaml::to_string(&legacy).unwrap();
+        assert!(
+            !legacy_yaml.contains("capabilities"),
+            "empty capabilities must be omitted in YAML: {legacy_yaml}"
+        );
+        let decoded_from_yaml: NodeConfigV2 = serde_yaml::from_str(&legacy_yaml).unwrap();
+        assert_eq!(
+            decoded_from_yaml.capabilities,
+            DaemonCapabilities::default()
+        );
+
+        // Current capabilities round-trip through both YAML (`DORA_NODE_CONFIG`)
+        // and JSON (`DynamicNodeConfigReplyV2`), while an older `NodeConfig`
+        // ignores the unknown key and a newer daemon's unknown future flags are
+        // ignored by this version.
+        let mut with_caps = v2();
+        with_caps.capabilities = DaemonCapabilities::current();
+        assert!(with_caps.capabilities.report_health);
+
+        let yaml = serde_yaml::to_string(&with_caps).unwrap();
+        let old_yaml: NodeConfig = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(old_yaml.node_id, with_caps.node_id);
+        let new_yaml: NodeConfigV2 = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(new_yaml.capabilities, DaemonCapabilities::current());
+
+        let json = serde_json::to_string(&with_caps).unwrap();
+        let old_json: NodeConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(old_json.node_id, with_caps.node_id);
+        let new_json: NodeConfigV2 = serde_json::from_str(&json).unwrap();
+        assert_eq!(new_json.capabilities, DaemonCapabilities::current());
+
+        let future_caps: DaemonCapabilities =
+            serde_json::from_str(r#"{"report_health":true,"future_flag":true}"#).unwrap();
+        assert_eq!(future_caps, DaemonCapabilities::current());
     }
 
     #[test]

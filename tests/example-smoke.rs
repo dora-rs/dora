@@ -2666,8 +2666,8 @@ fn contract_node_user_config_delivered_in_networked_mode() {
 }
 
 /// Self-reported health (`report_degraded` / `clear_degraded`) must work
-/// end-to-end for both spawned (`DORA_DAEMON_CAPABILITIES`) and dynamic
-/// (`DynamicNodeConfigReplyV2`) nodes and surface in `dora node list`.
+/// end-to-end for both spawned (`NodeConfigV2::capabilities` in `DORA_NODE_CONFIG`)
+/// and dynamic (`DynamicNodeConfigReplyV2`) nodes and surface in `dora node list`.
 #[test]
 fn contract_report_degraded_and_clear_end_to_end() {
     ensure_cli_built();
