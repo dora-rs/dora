@@ -68,7 +68,7 @@ A node's executable comes from a local path, a git repository, a module referenc
 | `tag` | string | Tag to checkout (requires `git`, mutually exclusive with `branch`/`rev`) |
 | `rev` | string | Commit hash to checkout (requires `git`, mutually exclusive with `branch`/`tag`) |
 | `build` | string | Build commands run during `dora build`. Each line runs separately. With `--uv`, `pip`/`pip3` lines use `uv pip` and Python nodes get a dedicated managed venv at `<working-dir>/.dora/python-envs/<node-id>/` that the runtime reuses at spawn time. See [CLI reference](../operations/cli.md#dora-build) for details. |
-| `args` | string | Command-line arguments, split on spaces. Quote a value that contains spaces. On Windows, `\` is kept as a path separator; on Unix it is a POSIX escape. |
+| `args` | string | Command-line arguments, split on spaces. Quote a value that contains spaces. On Windows, `\` is a literal path separator except before `"`, where MSVC rules apply (`\"` is a literal quote). On Unix it is a POSIX escape. |
 
 Example with git source:
 

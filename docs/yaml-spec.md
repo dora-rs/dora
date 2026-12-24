@@ -110,7 +110,7 @@ A node's executable comes from a local path, a git repository, a hub package, a 
 | `rev` | string | Commit hash to checkout (requires `git`, mutually exclusive with `branch`/`tag`) |
 | `hub` | string | A Hub package reference `[<namespace>/]<name>@<version-req>` (mutually exclusive with `path`/`git`/`build`). `dora build` resolves it to a pinned commit (or binary) and injects its typed contracts. **Unstable.** See [Hub guide](../guide/src/hub/overview.md) |
 | `build` | string | Build commands run during `dora build`. Each line runs separately. With `--uv`, `pip`/`pip3` lines use `uv pip` and Python nodes get a dedicated managed venv at `<working-dir>/.dora/python-envs/<node-id>/` that the runtime reuses at spawn time. See [CLI reference](cli.md#dora-build) for details. |
-| `args` | string | Command-line arguments, split on spaces. Quote a value that contains spaces. On Windows, `\` is kept as a path separator; on Unix it is a POSIX escape. |
+| `args` | string | Command-line arguments, split on spaces. Quote a value that contains spaces. On Windows, `\` is a literal path separator except before `"`, where MSVC rules apply (`\"` is a literal quote). On Unix it is a POSIX escape. |
 
 Example with git source:
 

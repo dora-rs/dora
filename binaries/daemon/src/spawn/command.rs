@@ -228,8 +228,10 @@ pub(super) async fn path_spawn_command(
 /// Split a non-shell node's `args:` string into argv.
 ///
 /// Unix uses POSIX `shlex`: a backslash escapes the next character, so
-/// `C:\data\out.bin` becomes `C:dataout.bin`. Windows keeps `\` as a path
-/// separator (#4740). Single and double quotes group spaces on both platforms.
+/// `C:\data\out.bin` becomes `C:dataout.bin`. Windows follows the MSVC /
+/// `CommandLineToArgvW` backslash rule so `\` stays a path separator (#4740)
+/// and `\"` still writes a literal quote. Single and double quotes group
+/// spaces on both platforms.
 fn split_node_args(args: &str) -> Option<Vec<String>> {
     if cfg!(target_os = "windows") {
         split_windows_args(args)
@@ -238,47 +240,82 @@ fn split_node_args(args: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Quote-aware split that keeps `\` as a literal character.
+/// Quote-aware split using the MSVC / `CommandLineToArgvW` backslash rule.
+///
+/// `\` is literal unless the run is immediately followed by `"`. `2n`
+/// backslashes before `"` emit `n` backslashes and treat the quote as a
+/// delimiter; `2n+1` emit `n` backslashes and a literal `"`. That keeps
+/// `C:\data\out.bin` and `\\server\share\x` intact while `\"` still works.
 ///
 /// Compiled on every target so the Windows-path regression tests run on Linux
 /// CI as well. `#` is not treated as a comment: that is a POSIX shell rule,
 /// not a Windows argv rule.
 fn split_windows_args(input: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = input.chars().collect();
     let mut args = Vec::new();
-    let mut chars = input.chars().peekable();
+    let mut i = 0;
 
-    loop {
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
-            chars.next();
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
         }
-        if chars.peek().is_none() {
-            return Some(args);
+        if i >= chars.len() {
+            break;
         }
 
         let mut word = String::new();
-        while let Some(&c) = chars.peek() {
-            if c.is_whitespace() {
+        let mut in_double = false;
+        let mut in_single = false;
+
+        while i < chars.len() {
+            let c = chars[i];
+            if !in_double && !in_single && c.is_whitespace() {
                 break;
             }
-            match c {
-                '\'' | '"' => {
-                    chars.next();
-                    loop {
-                        match chars.next() {
-                            Some(ch) if ch == c => break,
-                            Some(ch) => word.push(ch),
-                            None => return None,
-                        }
+
+            if c == '\\' && !in_single {
+                let start = i;
+                while i < chars.len() && chars[i] == '\\' {
+                    i += 1;
+                }
+                let count = i - start;
+                if i < chars.len() && chars[i] == '"' {
+                    // MSVC: backslashes are literal unless the run precedes `"`.
+                    word.extend(std::iter::repeat_n('\\', count / 2));
+                    if count % 2 == 1 {
+                        word.push('"');
+                    } else {
+                        in_double = !in_double;
                     }
+                    i += 1;
+                } else {
+                    word.extend(std::iter::repeat_n('\\', count));
                 }
-                _ => {
-                    word.push(c);
-                    chars.next();
-                }
+                continue;
             }
+
+            if c == '"' && !in_single {
+                in_double = !in_double;
+                i += 1;
+                continue;
+            }
+            if c == '\'' && !in_double {
+                in_single = !in_single;
+                i += 1;
+                continue;
+            }
+
+            word.push(c);
+            i += 1;
+        }
+
+        if in_double || in_single {
+            return None;
         }
         args.push(word);
     }
+
+    Some(args)
 }
 
 /// The command that runs the `args` of a `path: shell` node as a script.
@@ -537,6 +574,28 @@ mod tests {
     fn windows_args_reject_unmatched_quote() {
         assert!(split_windows_args("--foo 'unclosed").is_none());
         assert!(split_windows_args("--foo \"unclosed").is_none());
+        // Trailing `\"` is a literal quote, so the opening quote never closes.
+        assert!(split_windows_args(r#""C:\dir\""#).is_none());
+    }
+
+    #[test]
+    fn windows_args_keep_escaped_quotes_and_msvc_backslash_runs() {
+        // shlex and MSVC both turn `\"` into a literal quote. Keeping every
+        // backslash, as the first Windows splitter did, produced `{\a\: 1}`.
+        assert_eq!(
+            split_windows_args(r#"--json "{\"a\": 1}""#).unwrap(),
+            vec!["--json", r#"{"a": 1}"#]
+        );
+        // 2n backslashes before `"` emit n backslashes and a delimiter.
+        assert_eq!(
+            split_windows_args(r#"foo\\"bar baz""#).unwrap(),
+            vec![r"foo\bar baz"]
+        );
+        // Backslash-space is not an escape on Windows.
+        assert_eq!(
+            split_windows_args(r"--msg say\ hi").unwrap(),
+            vec!["--msg", r"say\", "hi"]
+        );
     }
 
     #[cfg(windows)]
