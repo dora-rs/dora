@@ -116,8 +116,8 @@ pub fn validate_git_url(url: &str) -> eyre::Result<()> {
     // `git@a/b:c` would clone local content past the untrusted-source gate.
     let valid = valid
         && url.strip_prefix("git@").is_none_or(|rest| {
-            rest.find(':')
-                .is_some_and(|colon| colon > 0 && !rest[..colon].contains('/'))
+            rest.split_once(':')
+                .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
         });
     if !valid || url.contains(|c: char| c.is_control()) {
         eyre::bail!(
