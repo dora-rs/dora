@@ -694,6 +694,12 @@ pub(crate) async fn send_output_to_local_receivers(
     }
     for id in closed {
         dataflow.subscribe_channels.remove(id);
+        crate::running_dataflow::mark_dynamic_node_exited_fields(
+            &dataflow.running_nodes,
+            &mut dataflow.self_reported_health,
+            id,
+            crate::running_dataflow::DynamicExitKind::Disconnected,
+        );
     }
     // Hand the shared payload back rather than an owned copy: the remote
     // path encodes straight from it, and in a mixed local/remote topology the

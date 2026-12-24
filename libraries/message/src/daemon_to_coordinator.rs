@@ -432,7 +432,9 @@ pub enum NodeStatus {
     #[default]
     Running,
     Restarting,
-    /// One or more inputs have timed out (circuit breaker open)
+    /// Still running, but impaired: one or more inputs have timed out
+    /// (circuit breaker open), or the node reported itself degraded
+    /// (`DaemonRequest::ReportHealth`).
     Degraded,
     Failed,
     /// Node was cleanly stopped (e.g. via `dora node stop`) and the

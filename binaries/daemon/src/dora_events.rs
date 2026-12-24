@@ -293,6 +293,12 @@ impl Daemon {
                 }
                 for id in closed {
                     dataflow.subscribe_channels.remove(id);
+                    crate::running_dataflow::mark_dynamic_node_exited_fields(
+                        &dataflow.running_nodes,
+                        &mut dataflow.self_reported_health,
+                        id,
+                        crate::running_dataflow::DynamicExitKind::Disconnected,
+                    );
                 }
             }
             DoraEvent::Logs {
@@ -435,6 +441,10 @@ impl Daemon {
                 // `dora node remove` drops the entry when the edge really goes.
                 for id in &closed {
                     dataflow.subscribe_channels.remove(id);
+                    dataflow.mark_dynamic_node_exited(
+                        id,
+                        crate::running_dataflow::DynamicExitKind::Disconnected,
+                    );
                 }
             }
             DoraEvent::SpawnedNodeResult {
@@ -867,7 +877,18 @@ impl Daemon {
                             new_generation,
                             new_handle,
                         ) {
-                            running_dataflow::HandleReplacement::Replaced => {}
+                            running_dataflow::HandleReplacement::Replaced => {
+                                // The new incarnation starts healthy unless it
+                                // already reported otherwise: it may connect and
+                                // report before this event is processed.
+                                if dataflow
+                                    .self_reported_health
+                                    .get(&node_id)
+                                    .is_some_and(|report| report.generation != new_generation)
+                                {
+                                    dataflow.self_reported_health.remove(&node_id);
+                                }
+                            }
                             running_dataflow::HandleReplacement::RejectedTeardown(new_handle) => {
                                 dataflow.stop_rejected_replacement(
                                     &node_id,

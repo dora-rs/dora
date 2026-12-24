@@ -57,7 +57,7 @@ pub struct DynamicNodePeering {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon_to_node::DaemonReply;
+    use crate::{daemon_to_node::DaemonReply, node_config::DaemonCapabilities};
 
     fn config() -> NodeConfig {
         NodeConfig {
@@ -75,19 +75,36 @@ mod tests {
 
     #[test]
     fn old_client_accepts_reply_with_peering() {
-        let reply = DynamicNodeConfigReply::NodeConfig {
-            result: Ok(config()),
-            zenoh: Some(DynamicNodePeering {
+        let mut cfg = to_v2(config());
+        cfg.capabilities = DaemonCapabilities::current();
+        let reply = DynamicNodeConfigReplyV2::node_config(
+            Ok(cfg),
+            Some(DynamicNodePeering {
                 listen: "tcp/127.0.0.1:1234".into(),
                 connect: vec!["tcp/127.0.0.1:1235".into()],
             }),
-        };
+        );
         let encoded = serde_json::to_vec(&reply).unwrap();
         let old: DaemonReply = serde_json::from_slice(&encoded).unwrap();
         assert!(matches!(old, DaemonReply::NodeConfig { result: Ok(c) } if c.dynamic));
-        let DynamicNodeConfigReply::NodeConfig { zenoh, .. } =
-            serde_json::from_slice(&encoded).unwrap();
+        let v1_reply: DynamicNodeConfigReply = serde_json::from_slice(&encoded).unwrap();
+        assert!(matches!(
+            v1_reply,
+            DynamicNodeConfigReply::NodeConfig {
+                result: Ok(c),
+                zenoh: Some(p),
+            } if c.dynamic && p.connect == ["tcp/127.0.0.1:1235"]
+        ));
+        let DynamicNodeConfigReplyV2::NodeConfig {
+            result: Ok(decoded_cfg),
+            zenoh,
+            ..
+        } = serde_json::from_slice(&encoded).unwrap()
+        else {
+            panic!("expected Ok v2 reply");
+        };
         assert_eq!(zenoh.unwrap().connect, ["tcp/127.0.0.1:1235"]);
+        assert_eq!(decoded_cfg.capabilities, DaemonCapabilities::current());
     }
 
     fn peering() -> DynamicNodePeering {
@@ -147,6 +164,9 @@ mod tests {
                 serde_json::from_slice(&old).unwrap();
             assert_eq!(result.is_ok(), success);
             assert!(zenoh.is_none());
+            if let Ok(cfg) = result {
+                assert_eq!(cfg.capabilities, DaemonCapabilities::default());
+            }
         }
     }
 
@@ -155,10 +175,14 @@ mod tests {
         for result in [Ok(config()), Err("no node with ID `dynamic`".into())] {
             let success = result.is_ok();
             let encoded = serde_json::to_vec(&DaemonReply::NodeConfig { result }).unwrap();
-            let DynamicNodeConfigReply::NodeConfig { result, zenoh } =
+            let DynamicNodeConfigReplyV2::NodeConfig { result, zenoh } =
                 serde_json::from_slice(&encoded).unwrap();
             assert_eq!(result.is_ok(), success);
             assert!(zenoh.is_none());
+            if let Ok(cfg) = result {
+                // An older daemon advertises nothing.
+                assert_eq!(cfg.capabilities, DaemonCapabilities::default());
+            }
         }
     }
 }

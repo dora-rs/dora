@@ -860,6 +860,7 @@ impl Spawner {
         node_config.write_events_to = write_events_to;
         node_config.output_routing = Some(output_routing);
         node_config.user_config = user_config_yaml;
+        node_config.capabilities = dora_message::node_config::DaemonCapabilities::current();
 
         let mut logger = logger
             .try_clone()

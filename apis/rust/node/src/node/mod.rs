@@ -28,7 +28,7 @@ use dora_message::{
         SCHEMA_HASH, SEGMENT_ID, SEQ, SESSION_ID,
     },
     node_config::{NodeConfigV2 as NodeConfig, NodeConfigV2Parts as NodeConfigParts},
-    node_to_daemon::{DaemonRequest, DataMessage},
+    node_to_daemon::{DaemonRequest, DataMessage, NodeHealth},
 };
 use eyre::WrapErr;
 use is_terminal::IsTerminal;
@@ -1260,6 +1260,7 @@ impl DoraNode {
             restart_count,
             output_routing,
             user_config: user_config_yaml,
+            capabilities,
         } = node_config.into_parts();
         let clock = Arc::new(uhlc::HLC::default());
         let input_config = run_config.inputs.clone();
@@ -1476,9 +1477,14 @@ impl DoraNode {
         if let Some(handshake) = &startup_handshake {
             handshake.settle(ZENOH_STARTUP_GRACE);
         }
-        let control_channel =
-            ControlChannel::init(dataflow_id, &node_id, &daemon_communication, clock.clone())
-                .wrap_err("failed to init control channel")?;
+        let control_channel = ControlChannel::init(
+            dataflow_id,
+            &node_id,
+            &daemon_communication,
+            clock.clone(),
+            &capabilities,
+        )
+        .wrap_err("failed to init control channel")?;
         let runtime_type_checks = match RuntimeTypeCheck::from_env() {
             RuntimeTypeCheck::Off => None,
             mode => {
@@ -2758,6 +2764,29 @@ impl DoraNode {
             .deserialize_into()
             .map(Some)
             .map_err(|err| NodeError::Data(err.to_string()))
+    }
+
+    /// Marks this node `Degraded` in `dora node list`, `dora doctor` and
+    /// `dora inspect top`, e.g. a bridge whose remote peer went offline.
+    ///
+    /// The node keeps running and stays `Degraded` until [`Self::clear_degraded`]
+    /// or a restart. `reason` is logged by the daemon and cut to
+    /// [`NodeHealth::MAX_REASON_BYTES`]. Reporting only on changes is enough.
+    ///
+    /// Fails without contacting the daemon if the daemon does not support
+    /// health reports (one built before this method existed).
+    pub fn report_degraded(&mut self, reason: impl Into<String>) -> Result<(), eyre::Error> {
+        self.control_channel
+            .report_health(NodeHealth::degraded(reason))
+    }
+
+    /// Clears an earlier [`Self::report_degraded`], so the node shows its
+    /// normal status again.
+    ///
+    /// Fails without contacting the daemon if the daemon does not support
+    /// health reports.
+    pub fn clear_degraded(&mut self) -> Result<(), eyre::Error> {
+        self.control_channel.report_health(NodeHealth::Healthy)
     }
 
     /// Store an opaque value in the daemon's dataflow-scoped extension table.
@@ -4358,6 +4387,15 @@ mod tests {
                 rate_hz: f64::INFINITY,
             })
         );
+    }
+
+    /// The testing connection answers health reports itself, so a node under
+    /// test can call them without a daemon.
+    #[test]
+    fn health_reports_work_in_testing_mode() {
+        let (mut node, _events, _outputs) = test_node();
+        node.report_degraded("peer offline").unwrap();
+        node.clear_degraded().unwrap();
     }
 
     /// Comfortably below any multi-second join/sleep budget so node-first Drop

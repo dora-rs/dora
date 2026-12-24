@@ -83,6 +83,64 @@ pub enum DaemonRequest {
         #[serde(with = "crate::bulk_bytes::vec")]
         payload: Vec<u8>,
     },
+    /// The node's own view of its health, e.g. a bridge reporting that its
+    /// remote peer is offline. See [`NodeHealth`].
+    ///
+    /// Sent only to a daemon that advertises
+    /// [`DaemonCapabilities::report_health`](crate::node_config::DaemonCapabilities::report_health).
+    ReportHealth(NodeHealth),
+}
+
+/// A node's self-reported health, sent with [`DaemonRequest::ReportHealth`].
+///
+/// `Degraded` shows as
+/// [`NodeStatus::Degraded`](crate::daemon_to_coordinator::NodeStatus::Degraded)
+/// in `dora node list`, `dora doctor` and `dora inspect top` until the node
+/// reports `Healthy` again or is restarted.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum NodeHealth {
+    /// Working normally. Clears an earlier `Degraded` report.
+    Healthy,
+    /// Running, but not fully doing its job, e.g. a bridge whose remote peer
+    /// is offline.
+    Degraded {
+        /// At most [`NodeHealth::MAX_REASON_BYTES`] bytes; see
+        /// [`NodeHealth::truncated`].
+        reason: String,
+    },
+}
+
+impl NodeHealth {
+    /// The longest `reason` kept, in bytes. The node API cuts a longer one
+    /// before sending it, and the daemon cuts it again on receipt, since any
+    /// local process can connect to the daemon.
+    pub const MAX_REASON_BYTES: usize = 256;
+
+    /// `Degraded`, with `reason` cut to [`Self::MAX_REASON_BYTES`].
+    pub fn degraded(reason: impl Into<String>) -> Self {
+        Self::Degraded {
+            reason: reason.into(),
+        }
+        .truncated()
+    }
+
+    /// Cuts a `Degraded` reason to [`Self::MAX_REASON_BYTES`], at a character
+    /// boundary.
+    pub fn truncated(mut self) -> Self {
+        if let Self::Degraded { reason } = &mut self
+            && reason.len() > Self::MAX_REASON_BYTES
+        {
+            // `str::floor_char_boundary` needs Rust 1.91; this crate keeps a
+            // lower MSRV for Kani (see `rust-version` in its Cargo.toml).
+            let end = (0..=Self::MAX_REASON_BYTES)
+                .rev()
+                .find(|&i| reason.is_char_boundary(i))
+                .unwrap_or(0);
+            reason.truncate(end);
+        }
+        self
+    }
 }
 
 impl DaemonRequest {
@@ -108,6 +166,7 @@ impl DaemonRequest {
             DaemonRequest::ExtensionStore { value, .. } => value.len(),
             DaemonRequest::ExtensionLoad { .. } | DaemonRequest::ExtensionDrop { .. } => 0,
             DaemonRequest::ExtensionRequest { payload, .. } => payload.len(),
+            DaemonRequest::ReportHealth(_) => 0,
         }
     }
 
@@ -128,7 +187,8 @@ impl DaemonRequest {
             | DaemonRequest::ExtensionRequest { .. }
             | DaemonRequest::ExtensionStore { .. }
             | DaemonRequest::ExtensionLoad { .. }
-            | DaemonRequest::ExtensionDrop { .. } => true,
+            | DaemonRequest::ExtensionDrop { .. }
+            | DaemonRequest::ReportHealth(_) => true,
         }
     }
 
@@ -147,7 +207,8 @@ impl DaemonRequest {
             | DaemonRequest::ExtensionRequest { .. }
             | DaemonRequest::ExtensionStore { .. }
             | DaemonRequest::ExtensionLoad { .. }
-            | DaemonRequest::ExtensionDrop { .. } => false,
+            | DaemonRequest::ExtensionDrop { .. }
+            | DaemonRequest::ReportHealth(_) => false,
         }
     }
 
@@ -312,7 +373,8 @@ mod reply_policy_tests {
             | DaemonRequest::ExtensionStore { .. }
             | DaemonRequest::ExtensionLoad { .. }
             | DaemonRequest::ExtensionDrop { .. }
-            | DaemonRequest::ExtensionRequest { .. } => false,
+            | DaemonRequest::ExtensionRequest { .. }
+            | DaemonRequest::ReportHealth(_) => false,
         }
     }
 
@@ -359,6 +421,7 @@ mod reply_policy_tests {
                 namespace: text(),
                 payload: Vec::new(),
             },
+            DaemonRequest::ReportHealth(NodeHealth::Healthy),
         ]
     }
 
@@ -404,5 +467,71 @@ mod reply_policy_tests {
         assert!(DaemonRequest::frame_expects_reply(&[200, 1]));
         assert!(DaemonRequest::frame_expects_reply(&[0x7F]));
         assert!(DaemonRequest::frame_expects_reply(&[]));
+    }
+}
+
+#[cfg(test)]
+mod node_health_tests {
+    use super::*;
+
+    #[test]
+    fn degraded_keeps_a_short_reason() {
+        assert_eq!(
+            NodeHealth::degraded("peer offline"),
+            NodeHealth::Degraded {
+                reason: "peer offline".into()
+            }
+        );
+    }
+
+    #[test]
+    fn degraded_cuts_a_long_reason_at_a_char_boundary() {
+        // Two bytes per char, so the limit falls on a boundary only if the
+        // cut respects UTF-8; a byte-wise cut would split a char and panic.
+        let NodeHealth::Degraded { reason } =
+            NodeHealth::degraded("é".repeat(NodeHealth::MAX_REASON_BYTES))
+        else {
+            panic!("expected Degraded");
+        };
+        assert!(
+            reason.len() <= NodeHealth::MAX_REASON_BYTES,
+            "{}",
+            reason.len()
+        );
+        assert!(reason.chars().all(|c| c == 'é'));
+
+        let NodeHealth::Degraded { reason } =
+            NodeHealth::degraded(format!("x{}", "é".repeat(NodeHealth::MAX_REASON_BYTES)))
+        else {
+            panic!("expected Degraded");
+        };
+        assert_eq!(reason.len(), NodeHealth::MAX_REASON_BYTES - 1);
+    }
+
+    #[test]
+    fn truncated_cuts_a_directly_built_reason() {
+        let health = NodeHealth::Degraded {
+            reason: "a".repeat(NodeHealth::MAX_REASON_BYTES * 4),
+        }
+        .truncated();
+        assert_eq!(
+            health,
+            NodeHealth::Degraded {
+                reason: "a".repeat(NodeHealth::MAX_REASON_BYTES)
+            }
+        );
+        assert_eq!(NodeHealth::Healthy.truncated(), NodeHealth::Healthy);
+    }
+
+    #[test]
+    fn report_health_round_trips_through_the_wire_format() {
+        for health in [NodeHealth::Healthy, NodeHealth::degraded("peer offline")] {
+            let bytes = crate::encode(&DaemonRequest::ReportHealth(health.clone())).unwrap();
+            let decoded: DaemonRequest = crate::decode(&bytes).unwrap();
+            assert!(
+                matches!(&decoded, DaemonRequest::ReportHealth(h) if *h == health),
+                "{decoded:?}"
+            );
+        }
     }
 }

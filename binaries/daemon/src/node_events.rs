@@ -21,6 +21,7 @@ use dora_message::{
     daemon_to_node::{DaemonReply, NodeEvent},
     descriptor::RestartPolicy,
     dynamic_node::DynamicNodeConfigReplyV2 as DynamicNodeConfigReply,
+    node_config::DaemonCapabilities,
     node_to_daemon::{DynamicNodeEvent, Timestamped},
 };
 use eyre::{Context, ContextCompat, Result, eyre};
@@ -168,7 +169,7 @@ impl Daemon {
                     crate::running_dataflow::planned_zenoh_endpoints(self.running.values());
                 let node_config =
                     dataflow_for_dynamic_node(&mut self.running, &node_id).and_then(|dataflow| {
-                        dataflow
+                        let config = dataflow
                             .dynamic_node_config(
                                 &node_id,
                                 self.zenoh_listen_endpoint.as_deref(),
@@ -178,11 +179,20 @@ impl Daemon {
                                 format!(
                                     "failed to get dynamic node config within given dataflow: {err}"
                                 )
-                            })
+                            })?;
+                        // Do NOT reset `self_reported_health` or prune
+                        // `subscribe_channels` here: merely querying `NodeConfig`
+                        // does not prove a new instance actually connected. The
+                        // reset runs in `Daemon::subscribe` once the successor
+                        // finishes registering and subscribing.
+                        Ok(config)
                     });
 
                 let (result, zenoh) = match node_config {
-                    Ok((config, peering)) => (Ok(config), Some(peering)),
+                    Ok((mut config, peering)) => {
+                        config.capabilities = DaemonCapabilities::current();
+                        (Ok(config), Some(peering))
+                    }
                     Err(err) => (Err(err), None),
                 };
                 let reply = DynamicNodeConfigReply::node_config(result, zenoh);
@@ -427,6 +437,25 @@ impl Daemon {
                 let reply = inner.await.map_err(|err| format!("{err:?}"));
                 let _ = reply_sender.send(DaemonReply::Result(reply));
             }
+            DaemonNodeEvent::ReportHealth {
+                health,
+                generation,
+                reporter_id,
+                reply_sender,
+            } => {
+                let result = match self.running.get_mut(&dataflow_id) {
+                    Some(dataflow) => {
+                        dataflow.record_health_report(&node_id, generation, reporter_id, health)
+                    }
+                    None => Err(format!("no running dataflow `{dataflow_id}`")),
+                };
+                let _ = reply_sender.send(DaemonReply::Result(result));
+            }
+            DaemonNodeEvent::ControlConnectionClosed { reporter_id } => {
+                if let Some(dataflow) = self.running.get_mut(&dataflow_id) {
+                    dataflow.mark_dynamic_node_control_closed(&node_id, reporter_id);
+                }
+            }
             DaemonNodeEvent::ExtensionRequest {
                 namespace,
                 payload,
@@ -506,6 +535,10 @@ impl Daemon {
             )),
             Err(_) => {
                 dataflow.subscribe_channels.remove(&node_id);
+                dataflow.mark_dynamic_node_exited(
+                    &node_id,
+                    crate::running_dataflow::DynamicExitKind::Disconnected,
+                );
                 Err(eyre!(
                     "Reload failed: node `{node_id}` event channel is closed; \
                      the node is no longer listening"
@@ -1021,6 +1054,22 @@ impl Daemon {
             .missing_channel_warned
             .retain(|(node, _)| node != &node_id);
         dataflow.dropped_event_streams.remove(&node_id);
+        // Reset any prior dynamic-node health/exit state now that a live
+        // successor instance has actually subscribed (`Subscribe` completes
+        // during `DoraNode::init_*` before user code can report health). Skip
+        // during teardown (`stop_sent`) so a late subscribe cannot mask a
+        // previous failure.
+        if !dataflow.stop_sent
+            && dataflow
+                .running_nodes
+                .get(&node_id)
+                .is_some_and(|node| node.node_config.dynamic)
+            && let Some(report) = dataflow.self_reported_health.get_mut(&node_id)
+        {
+            report.exit_state = None;
+            report.degraded_reason = None;
+            report.reporter_id = None;
+        }
         dataflow.subscribe_channels.insert(node_id, event_sender);
     }
 
@@ -1035,6 +1084,11 @@ impl Daemon {
             .running
             .get_mut(&dataflow_id)
             .ok_or_else(|| eyre!("no running dataflow with ID `{dataflow_id}`"))?;
+
+        // A dynamic node has no daemon-tracked process exit; `OutputsDone`
+        // (sent from `DoraNode::drop`) marks its clean departure so metrics
+        // replace any prior `Running`/`Degraded` row with `Stopped`.
+        dataflow.mark_dynamic_node_exited(node_id, crate::running_dataflow::DynamicExitKind::Clean);
 
         // Include outputs consumed only by nodes on other daemons
         // (`open_external_mappings`), not just those with a local consumer

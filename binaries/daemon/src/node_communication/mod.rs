@@ -240,13 +240,22 @@ impl SizedEvent {
     }
 }
 
+static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
+
 struct Listener {
+    listener_id: u64,
     dataflow_id: DataflowId,
     node_id: NodeId,
     /// Incarnation of the spawn this listener was bound for; stamped on
     /// every `Event::Node` so the daemon can drop control events from a
     /// superseded process (dora-rs/dora#2927).
     generation: u64,
+    /// True once this connection handled a `ReportHealth` request (identifies
+    /// a node's long-lived control channel rather than its event-stream or
+    /// short-lived `EventStreamDropped` close connection).
+    reported_health: bool,
+    /// True once this connection handled `OutputsDone` (clean `DoraNode::drop`).
+    outputs_done: bool,
     daemon_tx: mpsc::Sender<Timestamped<Event>>,
     subscribed_events: Option<Receiver<Timestamped<NodeEvent>>>,
     pending_counter: Option<Arc<AtomicU64>>,
@@ -319,9 +328,12 @@ impl Listener {
                         // connected.
                         let connection_generation = generation.load(Ordering::Acquire);
                         let mut listener = Listener {
+                            listener_id: NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed),
                             dataflow_id,
                             node_id,
                             generation: connection_generation,
+                            reported_health: false,
+                            outputs_done: false,
                             daemon_tx,
                             subscribed_events: None,
                             param_replay: Default::default(),
@@ -343,6 +355,13 @@ impl Listener {
                             Err(err) => tracing::error!("{err:?}"),
                         }
                         listener.close_event_stream();
+                        if listener.reported_health && !listener.outputs_done {
+                            let _ = listener
+                                .forward_to_daemon(DaemonNodeEvent::ControlConnectionClosed {
+                                    reporter_id: listener.listener_id,
+                                })
+                                .await;
+                        }
                     }
                     (Err(err), _) => {
                         tracing::warn!("failed to register node {dataflow_id}/{node_id}: {err}");
@@ -392,11 +411,16 @@ impl Listener {
             };
 
             match message.wrap_err("failed to receive DaemonRequest") {
-                Ok(Some(message)) => {
-                    if let Err(err) = self.handle_message(message, &mut connection).await {
+                Ok(Some(message)) => match self.handle_message(message, &mut connection).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.flush_deferred().await;
+                        break; // peer disconnected while waiting for reply
+                    }
+                    Err(err) => {
                         tracing::warn!("{err:?}");
                     }
-                }
+                },
                 Err(err) => {
                     tracing::warn!("{err:?}");
                 }
@@ -487,11 +511,15 @@ impl Listener {
     }
 
     /// Waits for the next subscribed event and returns the `NextEvent` reply
-    /// carrying it. The event goes through the queue, so the same
+    /// carrying it, or `None` if the peer disconnects while waiting (e.g., an
+    /// inputless dynamic node is killed while its event stream is parked in
+    /// `NextEvent`).
+    ///
+    /// The event goes through the queue, so the same
     /// [`Self::take_queued_events_within_budget`] that bounds a queued reply
     /// drops one that can never be framed, and the wait goes on: replying with
     /// it would fail, leaving the node blocked on a reply that never comes.
-    async fn wait_for_next_events(&mut self) -> DaemonReply {
+    async fn wait_for_next_events<C: Connection>(&mut self, connection: &C) -> Option<DaemonReply> {
         loop {
             // Stage the snapshot in bounded batches, ahead of everything on
             // the live channel (including AllInputsClosed at subscription).
@@ -510,18 +538,31 @@ impl Listener {
             }
             let batch = self.take_queued_events_within_budget();
             if !batch.is_empty() {
-                return DaemonReply::NextEvents(batch);
+                return Some(DaemonReply::NextEvents(batch));
             }
             if !self.param_replay.is_empty() {
                 continue; // the batch held only events too large to frame
             }
             let Some(events) = self.subscribed_events.as_mut() else {
-                return DaemonReply::Result(Err(
+                return Some(DaemonReply::Result(Err(
                     "Ignoring event request because no subscribe message was sent yet".into(),
-                ));
+                )));
             };
-            let Some(event) = events.recv().await else {
-                return DaemonReply::NextEvents(vec![]);
+            let event = tokio::select! {
+                maybe_event = events.recv() => {
+                    let Some(event) = maybe_event else {
+                        return Some(DaemonReply::NextEvents(vec![]));
+                    };
+                    event
+                }
+                () = connection.wait_closed() => {
+                    tracing::debug!(
+                        dataflow_id = %self.dataflow_id,
+                        node_id = %self.node_id,
+                        "node disconnected while waiting for NextEvent"
+                    );
+                    return None;
+                }
             };
             if let Some(counter) = &self.pending_counter {
                 counter.fetch_sub(1, Ordering::Relaxed);
@@ -536,7 +577,7 @@ impl Listener {
         &mut self,
         message: Timestamped<DaemonRequest>,
         connection: &mut C,
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<bool> {
         self.last_activity
             .store(current_millis(), Ordering::Release);
         let timestamp = message.timestamp;
@@ -569,6 +610,7 @@ impl Listener {
                     .wrap_err("failed to send register reply")?;
             }
             DaemonRequest::OutputsDone => {
+                self.outputs_done = true;
                 let (reply_sender, reply) = oneshot::channel();
                 self.process_daemon_event(
                     DaemonNodeEvent::OutputsDone { reply_sender },
@@ -642,7 +684,9 @@ impl Listener {
                 self.pending_counter = Some(pending_counter);
             }
             DaemonRequest::NextEvent => {
-                let reply = self.wait_for_next_events().await;
+                let Some(reply) = self.wait_for_next_events(connection).await else {
+                    return Ok(false);
+                };
                 self.send_reply(reply, connection)
                     .await
                     .wrap_err("failed to send NextEvent reply")?;
@@ -723,6 +767,21 @@ impl Listener {
                 )
                 .await?;
             }
+            DaemonRequest::ReportHealth(health) => {
+                self.reported_health = true;
+                let (reply_sender, reply) = oneshot::channel();
+                self.process_daemon_event(
+                    DaemonNodeEvent::ReportHealth {
+                        health,
+                        generation: self.generation,
+                        reporter_id: self.listener_id,
+                        reply_sender,
+                    },
+                    Some(reply),
+                    connection,
+                )
+                .await?;
+            }
             // Defensive: every variant this daemon knows is matched above. A
             // variant it predates (from a node built against a newer
             // dora-node-api) cannot reach here: it fails to decode, and
@@ -735,7 +794,7 @@ impl Listener {
                 self.send_reply(reply, connection).await?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn process_daemon_event<C: Connection>(
@@ -995,6 +1054,11 @@ trait Connection {
     ) -> impl Future<Output = eyre::Result<Option<Timestamped<DaemonRequest>>>> + Send;
     fn send_reply(&mut self, message: DaemonReply)
     -> impl Future<Output = eyre::Result<()>> + Send;
+    /// Resolves once the underlying transport is known to be closed by the peer
+    /// (for example, TCP FIN/RST while the listener is blocked in `NextEvent`).
+    fn wait_closed(&self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
 }
 
 #[cfg(test)]
@@ -1070,9 +1134,12 @@ mod tests {
         let (daemon_tx, _daemon_rx) = mpsc::channel(1);
         let (tx, rx) = mpsc::channel(NODE_EVENT_CHANNEL_CAPACITY);
         let listener = Listener {
+            listener_id: NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed),
             dataflow_id: Uuid::nil(),
             node_id: NodeId::from("sink".to_string()),
             generation: 0,
+            reported_health: false,
+            outputs_done: false,
             daemon_tx,
             subscribed_events: Some(rx),
             pending_counter: None,

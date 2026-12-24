@@ -200,6 +200,14 @@ def test_mock_node_logs_captured_structured():
     ]
 
 
+def test_mock_node_records_health_reports():
+    node = MockNode([])
+    node.report_degraded("CAN bus offline")
+    node.clear_degraded()
+    # One entry per call: the reason, or None for a clear.
+    assert node.health_reports == ["CAN bus offline", None]
+
+
 def test_mock_node_config_getters():
     node = MockNode(
         [],

@@ -14,11 +14,12 @@ use crossbeam::queue::ArrayQueue;
 use dora_core::config::InputMapping;
 use dora_message::{
     coordinator_to_daemon::{StateCatchUpEntry, StateCatchUpOperation},
-    daemon_to_node::NodeEvent,
+    daemon_to_node::{DaemonReply, NodeEvent},
     descriptor::{Descriptor, RestartPolicy},
     id::OperatorId,
     metadata,
     node_config::NodeConfigV2 as NodeConfig,
+    node_to_daemon::NodeHealth,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -4975,4 +4976,699 @@ async fn dynamic_node_handshake_delivers_per_node_user_config_yaml() {
     let parsed =
         NodeUserConfig::from_yaml_text(node_config.user_config.as_deref().unwrap()).unwrap();
     assert_eq!(parsed, rich);
+}
+
+async fn report_health(
+    daemon: &mut Daemon,
+    dataflow_id: Uuid,
+    node_id: &NodeId,
+    generation: u64,
+    health: NodeHealth,
+) -> Result<(), String> {
+    let (reply_sender, reply) = oneshot::channel();
+    daemon
+        .handle_node_event(
+            DaemonNodeEvent::ReportHealth {
+                health,
+                generation,
+                reporter_id: 1,
+                reply_sender,
+            },
+            dataflow_id,
+            node_id.clone(),
+        )
+        .await
+        .unwrap();
+    match reply.await.unwrap() {
+        DaemonReply::Result(result) => result,
+        other => panic!("unexpected ReportHealth reply: {other:?}"),
+    }
+}
+
+async fn report_degraded(
+    daemon: &mut Daemon,
+    dataflow_id: Uuid,
+    node_id: &NodeId,
+    generation: u64,
+) {
+    report_health(
+        daemon,
+        dataflow_id,
+        node_id,
+        generation,
+        NodeHealth::degraded("peer offline"),
+    )
+    .await
+    .unwrap();
+}
+
+fn self_reported_health(
+    daemon: &Daemon,
+    dataflow_id: Uuid,
+    node_id: &NodeId,
+) -> Option<crate::running_dataflow::SelfReportedHealth> {
+    daemon.running[&dataflow_id]
+        .self_reported_health
+        .get(node_id)
+        .cloned()
+}
+
+fn self_reported_reason(daemon: &Daemon, dataflow_id: Uuid, node_id: &NodeId) -> Option<String> {
+    self_reported_health(daemon, dataflow_id, node_id).and_then(|health| health.degraded_reason)
+}
+
+async fn daemon_with_bridge_node(dynamic: bool) -> (Daemon, Uuid, NodeId) {
+    let (sender, _sent) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = daemon_reporting_to(sender, Arc::new(HLC::default())).await;
+    let dataflow_id = Uuid::new_v4();
+    let node_id = NodeId::from("bridge".to_string());
+    daemon.running.insert(
+        dataflow_id,
+        dataflow_with_node(dataflow_id, &node_id, dynamic),
+    );
+    (daemon, dataflow_id, node_id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn report_health_sets_and_clears_the_self_reported_state() {
+    let (mut daemon, df, node) = daemon_with_bridge_node(false).await;
+
+    report_degraded(&mut daemon, df, &node, 7).await;
+    assert_eq!(
+        self_reported_reason(&daemon, df, &node).as_deref(),
+        Some("peer offline")
+    );
+
+    report_health(&mut daemon, df, &node, 7, NodeHealth::Healthy)
+        .await
+        .unwrap();
+    assert_eq!(self_reported_reason(&daemon, df, &node), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn report_health_cuts_an_oversized_reason() {
+    let (mut daemon, df, node) = daemon_with_bridge_node(false).await;
+    // Any local process can connect, so the daemon must not rely on the node
+    // API having cut the reason already.
+    let oversized = NodeHealth::Degraded {
+        reason: "x".repeat(NodeHealth::MAX_REASON_BYTES * 100),
+    };
+    report_health(&mut daemon, df, &node, 7, oversized)
+        .await
+        .unwrap();
+    assert_eq!(
+        self_reported_reason(&daemon, df, &node).map(|r| r.len()),
+        Some(NodeHealth::MAX_REASON_BYTES)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn report_health_for_an_unknown_node_is_an_error() {
+    let (mut daemon, df, _) = daemon_with_bridge_node(false).await;
+    let ghost = NodeId::from("ghost".to_string());
+    let err = report_health(&mut daemon, df, &ghost, 7, NodeHealth::Healthy)
+        .await
+        .unwrap_err();
+    assert!(err.contains("ghost"), "{err}");
+}
+
+/// During startup a node can subscribe, return from `init` and report before
+/// the daemon processes its `SpawnNodeResult`, which inserts its
+/// `RunningNode`. A node that reports only on changes would otherwise lose
+/// its first report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_node_can_report_before_its_entry_is_inserted() {
+    let (mut daemon, df, node) = daemon_with_bridge_node(false).await;
+    let dataflow = daemon.running.get_mut(&df).unwrap();
+    dataflow.running_nodes.clear();
+    let (subscribed, _events) = mpsc::channel(1);
+    dataflow.subscribe_channels.insert(node.clone(), subscribed);
+
+    report_degraded(&mut daemon, df, &node, 7).await;
+
+    assert_eq!(
+        self_reported_reason(&daemon, df, &node).as_deref(),
+        Some("peer offline")
+    );
+}
+
+async fn replace_handle(daemon: &mut Daemon, df: Uuid, node: &NodeId, previous: u64, new: u64) {
+    let (op_tx, _op_rx) = flume::unbounded();
+    daemon
+        .handle_dora_event(DoraEvent::ProcessHandleReplaced {
+            dataflow_id: df,
+            node_id: node.clone(),
+            previous_generation: previous,
+            new_generation: new,
+            new_handle: crate::ProcessHandle::new(op_tx),
+        })
+        .await
+        .unwrap();
+}
+
+/// A respawned node can connect and report before its
+/// `ProcessHandleReplaced` lands: its restart loop announces the new
+/// generation first, and `event_generation_is_stale` lets that successor
+/// through. The replacement must not wipe the successor's own report, or a
+/// bridge that comes up while its peer is still down shows `Running`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn successor_health_report_survives_its_own_handle_replacement() {
+    let (mut daemon, df, node) = daemon_with_bridge_node(false).await;
+    daemon.running.get_mut(&df).unwrap().running_nodes[&node]
+        .generation_counter
+        .store(8, atomic::Ordering::Release);
+
+    report_degraded(&mut daemon, df, &node, 8).await;
+    replace_handle(&mut daemon, df, &node, 7, 8).await;
+
+    assert_eq!(
+        self_reported_reason(&daemon, df, &node).as_deref(),
+        Some("peer offline")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn predecessor_health_report_is_cleared_on_handle_replacement() {
+    let (mut daemon, df, node) = daemon_with_bridge_node(false).await;
+
+    report_degraded(&mut daemon, df, &node, 7).await;
+    replace_handle(&mut daemon, df, &node, 7, 8).await;
+
+    assert_eq!(self_reported_health(&daemon, df, &node), None);
+}
+
+/// Nothing else tells the daemon that a dynamic node which reported has gone,
+/// Querying `NodeConfig` alone must not clear a dynamic node's `Degraded`
+/// report; only when the rejoining instance completes `Subscribe` does it
+/// start healthy (keeping its report row so metrics transition to `Running`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_rejoining_dynamic_node_starts_healthy() {
+    use crate::local_listener::DynamicNodeEventWrapper;
+    use dora_message::node_to_daemon::DynamicNodeEvent;
+    let (mut daemon, df, node) = daemon_with_bridge_node(true).await;
+    report_degraded(&mut daemon, df, &node, 7).await;
+
+    let (reply_tx, _reply) = oneshot::channel();
+    daemon
+        .handle_dynamic_node_event(DynamicNodeEventWrapper {
+            event: DynamicNodeEvent::NodeConfig {
+                node_id: node.clone(),
+            },
+            reply_tx,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        self_reported_reason(&daemon, df, &node).as_deref(),
+        Some("peer offline"),
+        "NodeConfig alone must not clear Degraded before Subscribe"
+    );
+
+    let (tx, _rx) = mpsc::channel(1);
+    let dataflow = daemon.running.get_mut(&df).unwrap();
+    Daemon::subscribe(dataflow, node.clone(), tx, &HLC::default()).await;
+
+    let health = self_reported_health(&daemon, df, &node).expect("a report, so a row is sent");
+    assert_eq!(health.degraded_reason, None);
+    assert_eq!(health.exit_state, None);
+}
+
+/// A rejected dynamic join (e.g. a local process connecting with a static
+/// node's id) must not wipe the static node's `Degraded` flag: the fallback in
+/// `dataflow_for_dynamic_node` exists only to produce an accurate error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_rejected_dynamic_join_does_not_clear_static_node_degraded_flag() {
+    use crate::local_listener::DynamicNodeEventWrapper;
+    use dora_message::dynamic_node::DynamicNodeConfigReplyV2;
+    use dora_message::node_to_daemon::DynamicNodeEvent;
+    let (mut daemon, df, node) = daemon_with_bridge_node(false).await;
+    report_degraded(&mut daemon, df, &node, 7).await;
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    daemon
+        .handle_dynamic_node_event(DynamicNodeEventWrapper {
+            event: DynamicNodeEvent::NodeConfig {
+                node_id: node.clone(),
+            },
+            reply_tx,
+        })
+        .await
+        .unwrap();
+
+    let reply = reply_rx.await.unwrap().expect("reply");
+    assert!(
+        matches!(
+            reply,
+            DynamicNodeConfigReplyV2::NodeConfig { result: Err(_), .. }
+        ),
+        "static node id must be rejected for dynamic join: {reply:?}"
+    );
+    assert_eq!(
+        self_reported_reason(&daemon, df, &node).as_deref(),
+        Some("peer offline")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_rejected_dynamic_join_on_stopping_dataflow_does_not_clear_degraded_flag() {
+    use crate::local_listener::DynamicNodeEventWrapper;
+    use dora_message::dynamic_node::DynamicNodeConfigReplyV2;
+    use dora_message::node_to_daemon::DynamicNodeEvent;
+    let (mut daemon, df, node) = daemon_with_bridge_node(true).await;
+    report_degraded(&mut daemon, df, &node, 7).await;
+    daemon.running.get_mut(&df).unwrap().stop_sent = true;
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    daemon
+        .handle_dynamic_node_event(DynamicNodeEventWrapper {
+            event: DynamicNodeEvent::NodeConfig {
+                node_id: node.clone(),
+            },
+            reply_tx,
+        })
+        .await
+        .unwrap();
+
+    let reply = reply_rx.await.unwrap().expect("reply");
+    assert!(
+        matches!(
+            reply,
+            DynamicNodeConfigReplyV2::NodeConfig { result: Err(_), .. }
+        ),
+        "stopping dataflow must reject dynamic join: {reply:?}"
+    );
+    assert_eq!(
+        self_reported_reason(&daemon, df, &node).as_deref(),
+        Some("peer offline")
+    );
+}
+
+/// When a dynamic node exits cleanly (`OutputsDone`), its health report is
+/// marked exited so metrics emit `Stopped` instead of leaving `Running` (pid 0)
+/// stuck on the coordinator. Rejoining clears the exited marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_dynamic_node_clean_exit_marks_health_exited_and_rejoin_clears_it() {
+    use crate::local_listener::DynamicNodeEventWrapper;
+    use dora_message::node_to_daemon::DynamicNodeEvent;
+    let (mut daemon, df, node) = daemon_with_bridge_node(true).await;
+    report_degraded(&mut daemon, df, &node, 7).await;
+    report_health(&mut daemon, df, &node, 7, NodeHealth::Healthy)
+        .await
+        .unwrap();
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    daemon
+        .handle_node_event(
+            DaemonNodeEvent::OutputsDone {
+                reply_sender: reply_tx,
+            },
+            df,
+            node.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        reply_rx.await.unwrap(),
+        dora_message::daemon_to_node::DaemonReply::Result(Ok(()))
+    ));
+
+    let health = self_reported_health(&daemon, df, &node).expect("exited report kept for metrics");
+    assert_eq!(
+        health.exit_state,
+        Some(crate::running_dataflow::DynamicExitKind::Clean)
+    );
+    assert_eq!(health.degraded_reason, None);
+
+    // Merely querying `NodeConfig` without completing `Subscribe` must NOT
+    // clear the exited/failed/degraded state (a probe or aborted startup must
+    // not mask a dead or degraded dynamic node).
+    let (reply_tx, _reply_rx) = oneshot::channel();
+    daemon
+        .handle_dynamic_node_event(DynamicNodeEventWrapper {
+            event: DynamicNodeEvent::NodeConfig {
+                node_id: node.clone(),
+            },
+            reply_tx,
+        })
+        .await
+        .unwrap();
+
+    let health = self_reported_health(&daemon, df, &node).expect("still exited before Subscribe");
+    assert_eq!(
+        health.exit_state,
+        Some(crate::running_dataflow::DynamicExitKind::Clean)
+    );
+
+    // Completing `Subscribe` for a live successor clears `exit_state` and
+    // `degraded_reason` so the next metrics tick reports `Running`.
+    let (tx, _rx) = mpsc::channel(1);
+    let dataflow = daemon.running.get_mut(&df).unwrap();
+    Daemon::subscribe(dataflow, node.clone(), tx, &HLC::default()).await;
+
+    let health = self_reported_health(&daemon, df, &node).expect("rejoined report");
+    assert_eq!(health.exit_state, None);
+    assert_eq!(health.degraded_reason, None);
+
+    // Also verify a `Degraded` dynamic node is NOT cleared by a `NodeConfig`
+    // query alone, and IS cleared once a successor completes `Subscribe`.
+    report_degraded(&mut daemon, df, &node, 7).await;
+    let (reply_tx, _reply_rx) = oneshot::channel();
+    daemon
+        .handle_dynamic_node_event(DynamicNodeEventWrapper {
+            event: DynamicNodeEvent::NodeConfig {
+                node_id: node.clone(),
+            },
+            reply_tx,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        self_reported_reason(&daemon, df, &node).as_deref(),
+        Some("peer offline"),
+        "NodeConfig query alone must not clear Degraded"
+    );
+    let (tx2, _rx2) = mpsc::channel(1);
+    let dataflow = daemon.running.get_mut(&df).unwrap();
+    Daemon::subscribe(dataflow, node.clone(), tx2, &HLC::default()).await;
+    assert_eq!(
+        self_reported_reason(&daemon, df, &node),
+        None,
+        "Subscribe of a fresh dynamic instance must clear prior Degraded state"
+    );
+}
+
+/// A dynamic node that crashes without sending `OutputsDone` closes its
+/// event-stream listener; pruning its dead channel (or sampling its closed
+/// channel directly) reports `Failed` rather than `Stopped`, so `dora doctor`
+/// catches the crash instead of transitioning WARN -> PASS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_crashed_dynamic_node_with_closed_event_channel_emits_failed_metrics() {
+    use dora_message::daemon_to_coordinator::{CoordinatorRequest, DaemonEvent, NodeStatus};
+    let (sender, mut sent) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = daemon_reporting_to(sender, Arc::new(HLC::default())).await;
+    let df = Uuid::new_v4();
+    let node = NodeId::from("bridge".to_string());
+    daemon
+        .running
+        .insert(df, dataflow_with_node(df, &node, true));
+
+    let (tx, rx) = mpsc::channel(1);
+    daemon
+        .running
+        .get_mut(&df)
+        .unwrap()
+        .subscribe_channels
+        .insert(node.clone(), tx);
+
+    report_degraded(&mut daemon, df, &node, 7).await;
+
+    // Simulate a dynamic node crash: listener exits and drops its receiver.
+    drop(rx);
+
+    // Even when a live delivery prunes the closed channel before the next
+    // metrics tick, `mark_dynamic_node_exited(Disconnected)` keeps the node
+    // reported as `Failed` instead of reverting to `Running` or `Stopped`.
+    let _ = daemon.send_reload(df, node.clone(), None).await;
+    assert!(
+        !daemon.running[&df].subscribe_channels.contains_key(&node),
+        "delivery to closed channel must prune it"
+    );
+
+    daemon.spawn_metrics_collection();
+    let msg = tokio::time::timeout(Duration::from_secs(5), sent.recv())
+        .await
+        .expect("metrics sent in time")
+        .expect("metrics payload");
+    let envelope: serde_json::Value = serde_json::from_str(&msg).unwrap();
+    let msg: Timestamped<CoordinatorRequest> =
+        serde_json::from_value(envelope["params"].clone()).unwrap();
+    let CoordinatorRequest::Event {
+        event: DaemonEvent::NodeMetrics { metrics, .. },
+        ..
+    } = msg.inner
+    else {
+        panic!("expected a NodeMetrics event");
+    };
+    let nm = metrics
+        .get(&node)
+        .expect("Failed row for crashed dynamic node");
+    assert_eq!(nm.status, NodeStatus::Failed);
+}
+
+/// A clean `OutputsDone` (`Stopped`) must not be downgraded to `Disconnected`
+/// (`Failed`) if a subsequent delivery prunes the closed subscribe channel,
+/// and a successor's `Subscribe` after a late prune must clear `exit_state`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn dynamic_node_prune_sites_and_subscribe_reset_preserve_exit_semantics() {
+    use crate::running_dataflow::DynamicExitKind;
+
+    let clock = Arc::new(HLC::default());
+
+    // 1. Clean OutputsDone followed by channel prune stays `Clean` (`Stopped`).
+    {
+        let (mut daemon, df, node) = daemon_with_bridge_node(true).await;
+        let (tx, rx) = mpsc::channel(1);
+        daemon
+            .running
+            .get_mut(&df)
+            .unwrap()
+            .subscribe_channels
+            .insert(node.clone(), tx);
+        report_degraded(&mut daemon, df, &node, 7).await;
+
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        daemon
+            .handle_node_event(
+                DaemonNodeEvent::OutputsDone {
+                    reply_sender: reply_tx,
+                },
+                df,
+                node.clone(),
+            )
+            .await
+            .unwrap();
+        drop(rx);
+        let _ = daemon.send_reload(df, node.clone(), None).await;
+        assert_eq!(
+            self_reported_health(&daemon, df, &node).unwrap().exit_state,
+            Some(DynamicExitKind::Clean)
+        );
+    }
+
+    // 2. Local delivery prune marks `Disconnected`, and successor `Subscribe` clears it.
+    {
+        let (mut daemon, df, node) = daemon_with_bridge_node(true).await;
+        let (tx, rx) = mpsc::channel(NODE_EVENT_CHANNEL_CAPACITY);
+        let dataflow = daemon.running.get_mut(&df).unwrap();
+        dataflow.subscribe_channels.insert(node.clone(), tx);
+        let output_id = OutputId(
+            NodeId::from("src".to_string()),
+            DataId::from("out".to_string()),
+        );
+        dataflow
+            .mappings
+            .entry(output_id.clone())
+            .or_default()
+            .insert((node.clone(), DataId::from("in".to_string())));
+        report_degraded(&mut daemon, df, &node, 7).await;
+        drop(rx);
+
+        let dataflow = daemon.running.get_mut(&df).unwrap();
+        let meta = metadata::Metadata::new(clock.new_timestamp());
+        send_output_to_local_receivers(
+            &output_id, dataflow, &meta, None, &clock, None, false, None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            self_reported_health(&daemon, df, &node).unwrap().exit_state,
+            Some(DynamicExitKind::Disconnected)
+        );
+
+        // Successor subscribes after the late prune -> exit_state is cleared.
+        let (new_tx, _new_rx) = mpsc::channel(1);
+        let dataflow = daemon.running.get_mut(&df).unwrap();
+        Daemon::subscribe(dataflow, node.clone(), new_tx, &clock).await;
+        assert_eq!(
+            self_reported_health(&daemon, df, &node).unwrap().exit_state,
+            None
+        );
+    }
+
+    // 3. Timer delivery prune marks `Disconnected`.
+    {
+        let (mut daemon, df, node) = daemon_with_bridge_node(true).await;
+        let (tx, rx) = mpsc::channel(NODE_EVENT_CHANNEL_CAPACITY);
+        let interval = Duration::from_millis(50);
+        let dataflow = daemon.running.get_mut(&df).unwrap();
+        dataflow.subscribe_channels.insert(node.clone(), tx);
+        dataflow
+            .timers
+            .entry(interval)
+            .or_default()
+            .insert((node.clone(), DataId::from("tick".to_string())));
+        report_degraded(&mut daemon, df, &node, 7).await;
+        drop(rx);
+
+        daemon
+            .handle_dora_event(DoraEvent::Timer {
+                dataflow_id: df,
+                interval,
+                metadata: metadata::Metadata::new(clock.new_timestamp()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            self_reported_health(&daemon, df, &node).unwrap().exit_state,
+            Some(DynamicExitKind::Disconnected)
+        );
+    }
+
+    // 4. LogBroadcast prune marks `Disconnected`.
+    {
+        let (mut daemon, df, node) = daemon_with_bridge_node(true).await;
+        let (tx, rx) = mpsc::channel(NODE_EVENT_CHANNEL_CAPACITY);
+        let dataflow = daemon.running.get_mut(&df).unwrap();
+        dataflow.subscribe_channels.insert(node.clone(), tx);
+        dataflow
+            .log_subscribers
+            .push(crate::running_dataflow::LogSubscriber {
+                node_id: node.clone(),
+                input_id: DataId::from("logs".to_string()),
+                filter: dora_message::config::LogSubscriptionFilter {
+                    min_level: None,
+                    node_filter: None,
+                },
+            });
+        report_degraded(&mut daemon, df, &node, 7).await;
+        drop(rx);
+
+        daemon
+            .handle_dora_event(DoraEvent::LogBroadcast {
+                dataflow_id: df,
+                log_message: dora_message::common::LogMessage {
+                    build_id: None,
+                    dataflow_id: Some(df),
+                    node_id: Some(NodeId::from("other".to_string())),
+                    daemon_id: None,
+                    level: dora_core::build::LogLevelOrStdout::LogLevel(LogLevel::Info),
+                    target: None,
+                    module_path: None,
+                    file: None,
+                    line: None,
+                    message: "hello".into(),
+                    timestamp: chrono::Utc::now(),
+                    fields: None,
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            self_reported_health(&daemon, df, &node).unwrap().exit_state,
+            Some(DynamicExitKind::Disconnected)
+        );
+    }
+}
+
+#[test]
+fn removing_a_node_forgets_its_health_report() {
+    let df = Uuid::new_v4();
+    let node = NodeId::from("bridge".to_string());
+    let mut dataflow = dataflow_with_node(df, &node, false);
+    dataflow
+        .record_health_report(&node, 7, 1, NodeHealth::degraded("peer offline"))
+        .unwrap();
+
+    dataflow.forget_node_bookkeeping(&node);
+
+    assert!(dataflow.self_reported_health.is_empty());
+}
+
+/// An output-only dynamic node that deliberately dropped its `EventStream`
+/// (`EventStreamDropped`) has no entry in `subscribe_channels`, so when it
+/// subsequently crashes (control connection EOF without `OutputsDone`),
+/// `ControlConnectionClosed` must still transition its metrics status to
+/// `Failed` — while preserving `Clean` exits and ignoring stale predecessor
+/// closes after a successor subscribes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_dynamic_node_that_dropped_event_stream_marks_failed_on_control_disconnect() {
+    use dora_message::daemon_to_coordinator::{CoordinatorRequest, DaemonEvent, NodeStatus};
+    let (sender, mut sent) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = daemon_reporting_to(sender, Arc::new(HLC::default())).await;
+    let df = Uuid::new_v4();
+    let node = NodeId::from("output_only_bridge".to_string());
+    daemon
+        .running
+        .insert(df, dataflow_with_node(df, &node, true));
+
+    // 1. Report degraded on control connection (reporter_id = 1), then drop
+    //    EventStream deliberately (`subscribe_channels` entry is removed).
+    report_degraded(&mut daemon, df, &node, 0).await;
+    daemon
+        .running
+        .get_mut(&df)
+        .unwrap()
+        .mark_event_stream_dropped(&node);
+    assert!(
+        !daemon
+            .running
+            .get(&df)
+            .unwrap()
+            .subscribe_channels
+            .contains_key(&node)
+    );
+
+    // 2. Process crashes -> control connection EOF sends ControlConnectionClosed.
+    daemon
+        .handle_node_event(
+            DaemonNodeEvent::ControlConnectionClosed { reporter_id: 1 },
+            df,
+            node.clone(),
+        )
+        .await
+        .unwrap();
+
+    daemon.spawn_metrics_collection();
+    let msg = tokio::time::timeout(Duration::from_secs(5), sent.recv())
+        .await
+        .expect("metrics sent in time")
+        .expect("metrics payload");
+    let envelope: serde_json::Value = serde_json::from_str(&msg).unwrap();
+    let msg: Timestamped<CoordinatorRequest> =
+        serde_json::from_value(envelope["params"].clone()).unwrap();
+    let CoordinatorRequest::Event {
+        event: DaemonEvent::NodeMetrics { metrics, .. },
+        ..
+    } = msg.inner
+    else {
+        panic!("expected a NodeMetrics event");
+    };
+    let nm = metrics
+        .get(&node)
+        .expect("Failed row for crashed output-only dynamic node");
+    assert_eq!(
+        nm.status,
+        NodeStatus::Failed,
+        "crashing after EventStreamDropped must emit Failed"
+    );
+
+    // 3. A successor subscribes (clears reporter_id); a late ControlConnectionClosed
+    //    from the dead predecessor (reporter_id = 1) must NOT mark it Failed.
+    let (tx, _rx) = mpsc::channel(1);
+    let dataflow = daemon.running.get_mut(&df).unwrap();
+    Daemon::subscribe(dataflow, node.clone(), tx, &HLC::default()).await;
+    daemon
+        .handle_node_event(
+            DaemonNodeEvent::ControlConnectionClosed { reporter_id: 1 },
+            df,
+            node.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        self_reported_health(&daemon, df, &node).unwrap().exit_state,
+        None,
+        "stale predecessor ControlConnectionClosed must not mark live successor Failed"
+    );
 }

@@ -171,6 +171,10 @@ impl IntegrationTestingEvents {
                 println!("{}", "node reports EventStreamDropped".blue());
                 DaemonReply::Result(Ok(()))
             }
+            DaemonRequest::ReportHealth(health) => {
+                println!("{} {health:?}", "node reports health".blue());
+                DaemonReply::Result(Ok(()))
+            }
             DaemonRequest::ExtensionRequest { namespace, .. } => {
                 eyre::bail!("extension {namespace} is not available in integration-testing mode")
             }
