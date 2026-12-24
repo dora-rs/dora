@@ -194,7 +194,8 @@ pub fn get_uv_path() -> Result<PathBuf, eyre::ErrReport> {
         .context("failed to find `uv`. Make sure to install it using: https://docs.astral.sh/uv/getting-started/installation/")
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use std::{ffi::OsString, os::unix::fs::PermissionsExt};
