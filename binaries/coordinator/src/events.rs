@@ -93,11 +93,6 @@ pub enum Event {
         node_id: NodeId,
         clean_stop: bool,
     },
-    /// The daemon's answer (or the failure to get one) for the topology change
-    /// in flight on a dataflow is ready, sent by the task that waited for it so
-    /// the event loop does not (see `topology_lane`). The answer itself stays
-    /// with the change, where a disconnect handled before this event can still
-    /// commit it (#4161). `change_id` tells a stale answer from the current one.
     /// A daemon event tagged with the connection that produced it, so the
     /// coordinator main loop can drop events from a superseded WebSocket
     /// connection before dispatching them (dora-rs/dora#4721).
@@ -106,6 +101,11 @@ pub enum Event {
         connection_id: Uuid,
         event: Box<Event>,
     },
+    /// The daemon's answer (or the failure to get one) for the topology change
+    /// in flight on a dataflow is ready, sent by the task that waited for it so
+    /// the event loop does not (see `topology_lane`). The answer itself stays
+    /// with the change, where a disconnect handled before this event can still
+    /// commit it (#4161). `change_id` tells a stale answer from the current one.
     TopologyReply {
         dataflow_id: Uuid,
         change_id: Uuid,

@@ -156,7 +156,11 @@ impl DaemonConnections {
 
     pub(crate) fn remove(&mut self, daemon_id: &DaemonId) -> Option<DaemonConnection> {
         self.peer_addrs_mut().remove(&daemon_id.to_string());
-        self.daemons.remove(daemon_id)
+        let removed = self.daemons.remove(daemon_id);
+        if let Some(ref conn) = removed {
+            conn.signal_close();
+        }
+        removed
     }
 
     /// Returns the `connection_id` of the currently-registered connection for

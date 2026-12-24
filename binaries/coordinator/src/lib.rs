@@ -506,24 +506,8 @@ async fn start_inner(
         if event.log() {
             tracing::trace!("Handling event {event:?}");
         }
-        let event = match event {
-            Event::DaemonScoped {
-                daemon_id,
-                connection_id,
-                event,
-            } => {
-                if coordinator.daemon_connections.connection_id_of(&daemon_id)
-                    != Some(connection_id)
-                {
-                    tracing::debug!(
-                        "ignoring stale `{}` event from superseded connection `{connection_id}` for `{daemon_id}`",
-                        event.kind()
-                    );
-                    continue;
-                }
-                *event
-            }
-            other => other,
+        let Some(event) = unwrap_daemon_scoped(&coordinator.daemon_connections, event) else {
+            continue;
         };
         match event {
             Event::Daemon(event) => coordinator.handle_daemon_request(event).await?,
@@ -652,6 +636,111 @@ async fn start_inner(
     tracing::info!("stopped");
 
     Ok(())
+}
+
+/// Unwrap an [`Event::DaemonScoped`] if its `connection_id` still matches the
+/// currently active connection for `daemon_id` in `daemon_connections`.
+pub(crate) fn unwrap_daemon_scoped(
+    daemon_connections: &crate::state::DaemonConnections,
+    event: Event,
+) -> Option<Event> {
+    match event {
+        Event::DaemonScoped {
+            daemon_id,
+            connection_id,
+            event,
+        } => {
+            if daemon_connections.connection_id_of(&daemon_id) != Some(connection_id) {
+                tracing::debug!(
+                    "ignoring stale `{}` event from superseded connection `{connection_id}` for `{daemon_id}`",
+                    event.kind()
+                );
+                return None;
+            }
+            Some(*event)
+        }
+        other => Some(other),
+    }
+}
+
+#[cfg(test)]
+mod daemon_scoped_tests {
+    use super::*;
+    use crate::state::{DaemonConnection, DaemonConnections};
+    use std::collections::BTreeMap;
+    use tokio::sync::{Mutex, mpsc, watch};
+
+    fn dummy_connection() -> (DaemonConnection, watch::Receiver<bool>) {
+        let (tx, _rx) = mpsc::channel(1);
+        let (close_tx, close_rx) = watch::channel(false);
+        let mut conn =
+            DaemonConnection::new(tx, Arc::new(Mutex::new(HashMap::new())), BTreeMap::new());
+        conn.close_signal = Some(close_tx);
+        (conn, close_rx)
+    }
+
+    #[test]
+    fn superseded_connection_is_signaled_and_its_scoped_events_are_dropped() {
+        let mut conns = DaemonConnections::default();
+        let daemon_id = DaemonId::new(Some("worker-1".to_string()));
+
+        let (conn1, close_rx1) = dummy_connection();
+        let id1 = conn1.connection_id;
+        conns.add(daemon_id.clone(), conn1);
+        assert!(!*close_rx1.borrow());
+
+        let scoped_from_1 = Event::DaemonScoped {
+            daemon_id: daemon_id.clone(),
+            connection_id: id1,
+            event: Box::new(Event::DaemonHeartbeat {
+                daemon_id: daemon_id.clone(),
+                ft_stats: None,
+            }),
+        };
+        assert!(unwrap_daemon_scoped(&conns, scoped_from_1).is_some());
+
+        // Re-registration with a new connection supersedes `conn1`:
+        // `close_rx1` is signaled and events tagged with `id1` are dropped.
+        let (conn2, close_rx2) = dummy_connection();
+        let id2 = conn2.connection_id;
+        conns.add(daemon_id.clone(), conn2);
+        assert!(*close_rx1.borrow());
+        assert!(!*close_rx2.borrow());
+
+        let stale_from_1 = Event::DaemonScoped {
+            daemon_id: daemon_id.clone(),
+            connection_id: id1,
+            event: Box::new(Event::DaemonHeartbeat {
+                daemon_id: daemon_id.clone(),
+                ft_stats: None,
+            }),
+        };
+        assert!(unwrap_daemon_scoped(&conns, stale_from_1).is_none());
+
+        let active_from_2 = Event::DaemonScoped {
+            daemon_id: daemon_id.clone(),
+            connection_id: id2,
+            event: Box::new(Event::DaemonHeartbeat {
+                daemon_id: daemon_id.clone(),
+                ft_stats: None,
+            }),
+        };
+        assert!(unwrap_daemon_scoped(&conns, active_from_2).is_some());
+
+        // Removing the connection (watchdog disconnect) also signals close and
+        // drops any remaining scoped events.
+        conns.remove(&daemon_id);
+        assert!(*close_rx2.borrow());
+        let stale_from_2 = Event::DaemonScoped {
+            daemon_id: daemon_id.clone(),
+            connection_id: id2,
+            event: Box::new(Event::DaemonHeartbeat {
+                daemon_id,
+                ft_stats: None,
+            }),
+        };
+        assert!(unwrap_daemon_scoped(&conns, stale_from_2).is_none());
+    }
 }
 
 /// Restart a running dataflow: stop it, then re-start with the stored descriptor.

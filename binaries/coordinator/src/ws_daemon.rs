@@ -194,6 +194,13 @@ pub(crate) async fn handle_daemon_ws(
 /// (dora-rs/dora#3535). Every other event goes straight to the main loop's
 /// channel when it has room and nothing is queued ahead of it, and otherwise
 /// joins the connection's backlog, which `handle_daemon_ws` drains in order.
+fn unwrap_scoped(event: &Event) -> &Event {
+    match event {
+        Event::DaemonScoped { event, .. } => event.as_ref(),
+        other => other,
+    }
+}
+
 fn queue_daemon_event(
     event: Event,
     size: usize,
@@ -202,7 +209,7 @@ fn queue_daemon_event(
     topic_debug_tx: &mpsc::Sender<Event>,
     dropped_debug_frames: &mut DroppedEvents,
 ) -> bool {
-    match event {
+    match unwrap_scoped(&event) {
         Event::TopicDebugData { .. } => match topic_debug_tx.try_send(event) {
             Err(mpsc::error::TrySendError::Full(_)) => {
                 dropped_debug_frames.record();
@@ -210,14 +217,14 @@ fn queue_daemon_event(
             }
             result => result.is_ok(),
         },
-        event if backlog.is_empty() => match event_tx.try_send(event) {
+        _ if backlog.is_empty() => match event_tx.try_send(event) {
             Err(mpsc::error::TrySendError::Full(event)) => {
                 backlog.push(event, size);
                 true
             }
             result => result.is_ok(),
         },
-        event => {
+        _ => {
             backlog.push(event, size);
             true
         }
@@ -263,7 +270,7 @@ impl EventBacklog {
     }
 
     fn push(&mut self, event: Event, size: usize) {
-        if matches!(event, Event::Log(_))
+        if matches!(unwrap_scoped(&event), Event::Log(_))
             && self.bytes + size > MAX_BACKLOG_BYTES_BEFORE_DROPPING_LOGS
         {
             self.dropped_logs.record();
@@ -1161,5 +1168,62 @@ mod reported_endpoint_tests {
     #[test]
     fn an_explicit_withdrawal_passes_through() {
         assert_eq!(translate(None), None);
+    }
+
+    /// Regression test for dora-rs/dora#4721 + #3535/#3983: `DaemonScoped`
+    /// wrapping in `translate_daemon_event` must preserve `TopicDebugData`
+    /// routing to `topic_debug_tx` and `Log` shedding in `EventBacklog::push`.
+    #[test]
+    fn translate_daemon_event_preserves_topic_debug_routing_and_log_shedding() {
+        let daemon_id = DaemonId::new(Some("worker".to_string()));
+        let conn_id = Uuid::new_v4();
+
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        let (topic_debug_tx, mut topic_debug_rx) = mpsc::channel(1);
+        let mut backlog = EventBacklog::default();
+        let mut dropped_debug = DroppedEvents::new("debug");
+
+        let debug_ev = translate_daemon_event(
+            daemon_id.clone(),
+            DaemonEvent::TopicDebugData {
+                dataflow_id: Uuid::new_v4(),
+                subscription_ids: vec![Uuid::new_v4()],
+                payload: vec![1, 2, 3],
+            },
+            conn_id,
+        )
+        .unwrap();
+        assert!(queue_daemon_event(
+            debug_ev,
+            16,
+            &event_tx,
+            &mut backlog,
+            &topic_debug_tx,
+            &mut dropped_debug,
+        ));
+        assert!(topic_debug_rx.try_recv().is_ok());
+        assert!(backlog.is_empty());
+
+        let log_ev = translate_daemon_event(
+            daemon_id,
+            DaemonEvent::Log(dora_message::common::LogMessage {
+                build_id: None,
+                dataflow_id: None,
+                node_id: None,
+                daemon_id: None,
+                level: dora_message::common::LogLevelOrStdout::Stdout,
+                target: None,
+                module_path: None,
+                file: None,
+                line: None,
+                message: "hello".to_string(),
+                timestamp: dora_core::uhlc::HLC::default().new_timestamp(),
+                fields: Default::default(),
+            }),
+            conn_id,
+        )
+        .unwrap();
+        backlog.push(log_ev, MAX_BACKLOG_BYTES_BEFORE_DROPPING_LOGS + 1);
+        assert!(backlog.is_empty());
     }
 }
