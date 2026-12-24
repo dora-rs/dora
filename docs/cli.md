@@ -282,6 +282,10 @@ dora run <PATH> [OPTIONS]
 | `--log-level <LEVEL>` | `stdout` | Min display level: `error\|warn\|info\|debug\|trace\|stdout` |
 | `--log-format <FORMAT>` | `pretty` | Output format: `pretty\|json\|compact`; `json` emits JSON Lines (one object per log message) |
 | `--log-filter <FILTER>` | | Per-node level overrides: `"node1=debug,node2=warn"` |
+| `--env <KEY=VALUE>` | | Set an environment variable for every node (repeatable). Merges into the dataflow-level `env:`; a node's own `env:` wins. Not applied to `build:` commands. Values that would not reach the node unchanged, such as ones containing `$`, are refused |
+| `--locked` | false | Use pinned git commits from the lockfile during the pre-run build |
+| `--write-lockfile` | false | Write the resolved git commits to the lockfile. Conflicts with `--locked` |
+| `--lockfile <PATH>` | `<dataflow-stem>.dora-lock.yaml` | Lockfile path |
 
 **Examples:**
 
@@ -390,13 +394,16 @@ dora build <PATH> [OPTIONS]
 | `--uv` | false | Use `uv` for Python builds |
 | `--local` | false | Force local build (skip coordinator) |
 | `--strict-types` | false | Treat type warnings as errors (non-zero exit code) |
+| `--parallel` | false | Build nodes concurrently (local builds) |
 | `--locked` | false | Use pinned hub/git commits from the lockfile (no resolution) |
+| `--write-lockfile` | false | Write the resolved commits to the lockfile. Conflicts with `--locked` |
+| `--lockfile <PATH>` | `<dataflow-stem>.dora-lock.yaml` | Lockfile path |
 | `--offline` | false | Do not refresh the hub index over the network; cache only |
 | `--hub-override <PKG=PATH>` | — | Substitute a local checkout for a hub package (repeatable; local builds only) |
 
 **`--hub-override`:** for the node author's inner loop (UC11) — test a local checkout against a consumer dataflow without publishing. `--hub-override <namespace>/<name>=<path>` reads the manifest from `<path>` (its `namespace` and `name` must match `<namespace>/<name>`, or the build fails), still validates contracts, and builds + runs the node from local source instead of resolving and cloning the index pin. The same flag is accepted by `dora run`. It implies a local build (the checkout only exists on this machine), so it is rejected when combined with a remote coordinator (`--coordinator-addr`/`--coordinator-port` or `DORA_COORDINATOR_ADDR`/`DORA_COORDINATOR_PORT`) or a distributed (`deploy:`) dataflow, unless `--local` forces a fully local build. Pair `dora build --hub-override …` with `dora start`, or use `dora run --hub-override …` directly.
 
-**Type checking:** After expanding modules, `build` runs the same type checks as `validate`. Warnings are printed by default; use `--strict-types` (or set `strict_types: true` in the YAML) to fail the build on type mismatches. User-defined types in a `types/` directory next to the dataflow are loaded automatically.
+**Type checking & config schema validation:** After expanding modules, `build` runs the same checks as `validate`. Type warnings are printed by default; use `--strict-types` (or set `strict_types: true` in the YAML) to fail the build on type mismatches. Manifest `config_schema` violations (`apiVersion: 2` `dora-node.yml`) are hard errors in `dora validate`, `dora build`, and `dora run` regardless of `--strict-types` (for plain `git:` nodes, checked post-clone before running the node's `build:` command; like type checking, `dora start` does not re-run manifest contract validation or re-check `config:` edits made after `dora build`). User-defined types in a `types/` directory next to the dataflow are loaded automatically.
 
 **Build strategy:** If nodes have `deploy` sections and a coordinator is reachable, builds are distributed to target machines. Otherwise, builds run locally.
 
@@ -423,6 +430,7 @@ dora start <PATH> [OPTIONS]
 | `--debug` | false | Enable debug topics (equivalent to `enable_debug_inspection: true`) |
 | `--hot-reload` | false | Watch Python files and reload on change |
 | `--uv` | false | Use `uv` for Python nodes |
+| `--env <KEY=VALUE>` | | Set an environment variable for every node (repeatable). Merges into the dataflow-level `env:`; a node's own `env:` wins. Not applied to `build:` commands. Values that would not reach the node unchanged, such as ones containing `$`, are refused. Stored with the dataflow by the coordinator, so don't pass secrets |
 | `--exit-when-nodes-finish[=BOOL]` | descriptor | Finish once all nodes have, treating `dora/timer/...` inputs as a clock rather than as work. Overrides `exit_when_nodes_finish:` in the YAML; omit it and the YAML decides |
 | `--coordinator-addr <IP>` | `127.0.0.1` | Coordinator address |
 | `--coordinator-port <PORT>` | `6013` | Coordinator port |
@@ -988,7 +996,7 @@ dora node remove <NODE> [OPTIONS]
 |------|---------|-------------|
 | `<NODE>` | required | Node ID to remove |
 | `-d <DATAFLOW>`, `--dataflow` | interactive | Dataflow UUID or name |
-| `--grace <SECS>` | | Grace period in seconds before force-killing |
+| `--grace <DURATION>` | | Grace period before force-killing the node (e.g. `30s`, `500ms`) |
 
 ##### `dora node replace`
 
@@ -1318,6 +1326,7 @@ Checks:
 6. **Type inference**: When only upstream annotates a type, it is inferred on the downstream input
 7. **Metadata patterns**: `output_metadata` keys and `pattern` shorthands are validated
 8. **Schema compatibility**: Struct types are checked at the field level (missing/wrong fields)
+9. **Node `config_schema` validation**: When a node's manifest (`dora-node.yml` with `apiVersion: 2`) declares `config_schema`, the node's `config:` block is validated as a hard error in `dora validate`, `dora build`, and `dora run` even without `--strict-types` (like type checking, `dora start` does not re-run manifest contract validation). An omitted `config:` block is validated as `{}` (catching missing `required` keys). Schemas default to JSON Schema Draft 2020-12 (`format` is treated as an annotation, not a hard assertion), external `file://`/`http://`/`https://` `$ref` loads are blocked (bundled metaschemas and local `#...` references work offline), and validation error messages omit instance values so secrets never leak. Because JSON Schema validates JSON values, nodes declaring `config_schema` require JSON-representable `config:` blocks (YAML-only `.inf`/`.nan`, custom tags, and non-string map keys are rejected even for permissive schemas such as `{}` or `true`), and per JSON Schema semantics `type: integer` accepts mathematically integral floats like `1.0` or `1e1` (whereas Rust nodes deserializing integer fields via `serde_yaml` expect integer literals). For plain `git:` nodes, `dora validate` skips remote cloning and `dora build` runs `config_schema` validation post-clone before invoking `build:`.
 
 User-defined types in a `types/` directory next to the dataflow are loaded automatically.
 
@@ -1486,6 +1495,9 @@ All environment variables serve as fallbacks. CLI flags always take precedence.
 | `DORA_LOG_FILTER` | | `run`, `logs` | Default per-node level overrides |
 | `DORA_ALLOW_SHELL_NODES` | | `run`, `daemon` | Enable shell node execution (same as `--allow-shell-nodes`) |
 | `DORA_RUNTIME_TYPE_CHECK` | | `run`, `start` | Runtime type checking: `warn` (log mismatches) or `error` (fail on mismatch). See [Type Annotations](types.md#runtime-type-checking) |
+| `DORA_SPAWN_RESULT_TIMEOUT_SECS` | `60` | `up`, `coordinator` | Seconds to wait for every daemon to report that its nodes were spawned |
+| `DORA_BUILD_RESULT_TIMEOUT_SECS` | `1200` | `up`, `coordinator` | Seconds to wait for every daemon to report its build result |
+| `DORA_FINISH_DRAIN_GRACE_SECS` | `120` | `run`, `up`, `daemon` | Seconds a node may keep running once its dataflow is otherwise finished before the daemon stops it; `off` disables this |
 
 ```bash
 # Set defaults for a development session

@@ -389,7 +389,7 @@ fn replace_recorded_nodes_with_replay(
 
         env.insert(
             serde_yaml::Value::String("DORA_REPLAY_FILE".to_string()),
-            serde_yaml::Value::String(recording_path.to_string_lossy().to_string()),
+            serde_yaml::Value::String(recording_path.to_string_lossy().replace('$', "$$")),
         );
         env.insert(
             serde_yaml::Value::String("DORA_REPLAY_NODE".to_string()),
@@ -770,6 +770,29 @@ mod tests {
             false,
         );
         serde_yaml::to_string(&descriptor).unwrap()
+    }
+
+    #[test]
+    fn replay_file_env_escapes_dollar_for_env_expansion() {
+        let yaml = "nodes:\n  - id: sensor\n    path: ./sensor\n";
+        let mut descriptor: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        let nodes = descriptor
+            .get_mut("nodes")
+            .and_then(|v| v.as_sequence_mut())
+            .unwrap();
+        let nodes_to_replace: BTreeSet<String> = ["sensor".to_string()].into_iter().collect();
+        replace_recorded_nodes_with_replay(
+            nodes,
+            &nodes_to_replace,
+            &PathBuf::from("/tmp/dora-replay-node"),
+            &PathBuf::from("rec$HOME.drec"),
+            1.0,
+            false,
+        );
+        let raw = nodes[0]["env"]["DORA_REPLAY_FILE"].clone();
+        let parsed: dora_message::descriptor::EnvValue =
+            serde_yaml::from_value(raw).expect("escaped path must parse as EnvValue");
+        assert_eq!(parsed.to_string(), "rec$HOME.drec");
     }
 
     #[test]

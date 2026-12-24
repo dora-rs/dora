@@ -319,17 +319,7 @@ pub fn parse_log_filter(s: &str) -> Result<HashMap<String, LogLevelOrStdout>, St
 /// assert!(parse_log_level_str("verbose").is_err());
 /// ```
 pub fn parse_log_level_str(s: &str) -> Result<LogLevelOrStdout, String> {
-    match s.to_lowercase().as_str() {
-        "error" => Ok(LogLevelOrStdout::LogLevel(log::Level::Error)),
-        "warn" => Ok(LogLevelOrStdout::LogLevel(log::Level::Warn)),
-        "info" => Ok(LogLevelOrStdout::LogLevel(log::Level::Info)),
-        "debug" => Ok(LogLevelOrStdout::LogLevel(log::Level::Debug)),
-        "trace" => Ok(LogLevelOrStdout::LogLevel(log::Level::Trace)),
-        "stdout" => Ok(LogLevelOrStdout::Stdout),
-        _ => Err(format!(
-            "invalid log level: '{s}', expected one of: error, warn, info, debug, trace, stdout"
-        )),
-    }
+    s.parse()
 }
 
 /// Generate a color for a word based on its semantic features

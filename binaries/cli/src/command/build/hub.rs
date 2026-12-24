@@ -463,6 +463,30 @@ fn same_type_contract(a: &TypeDef, b: &TypeDef) -> bool {
         })
 }
 
+/// Apply a hub package manifest's port/type and `config_schema` contracts to
+/// `node`, turning any contract error or warning into a hard failure (spec §10.1).
+fn enforce_hub_manifest_contracts(
+    node: &mut dora_message::descriptor::Node,
+    manifest: &NodeManifest,
+    label: &str,
+    registry: &TypeRegistry,
+    resolution: &mut HubResolution,
+) -> eyre::Result<()> {
+    let mut contracts = InjectionResult::default();
+    apply_manifest_contracts(node, manifest, label, registry, &mut contracts);
+    let mut problems = contracts.errors;
+    problems.extend(contracts.warnings);
+    if !problems.is_empty() {
+        eyre::bail!(
+            "node `{}`: does not match the `{label}` package contract:\n  - {}",
+            node.id,
+            problems.join("\n  - ")
+        );
+    }
+    resolution.notes.extend(contracts.notes);
+    Ok(())
+}
+
 /// Register a hub package's shipped types into the shared registry.
 ///
 /// A URN that is already registered with the same contract (the same package
@@ -627,16 +651,7 @@ pub fn resolve_hub_nodes(
                 &mut shipped_by,
                 &mut resolution.notes,
             )?;
-            let mut contracts = InjectionResult::default();
-            apply_manifest_contracts(node, &manifest, &label, registry, &mut contracts);
-            if !contracts.warnings.is_empty() {
-                eyre::bail!(
-                    "node `{}`: does not match the `{label}` package contract:\n  - {}",
-                    node.id,
-                    contracts.warnings.join("\n  - ")
-                );
-            }
-            resolution.notes.extend(contracts.notes);
+            enforce_hub_manifest_contracts(node, &manifest, &label, registry, &mut resolution)?;
             // desugar to a local path node; the checkout is the build/run dir
             node.path = Some(manifest.entrypoint.replace('\\', "/"));
             node.build = manifest.build.clone();
@@ -775,7 +790,7 @@ pub fn resolve_hub_nodes(
             );
         }
         // register the package's shipped types, then inject contracts and
-        // check the dataflow's wiring against the declared ports
+        // check the dataflow's wiring against the declared ports and config_schema
         register_shipped_types(
             &node.id,
             &label,
@@ -784,18 +799,7 @@ pub fn resolve_hub_nodes(
             &mut shipped_by,
             &mut resolution.notes,
         )?;
-        let mut contracts = InjectionResult::default();
-        apply_manifest_contracts(node, manifest, &label, registry, &mut contracts);
-        if !contracts.warnings.is_empty() {
-            // for hub packages the manifest is the contract — violations are
-            // errors, not warnings (spec §10.1)
-            eyre::bail!(
-                "node `{}`: does not match the `{label}` package contract:\n  - {}",
-                node.id,
-                contracts.warnings.join("\n  - ")
-            );
-        }
-        resolution.notes.extend(contracts.notes);
+        enforce_hub_manifest_contracts(node, manifest, &label, registry, &mut resolution)?;
 
         // desugar into a concrete node
         match bytes {
@@ -1226,6 +1230,118 @@ mod tests {
         assert!(
             stale_warnings[0].contains("no longer matches the lockfile pin"),
             "{stale_warnings:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_hub_nodes_rejects_config_schema_violations() {
+        use dora_core::descriptor::DescriptorExt;
+        use dora_hub_client::index::IndexCatalog;
+
+        let manifest_yaml = r#"
+apiVersion: 2
+name: bridge
+namespace: acme
+runtime: rust
+entrypoint: bridge
+outputs:
+  status:
+    type: std/core/v1/String
+config_schema:
+  type: object
+  required: [device]
+  additionalProperties: false
+  properties:
+    device:
+      type: string
+    rate_hz:
+      type: integer
+      minimum: 1
+"#;
+
+        // 1. `--hub-override` path through `resolve_hub_nodes`.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(super::MANIFEST_FILENAME), manifest_yaml).unwrap();
+        let overrides = std::collections::BTreeMap::from([("acme/bridge".to_string(), dir)]);
+
+        let mut bad_df = dora_message::descriptor::Descriptor::parse(
+            b"nodes:\n  - id: bridge\n    hub: acme/bridge@^1\n    outputs: [status]\n    config:\n      rate_hz: 0\n"
+                .to_vec(),
+        )
+        .unwrap();
+        let mut registry = dora_core::types::TypeRegistry::new();
+        let err = resolve_hub_nodes(
+            &mut bad_df,
+            &mut registry,
+            true,
+            None,
+            None,
+            false,
+            &overrides,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("device") && err.contains("rate_hz"),
+            "expected config_schema errors for missing device and invalid rate_hz, got: {err}"
+        );
+
+        let mut good_df = dora_message::descriptor::Descriptor::parse(
+            b"nodes:\n  - id: bridge\n    hub: acme/bridge@^1\n    outputs: [status]\n    config:\n      device: /dev/rpmsg0\n      rate_hz: 50\n"
+                .to_vec(),
+        )
+        .unwrap();
+        let mut registry = dora_core::types::TypeRegistry::new();
+        resolve_hub_nodes(
+            &mut good_df,
+            &mut registry,
+            true,
+            None,
+            None,
+            false,
+            &overrides,
+        )
+        .expect("valid hub node config must pass resolve_hub_nodes");
+
+        // 2. Index-resolved manifest enforced via the shared hub contract helper.
+        let index_dir = tmp.path().join("index");
+        let pkg = index_dir.join("acme/bridge");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("1.0.0.yml"),
+            format!(
+                "manifest:\n  apiVersion: 2\n  name: bridge\n  namespace: acme\n  \
+                 runtime: rust\n  entrypoint: bridge\n  outputs:\n    status:\n      \
+                 type: std/core/v1/String\n  config_schema:\n    type: object\n    \
+                 required: [device]\n    properties:\n      device:\n        type: string\n\
+                 source:\n  git: https://github.com/acme/bridge\n  rev: {}\n",
+                "b".repeat(40),
+            ),
+        )
+        .unwrap();
+        let catalog = IndexCatalog::open(&index_dir).unwrap();
+        let reference = super::PackageRef::parse("acme/bridge@^1").unwrap();
+        let resolved = catalog.resolve(&reference).unwrap();
+
+        let mut index_df = dora_message::descriptor::Descriptor::parse(
+            b"nodes:\n  - id: bridge\n    hub: acme/bridge@^1\n    outputs: [status]\n".to_vec(),
+        )
+        .unwrap();
+        let mut resolution = super::HubResolution::default();
+        let err = super::enforce_hub_manifest_contracts(
+            &mut index_df.nodes[0],
+            &resolved.entry.manifest,
+            "acme/bridge@1.0.0",
+            &dora_core::types::TypeRegistry::new(),
+            &mut resolution,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("device"),
+            "index-resolved hub node missing required config key must fail: {err}"
         );
     }
 }

@@ -15,7 +15,7 @@ int main()
         auto event = dora_node.events->next();
         auto ty = event_type(event);
 
-        if (ty == DoraEventType::AllInputsClosed)
+        if (ty == DoraEventType::AllInputsClosed || ty == DoraEventType::Stop)
         {
             break;
         }

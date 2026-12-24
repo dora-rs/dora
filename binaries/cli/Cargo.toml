@@ -39,7 +39,7 @@ clap = { version = "4.6.1", features = ["derive", "string", "env"] }
 clap_complete = "4.6.7"
 eyre = { workspace = true }
 fs2 = { workspace = true, optional = true }
-dora-core = { workspace = true, features = ["zenoh"] }
+dora-core = { workspace = true, features = ["zenoh", "config-schema"] }
 dora-hub-client = { workspace = true }
 dora-message = { workspace = true }
 dora-node-api-c = { workspace = true }
@@ -48,6 +48,7 @@ serde = { workspace = true }
 serde_yaml = { workspace = true }
 toml = "1.1"
 webbrowser = "1.2.1"
+url = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11"
 termcolor = "1.4.1"
@@ -106,10 +107,6 @@ name = "dora_cli"
 path = "src/lib.rs"
 # rlib only -- the `dora_cli` extension module is built from apis/python/cli.
 # Re-adding `cdylib` here would build a second, empty `dora_cli` .so per build.
-
-[package.metadata.dist]
-# Enable dora-cli binary to be distributed
-dist = true
 
 # Used unconditionally by `dora daemon --rt` and the coordinator umask, so it
 # must not depend on `redb-backend` (`--no-default-features` builds, #4071).

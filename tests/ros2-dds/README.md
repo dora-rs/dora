@@ -13,7 +13,7 @@ The `rclpy` peers are the RMW-agnostic ones in `tests/ros2-zenoh/peers/`.
 
 ## How it works
 
-The ROS side runs in a container from `docker-compose.ros2-dds.yml`. It uses
+The ROS side runs in a container from `docker/docker-compose.ros2-dds.yml`. It uses
 the same digest-pinned images as the Zenoh harness, host networking (so DDS
 multicast discovery reaches the host), and has CycloneDDS installed. The
 installed RMW versions are printed at the start of each run.
