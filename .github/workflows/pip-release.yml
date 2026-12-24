@@ -67,8 +67,11 @@ concurrency:
     # exactly the incomplete release this pipeline is meant to prevent.
     cancel-in-progress: ${{ github.event_name != 'release' && !inputs.publish }}
 
+# Read-only: the builds upload artifacts and the release job publishes with
+# the PyPI token, so no step writes to the repository. The build jobs also
+# run third-party build scripts on every push to `main`.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   linux:
