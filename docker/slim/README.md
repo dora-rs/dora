@@ -52,12 +52,12 @@ docker run --rm  --device=/dev/video0 dora-slim dora --help
 Once inside the container, you can:
 
 ```bash
-## Get the examples
-git clone --depth 1 https://github.com/dora-rs/dora.git
-cd dora
+## Create a Python dataflow from the built-in template
+dora new my-app --lang python
+cd my-app
 
-## Run the Python example
-dora run examples/python-dataflow/dataflow.yml --stop-after 10s
+## Run it
+dora run dataflow.yml --stop-after 10s
 ```
 
 This container is designed to provide a consistent environment for Dora development without requiring complex setup on the host machine.
