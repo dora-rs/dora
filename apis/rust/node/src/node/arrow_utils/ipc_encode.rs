@@ -248,7 +248,7 @@ fn build_layout_rec(array: &ArrayData, layout: &mut Layout, off: &mut usize) -> 
         DataType::FixedSizeList(_, value_size) => {
             // The child length is implied (`len * value_size`), not carried by
             // an offsets buffer, so slice it to exactly that before recursing.
-            let n = len.checked_mul(*value_size as usize)?;
+            let n = len.checked_mul(usize::try_from(*value_size).ok()?)?;
             let child = array.child_data().first()?;
             if child.len() < n {
                 return None;
@@ -2439,5 +2439,25 @@ mod tests {
             panic!("a corrupted run-end array was sent");
         };
         assert!(err.to_string().contains("arrow panicked"), "got: {err}");
+    }
+
+    /// Regression test for dora-rs/dora#4719: a negative `FixedSizeList`
+    /// `value_size` must return `None` (falling back to the standard Arrow
+    /// writer) even when `len == 0`, matching `FixedSizeBinary`.
+    #[test]
+    fn fixed_size_list_negative_value_size_returns_none_even_when_empty() {
+        let child = Int32Array::from(Vec::<i32>::new()).into_data();
+        let data_type =
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int32, true)), -1);
+        // SAFETY: intentionally constructs an invalid negative-size
+        // FixedSizeList `ArrayData` only to verify `build_layout` rejects it
+        // without sign-extending `value_size`.
+        let empty_negative = unsafe {
+            ArrayData::builder(data_type)
+                .len(0)
+                .add_child_data(child)
+                .build_unchecked()
+        };
+        assert!(build_layout(&empty_negative).is_none());
     }
 }
