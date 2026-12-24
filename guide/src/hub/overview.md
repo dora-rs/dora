@@ -68,37 +68,10 @@ DORA_HUB_REGISTRY_URL=http://127.0.0.1:8080 dora build dataflow.yml
 
 `DORA_HUB_REGISTRY_URL` is honored by `dora build/run/validate` and the `dora hub`
 discovery commands (`search`, `info`, `outdated`, `fetch`). Explicit `[[index]]`
-bindings in `hub.toml` still win for their namespaces. Plain HTTP is accepted
-for loopback hosts (local tests); for a trusted LAN registry, set
-`DORA_HUB_ALLOW_INSECURE_REGISTRY=1`.
-
-## Hub source cache
-
-Resolved `hub:` nodes are checked out and built in a per-user cache **outside
-the dataflow/project directory**:
-
-- Linux: `$XDG_CACHE_HOME/dora/hub` (usually `~/.cache/dora/hub`)
-- macOS: `~/Library/Caches/dora/hub`
-- Windows: `%LOCALAPPDATA%\dora\hub`
-
-Override the root with `DORA_HUB_CACHE_DIR`:
-
-```bash
-DORA_HUB_CACHE_DIR=/var/cache/dora-hub dora build dataflow.yml
-```
-
-Hub sources live under
-`<cache>/sources/<project-key>/<host>/<repo>/<rev>`. Keeping them outside the
-project is intentional: Cargo resolves workspaces by walking up ancestor
-directories, so checking a standalone package out below a project that has a
-`Cargo.toml` can make Cargo believe the package belongs to the project's
-workspace. The project key prevents two projects from renaming each other's
-checkouts. Plain `git:` nodes keep their historical `<dataflow>/git` location.
-
-`dora run` and distributed builds use the same cache on the machine that builds
-the node. For a remote daemon, set `DORA_HUB_CACHE_DIR` in the daemon's
-environment (or use the platform default). `--hub-override` is unaffected: it
-deliberately builds from the user's local checkout.
+bindings in `hub.toml` still win for their namespaces, and overriding the
+reserved `official` alias in `hub.toml` disables HTTP registry resolution for
+all namespaces. Plain HTTP is accepted for loopback hosts (local tests); for a
+trusted LAN registry, set `DORA_HUB_ALLOW_INSECURE_REGISTRY=1` (or `true`).
 
 ## A package reference
 

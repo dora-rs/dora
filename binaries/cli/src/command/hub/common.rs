@@ -107,8 +107,9 @@ impl HubContext {
             .registry_enabled_for(namespace, configured_registry_url().is_some())
     }
 
-    /// Search should use the registry unless the user explicitly configured
-    /// local/git catalogs (those are still the source for hermetic setups).
+    /// Search queries the HTTP registry when `DORA_HUB_REGISTRY_URL` is set
+    /// and `hub.toml` does not explicitly override the `official` index alias
+    /// (hermetic `official` mirrors keep searching git/path catalogs).
     pub fn registry_search_enabled(&self) -> bool {
         configured_registry_url().is_some() && !self.config.official_explicit()
     }

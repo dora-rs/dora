@@ -54,9 +54,10 @@ dora build dataflow.yml --locked --offline # robot: build from the cache, fail o
 ## Notes
 
 - `hub:` is an unstable feature; its behavior may change.
-- The example references `dora-yolo`; if it is not present in the registry you
-  use, set `DORA_HUB_REGISTRY_URL` to another registry (see the hub-registry project)
-  or point `hub.toml` (`~/.config/dora/hub.toml` on Linux,
+- The example references `dora-yolo`, which becomes available once the official
+  `dora-rs/dora-hub` git index is bootstrapped (umbrella issue #2097). Until
+  then, set `DORA_HUB_REGISTRY_URL` to a compatible HTTP registry or point
+  `hub.toml` (`~/.config/dora/hub.toml` on Linux,
   `~/Library/Application Support/dora/hub.toml` on macOS, or any file via
   `DORA_HUB_CONFIG`) at a local fixture index — see `tests/hub-smoke.rs` for a
   fully self-contained setup.

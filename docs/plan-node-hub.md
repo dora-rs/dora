@@ -22,11 +22,14 @@
 > up-to-date user documentation; the git-catalog sections below describe that
 > compatibility path.
 >
-> **Security hardening (2026-11):** registry archive fallbacks are accepted only
-> when their SHA-256 matches the checksum pinned in the lockfile; `--offline`
-> skips the hosting-source probe and the fallback; lockfile sources are
-> revalidated before git; Hub checkout caches are project-keyed and plain `git:`
-> nodes keep their historical project-local path. See `guide/src/hub/`.
+> **Security hardening (2026-11):** registry archive fallbacks apply only to
+> registry-resolved nodes and are accepted only after SHA-256 verification
+> (pinned in the lockfile under `--locked`, or taken from the live registry
+> response in unlocked builds); `--offline` skips the hosting-source probe and
+> the fallback; archive extraction enforces entry-count, expanded-size (actual
+> bytes written, including PAX `size`), entry-type, and path-containment limits
+> while staging commits atomically under a per-version lock. See
+> `guide/src/hub/`.
 >
 > **Known limitation (2026-11):** the archive fallback is package-subtree based;
 > monorepo packages that depend on their parent Cargo workspace may build from

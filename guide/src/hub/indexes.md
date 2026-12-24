@@ -56,20 +56,26 @@ prevents dependency-confusion attacks:
 
 - A namespace listed under an index resolves **only** there.
 - Any namespace **not** bound to a custom index resolves from the HTTP
-  registry only when `DORA_HUB_REGISTRY_URL` is set; otherwise it uses the
-  default git index.
+  registry only when `DORA_HUB_REGISTRY_URL` is set and `hub.toml` does not
+  explicitly override the `official` index alias; otherwise it uses the
+  configured/default git index.
 - Binding the same namespace to two indexes is a **config error**.
-- The official `dora-rs` namespace always resolves to the official index (or an explicit `official` mirror); a
-  custom index cannot claim it.
+- The official `dora-rs` namespace cannot be claimed by a custom index; it
+  resolves against an explicit `official` mirror if configured, through
+  `DORA_HUB_REGISTRY_URL` when set (with no `official` override), or otherwise
+  against the default official git index.
 
 So `hub: acme/lidar` in the config above resolves from the `acme` index, while
-`hub: dora-yolo` still resolves from the official source — there is exactly one
-place each can come from.
+`hub: dora-yolo` resolves from the official source (or `DORA_HUB_REGISTRY_URL`
+when set without an `official` override) — there is exactly one place each can
+come from.
 
 ### Mirroring the official index
 
 Point the reserved `official` alias at an internal mirror to serve even the
-`dora-rs` namespace from your own infrastructure:
+`dora-rs` namespace from your own infrastructure (defining an explicit
+`official` index also disables HTTP registry resolution for all namespaces,
+even if `DORA_HUB_REGISTRY_URL` is set):
 
 ```toml
 [[index]]

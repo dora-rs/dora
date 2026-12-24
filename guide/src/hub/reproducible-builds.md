@@ -48,12 +48,13 @@ what you tested.
 - a binary node's artifact is re-verified against its `sha256`;
 - if a published index entry's manifest was rewritten since you locked
   (its `manifest_digest` no longer matches), `--locked` **fails** — the
-  contract you locked against changed. A rewritten *source pin* also fails in
-  strict `--locked` mode instead of silently building a different repository;
-  `--locked` must be reproducible, so re-run `--write-lockfile` after an
-  intentional index/source change.
-- the registry archive fallback is used only when its bytes match the pinned
-  `archive_sha256`; a missing checksum disables the fallback (fail closed).
+  contract you locked against changed. (A rewritten *source pin* warns and
+  uses the lockfile pin.)
+- for registry-resolved nodes, the archive fallback is used only when its bytes
+  match the lockfile-pinned `hub_archive_sha256` (or the live registry entry's
+  `cksum` in unlocked builds); a missing or mismatched checksum disables the
+  fallback (fail closed). Nodes resolved from a bound git/path index never
+  trigger a registry fallback.
 
 > `dora validate` is **best-effort**, not strict: when a lockfile exists it uses
 > its pins, but a missing or stale pin falls back to live resolution with a note
@@ -67,11 +68,12 @@ what you tested.
   package that relies on its parent Cargo workspace (`workspace = true`,
   `../` path dependencies) builds from the hosting repository but may not
   build from the fallback archive; the failure is explicit.
-- A warm project-keyed checkout is reused without a network probe. If the
-  hosting repository is unavailable but the checkout is present, the build
-  continues from that checkout instead of downloading the fallback archive.
-- The source probe checks that the pinned commit is still advertised by the
-  hosting repository; a force-pushed/deleted commit triggers the fallback.
+- A warm checkout under `<dataflow>/git` is reused without a network probe. If
+  the hosting repository is unavailable while a checkout is already cached, the
+  build continues from that checkout instead of downloading the fallback archive.
+- The fallback is only attempted when `DORA_HUB_REGISTRY_URL` is set, the node
+  resolved through the registry, and an archive SHA-256 is available; builds
+  without a configured registry do not run the source probe.
 
 ## Inspecting and updating pins
 

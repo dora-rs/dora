@@ -2,10 +2,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use colored::Colorize;
 use dora_core::{
-    build::{
-        BuildInfo, BuildLogger, Builder, GitManager, LogLevelOrStdout, PrevGitSource,
-        hub_cache_project_key,
-    },
+    build::{BuildInfo, BuildLogger, Builder, GitManager, LogLevelOrStdout, PrevGitSource},
     descriptor::{Descriptor, DescriptorExt},
 };
 use dora_hub_client::registry::{
@@ -16,18 +13,15 @@ use eyre::Context;
 
 use crate::session::DataflowSession;
 
-/// Filesystem roots for one local build. `working_dir` is the user's dataflow
-/// directory (used for local/path nodes); `hub_cache_dir` is outside the
-/// project and is used for Hub git checkouts.
+/// Build layout and opt-in registry fallback inputs for one local build.
 #[derive(Clone, Debug)]
 pub struct BuildLayout {
     pub working_dir: PathBuf,
-    pub hub_cache_dir: PathBuf,
     /// `--offline`: do not probe the hosting source or fetch a registry
     /// archive fallback.
     pub offline: bool,
-    /// Pinned registry archive checksums for this build (kept out of the
-    /// frozen wire `HubProvenance`).
+    /// Pinned registry archive checksums for registry-resolved nodes in this
+    /// build (kept out of the frozen wire `HubProvenance`).
     pub hub_archive_sha256: BTreeMap<NodeId, String>,
 }
 
@@ -65,14 +59,11 @@ async fn build_dataflow(
     let offline = layout.offline;
     let registry_configured = configured_registry_url().is_some();
     let hub_archive_sha256 = layout.hub_archive_sha256.clone();
-    let hub_cache_root = layout
-        .hub_cache_dir
-        .join("sources")
-        .join(hub_cache_project_key(&layout.working_dir));
+    // Matches `Builder::build_node`'s clone target (`base_working_dir.join("git")`).
+    let git_clone_root = layout.working_dir.join("git");
     let builder = Builder {
         session_id: dataflow_session.session_id,
         base_working_dir: layout.working_dir,
-        hub_cache_dir: layout.hub_cache_dir,
         uv,
     };
     let nodes = dataflow.resolve_aliases_and_set_defaults()?;
@@ -103,7 +94,7 @@ async fn build_dataflow(
             // A warm clone already holds the pinned commit; do not pay for a
             // network probe (and do not replace a reusable checkout just
             // because the host is temporarily down).
-            let cached = GitManager::cached_clone_exists(&hub_cache_root, &repo, &commit);
+            let cached = GitManager::cached_clone_exists(&git_clone_root, &repo, &commit);
             let available = cached
                 || tokio::task::spawn_blocking(move || source_available(&repo, &commit))
                     .await
@@ -288,7 +279,6 @@ mod tests {
                 &DataflowSession::default(),
                 BuildLayout {
                     working_dir: tmp.path().to_owned(),
-                    hub_cache_dir: tmp.path().join("hub-cache"),
                     offline: false,
                     hub_archive_sha256: BTreeMap::new(),
                 },

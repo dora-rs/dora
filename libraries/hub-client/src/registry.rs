@@ -55,6 +55,14 @@ const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ERROR_BYTES: u64 = 64 * 1024;
 /// Upper bound on archive entries, in addition to the expanded-size limit.
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+/// Upper bound on total bytes written when extracting a fallback archive.
+const MAX_ARCHIVE_EXPANDED_BYTES: u64 = 200 * 1024 * 1024;
+/// Fixed author/committer identity and timestamp for fallback git commits so
+/// identical archives yield the exact same commit hash across runs on the same
+/// host, regardless of inherited `GIT_AUTHOR_*`/`GIT_COMMITTER_*` variables.
+const FALLBACK_COMMIT_NAME: &str = "Dora registry fallback";
+const FALLBACK_COMMIT_EMAIL: &str = "fallback@dora.local";
+const FALLBACK_COMMIT_DATE: &str = "1970-01-01T00:00:00Z";
 
 /// The registry configured through `DORA_HUB_REGISTRY_URL`, if any. An unset
 /// or blank value means "no registry": there is no built-in default.
@@ -69,10 +77,25 @@ fn registry_url_from(value: Option<&str>) -> Option<String> {
         .map(|value| value.trim_end_matches('/').to_string())
 }
 
+/// Interpret a boolean opt-in environment variable fail-closed: only `"1"` or
+/// `"true"` (ignoring surrounding whitespace and ASCII case) enables the flag.
+/// Empty strings, `"0"`, `"false"`, or non-UTF-8 values all keep it off.
+fn env_flag_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
 /// Validate a registry base URL before it is used for network requests.
 /// Cleartext HTTP is accepted only for loopback hosts unless the operator
 /// explicitly opts in.
 pub fn validate_registry_url(raw: &str) -> eyre::Result<Url> {
+    let allow_insecure = std::env::var(ALLOW_INSECURE_REGISTRY_ENV).ok();
+    validate_registry_url_with(raw, allow_insecure.as_deref())
+}
+
+fn validate_registry_url_with(raw: &str, allow_insecure: Option<&str>) -> eyre::Result<Url> {
     let url = Url::parse(raw).with_context(|| format!("invalid registry URL `{raw}`"))?;
     if url.username() != "" || url.password().is_some() {
         bail!("registry URL must not contain credentials");
@@ -86,7 +109,7 @@ pub fn validate_registry_url(raw: &str) -> eyre::Result<Url> {
             let host = url.host_str().unwrap_or_default();
             let loopback =
                 host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]";
-            if !loopback && std::env::var_os(ALLOW_INSECURE_REGISTRY_ENV).is_none() {
+            if !loopback && !env_flag_enabled(allow_insecure) {
                 bail!(
                     "refusing cleartext registry URL `{raw}`; use https, a loopback host, \
                      or set {ALLOW_INSECURE_REGISTRY_ENV}=1 for a trusted LAN mirror"
@@ -620,6 +643,13 @@ impl RegistryClient {
         let repo_dir = fallback_dir.join(version);
         let marker = fallback_dir.join(format!("{version}.sha256"));
 
+        // Serialize concurrent fallback builds for the same package version.
+        // Holding this exclusive lock from cache-hit inspection through atomic
+        // installation guarantees that parallel `dora build` processes sharing
+        // `~/.cache` never delete each other's half-built checkout and only
+        // download the archive once.
+        let _fallback_lock = lock_fallback_cache(&self.cache_root, namespace, name, version)?;
+
         if repo_dir.join(".git").is_dir() {
             let marker_matches = fs::read_to_string(&marker)
                 .map(|cached| cached.trim().eq_ignore_ascii_case(&expected))
@@ -631,11 +661,6 @@ impl RegistryClient {
                     commit_hash: rev,
                 }));
             }
-            // A fallback left by an older build (no marker) or a different
-            // archive must never be reused: drop it and re-download.
-            fs::remove_dir_all(&repo_dir)
-                .with_context(|| format!("failed to clear `{}`", repo_dir.display()))?;
-            let _ = fs::remove_file(&marker);
         }
 
         let url = format!(
@@ -672,35 +697,80 @@ impl RegistryClient {
                  pinned {expected}, downloaded {actual}"
             );
         }
-        let temp = tempfile::TempDir::new().context("failed to create fallback tempdir")?;
-        extract_archive(&bytes, temp.path())?;
 
-        if repo_dir.exists() {
-            fs::remove_dir_all(&repo_dir)
-                .with_context(|| format!("failed to refresh `{}`", repo_dir.display()))?;
+        // Stage extraction and git commit in a sibling temp directory on the
+        // same filesystem as `repo_dir` so the final `fs::rename` is atomic
+        // and never fails with cross-device link errors (EXDEV). If anything
+        // fails before `staging.keep()`, `TempDir` cleans up automatically.
+        fs::create_dir_all(&fallback_dir)
+            .with_context(|| format!("failed to create `{}`", fallback_dir.display()))?;
+        // Reclaim any staging/marker leftovers from a previous hard crash
+        // (SIGKILL / panic=abort) for this exact version while we hold its
+        // exclusive lock. The trailing `~` separator is forbidden by
+        // `validate_component` (which permits `-` for prereleases), so cleaning
+        // `1.0.0` can never match a concurrent `1.0.0-rc.1` build's temp dirs.
+        cleanup_stale_fallback_temps(&fallback_dir, version);
+        let staging_prefix = format!(".staging-{version}~");
+        let staging = tempfile::Builder::new()
+            .prefix(&staging_prefix)
+            .tempdir_in(&fallback_dir)
+            .with_context(|| {
+                format!(
+                    "failed to create fallback staging dir in `{}`",
+                    fallback_dir.display()
+                )
+            })?;
+        extract_archive(&bytes, staging.path())?;
+        // Defense-in-depth catch-all: refuse to initialize over an archive that
+        // somehow materialized `.git` (e.g. via OS-specific path aliasing).
+        if fs::symlink_metadata(staging.path().join(".git")).is_ok() {
+            bail!("registry archive attempted to populate `.git`");
         }
-        fs::create_dir_all(&repo_dir)
-            .with_context(|| format!("failed to create `{}`", repo_dir.display()))?;
-        copy_tree(temp.path(), &repo_dir)?;
-        git(&repo_dir, &["init", "-q"])?;
-        git(&repo_dir, &["config", "user.email", "fallback@dora.local"])?;
+        // `--template=` avoids copying user-configured `init.templateDir` hooks
+        // into the fallback repository.
         git(
-            &repo_dir,
-            &["config", "user.name", "Dora registry fallback"],
-        )?;
-        git(&repo_dir, &["add", "-A"])?;
-        git(
-            &repo_dir,
+            staging.path(),
             &[
-                "commit",
-                "-q",
-                "-m",
-                &format!("registry fallback {namespace}/{name}@{version}"),
+                "-c",
+                "core.hooksPath=",
+                "-c",
+                "core.attributesFile=",
+                "init",
+                "--quiet",
+                "--template=",
             ],
         )?;
-        let commit_hash = git(&repo_dir, &["rev-parse", "HEAD"])?;
-        fs::write(&marker, format!("{expected}\n"))
+        let commit_hash = commit_fallback_tree(staging.path(), namespace, name, version)?;
+
+        // Drop any stale/unverified previous checkout (and its marker) before
+        // renaming into place; on Windows `fs::rename` fails if the target
+        // directory already exists.
+        let _ = fs::remove_file(&marker);
+        if repo_dir.exists() {
+            fs::remove_dir_all(&repo_dir)
+                .with_context(|| format!("failed to clear `{}`", repo_dir.display()))?;
+        }
+        let staging_path = staging.keep();
+        if let Err(error) = fs::rename(&staging_path, &repo_dir) {
+            let _ = fs::remove_dir_all(&staging_path);
+            return Err(error)
+                .with_context(|| format!("failed to install `{}`", repo_dir.display()));
+        }
+
+        // Persist the checksum marker atomically so a crash mid-write cannot
+        // leave a partial marker behind.
+        let marker_prefix = format!(".marker-{version}~");
+        let mut marker_tmp = tempfile::Builder::new()
+            .prefix(&marker_prefix)
+            .tempfile_in(&fallback_dir)
+            .with_context(|| format!("failed to stage marker in `{}`", fallback_dir.display()))?;
+        std::io::Write::write_all(&mut marker_tmp, format!("{expected}\n").as_bytes())
+            .with_context(|| format!("failed to write marker for `{}`", marker.display()))?;
+        marker_tmp
+            .persist(&marker)
+            .map_err(|err| err.error)
             .with_context(|| format!("failed to record `{}`", marker.display()))?;
+
         Ok(Some(FallbackSource {
             repo: file_url(&repo_dir)?,
             commit_hash,
@@ -713,10 +783,26 @@ fn lock_package_cache(
     namespace: &str,
     name: &str,
 ) -> eyre::Result<std::fs::File> {
+    lock_cache_file(cache_root, &format!("{namespace}--{name}.lock"))
+}
+
+fn lock_fallback_cache(
+    cache_root: &Path,
+    namespace: &str,
+    name: &str,
+    version: &str,
+) -> eyre::Result<std::fs::File> {
+    lock_cache_file(
+        cache_root,
+        &format!("fallback--{namespace}--{name}--{version}.lock"),
+    )
+}
+
+fn lock_cache_file(cache_root: &Path, filename: &str) -> eyre::Result<std::fs::File> {
     let lock_dir = cache_root.join(".locks");
     fs::create_dir_all(&lock_dir)
         .with_context(|| format!("failed to create `{}`", lock_dir.display()))?;
-    let path = lock_dir.join(format!("{namespace}--{name}.lock"));
+    let path = lock_dir.join(filename);
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -772,9 +858,52 @@ fn file_url(path: &Path) -> eyre::Result<String> {
         .map_err(|_| eyre::eyre!("failed to build a file URL for `{}`", canonical.display()))
 }
 
+fn cleanup_stale_fallback_temps(fallback_dir: &Path, version: &str) {
+    // `~` cannot appear in `version` (enforced by `validate_component`), so
+    // `1.0.0~` is strictly prefix-disjoint from `1.0.0-rc.1~`.
+    let staging_prefix = format!(".staging-{version}~");
+    let marker_prefix = format!(".marker-{version}~");
+    let Ok(entries) = fs::read_dir(fallback_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if name.starts_with(&staging_prefix) {
+            let _ = fs::remove_dir_all(&path);
+        } else if name.starts_with(&marker_prefix) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) -> eyre::Result<String> {
-    let output = git_command(Some(dir))
-        .args(args)
+    git_with_env(dir, args, &[])
+}
+
+fn git_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> eyre::Result<String> {
+    let mut command = git_command(Some(dir));
+    // Isolate fallback repo operations from system and user global git config
+    // (`commit.gpgsign`, `core.hooksPath`, `core.attributesFile`, git-lfs
+    // filter drivers, `core.excludesFile`, `core.autocrlf`). Pointing
+    // `GIT_CONFIG_GLOBAL` at a nonexistent path inside `.git/` works on
+    // Linux, macOS, and Windows without touching the working tree.
+    command.env("GIT_CONFIG_NOSYSTEM", "1");
+    command.env(
+        "GIT_CONFIG_GLOBAL",
+        dir.join(".git").join("dora-no-global-gitconfig"),
+    );
+    // Keep Windows long-path support and ownership-less volumes (FAT/exFAT,
+    // some network drives) working even with global git config isolated.
+    command.args(["-c", "core.longpaths=true", "-c", "safe.directory=*"]);
+    command.args(args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command
         .output()
         .context("failed to run git for registry fallback")?;
     if !output.status.success() {
@@ -787,7 +916,111 @@ fn git(dir: &Path, args: &[&str]) -> eyre::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Stage and commit every extracted file in a fallback repository faithfully:
+///
+/// - `.git/info/attributes` overrides every in-tree `.gitattributes` so line
+///   endings, smudge/clean filters, keyword expansion, and working-tree
+///   encodings never alter verified archive bytes or fail `git add`.
+/// - `core.excludesFile=` + `add -A --force` ensures neither a package's own
+///   `.gitignore` nor global excludes silently drop verified files.
+/// - `core.hooksPath=`, `core.attributesFile=`, `commit.gpgsign=false`,
+///   `--no-gpg-sign`, and `--no-verify` insulate the commit from hooks (in
+///   particular `prepare-commit-msg`, which `--no-verify` alone does not skip)
+///   and GPG signing configuration.
+/// - Explicit `GIT_AUTHOR_*` / `GIT_COMMITTER_*` env vars override any
+///   inherited CI/devcontainer identity variables and fix epoch-0 dates so the
+///   commit hash is deterministic across runs on the same host.
+fn commit_fallback_tree(
+    repo_dir: &Path,
+    namespace: &str,
+    name: &str,
+    version: &str,
+) -> eyre::Result<String> {
+    let info_dir = repo_dir.join(".git").join("info");
+    fs::create_dir_all(&info_dir)
+        .with_context(|| format!("failed to create `{}`", info_dir.display()))?;
+    fs::write(
+        info_dir.join("attributes"),
+        "* -text -eol -filter -ident -working-tree-encoding\n",
+    )
+    .with_context(|| {
+        format!(
+            "failed to write `{}`",
+            info_dir.join("attributes").display()
+        )
+    })?;
+
+    git(
+        repo_dir,
+        &[
+            "-c",
+            "core.hooksPath=",
+            "-c",
+            "core.attributesFile=",
+            "-c",
+            "core.excludesFile=",
+            "-c",
+            "core.autocrlf=false",
+            "add",
+            "-A",
+            "--force",
+        ],
+    )?;
+    let message = format!("registry fallback {namespace}/{name}@{version}");
+    git_with_env(
+        repo_dir,
+        &[
+            "-c",
+            "core.hooksPath=",
+            "-c",
+            "core.attributesFile=",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.autocrlf=false",
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "--no-verify",
+            "-m",
+            &message,
+        ],
+        &[
+            ("GIT_AUTHOR_NAME", FALLBACK_COMMIT_NAME),
+            ("GIT_AUTHOR_EMAIL", FALLBACK_COMMIT_EMAIL),
+            ("GIT_AUTHOR_DATE", FALLBACK_COMMIT_DATE),
+            ("GIT_COMMITTER_NAME", FALLBACK_COMMIT_NAME),
+            ("GIT_COMMITTER_EMAIL", FALLBACK_COMMIT_EMAIL),
+            ("GIT_COMMITTER_DATE", FALLBACK_COMMIT_DATE),
+        ],
+    )?;
+    git(repo_dir, &["rev-parse", "HEAD"])
+}
+
 fn extract_archive(archive: &[u8], dest: &Path) -> eyre::Result<()> {
+    extract_archive_with_limit(archive, dest, MAX_ARCHIVE_EXPANDED_BYTES)
+}
+
+/// Extract a checksum-verified `.tar.gz` package archive into `dest`.
+///
+/// Enforces:
+/// - entry count cap (`MAX_ARCHIVE_ENTRIES`);
+/// - expanded byte cap (`max_expanded_bytes`) checked both up front via
+///   `entry.size()` (which resolves PAX `size` extensions) and while copying
+///   via `.take(remaining + 1)` so a crafted PAX header can never exceed the cap;
+/// - regular files and directories only (rejects symlinks, hard links, devices,
+///   FIFOs, and GNU sparse files);
+/// - path containment (`Normal` and `CurDir` components only, preventing `..`
+///   and Windows rooted-path escapes) while skipping `.git` directories at any
+///   depth (case-insensitively for macOS/Windows) so archive entries cannot
+///   clobber git metadata or create nested gitlinks;
+/// - Unix executable bit preservation mapped safely to `0o755` / `0o644`
+///   (matching git's file modes without ever setting setuid/setgid/read-only).
+fn extract_archive_with_limit(
+    archive: &[u8],
+    dest: &Path,
+    max_expanded_bytes: u64,
+) -> eyre::Result<()> {
     let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(archive));
     let mut archive = tar::Archive::new(decoder);
     let mut total = 0u64;
@@ -836,45 +1069,104 @@ fn extract_archive(archive: &[u8], dest: &Path) -> eyre::Result<()> {
         }) {
             bail!("registry archive path escapes its root");
         }
-        total = total.saturating_add(entry.header().size().unwrap_or(0));
-        if total > 200 * 1024 * 1024 {
-            bail!("registry archive expands to more than 200 MiB");
+        // Reject Windows/NTFS `.git` aliases (`.git.`, `.git `, `GIT~1`) and
+        // NTFS alternate data stream / drive-letter colons (`:`), which would
+        // either alias `.git` on Windows or make `git add` fail under
+        // `protectNTFS` on all platforms.
+        if relative.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::Normal(name) if is_unsafe_git_or_ntfs_component(name)
+            )
+        }) {
+            bail!("registry archive contains an unsafe path component");
+        }
+        // Skip `.git` directories (case-insensitively for macOS/Windows): the
+        // fallback is initialized as a fresh git repo and must never inherit
+        // archive git metadata or nested gitlinks. Note `.gitignore`/`.github`
+        // are distinct names and are preserved.
+        if relative.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::Normal(name)
+                    if name.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+            )
+        }) {
+            continue;
         }
         let target = dest.join(relative);
-        if entry.header().entry_type().is_dir() {
+        if entry_type.is_dir() {
             fs::create_dir_all(&target)?;
             continue;
+        }
+        // Check `entry.size()` (not `entry.header().size()`, which ignores PAX
+        // `size` extensions) to fail fast before touching disk, then bound the
+        // actual copy to `remaining + 1` bytes as defense-in-depth.
+        let remaining = max_expanded_bytes.saturating_sub(total);
+        if entry.size() > remaining {
+            bail!(
+                "registry archive expands to more than {max_expanded_bytes} bytes ({} MiB)",
+                max_expanded_bytes / (1024 * 1024)
+            );
         }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut out = fs::File::create(&target)?;
-        std::io::copy(&mut entry, &mut out)?;
+        let written = std::io::copy(
+            &mut entry.by_ref().take(remaining.saturating_add(1)),
+            &mut out,
+        )?;
+        total = total.saturating_add(written);
+        if total > max_expanded_bytes {
+            bail!(
+                "registry archive expands to more than {max_expanded_bytes} bytes ({} MiB)",
+                max_expanded_bytes / (1024 * 1024)
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(mode) = entry.header().mode() {
+                // Mirror git's regular-file permission model (100755 vs 100644)
+                // so executable scripts remain runnable without ever applying
+                // setuid/setgid/sticky/world-writable or read-only modes.
+                let perms = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
+                fs::set_permissions(&target, fs::Permissions::from_mode(perms))?;
+            }
+        }
     }
     Ok(())
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> eyre::Result<()> {
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        // The checksum covers the whole archive; do not silently drop
-        // directories (e.g. a tracked `src/target/`) after verification.
-        // `.git` is the one exception: a fallback checkout is created as a
-        // fresh repo and must not inherit archive metadata.
-        if name == ".git" {
-            continue;
-        }
-        let from = entry.path();
-        let to = dst.join(&name);
-        if from.is_dir() {
-            fs::create_dir_all(&to)?;
-            copy_tree(&from, &to)?;
-        } else if from.is_file() {
-            fs::copy(&from, &to)?;
-        }
+/// True for path components that alias `.git` under Win32/NTFS normalization
+/// (`.git.`, `.git `, `GIT~1`, `.git::$INDEX_ALLOCATION`, `GIT~1:$DATA`) or,
+/// on Windows, carry any colon (`:` — NTFS alternate data streams / drive
+/// syntax). Exact `.git` (case-insensitive) returns `false` because callers
+/// explicitly skip it; regular Unix filenames containing colons (e.g. ISO
+/// timestamps) are allowed on non-Windows platforms.
+fn is_unsafe_git_or_ntfs_component(name: &std::ffi::OsStr) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    #[cfg(windows)]
+    if s.contains(':') {
+        return true;
     }
-    Ok(())
+    let base = s.split(':').next().unwrap_or(s);
+    let trimmed = base.trim_end_matches(['.', ' ']);
+    if trimmed.eq_ignore_ascii_case(".git") && !s.eq_ignore_ascii_case(".git") {
+        return true;
+    }
+    // NTFS 8.3 short-name aliases for `.git` (`GIT~1`, `git~12`, etc.).
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(digits) = lower.strip_prefix("git~")
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
 }
 
 /// Cheap preflight used before building a hub node: is the hosting source
@@ -961,11 +1253,11 @@ mod tests {
 
     #[test]
     fn validates_https_and_loopback_http() {
-        assert!(validate_registry_url("https://hub.example.com").is_ok());
-        assert!(validate_registry_url("http://127.0.0.1:8080").is_ok());
-        assert!(validate_registry_url("http://localhost:8080").is_ok());
-        assert!(validate_registry_url("http://example.com").is_err());
-        assert!(validate_registry_url("ftp://hub.example.com").is_err());
+        assert!(validate_registry_url_with("https://hub.example.com", None).is_ok());
+        assert!(validate_registry_url_with("http://127.0.0.1:8080", None).is_ok());
+        assert!(validate_registry_url_with("http://localhost:8080", None).is_ok());
+        assert!(validate_registry_url_with("http://example.com", None).is_err());
+        assert!(validate_registry_url_with("ftp://hub.example.com", None).is_err());
     }
 
     #[test]
@@ -1247,5 +1539,469 @@ mod tests {
     fn rejects_unsafe_components() {
         assert!(validate_component("name", "../etc").is_err());
         assert!(validate_component("name", "ok-name").is_ok());
+    }
+
+    fn build_pax_oversized_archive(pax_size: u64) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+
+        // Format a PAX extended header record: `<len> size=<pax_size>\n`.
+        let suffix = format!(" size={pax_size}\n");
+        let mut len = suffix.len() + 1;
+        while format!("{len}{suffix}").len() != len {
+            len = format!("{len}{suffix}").len();
+        }
+        let pax_record = format!("{len}{suffix}");
+
+        let mut pax_header = tar::Header::new_ustar();
+        pax_header.set_entry_type(tar::EntryType::XHeader);
+        pax_header.set_path("PaxHeaders/big.bin").unwrap();
+        pax_header.set_size(pax_record.len() as u64);
+        pax_header.set_mode(0o644);
+        pax_header.set_cksum();
+        gz.write_all(pax_header.as_bytes()).unwrap();
+        gz.write_all(pax_record.as_bytes()).unwrap();
+        let pax_pad = (512 - (pax_record.len() % 512)) % 512;
+        if pax_pad > 0 {
+            gz.write_all(&vec![0u8; pax_pad]).unwrap();
+        }
+
+        // Ustar header advertises size 0 while the PAX record declares `pax_size`.
+        let mut file_header = tar::Header::new_ustar();
+        file_header.set_entry_type(tar::EntryType::Regular);
+        file_header.set_path("big.bin").unwrap();
+        file_header.set_size(0);
+        file_header.set_mode(0o644);
+        file_header.set_cksum();
+        gz.write_all(file_header.as_bytes()).unwrap();
+
+        let zeros = [0u8; 64 * 1024];
+        let mut remaining = pax_size;
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len() as u64) as usize;
+            gz.write_all(&zeros[..chunk]).unwrap();
+            remaining -= chunk as u64;
+        }
+        let data_pad = (512 - ((pax_size % 512) as usize)) % 512;
+        if data_pad > 0 {
+            gz.write_all(&vec![0u8; data_pad]).unwrap();
+        }
+        // Two 512-byte zero blocks terminate a tar stream.
+        gz.write_all(&[0u8; 1024]).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn extraction_rejects_pax_size_bypassing_limit() {
+        // 201 MiB declared via PAX `size` with ustar header size = 0.
+        let archive = build_pax_oversized_archive(201 * 1024 * 1024);
+        let dest = tempfile::tempdir().unwrap();
+        let err = extract_archive(&archive, dest.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("200 MiB"),
+            "expected 200 MiB expansion error, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn insecure_registry_flag_rejects_falsy_values() {
+        let url = "http://registry.example.com";
+        for falsy in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some("false"),
+            Some("FALSE"),
+            Some("no"),
+        ] {
+            assert!(
+                validate_registry_url_with(url, falsy).is_err(),
+                "cleartext URL must be rejected when env is {falsy:?}"
+            );
+        }
+        for truthy in [Some("1"), Some(" 1 "), Some("true"), Some("TRUE")] {
+            assert!(
+                validate_registry_url_with(url, truthy).is_ok(),
+                "cleartext URL should be allowed when env is {truthy:?}"
+            );
+        }
+    }
+
+    fn build_fidelity_archive() -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, mode, body) in [
+            (".gitignore", 0o644u32, b"*.so\n".as_slice()),
+            ("libfoo.so", 0o644u32, b"shared-object-bytes\n".as_slice()),
+            ("run.sh", 0o755u32, b"#!/bin/sh\necho hi\n".as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_path(path).unwrap();
+            header.set_size(body.len() as u64);
+            header.set_mode(mode);
+            header.set_cksum();
+            builder.append(&header, body).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar).unwrap();
+        gz.finish().unwrap()
+    }
+
+    fn serve_archive_until_stopped(
+        body: Vec<u8>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::{
+            io::Read,
+            net::TcpListener,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            thread,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut request = [0u8; 4096];
+                        let _ = stream.read(&mut request);
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.write_all(&body);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{address}"), stop, server)
+    }
+
+    #[test]
+    fn fallback_preserves_ignored_files_exec_bit_and_deterministic_commit() {
+        use std::sync::atomic::Ordering;
+
+        let archive = build_fidelity_archive();
+        let expected = sha256_hex(&archive);
+        let (base, stop, server) = serve_archive_until_stopped(archive);
+
+        let cache_a = tempfile::tempdir().unwrap();
+        let client_a =
+            RegistryClient::with_base(&base, cache_a.path().to_path_buf(), false).unwrap();
+        let first = client_a
+            .fallback_source("acme", "fid", "1.0.0", Some(&expected))
+            .unwrap()
+            .expect("first fallback");
+
+        let repo_a = cache_a.path().join("fallback/acme/fid/1.0.0");
+        let tree = git(&repo_a, &["ls-tree", "-r", "HEAD"]).unwrap();
+        assert!(tree.contains(".gitignore"), "missing .gitignore: {tree}");
+        assert!(
+            tree.contains("libfoo.so"),
+            "gitignored file was dropped from fallback commit: {tree}"
+        );
+        #[cfg(unix)]
+        assert!(
+            tree.lines()
+                .any(|line| line.starts_with("100755 blob ") && line.ends_with("\trun.sh")),
+            "executable bit was lost in fallback commit: {tree}"
+        );
+        let author_ts = git(&repo_a, &["show", "-s", "--format=%at", "HEAD"]).unwrap();
+        assert_eq!(
+            author_ts, "0",
+            "fallback commit timestamp should be deterministic epoch 0"
+        );
+
+        let cache_b = tempfile::tempdir().unwrap();
+        let client_b =
+            RegistryClient::with_base(&base, cache_b.path().to_path_buf(), false).unwrap();
+        let second = client_b
+            .fallback_source("acme", "fid", "1.0.0", Some(&expected))
+            .unwrap()
+            .expect("second fallback");
+        assert_eq!(
+            first.commit_hash, second.commit_hash,
+            "identical archive should yield identical fallback commit hash"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_fallbacks_for_same_package_succeed() {
+        use std::sync::atomic::Ordering;
+
+        let archive = test_archive();
+        let expected = sha256_hex(&archive);
+        let (base, stop, server) = serve_archive_until_stopped(archive);
+
+        for round in 0..5 {
+            let cache = tempfile::tempdir().unwrap();
+            let cache_root = cache.path().to_path_buf();
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let base = base.clone();
+                let cache_root = cache_root.clone();
+                let expected = expected.clone();
+                handles.push(std::thread::spawn(move || {
+                    let client = RegistryClient::with_base(&base, cache_root, false).unwrap();
+                    client.fallback_source("acme", "race", "1.0.0", Some(&expected))
+                }));
+            }
+            let mut commits = Vec::new();
+            for handle in handles {
+                let res = handle
+                    .join()
+                    .expect("worker thread panicked")
+                    .unwrap_or_else(|err| panic!("round {round} fallback failed: {err:#}"))
+                    .expect("fallback archive");
+                commits.push(res.commit_hash);
+            }
+            assert!(
+                commits.windows(2).all(|w| w[0] == w[1]),
+                "concurrent fallbacks returned mismatched commits in round {round}: {commits:?}"
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fallback_commit_ignores_repo_gpgsign_and_excludes() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "--quiet", "--template="]).unwrap();
+        // Simulate a user's global git config enabling GPG signing with an
+        // unreachable signer and a global excludes file matching `*.so`.
+        let global_ignore = dir.path().join(".global-ignore-outside");
+        fs::write(&global_ignore, "*.so\n").unwrap();
+        git(dir.path(), &["config", "commit.gpgsign", "true"]).unwrap();
+        git(dir.path(), &["config", "gpg.program", "/nonexistent-gpg"]).unwrap();
+        git(
+            dir.path(),
+            &[
+                "config",
+                "core.excludesFile",
+                &global_ignore.to_string_lossy(),
+            ],
+        )
+        .unwrap();
+
+        fs::write(dir.path().join("libfoo.so"), b"binary\n").unwrap();
+        let commit = commit_fallback_tree(dir.path(), "acme", "signed", "1.0.0")
+            .expect("commit_fallback_tree must bypass commit.gpgsign and excludes");
+        assert_eq!(commit.len(), 40);
+        let tree = git(dir.path(), &["ls-tree", "-r", "HEAD"]).unwrap();
+        assert!(tree.contains("libfoo.so"), "excluded file missing: {tree}");
+    }
+
+    #[test]
+    fn extraction_skips_git_metadata_case_insensitively_but_keeps_gitignore() {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, body) in [
+            (".git/config", b"[core]\n".as_slice()),
+            (".GIT/hooks/pre-commit", b"#!/bin/sh\n".as_slice()),
+            ("sub/.git/HEAD", b"ref: refs/heads/main\n".as_slice()),
+            (".gitignore", b"*.log\n".as_slice()),
+            ("src/main.rs", b"fn main() {}\n".as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_path(path).unwrap();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, body).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar).unwrap();
+        let archive = gz.finish().unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        extract_archive(&archive, dest.path()).unwrap();
+        assert!(!dest.path().join(".git").exists());
+        assert!(!dest.path().join(".GIT").exists());
+        assert!(!dest.path().join("sub/.git").exists());
+        assert!(dest.path().join(".gitignore").is_file());
+        assert!(dest.path().join("src/main.rs").is_file());
+    }
+
+    #[test]
+    fn fallback_commit_ignores_hooks_and_gitattributes_rewrites() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "--quiet", "--template="]).unwrap();
+
+        // Configure a `prepare-commit-msg` hook (which `--no-verify` alone does
+        // NOT bypass) that always fails if invoked.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let repo_hooks = dir.path().join(".git/test-hooks");
+            fs::create_dir_all(&repo_hooks).unwrap();
+            let repo_hook = repo_hooks.join("prepare-commit-msg");
+            fs::write(&repo_hook, "#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(&repo_hook, fs::Permissions::from_mode(0o755)).unwrap();
+            git(
+                dir.path(),
+                &["config", "core.hooksPath", &repo_hooks.to_string_lossy()],
+            )
+            .unwrap();
+        }
+
+        // In-tree `.gitattributes` attempting both CRLF normalization and a
+        // working-tree encoding conversion must not alter blobs or fail `add`.
+        fs::write(
+            dir.path().join(".gitattributes"),
+            "*.txt text=auto\n*.enc working-tree-encoding=UTF-16\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("data.txt"), b"line1\r\nline2\r\n").unwrap();
+        fs::write(dir.path().join("raw.enc"), b"plain-ascii\n").unwrap();
+
+        commit_fallback_tree(dir.path(), "acme", "attrs", "1.0.0")
+            .expect("commit_fallback_tree must bypass hooks and .gitattributes");
+
+        let blob = git_command(Some(dir.path()))
+            .args(["cat-file", "blob", "HEAD:data.txt"])
+            .output()
+            .unwrap();
+        assert!(blob.status.success());
+        assert_eq!(
+            blob.stdout, b"line1\r\nline2\r\n",
+            "CRLF bytes were rewritten by .gitattributes"
+        );
+        let ident = git(
+            dir.path(),
+            &["show", "-s", "--format=%an <%ae>|%cn <%ce>", "HEAD"],
+        )
+        .unwrap();
+        assert_eq!(
+            ident,
+            format!(
+                "{FALLBACK_COMMIT_NAME} <{FALLBACK_COMMIT_EMAIL}>|{FALLBACK_COMMIT_NAME} <{FALLBACK_COMMIT_EMAIL}>"
+            )
+        );
+    }
+
+    #[test]
+    fn extraction_rejects_windows_git_aliases_and_ntfs_streams() {
+        for bad_path in [
+            ".git./config",
+            ".git /config",
+            ".git::$INDEX_ALLOCATION/config",
+            "GIT~1/config",
+            "GIT~1:$DATA/config",
+        ] {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_path(bad_path).unwrap();
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, b"x".as_slice()).unwrap();
+            let tar = builder.into_inner().unwrap();
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(&tar).unwrap();
+            let archive = gz.finish().unwrap();
+
+            let dest = tempfile::tempdir().unwrap();
+            assert!(
+                extract_archive(&archive, dest.path()).is_err(),
+                "expected `{bad_path}` to be rejected"
+            );
+        }
+
+        // Regular filenames containing `:` (e.g. ISO timestamps) are legal on
+        // Linux/macOS and must not be rejected there; on Windows `:` denotes
+        // NTFS alternate data streams / drive prefixes and is rejected.
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_path("logs/2024-01-01T00:00:00.log").unwrap();
+        header.set_size(2);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, b"ok".as_slice()).unwrap();
+        let tar = builder.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar).unwrap();
+        let archive = gz.finish().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let res = extract_archive(&archive, dest.path());
+        #[cfg(windows)]
+        assert!(res.is_err(), "colon filenames must be rejected on Windows");
+        #[cfg(not(windows))]
+        {
+            res.expect("colon filenames are legal on Unix and must extract");
+            assert!(dest.path().join("logs/2024-01-01T00:00:00.log").is_file());
+        }
+    }
+
+    #[test]
+    fn fallback_cleans_stale_version_staging_but_keeps_other_versions() {
+        let archive = test_archive();
+        let expected = sha256_hex(&archive);
+        let (base, server) = serve_archive_once(archive);
+        let cache = tempfile::tempdir().unwrap();
+        let fallback_dir = cache.path().join("fallback/acme/hello");
+        let stale_staging = fallback_dir.join(".staging-0.1.0~crashed");
+        let stale_marker = fallback_dir.join(".marker-0.1.0~crashed");
+        let other_staging = fallback_dir.join(".staging-0.2.0~active");
+        // Prerelease version sharing the `0.1.0-` prefix must NOT be touched
+        // when cleaning up `0.1.0`!
+        let prerelease_staging = fallback_dir.join(".staging-0.1.0-rc.1~active");
+        let prerelease_marker = fallback_dir.join(".marker-0.1.0-rc.1~active");
+        fs::create_dir_all(&stale_staging).unwrap();
+        fs::write(stale_staging.join("partial"), b"junk").unwrap();
+        fs::write(&stale_marker, b"half").unwrap();
+        fs::create_dir_all(&other_staging).unwrap();
+        fs::write(other_staging.join("keep"), b"ok").unwrap();
+        fs::create_dir_all(&prerelease_staging).unwrap();
+        fs::write(prerelease_staging.join("keep"), b"ok").unwrap();
+        fs::write(&prerelease_marker, b"live").unwrap();
+
+        let client = RegistryClient::with_base(&base, cache.path().to_path_buf(), false).unwrap();
+        client
+            .fallback_source("acme", "hello", "0.1.0", Some(&expected))
+            .unwrap()
+            .expect("fallback archive");
+        server.join().unwrap();
+
+        assert!(
+            !stale_staging.exists(),
+            "stale staging dir for 0.1.0 should be cleaned up"
+        );
+        assert!(
+            !stale_marker.exists(),
+            "stale marker temp file for 0.1.0 should be cleaned up"
+        );
+        assert!(
+            other_staging.join("keep").is_file(),
+            "staging dir for another version must not be touched"
+        );
+        assert!(
+            prerelease_staging.join("keep").is_file(),
+            "staging dir for prerelease `0.1.0-rc.1` must not be touched by `0.1.0` cleanup"
+        );
+        assert!(
+            prerelease_marker.is_file(),
+            "marker temp file for prerelease `0.1.0-rc.1` must not be touched by `0.1.0` cleanup"
+        );
     }
 }
