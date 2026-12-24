@@ -10866,3 +10866,11 @@ async fn auto_recovery_on_legacy_daemon_fails_dataflow_terminally() {
         "synthesized dataflow_results must report Failed"
     );
 }
+
+#[test]
+fn parse_timeout_secs_accepts_only_positive_whole_seconds() {
+    assert_eq!(parse_timeout_secs("90"), Some(Duration::from_secs(90)));
+    for raw in ["", "0", "-5", "1.5", "90s", " 90"] {
+        assert_eq!(parse_timeout_secs(raw), None, "accepted {raw:?}");
+    }
+}

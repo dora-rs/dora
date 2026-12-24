@@ -69,17 +69,16 @@ const SPAWN_RESULT_TIMEOUT_DEFAULT: Duration = Duration::from_secs(60);
 
 /// Reads `DORA_SPAWN_RESULT_TIMEOUT_SECS` once and caches the result so
 /// each heartbeat tick is not repeatedly parsing the env var. Invalid or
-/// non-positive values fall back to [`SPAWN_RESULT_TIMEOUT_DEFAULT`].
+/// non-positive values log a warning and fall back to
+/// [`SPAWN_RESULT_TIMEOUT_DEFAULT`].
 fn spawn_result_timeout() -> Duration {
     use std::sync::OnceLock;
     static CACHED: OnceLock<Duration> = OnceLock::new();
     *CACHED.get_or_init(|| {
-        std::env::var("DORA_SPAWN_RESULT_TIMEOUT_SECS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&n| n > 0)
-            .map(Duration::from_secs)
-            .unwrap_or(SPAWN_RESULT_TIMEOUT_DEFAULT)
+        timeout_from_env(
+            "DORA_SPAWN_RESULT_TIMEOUT_SECS",
+            SPAWN_RESULT_TIMEOUT_DEFAULT,
+        )
     })
 }
 
@@ -92,19 +91,42 @@ fn spawn_result_timeout() -> Duration {
 const BUILD_RESULT_TIMEOUT_DEFAULT: Duration = Duration::from_secs(20 * 60);
 
 /// Reads `DORA_BUILD_RESULT_TIMEOUT_SECS` once and caches the result, same
-/// pattern as [`spawn_result_timeout`]. Invalid or non-positive values fall
-/// back to [`BUILD_RESULT_TIMEOUT_DEFAULT`].
+/// pattern as [`spawn_result_timeout`]. Invalid or non-positive values log a
+/// warning and fall back to [`BUILD_RESULT_TIMEOUT_DEFAULT`].
 fn build_result_timeout() -> Duration {
     use std::sync::OnceLock;
     static CACHED: OnceLock<Duration> = OnceLock::new();
     *CACHED.get_or_init(|| {
-        std::env::var("DORA_BUILD_RESULT_TIMEOUT_SECS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&n| n > 0)
-            .map(Duration::from_secs)
-            .unwrap_or(BUILD_RESULT_TIMEOUT_DEFAULT)
+        timeout_from_env(
+            "DORA_BUILD_RESULT_TIMEOUT_SECS",
+            BUILD_RESULT_TIMEOUT_DEFAULT,
+        )
     })
+}
+
+/// Reads a timeout in whole seconds from the env var `name`. A value that is
+/// set but unusable is reported, since it is otherwise indistinguishable from
+/// the override having taken effect.
+fn timeout_from_env(name: &str, default: Duration) -> Duration {
+    let Some(raw) = std::env::var_os(name) else {
+        return default;
+    };
+    let raw = raw.to_string_lossy();
+    parse_timeout_secs(&raw).unwrap_or_else(|| {
+        tracing::warn!(
+            "invalid {name} value `{raw}` (expected a positive number of whole \
+             seconds); using the default of {}s",
+            default.as_secs()
+        );
+        default
+    })
+}
+
+fn parse_timeout_secs(raw: &str) -> Option<Duration> {
+    raw.parse::<u64>()
+        .ok()
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
 }
 
 mod control;
