@@ -314,6 +314,7 @@ async fn spawn_rejects_invalid_timing_fields() {
             None,
             dataflow_id,
             std::env::temp_dir(),
+            None,
             nodes,
             descriptor,
             spawn_nodes,
@@ -346,6 +347,7 @@ async fn spawn_rejects_dynamic_node_without_listener() {
             None,
             dataflow_id,
             std::env::temp_dir(),
+            None,
             nodes,
             descriptor,
             spawn_nodes,
@@ -450,6 +452,7 @@ async fn spawn_rejects_invalid_operator_id() {
             None,
             dataflow_id,
             std::env::temp_dir(),
+            None,
             nodes,
             descriptor,
             spawn_nodes,
@@ -928,6 +931,7 @@ async fn spawn_records_the_log_dir_of_a_node_with_its_own_working_dir() {
             None,
             dataflow_id,
             base.path().to_path_buf(),
+            None,
             nodes,
             descriptor,
             spawn_nodes,
@@ -945,6 +949,112 @@ async fn spawn_records_the_log_dir_of_a_node_with_its_own_working_dir() {
         Some(&base.path().join("sub"))
     );
     assert!(!dirs.contains_key(&NodeId::from("in-base".to_string())));
+}
+
+/// Removes a daemon `_work/<session>` dir, and `_work` once it is empty.
+struct WorkDirCleanup(std::path::PathBuf);
+
+impl Drop for WorkDirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(work) = self.0.parent() {
+            let _ = std::fs::remove_dir(work);
+        }
+    }
+}
+
+/// A relative node `path:` is looked up in the dataflow's directory, which
+/// the daemon only has when the spawn carries a local working dir. A pinned or
+/// remote dataflow (`local_working_dir: None`) runs in the daemon's own
+/// `_work` dir and keeps the current-directory lookup (#4726). The stored
+/// value is what `node add` (checked here) and `node replace` pass on to
+/// their spawner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn spawn_records_the_dataflow_dir_only_with_a_local_working_dir() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let mut daemon = daemon_reporting_to(coordinator_sender, Arc::new(HLC::default())).await;
+    let local = tempfile::tempdir().unwrap();
+
+    for local_working_dir in [None, Some(local.path().to_path_buf())] {
+        let descriptor: Descriptor = serde_json::from_value(serde_json::json!({
+            "nodes": [ { "id": "node", "path": "build/my-node" } ]
+        }))
+        .unwrap();
+        let nodes = descriptor.resolve_aliases_and_set_defaults().unwrap();
+        // Its node runs on another daemon: nothing is spawned here, so no
+        // `<cwd>/_work` dir is made in the source tree.
+        let spawn_nodes = BTreeSet::new();
+        let dataflow_id = Uuid::new_v4();
+        let session_id = dora_message::SessionId::generate();
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let _status = daemon
+            .handle_coordinator_event(
+                DaemonCoordinatorEvent::Spawn(
+                    dora_message::coordinator_to_daemon::SpawnDataflowNodes {
+                        build_id: None,
+                        session_id,
+                        dataflow_id,
+                        local_working_dir: local_working_dir.clone(),
+                        nodes,
+                        dataflow_descriptor: descriptor,
+                        spawn_nodes,
+                        uv: false,
+                        write_events_to: None,
+                        artifact_base_url: None,
+                    },
+                ),
+                reply_tx,
+            )
+            .await
+            .expect("Spawn must not fail the daemon loop");
+
+        let dataflow = daemon
+            .running
+            .get(&dataflow_id)
+            .expect("the dataflow must be running");
+        assert_eq!(dataflow.dataflow_dir, local_working_dir);
+
+        // `node add` resolves with the stored value: a missing relative path
+        // names the dataflow dir only when there is one. Without one, the
+        // daemon made `<cwd>/_work/<session>` for the node; remove it again.
+        let _cleanup = local_working_dir.is_none().then(|| {
+            WorkDirCleanup(
+                std::env::current_dir()
+                    .unwrap()
+                    .join("_work")
+                    .join(session_id.uuid().to_string()),
+            )
+        });
+        let hint = "paths are resolved relative to the dataflow directory";
+        let missing: Descriptor = serde_json::from_value(serde_json::json!({
+            "nodes": [ { "id": "node", "path": "build/missing-node" } ]
+        }))
+        .unwrap();
+        let resolved = missing
+            .resolve_aliases_and_set_defaults()
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _status = daemon
+            .handle_coordinator_event(
+                DaemonCoordinatorEvent::AddNode {
+                    dataflow_id,
+                    node: resolved,
+                    uv: false,
+                },
+                reply_tx,
+            )
+            .await
+            .expect("AddNode must not fail the daemon loop");
+        match reply_rx.await.expect("a reply must be sent") {
+            Some(DaemonCoordinatorReply::AddNodeResult(Err(err))) => {
+                assert_eq!(err.contains(hint), local_working_dir.is_some(), "{err}");
+            }
+            other => panic!("expected an AddNode error, got {other:?}"),
+        }
+    }
 }
 
 /// The coordinator stops a dataflow's daemons one after another, so the

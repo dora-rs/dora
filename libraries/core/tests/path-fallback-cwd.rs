@@ -31,7 +31,13 @@ fn a_file_at_the_same_path_in_the_current_directory_does_not_hide_the_fallback()
     );
     std::env::set_current_dir(elsewhere.path()).unwrap();
 
-    let resolved = resolve_node_path("modules/tool", Some("tool"), dataflow.path()).unwrap();
+    let resolved = resolve_node_path(
+        "modules/tool",
+        Some("tool"),
+        dataflow.path(),
+        Some(dataflow.path()),
+    )
+    .unwrap();
 
     assert_eq!(
         resolved.canonicalize().unwrap(),
