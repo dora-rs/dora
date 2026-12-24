@@ -74,8 +74,9 @@ impl Executable for Up {
                 .map(String::as_str)
                 .unwrap_or_default();
             let remote_cmd = format!(
-                "nohup dora daemon --machine-id {id} --coordinator-addr {addr} --coordinator-port {port}{daemon_port_arg}{zenoh_peer_arg}{mesh_arg}{labels} --quiet > /tmp/dora-daemon-{id}.log 2>&1 &",
+                "mkdir -p \"{REMOTE_LOG_DIR}\" && chmod 700 \"{REMOTE_LOG_DIR}\"; nohup dora daemon --machine-id {id} --coordinator-addr {addr} --coordinator-port {port}{daemon_port_arg}{zenoh_peer_arg}{mesh_arg}{labels} --quiet > \"{log}\" 2>&1 &",
                 id = machine.id,
+                log = remote_daemon_log(&machine.id),
                 addr = config.coordinator.addr,
                 port = config.coordinator.port,
                 labels = labels_arg,
@@ -178,7 +179,7 @@ impl Executable for Up {
 /// Print the tail of each unreachable daemon's log.
 ///
 /// A daemon that dies during startup writes the reason to
-/// `/tmp/dora-daemon-<id>.log` on its own host and never registers, so without
+/// [`remote_daemon_log`] on its own host and never registers, so without
 /// this the operator sees only "timed out waiting for daemon(s)" and has to go
 /// find the file themselves. The common causes are diagnosable from the log and
 /// nowhere else: a `--zenoh-listen` address that is not on the machine (a NAT
@@ -195,12 +196,27 @@ fn report_missing_daemon_logs(config: &ClusterConfig, missing: &[String]) {
         };
         // `machine.id` is charset-validated by `ClusterConfig::validate`, so it
         // cannot break out of the remote command.
-        let cmd = format!("tail -n 20 /tmp/dora-daemon-{machine_id}.log 2>/dev/null");
+        let cmd = format!(
+            "tail -n 20 \"{}\" 2>/dev/null",
+            remote_daemon_log(machine_id)
+        );
         eprintln!("  --- last log lines from `{machine_id}` ---");
         if run_ssh(&ssh_target(machine), machine.port, &cmd).is_err() {
             eprintln!("  (could not read the log — ssh to `{machine_id}` failed)");
         }
     }
+}
+
+/// Where the daemon of `machine_id` logs to on its host, for a remote shell to
+/// expand. Kept under the ssh user's home: a fixed name in the shared `/tmp`
+/// can be created first by another user of that machine, who then either reads
+/// the log or, with `fs.protected_regular`, keeps the daemon from starting.
+/// The directory is made owner-only, like the local `~/.dora`, because a home
+/// directory is often readable by other users.
+const REMOTE_LOG_DIR: &str = "$HOME/.dora/logs";
+
+fn remote_daemon_log(machine_id: &str) -> String {
+    format!("{REMOTE_LOG_DIR}/daemon-{machine_id}.log")
 }
 
 /// Build [`up::CoordinatorSpawn`] options for `dora cluster up`.
@@ -226,6 +242,12 @@ fn coordinator_spawn_for(coordinator: &CoordinatorConfig) -> up::CoordinatorSpaw
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_daemon_log_is_in_the_ssh_users_home() {
+        assert_eq!(remote_daemon_log("m1"), "$HOME/.dora/logs/daemon-m1.log");
+        assert!(remote_daemon_log("m1").starts_with(REMOTE_LOG_DIR));
+    }
 
     /// `cluster.yml` accepts both IPv4 and IPv6 `coordinator.addr`, so the
     /// `CoordinatorSpawn` built for `dora cluster up` must carry the matching
