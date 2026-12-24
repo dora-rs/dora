@@ -96,7 +96,7 @@ fn find_python(uv: Option<&Path>, path: &OsStr) -> Option<PathBuf> {
     let on_path = |name: &str| which::which_in(name, Some(path), ".").ok();
 
     if let Some(uv) = uv
-        && let Some(uv_python) = uv_find_python(uv, path, None)
+        && let Some(uv_python) = uv_find_python(Command::new(uv).env("PATH", path))
     {
         if !is_uv_managed(uv, &uv_python) {
             return Some(uv_python);
@@ -119,13 +119,8 @@ fn find_python(uv: Option<&Path>, path: &OsStr) -> Option<PathBuf> {
 ///
 /// uv takes the `.python-version` and the `requires-python` of the current project
 /// into account.
-fn uv_find_python(uv: &Path, path: &OsStr, preference: Option<&str>) -> Option<PathBuf> {
-    let mut command = Command::new(uv);
-    command.args(["python", "find"]).env("PATH", path);
-    if let Some(preference) = preference {
-        command.env("UV_PYTHON_PREFERENCE", preference);
-    }
-    let python = PathBuf::from(stdout_if_success(&mut command)?);
+fn uv_find_python(uv: &mut Command) -> Option<PathBuf> {
+    let python = PathBuf::from(stdout_if_success(uv.args(["python", "find"]))?);
     python.exists().then_some(python)
 }
 
@@ -142,18 +137,27 @@ fn is_uv_managed(uv: &Path, python: &Path) -> bool {
 /// uv has no command to check this, so let it search for a system Python with the
 /// directory of `python` at the front of `PATH`, and see if it stops there.
 fn satisfies_version_request(uv: &Path, python: &Path, path: &OsStr) -> bool {
-    let dirs = python
-        .parent()
-        .map(Path::to_path_buf)
-        .into_iter()
-        .chain(std::env::split_paths(path));
-    let Ok(path) = std::env::join_paths(dirs) else {
-        return false;
-    };
     let Some(identity) = python_identity(python) else {
         return false;
     };
-    uv_find_python(uv, &path, Some("only-system"))
+    let Some(dir) = python.parent() else {
+        return false;
+    };
+    let dirs = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(path));
+    let Ok(path) = std::env::join_paths(dirs) else {
+        return false;
+    };
+
+    let mut command = Command::new(uv);
+    command
+        .env("PATH", path)
+        .env("UV_PYTHON_PREFERENCE", "only-system");
+    // uv doesn't count a virtual environment that is based on a Python it manages as
+    // a system Python, unless the environment is activated.
+    if let Some(venv) = dir.parent().filter(|dir| dir.join("pyvenv.cfg").is_file()) {
+        command.env("VIRTUAL_ENV", venv);
+    }
+    uv_find_python(&mut command)
         .and_then(|found| python_identity(&found))
         .is_some_and(|found| found == identity)
 }
@@ -271,6 +275,27 @@ else echo '{}'; fi"#,
         let uv = uv(root, &managed, Some(&broken));
         let path = path_of(&[broken.parent().unwrap()]);
         assert_eq!(find_python(Some(&uv), &path), Some(managed));
+    }
+
+    #[test]
+    fn virtual_environment_on_path_does_not_have_to_be_activated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        python(root.join("managed/bin/python3.14"), "3.14.0");
+        let bin = root.join("venv/bin");
+        let on_path = python(bin.join("python"), "3.12.1");
+        std::fs::write(root.join("venv/pyvenv.cfg"), "").unwrap();
+
+        let uv = script(
+            root.join("uv"),
+            &format!(
+                r#"if [ "$2" = dir ]; then echo '{0}/managed'
+elif [ "$VIRTUAL_ENV" = '{0}/venv' ]; then echo '{0}/venv/bin/python'
+else echo '{0}/managed/bin/python3.14'; fi"#,
+                root.display()
+            ),
+        );
+        assert_eq!(find_python(Some(&uv), &path_of(&[&bin])), Some(on_path));
     }
 
     #[test]
