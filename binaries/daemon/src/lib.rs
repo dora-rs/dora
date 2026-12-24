@@ -2204,7 +2204,7 @@ impl Daemon {
                 Ok(FinishDataflowWhen::Now) => {
                     dataflows_to_finish.push(dataflow.id);
                 }
-                Ok(FinishDataflowWhen::Later) => {}
+                Ok(_) => {}
                 Err(err) => {
                     tracing::error!("failed to stop dataflow `{}`: {err:?}", dataflow.id);
                     if first_err.is_none() {
