@@ -300,7 +300,61 @@ impl Executable for Status {
 mod tests {
     use super::collect_status;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{SocketAddr, TcpListener};
+
+    /// Serde writes unit variants as `"List"` and struct variants as `{"Hello": ...}`.
+    fn control_kind(params: &serde_json::Value) -> &str {
+        if let Some(kind) = params.as_str() {
+            kind
+        } else if let Some(obj) = params.as_object() {
+            obj.keys().next().map(String::as_str).unwrap_or("")
+        } else {
+            ""
+        }
+    }
+
+    /// Same mock used by the CLI WebSocket tests in `common.rs`: bind an
+    /// ephemeral port, accept one session, answer Hello, then apply `reply_for`.
+    fn mock_coordinator(
+        reply_for: impl Fn(&str) -> serde_json::Value + Send + 'static,
+    ) -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                use futures::{SinkExt, StreamExt};
+                use tokio_tungstenite::tungstenite::Message;
+                listener.set_nonblocking(true).unwrap();
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let Message::Text(text) = msg {
+                        let req: dora_message::ws_protocol::WsRequest =
+                            serde_json::from_str(&text).unwrap();
+                        let kind = control_kind(&req.params);
+                        let result = if kind == "Hello" {
+                            serde_json::json!({ "HelloOk": { "dora_version": "1.2.0" } })
+                        } else {
+                            reply_for(kind)
+                        };
+                        let reply = serde_json::json!({
+                            "id": req.id,
+                            "result": result
+                        });
+                        ws.send(Message::Text(reply.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+        });
+        (addr, server)
+    }
 
     #[test]
     fn refused_coordinator_is_not_reported_as_not_running() {
@@ -333,5 +387,47 @@ mod tests {
         assert!(error_occurred);
         assert_eq!(output.coordinator.status, "not running");
         assert!(output.coordinator.error.is_none());
+    }
+
+    #[test]
+    fn list_query_error_sets_error_occurred_and_dataflows_error() {
+        let (addr, server) = mock_coordinator(|kind| match kind {
+            "DaemonConnected" => serde_json::json!({ "DaemonConnected": true }),
+            "List" => serde_json::json!({ "Error": "list query boom" }),
+            other => serde_json::json!({ "Error": format!("unexpected request {other}") }),
+        });
+
+        let (output, error_occurred) = collect_status(addr);
+        server.join().unwrap();
+
+        assert!(error_occurred);
+        assert_eq!(output.coordinator.status, "running");
+        assert_eq!(output.daemon.status, "running");
+        assert!(output.active_dataflows.is_none());
+        let error = output
+            .dataflows_error
+            .expect("List failure must be kept in dataflows_error");
+        assert!(error.contains("list query boom"), "{error}");
+    }
+
+    #[test]
+    fn daemon_connected_error_is_reported_as_check_failed() {
+        let (addr, server) = mock_coordinator(|kind| match kind {
+            "DaemonConnected" => serde_json::json!({ "Error": "daemon query boom" }),
+            "List" => serde_json::json!({ "DataflowList": [] }),
+            other => serde_json::json!({ "Error": format!("unexpected request {other}") }),
+        });
+
+        let (output, error_occurred) = collect_status(addr);
+        server.join().unwrap();
+
+        assert!(error_occurred);
+        assert_eq!(output.coordinator.status, "running");
+        assert_eq!(output.daemon.status, "check failed");
+        let error = output
+            .daemon
+            .error
+            .expect("DaemonConnected failure must be kept on daemon.error");
+        assert!(error.contains("daemon query boom"), "{error}");
     }
 }
