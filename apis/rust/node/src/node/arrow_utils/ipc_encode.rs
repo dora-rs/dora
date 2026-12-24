@@ -2445,13 +2445,14 @@ mod tests {
     /// `value_size` must return `None` (falling back to the standard Arrow
     /// writer) even when `len == 0`, matching `FixedSizeBinary`.
     #[test]
+    #[cfg_attr(miri, ignore = "deliberately builds an invalid array")]
     fn fixed_size_list_negative_value_size_returns_none_even_when_empty() {
         let child = Int32Array::from(Vec::<i32>::new()).into_data();
         let data_type =
             DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int32, true)), -1);
-        // SAFETY: intentionally constructs an invalid negative-size
-        // FixedSizeList `ArrayData` only to verify `build_layout` rejects it
-        // without sign-extending `value_size`.
+        // SAFETY: none: this array deliberately violates `build_unchecked`'s
+        // validity contract to verify `build_layout` rejects a negative list
+        // size. Only metadata/lengths are inspected, never element reads.
         let empty_negative = unsafe {
             ArrayData::builder(data_type)
                 .len(0)
