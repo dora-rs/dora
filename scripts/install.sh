@@ -7,8 +7,15 @@ set -eu
 REPO="dora-rs/dora"
 DEST="$HOME/.dora/bin"
 
-# Resolve latest tag
-tag=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | grep '"tag_name"' | cut -d'"' -f4)
+# Resolve the latest tag from where the release page redirects
+# (`.../releases/tag/v1.2.0`). The GitHub API allows only 60 unauthenticated
+# requests per hour per IP, and its refusal used to leave the tag empty.
+latest=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest") || latest=
+tag=${latest##*/}
+case "$tag" in
+  v[0-9]*) ;;
+  *) echo "Could not determine the latest dora release from GitHub" >&2; exit 1 ;;
+esac
 
 # Detect target triple. Releases ship aarch64/x86_64 Linux and aarch64 macOS
 # only — no x86_64-apple-darwin asset exists, so Intel Macs get the clear
