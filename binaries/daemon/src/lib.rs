@@ -2186,10 +2186,11 @@ impl Daemon {
     async fn trigger_manual_stop(&mut self) -> eyre::Result<()> {
         // Collect dataflow IDs that need immediate finishing
         let mut dataflows_to_finish = Vec::new();
+        let mut first_err: Option<eyre::Report> = None;
 
         for dataflow in self.running.values_mut() {
             let mut logger = self.logger.for_dataflow(dataflow.id);
-            let finish_when = dataflow
+            match dataflow
                 .stop_all(
                     &mut self.coordinator_sender,
                     &self.clock,
@@ -2197,21 +2198,37 @@ impl Daemon {
                     false,
                     &mut logger,
                 )
-                .await?;
-
-            // If stop_all returns Now, we need to finish this dataflow
-            if matches!(finish_when, FinishDataflowWhen::Now) {
-                dataflows_to_finish.push(dataflow.id);
+                .await
+            {
+                // If stop_all returns Now, we need to finish this dataflow
+                Ok(FinishDataflowWhen::Now) => {
+                    dataflows_to_finish.push(dataflow.id);
+                }
+                Ok(FinishDataflowWhen::Later) => {}
+                Err(err) => {
+                    tracing::error!("failed to stop dataflow `{}`: {err:?}", dataflow.id);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
         }
 
         // Finish dataflows after the loop to avoid borrow checker issues
         for dataflow_id in dataflows_to_finish {
-            self.finish_dataflow(dataflow_id).await?;
+            if let Err(err) = self.finish_dataflow(dataflow_id).await {
+                tracing::error!("failed to finish dataflow `{dataflow_id}`: {err:?}");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
 
         self.exit_when_all_finished = true;
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     async fn handle_inter_daemon_event(&mut self, event: InterDaemonEvent) -> eyre::Result<()> {
