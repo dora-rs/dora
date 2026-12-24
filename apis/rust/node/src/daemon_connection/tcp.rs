@@ -2,6 +2,7 @@ use dora_message::{
     daemon_to_node::DaemonReply,
     dynamic_node::DynamicNodeConfigReplyV2 as DynamicNodeConfigReply,
     node_to_daemon::{DaemonRequest, Timestamped},
+    tcp_frame::TcpFrame,
 };
 use eyre::Context;
 use std::{
@@ -26,7 +27,6 @@ pub fn request(
     send_message(connection, request)?;
     if request.inner.expects_tcp_binary_reply() {
         receive_reply(connection, |raw| dora_message::decode(raw))
-    // Use serde json for message with variable length
     } else if request.inner.expects_tcp_json_reply() {
         receive_reply(connection, |raw| Ok(serde_json::from_slice(raw)?))
     } else {
@@ -35,13 +35,11 @@ pub fn request(
 }
 
 fn send_message(
-    connection: &mut TcpStream,
+    connection: &mut impl DaemonWrite,
     message: &Timestamped<DaemonRequest>,
 ) -> eyre::Result<()> {
-    let serialized = dora_message::encode_presized(message, message.inner.encode_size_hint())
-        .wrap_err("failed to serialize DaemonRequest")?;
-    tcp_send(connection, &serialized).wrap_err("failed to send DaemonRequest")?;
-    Ok(())
+    let frame = TcpFrame::request(message).wrap_err("failed to serialize DaemonRequest")?;
+    send_frame(connection, &frame).wrap_err("failed to send DaemonRequest")
 }
 
 fn receive_reply<T>(
@@ -64,12 +62,6 @@ fn receive_reply<T>(
         };
     decode(&raw).wrap_err("failed to deserialize DaemonReply")
 }
-
-/// Payload size (excluding the 8-byte header) at or below which `tcp_send`
-/// coalesces the header and body into one buffer. Chosen to cover normal
-/// control messages and small data outputs while keeping the extra copy
-/// trivial; larger payloads are written header-then-body without copying.
-const COALESCE_THRESHOLD: usize = 16 * 1024;
 
 /// A daemon connection that can also try a write without blocking.
 trait DaemonWrite: Write {
@@ -135,42 +127,11 @@ fn write_all(connection: &mut impl DaemonWrite, buf: &[u8]) -> std::io::Result<(
     result
 }
 
-fn tcp_send(connection: &mut impl DaemonWrite, message: &[u8]) -> std::io::Result<()> {
-    if message.len() > dora_message::MAX_MESSAGE_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "outgoing message size {} exceeds maximum {}",
-                message.len(),
-                dora_message::MAX_MESSAGE_BYTES
-            ),
-        ));
+fn send_frame(connection: &mut impl DaemonWrite, frame: &TcpFrame<'_>) -> std::io::Result<()> {
+    for part in frame.segments() {
+        write_all(connection, part)?;
     }
-    let len_raw = (message.len() as u64).to_le_bytes();
-    // For a small message, concatenate the 8-byte length header and the payload
-    // into a single buffer and write it in one call. The connection has
-    // `TCP_NODELAY` enabled (see `daemon_connection::connect`), so writing the
-    // header separately would flush it as its own tiny TCP segment before the
-    // body — an extra syscall and a runt segment on every request.
-    //
-    // Above the threshold we skip the coalescing copy and write the header and
-    // body separately: this control channel also carries `SendMessage`/pinned-
-    // memory payloads up to `MAX_MESSAGE_BYTES` (64 MiB) whenever an output
-    // takes the daemon path instead of direct zenoh, and copying tens of MiB to
-    // avoid one header segment is the wrong trade — for a large body the runt
-    // header segment is negligible anyway. The wire format (8-byte LE length
-    // prefix + body) is identical on both paths.
-    if message.len() <= COALESCE_THRESHOLD {
-        let mut buf = Vec::with_capacity(8 + message.len());
-        buf.extend_from_slice(&len_raw);
-        buf.extend_from_slice(message);
-        write_all(connection, &buf)?;
-    } else {
-        write_all(connection, &len_raw)?;
-        write_all(connection, message)?;
-    }
-    connection.flush()?;
-    Ok(())
+    connection.flush()
 }
 
 fn tcp_receive(connection: &mut (impl Read + Unpin)) -> std::io::Result<Vec<u8>> {
@@ -200,8 +161,12 @@ fn tcp_receive(connection: &mut (impl Read + Unpin)) -> std::io::Result<Vec<u8>>
 
 #[cfg(test)]
 mod tests {
-    use super::{tcp_receive, tcp_send};
+    use super::tcp_receive;
     use std::io::Cursor;
+
+    fn tcp_send(connection: &mut impl super::DaemonWrite, body: &[u8]) -> std::io::Result<()> {
+        super::send_frame(connection, &super::TcpFrame::raw(body)?)
+    }
 
     // Length-prefixed framing guards on the node side of the daemon<->node TCP
     // transport (dora-rs/dora#2027 verified test gap). A malformed/hostile frame
@@ -211,7 +176,7 @@ mod tests {
     /// its blocking rest to the installed hook instead of blocking inside
     /// the caller, and the frames must still arrive whole and in order.
     mod blocking_hook {
-        use super::super::{tcp_receive, tcp_send};
+        use super::{tcp_receive, tcp_send};
         use std::{
             net::{TcpListener, TcpStream},
             sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -285,6 +250,95 @@ mod tests {
     }
 
     #[test]
+    fn oversize_request_writes_nothing() {
+        let request = super::Timestamped {
+            inner: super::DaemonRequest::ExtensionRequest {
+                namespace: "test".into(),
+                payload: vec![0; dora_message::MAX_MESSAGE_BYTES],
+            },
+            timestamp: dora_message::uhlc::HLC::default().new_timestamp(),
+        };
+        let mut wire = Vec::new();
+        let err = super::send_message(&mut wire, &request).unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds maximum"));
+        assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn partial_payload_write_resumes_in_hook_and_preserves_timestamp() {
+        use crate::blocking_hook::{Hook, with_hook};
+        use dora_message::{aligned_vec::AVec, common::DataMessage, metadata::Metadata};
+        use std::{
+            cell::Cell,
+            io::{self, Write},
+        };
+
+        thread_local! { static IN_HOOK: Cell<bool> = const { Cell::new(false) }; }
+        struct Partial {
+            wire: Vec<u8>,
+            payload: *const u8,
+            remaining: usize,
+            blocked: bool,
+        }
+        impl Write for Partial {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert!(IN_HOOK.get());
+                assert_eq!(bytes.len(), self.remaining);
+                self.remaining = 0;
+                self.blocked = true;
+                self.wire.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl super::DaemonWrite for Partial {
+            fn write_now(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.remaining != 0 {
+                    return Ok(0);
+                }
+                if bytes.as_ptr() == self.payload {
+                    self.remaining = bytes.len() - 13;
+                    return self.wire.write(&bytes[..13]);
+                }
+                self.wire.write(bytes)
+            }
+        }
+
+        let timestamp = dora_message::uhlc::HLC::default().new_timestamp();
+        let bytes = AVec::from_slice(128, &[0x23; 32768]);
+        let mut writer = Partial {
+            wire: vec![],
+            payload: bytes.as_ptr(),
+            remaining: 0,
+            blocked: false,
+        };
+        let request = super::Timestamped {
+            inner: super::DaemonRequest::SendMessage {
+                output_id: "frame".to_string().into(),
+                metadata: Metadata::new(timestamp),
+                data: Some(DataMessage::Vec(bytes)),
+            },
+            timestamp,
+        };
+        // SAFETY: this hook only sets a test flag around the supplied write.
+        let hook = unsafe {
+            Hook::new(|write| {
+                IN_HOOK.set(true);
+                write();
+                IN_HOOK.set(false);
+            })
+        };
+        with_hook(hook, || super::send_message(&mut writer, &request)).unwrap();
+        assert!(writer.blocked);
+        assert_eq!(writer.remaining, 0);
+        assert_eq!(
+            tcp_receive(&mut Cursor::new(writer.wire)).unwrap(),
+            dora_message::encode(&request).unwrap()
+        );
+    }
+
+    #[test]
     fn framing_roundtrip() {
         let payload = b"hello dora framing".to_vec();
         let mut wire = Vec::new();
@@ -305,10 +359,8 @@ mod tests {
 
     #[test]
     fn large_payload_roundtrips_uncoalesced() {
-        // A payload above COALESCE_THRESHOLD takes the header-then-body write
-        // path (no coalescing copy). The wire layout must be identical: an
-        // 8-byte length prefix followed by the body.
-        let payload = vec![0xCD_u8; super::COALESCE_THRESHOLD + 1];
+        // A borrowed body still follows the 8-byte length prefix on the wire.
+        let payload = vec![0xCD_u8; dora_message::tcp_frame::COALESCE_THRESHOLD + 1];
         let mut wire = Vec::new();
         tcp_send(&mut wire, &payload).expect("send large");
         assert_eq!(wire.len(), 8 + payload.len());

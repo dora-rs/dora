@@ -21,8 +21,8 @@ const ENVELOPE_SIZE_HINT: usize = 512;
 
 /// Encode `value` in dora's binary wire format.
 ///
-/// This and [`encode_presized`] are the only encode entry points; call sites do
-/// not name the underlying codec, so it stays swappable from one file.
+/// The node/daemon TCP writers also have an internal segmented encoder for
+/// the same wire format. Call sites do not name the underlying codec.
 ///
 /// # Example
 ///
@@ -166,6 +166,8 @@ pub mod config;
 pub mod descriptor;
 pub mod id;
 pub mod metadata;
+#[doc(hidden)]
+pub mod tcp_frame;
 
 pub mod coordinator_to_daemon;
 pub mod daemon_to_coordinator;
