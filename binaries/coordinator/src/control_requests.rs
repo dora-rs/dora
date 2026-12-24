@@ -7,10 +7,9 @@ use crate::{
     ensure_set_param_forward_applied, handle_get_trace_spans, handle_get_traces,
     handlers::{
         attach_log_subscriber, build_dataflow, dataflow_result, handle_destroy, parse_logs_node_id,
-        reload_dataflow, resolve_name, restart_node, retrieve_logs, start_dataflow, stop_dataflow,
-        stop_node,
+        resolve_name, restart_node, retrieve_logs, start_dataflow, stop_node,
     },
-    initiate_restart, live_topic_subscriptions,
+    live_topic_subscriptions,
     log_subscriber::LogSubscriber,
     resolve_param_target, start_topic_debug_stream,
     state::{LaunchContext, ParamTarget, RunningDataflow},
@@ -31,7 +30,7 @@ use dora_message::{
     descriptor::{CoreNodeKind, Descriptor, Node, ResolvedNode},
     id::{DataId, NodeId},
 };
-use eyre::{Result, bail, eyre};
+use eyre::{bail, eyre};
 use petname::petname;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -158,22 +157,8 @@ impl Coordinator {
                         node_id,
                         operator_id,
                     } => {
-                        let reload = async {
-                            reload_dataflow(
-                                &self.running_dataflows,
-                                dataflow_id,
-                                node_id,
-                                operator_id,
-                                &mut self.daemon_connections,
-                                self.clock.new_timestamp(),
-                            )
-                            .await?;
-                            Result::<_, eyre::Report>::Ok(())
-                        };
-                        let reply = reload
-                            .await
-                            .map(|()| ControlRequestReply::DataflowReloaded { uuid: dataflow_id });
-                        let _ = reply_sender.send(reply);
+                        self.handle_reload(dataflow_id, node_id, operator_id, reply_sender)
+                            .await;
                     }
                     ControlRequest::RestartNode {
                         dataflow_id,
@@ -243,22 +228,8 @@ impl Coordinator {
                         grace_duration,
                         force,
                     } => {
-                        if let Err(err) = self.ensure_no_topology_change(dataflow_uuid) {
-                            let _ = reply_sender.send(Err(err));
-                            return Ok(());
-                        }
-                        initiate_restart(
-                            dataflow_uuid,
-                            grace_duration,
-                            force,
-                            &mut self.running_dataflows,
-                            &mut self.pending_restarts,
-                            &mut self.daemon_connections,
-                            &self.clock,
-                            self.store.as_ref(),
-                            reply_sender,
-                        )
-                        .await;
+                        self.handle_restart(dataflow_uuid, grace_duration, force, reply_sender)
+                            .await;
                     }
                     ControlRequest::RestartByName {
                         name,
@@ -268,19 +239,10 @@ impl Coordinator {
                         match resolve_name(name, &self.running_dataflows, &self.archived_dataflows)
                         {
                             Ok(dataflow_uuid) => {
-                                if let Err(err) = self.ensure_no_topology_change(dataflow_uuid) {
-                                    let _ = reply_sender.send(Err(err));
-                                    return Ok(());
-                                }
-                                initiate_restart(
+                                self.handle_restart(
                                     dataflow_uuid,
                                     grace_duration,
                                     force,
-                                    &mut self.running_dataflows,
-                                    &mut self.pending_restarts,
-                                    &mut self.daemon_connections,
-                                    &self.clock,
-                                    self.store.as_ref(),
                                     reply_sender,
                                 )
                                 .await;
@@ -715,24 +677,21 @@ impl Coordinator {
         force: bool,
         reply_sender: ReplySender,
     ) -> eyre::Result<()> {
-        // A pending restart already sent `StopDataflow` to
-        // the daemon(s) and is waiting for
-        // `DataflowFinishedOnDaemon` to spawn the new
-        // incarnation under a fresh UUID; `running_dataflows`
-        // still contains the old UUID in the meantime. An
-        // explicit `Stop` for that UUID means the caller
-        // wants the dataflow gone, not restarted — cancel
-        // the pending restart (erroring its caller) rather
-        // than letting it silently spawn a new incarnation
-        // after this stop reports success. Last-writer-wins,
-        // and unlike an outright rejection this doesn't
-        // block `--force` from ever landing while a
-        // long-`--grace-duration` restart is in flight.
-        cancel_pending_restart(
-            &mut self.pending_restarts,
-            dataflow_uuid,
-            format!("dataflow `{dataflow_uuid}` was stopped before the restart could complete"),
-        );
+        // A pending restart (either waiting for `StopDataflow` replies or
+        // already waiting for `DataflowFinishedOnDaemon`) will spawn a new
+        // incarnation under a fresh UUID; `running_dataflows` still contains
+        // the old UUID in the meantime. An explicit `Stop` for that UUID means
+        // the caller wants the dataflow gone, not restarted — cancel the
+        // pending restart (erroring its caller) rather than letting it silently
+        // spawn a new incarnation after this stop reports success.
+        // Last-writer-wins, and unlike an outright rejection this doesn't block
+        // `--force` from ever landing while a long-`--grace-duration` restart
+        // is in flight.
+        let cancel_reason =
+            format!("dataflow `{dataflow_uuid}` was stopped before the restart could complete");
+        cancel_pending_restart(&mut self.pending_restarts, dataflow_uuid, &cancel_reason);
+        self.stops
+            .cancel_in_flight_restart(dataflow_uuid, &cancel_reason);
 
         // `dataflow_results` is filled incrementally, one
         // entry per daemon, while a multi-daemon dataflow is
@@ -740,7 +699,7 @@ impl Coordinator {
         // `DataflowFinishedOnDaemon`). Only take the
         // already-stopped fast path when the dataflow is
         // truly gone from `running_dataflows`; otherwise fall
-        // through to `stop_dataflow` so the daemons that are
+        // through to `submit_stop` so the daemons that are
         // still running actually get told to stop. Mirrors
         // the `Clean` handler's guard.
         if !self.running_dataflows.contains_key(&dataflow_uuid)
@@ -755,31 +714,8 @@ impl Coordinator {
             return Ok(());
         }
 
-        let dataflow = stop_dataflow(
-            &mut self.running_dataflows,
-            dataflow_uuid,
-            &mut self.daemon_connections,
-            self.clock.new_timestamp(),
-            grace_duration,
-            force,
-        )
-        .await;
-
-        match dataflow {
-            Ok(dataflow) => {
-                // Persist: dataflow stopping
-                if let Err(e) = dataflow
-                    .make_record(StoreDataflowStatus::Stopping)
-                    .and_then(|r| self.store.put_dataflow(&r))
-                {
-                    tracing::warn!("failed to persist dataflow stopping: {e}");
-                }
-                dataflow.stop_reply_senders.push(reply_sender);
-            }
-            Err(err) => {
-                let _ = reply_sender.send(Err(err));
-            }
-        }
+        self.submit_stop(dataflow_uuid, grace_duration, force, reply_sender)
+            .await;
         Ok(())
     }
 
