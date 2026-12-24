@@ -74,7 +74,7 @@ impl Executable for Up {
                 .map(String::as_str)
                 .unwrap_or_default();
             let remote_cmd = format!(
-                "(umask 077 && mkdir -p \"{REMOTE_LOG_DIR}\" && chmod 700 \"{REMOTE_LOG_DIR}\"); nohup dora daemon --machine-id {id} --coordinator-addr {addr} --coordinator-port {port}{daemon_port_arg}{zenoh_peer_arg}{mesh_arg}{labels} --quiet > \"{log}\" 2>&1 &",
+                "mkdir -p \"{REMOTE_LOG_DIR}\" && chmod 700 \"{REMOTE_LOG_DIR}\"; nohup dora daemon --machine-id {id} --coordinator-addr {addr} --coordinator-port {port}{daemon_port_arg}{zenoh_peer_arg}{mesh_arg}{labels} --quiet > \"{log}\" 2>&1 &",
                 id = machine.id,
                 log = remote_daemon_log(&machine.id),
                 addr = config.coordinator.addr,
