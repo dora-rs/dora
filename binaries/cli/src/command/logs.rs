@@ -9,7 +9,7 @@ use crate::common::parse_duration;
 use crate::{
     common::{
         CoordinatorOptions, coordinator_rejected, error_indicates_dataflow_finished, expect_reply,
-        resolve_dataflow_identifier_interactive, send_control_request,
+        query_running_dataflows, resolve_dataflow_identifier_interactive, send_control_request,
     },
     output::{
         LogFormat, LogOutputConfig, level_filter_is_active, message_passes_level_filter,
@@ -19,7 +19,12 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use clap::Args;
-use dora_message::{cli_to_coordinator::ControlRequest, common::LogMessage, id::NodeId};
+use dora_message::{
+    cli_to_coordinator::ControlRequest,
+    common::LogMessage,
+    coordinator_to_cli::{DataflowList, DataflowStatus},
+    id::NodeId,
+};
 use eyre::{Context, Result, bail};
 use uuid::Uuid;
 
@@ -97,7 +102,7 @@ fn build_log_config(args: &LogsArgs) -> Result<LogOutputConfig> {
 }
 
 impl Executable for LogsArgs {
-    fn execute(self) -> eyre::Result<()> {
+    fn execute(mut self) -> eyre::Result<()> {
         default_tracing()?;
 
         reject_legacy_node_arg(&self)?;
@@ -146,6 +151,9 @@ impl Executable for LogsArgs {
                     self.dataflow.as_deref(),
                     legacy_positional_node(&self),
                 )?;
+                // The local `out/` directory, which an ended dataflow falls back to, is
+                // organized by UUID.
+                self.dataflow = Some(uuid.to_string());
                 let config = build_log_config(&self)?;
                 all_nodes_logs_from_coordinator(&session, uuid, &self, &config)?;
                 if !self.follow {
@@ -225,6 +233,14 @@ fn resolve_logs_dataflow_identifier(
     dataflow: Option<&str>,
     legacy_node_hint: Option<&str>,
 ) -> Result<Uuid> {
+    if let Some(name) = dataflow
+        && Uuid::parse_str(name).is_err()
+    {
+        let list = query_running_dataflows(session).wrap_err("failed to query dataflows")?;
+        if let Some(uuid) = find_dataflow_by_name(&list, name) {
+            return Ok(uuid);
+        }
+    }
     match resolve_dataflow_identifier_interactive(session, dataflow) {
         Ok(uuid) => Ok(uuid),
         Err(err) if legacy_node_hint.is_some() => {
@@ -238,6 +254,20 @@ fn resolve_logs_dataflow_identifier(
         }
         Err(err) => Err(err),
     }
+}
+
+/// The running dataflow called `name`, or else the last one that was started
+/// with that name.
+///
+/// Unlike most commands, `dora logs` is useful after a dataflow has ended, e.g.
+/// to find out why it failed.
+fn find_dataflow_by_name(list: &DataflowList, name: &str) -> Option<Uuid> {
+    list.0
+        .iter()
+        .filter(|entry| entry.id.name.as_deref() == Some(name))
+        // The coordinator assigns v7 UUIDs, which sort by creation time.
+        .max_by_key(|entry| (entry.status == DataflowStatus::Running, entry.id.uuid))
+        .map(|entry| entry.id.uuid)
 }
 
 fn find_logs_dataflow_dir(out_dir: &Path, args: &LogsArgs) -> Result<PathBuf> {
@@ -1447,6 +1477,7 @@ pub fn logs(
 mod tests {
     use super::*;
     use dora_message::common::LogLevelOrStdout;
+    use dora_message::coordinator_to_cli::{DataflowIdAndName, DataflowListEntry};
     use std::io::Write;
     use std::path::PathBuf;
 
@@ -1470,6 +1501,49 @@ mod tests {
             timestamp: ts,
             fields: None,
         }
+    }
+
+    // --- find_dataflow_by_name ---
+
+    fn dataflow_entry(uuid: u128, name: Option<&str>, status: DataflowStatus) -> DataflowListEntry {
+        DataflowListEntry {
+            id: DataflowIdAndName {
+                uuid: Uuid::from_u128(uuid),
+                name: name.map(ToOwned::to_owned),
+            },
+            status,
+        }
+    }
+
+    #[test]
+    fn finds_ended_dataflow_by_name() {
+        use DataflowStatus::{Failed, Finished};
+        let list = DataflowList(vec![
+            dataflow_entry(2, Some("cam"), Finished),
+            dataflow_entry(3, Some("cam"), Failed),
+            dataflow_entry(1, Some("cam"), Finished),
+            dataflow_entry(4, Some("other"), Failed),
+            dataflow_entry(5, None, Failed),
+        ]);
+
+        assert_eq!(
+            find_dataflow_by_name(&list, "cam"),
+            Some(Uuid::from_u128(3))
+        );
+        assert_eq!(find_dataflow_by_name(&list, "missing"), None);
+    }
+
+    #[test]
+    fn prefers_running_dataflow_over_ended_one_with_the_same_name() {
+        let list = DataflowList(vec![
+            dataflow_entry(1, Some("cam"), DataflowStatus::Running),
+            dataflow_entry(2, Some("cam"), DataflowStatus::Failed),
+        ]);
+
+        assert_eq!(
+            find_dataflow_by_name(&list, "cam"),
+            Some(Uuid::from_u128(1))
+        );
     }
 
     // --- rotation_index ---

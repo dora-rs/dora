@@ -772,6 +772,8 @@ dora logs [UUID_OR_NAME] [OPTIONS]
 | `--coordinator-addr <IP>` | `127.0.0.1` | Coordinator address |
 | `--coordinator-port <PORT>` | `6013` | Coordinator port |
 
+The dataflow does not have to be running: a name refers to the running dataflow with that name or, if there is none, to the last one that was started with it. Use the UUID from `dora list` for an earlier one.
+
 **Filter pipeline:** Read/Parse -> Time filters -> Grep -> Tail -> Display
 
 **Examples:**
