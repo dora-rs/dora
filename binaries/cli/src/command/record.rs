@@ -19,6 +19,7 @@ use dora_recording::{RecordEntry, RecordingHeader, RecordingWriter};
 use eyre::{Context, bail};
 
 use crate::command::{Executable, Run, default_tracing, topic::selector::public_topic_output_id};
+use crate::common::{expect_reply, send_control_request};
 
 /// Wall-clock nanoseconds since the Unix epoch, falling back to `0` when the
 /// clock is set before 1970 (e.g. an embedded target booting with an unset RTC
@@ -702,21 +703,12 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
 
     // List running dataflows, find the one that matches our descriptor name
     // For proxy mode, the user should have already started the dataflow
-    let list_raw = session
-        .request(
-            &serde_json::to_vec(&dora_message::cli_to_coordinator::ControlRequest::List)
-                .wrap_err("failed to serialize List request")?,
-        )
-        .wrap_err("failed to list dataflows")?;
-    let list_reply: dora_message::coordinator_to_cli::ControlRequestReply =
-        serde_json::from_slice(&list_raw).wrap_err("failed to parse list reply")?;
-
-    let active_ids = match list_reply {
-        dora_message::coordinator_to_cli::ControlRequestReply::DataflowList(list) => {
-            list.get_active()
-        }
-        _ => bail!("unexpected reply to List"),
-    };
+    let reply = send_control_request(
+        &session,
+        &dora_message::cli_to_coordinator::ControlRequest::List,
+    )?;
+    let list = expect_reply!(reply, DataflowList(list))?;
+    let active_ids = list.get_active();
 
     if active_ids.is_empty() {
         bail!(
