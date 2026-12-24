@@ -214,7 +214,7 @@ pub(super) async fn path_spawn_command(
             };
 
             if let Some(args) = &node.args {
-                let parsed = shlex::split(args)
+                let parsed = split_node_args(args)
                     .ok_or_else(|| eyre::eyre!("invalid quoting in node args: {args}"))?;
                 cmd = cmd.args(parsed);
             }
@@ -223,6 +223,62 @@ pub(super) async fn path_spawn_command(
     };
 
     Ok(Some(cmd))
+}
+
+/// Split a non-shell node's `args:` string into argv.
+///
+/// Unix uses POSIX `shlex`: a backslash escapes the next character, so
+/// `C:\data\out.bin` becomes `C:dataout.bin`. Windows keeps `\` as a path
+/// separator (#4740). Single and double quotes group spaces on both platforms.
+fn split_node_args(args: &str) -> Option<Vec<String>> {
+    if cfg!(target_os = "windows") {
+        split_windows_args(args)
+    } else {
+        shlex::split(args)
+    }
+}
+
+/// Quote-aware split that keeps `\` as a literal character.
+///
+/// Compiled on every target so the Windows-path regression tests run on Linux
+/// CI as well. `#` is not treated as a comment: that is a POSIX shell rule,
+/// not a Windows argv rule.
+fn split_windows_args(input: &str) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut chars = input.chars().peekable();
+
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            return Some(args);
+        }
+
+        let mut word = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            match c {
+                '\'' | '"' => {
+                    chars.next();
+                    loop {
+                        match chars.next() {
+                            Some(ch) if ch == c => break,
+                            Some(ch) => word.push(ch),
+                            None => return None,
+                        }
+                    }
+                }
+                _ => {
+                    word.push(c);
+                    chars.next();
+                }
+            }
+        }
+        args.push(word);
+    }
 }
 
 /// The command that runs the `args` of a `path: shell` node as a script.
@@ -439,13 +495,65 @@ mod tests {
     #[test]
     fn shlex_splits_quoted_args() {
         let input = "--foo 'hello world' --bar";
-        let result = shlex::split(input).unwrap();
+        let result = split_node_args(input).unwrap();
         assert_eq!(result, vec!["--foo", "hello world", "--bar"]);
     }
 
     #[test]
     fn shlex_rejects_unmatched_quote() {
         let input = "--foo 'unclosed";
-        assert!(shlex::split(input).is_none());
+        assert!(split_node_args(input).is_none());
+    }
+
+    #[test]
+    fn windows_args_keep_unquoted_backslashes() {
+        assert_eq!(
+            split_windows_args(r"writer.py C:\data\out.bin").unwrap(),
+            vec!["writer.py", r"C:\data\out.bin"]
+        );
+        assert_eq!(
+            split_windows_args(r"copy \\server\share\file.txt").unwrap(),
+            vec!["copy", r"\\server\share\file.txt"]
+        );
+    }
+
+    #[test]
+    fn windows_args_keep_quoted_paths_and_spaces() {
+        assert_eq!(
+            split_windows_args(r#"--foo "hello world" --bar"#).unwrap(),
+            vec!["--foo", "hello world", "--bar"]
+        );
+        assert_eq!(
+            split_windows_args(r#"writer.py "C:\data\out.bin""#).unwrap(),
+            vec!["writer.py", r"C:\data\out.bin"]
+        );
+        assert_eq!(
+            split_windows_args(r"writer.py 'C:\data\out.bin'").unwrap(),
+            vec!["writer.py", r"C:\data\out.bin"]
+        );
+    }
+
+    #[test]
+    fn windows_args_reject_unmatched_quote() {
+        assert!(split_windows_args("--foo 'unclosed").is_none());
+        assert!(split_windows_args("--foo \"unclosed").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_node_args_do_not_posix_unescape_paths() {
+        assert_eq!(
+            split_node_args(r"writer.py C:\data\out.bin").unwrap(),
+            vec!["writer.py", r"C:\data\out.bin"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_node_args_keep_posix_backslash_escapes() {
+        assert_eq!(
+            split_node_args(r"writer.py C:\data\out.bin").unwrap(),
+            vec!["writer.py", "C:dataout.bin"]
+        );
     }
 }
