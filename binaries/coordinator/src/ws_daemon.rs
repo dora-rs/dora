@@ -38,7 +38,7 @@ pub(crate) async fn handle_daemon_ws(
 
     // Channel for coordinator -> daemon commands
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<String>(64);
-    let (close_tx, mut close_rx) = oneshot::channel::<()>();
+    let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
     let mut close_tx = Some(close_tx);
     let pending_replies: Arc<Mutex<HashMap<Uuid, oneshot::Sender<String>>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -132,10 +132,12 @@ pub(crate) async fn handle_daemon_ws(
             }
             // Coordinator replaced or removed this DaemonConnection: clear any
             // queued events from the superseded socket and close it (#4721).
-            _ = &mut close_rx, if tracked_daemon_id.is_some() => {
-                tracing::info!("daemon WS connection superseded for `{:?}`", tracked_daemon_id);
-                backlog.clear();
-                break;
+            res = close_rx.wait_for(|&closed| closed), if tracked_daemon_id.is_some() => {
+                if res.is_ok() {
+                    tracing::info!("daemon WS connection superseded for `{:?}`", tracked_daemon_id);
+                    backlog.clear();
+                    break;
+                }
             }
             // Outgoing commands from coordinator to daemon
             Some(cmd_json) = cmd_rx.recv() => {
@@ -255,6 +257,11 @@ impl Default for EventBacklog {
 }
 
 impl EventBacklog {
+    fn clear(&mut self) {
+        self.events.clear();
+        self.bytes = 0;
+    }
+
     fn push(&mut self, event: Event, size: usize) {
         if matches!(event, Event::Log(_))
             && self.bytes + size > MAX_BACKLOG_BYTES_BEFORE_DROPPING_LOGS
@@ -404,7 +411,7 @@ async fn handle_daemon_request(
     dropped_debug_frames: &mut DroppedEvents,
     clock: &HLC,
     cmd_tx: &mpsc::Sender<String>,
-    close_tx: &mut Option<oneshot::Sender<()>>,
+    close_tx: &mut Option<tokio::sync::watch::Sender<bool>>,
     pending_replies: &Arc<Mutex<HashMap<Uuid, oneshot::Sender<String>>>>,
     store: &Arc<dyn CoordinatorStore>,
     tracked_daemon_id: &mut Option<DaemonId>,
