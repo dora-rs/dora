@@ -141,9 +141,10 @@ fn generic_unbounded_string(s: &str) -> IResult<&str, GenericUnboundedString> {
 
 fn nestable_type(s: &str) -> IResult<&str, NestableType> {
     alt((
+        // Match package/Message before a keyword can consume a prefix of the package.
+        map(namespaced_type, |type_| type_.into()),
         map(basic_type, |type_| type_.into()),
         map(generic_string, |type_| type_.into()),
-        map(namespaced_type, |type_| type_.into()),
         map(named_type, |type_| type_.into()),
     ))
     .parse(s)
@@ -189,15 +190,27 @@ mod test {
 
     #[test]
     fn test_parse_member_type_namespaced_type() -> Result<()> {
-        assert_eq!(
-            parse_member_type("std_msgs/Bool")?.1,
-            NamespacedType {
-                package: "std_msgs".into(),
-                namespace: "msg".into(),
-                name: "Bool".into()
-            }
-            .into()
-        );
+        for (input, package, name) in [
+            ("std_msgs/Bool", "std_msgs", "Bool"),
+            ("string_msgs/Foo", "string_msgs", "Foo"),
+            ("stringent/X", "stringent", "X"),
+            ("wstring_msgs/Text", "wstring_msgs", "Text"),
+            ("bool_utils/Flag", "bool_utils", "Flag"),
+            ("char_msgs/C", "char_msgs", "C"),
+            ("int8_pkg/X", "int8_pkg", "X"),
+            ("byte_tools/B", "byte_tools", "B"),
+        ] {
+            assert_eq!(
+                parse_member_type(input)?.1,
+                NamespacedType {
+                    package: package.into(),
+                    namespace: "msg".into(),
+                    name: name.into(),
+                }
+                .into(),
+                "{input}"
+            );
+        }
         Ok(())
     }
 
