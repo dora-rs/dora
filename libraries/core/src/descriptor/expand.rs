@@ -599,7 +599,8 @@ fn expand_module_node(
 
     // Inner paths resolve against the module's lexical directory, so it must
     // hold the file that is actually loaded. A `..` after a symlink breaks
-    // that: the OS follows the link, the lexical path does not.
+    // that: the OS follows the link, the lexical path does not. (Windows
+    // resolves `..` lexically before following links, so it never diverges.)
     if dunce::canonicalize(&absolute_module).ok().as_ref() != Some(&canonical) {
         bail!(
             "module path `{}` crosses a symlink with `..`; lexical and physical locations differ (node `{}`)",
@@ -4424,7 +4425,7 @@ nodes:
         write_file(
             &project_shared,
             "x.yml",
-            "module:\n  name: project_x\n  inputs: []\n  outputs: []\nnodes: []",
+            "module:\n  name: project_x\n  inputs: []\n  outputs: []\nnodes:\n  - id: project_worker\n    path: worker.py\n",
         );
 
         // `modules/../shared/x.yml` resolves via the symlink to `external/shared/x.yml`,
@@ -4437,12 +4438,26 @@ nodes:
 "#,
         );
 
-        let err = expand_modules(&desc, &project_dir).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("lexical and physical locations differ"),
-            "unexpected error: {msg}"
-        );
+        let result = expand_modules(&desc, &project_dir);
+
+        // Windows resolves `..` lexically before following links, so the
+        // physical and lexical locations agree: `project/shared/x.yml` is the
+        // file that is loaded, and nothing has to be rejected.
+        #[cfg(windows)]
+        {
+            let expanded = result.unwrap();
+            assert_eq!(expanded.nodes.len(), 1);
+            assert_eq!(expanded.nodes[0].id.to_string(), "m.project_worker");
+        }
+
+        #[cfg(not(windows))]
+        {
+            let msg = format!("{:#}", result.unwrap_err());
+            assert!(
+                msg.contains("lexical and physical locations differ"),
+                "unexpected error: {msg}"
+            );
+        }
     }
 
     #[test]
@@ -4485,10 +4500,16 @@ nodes:
 
         let err = expand_modules(&desc, &project_dir).unwrap_err();
         let msg = format!("{err:#}");
-        assert!(
-            msg.contains("lexical and physical locations differ"),
-            "unexpected error: {msg}"
-        );
+
+        // Windows resolves `..` lexically before following links, so the path
+        // names `project/sibling.yml`, which does not exist, rather than the
+        // `shared_base/sibling.yml` that Unix reaches through the link.
+        let expected = if cfg!(windows) {
+            "module file not found"
+        } else {
+            "lexical and physical locations differ"
+        };
+        assert!(msg.contains(expected), "unexpected error: {msg}");
     }
 
     #[test]
