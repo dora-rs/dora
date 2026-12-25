@@ -498,7 +498,7 @@ dora doctor --dataflow dataflow.yml
 
 Checks performed:
 1. Shared memory permissions (Linux only — verifies `/dev/shm` has mode `1777` for zero-copy IPC)
-2. Locked memory limit (Linux only — warns when `ulimit -l` is finite, since Zenoh SHM `mlock` failures can drop messages)
+2. Locked memory limit (Linux only — checks this shell's `RLIMIT_MEMLOCK` and `CAP_IPC_LOCK`, warning when finite since Zenoh SHM `mlock` failures can drop messages for `dora run`)
 3. `uv` availability (required for `dora build --uv` and the managed Python env flow)
 4. Coordinator reachability (a failed connection prints the underlying error, e.g. an `--auth` token rejection or a CLI/coordinator version mismatch)
 5. Connected daemon status
