@@ -38,8 +38,7 @@ pub(crate) async fn handle_daemon_ws(
 
     // Channel for coordinator -> daemon commands
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<String>(64);
-    let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
-    let mut close_tx = Some(close_tx);
+    let (_initial_close_tx, mut close_rx) = tokio::sync::watch::channel(false);
     let pending_replies: Arc<Mutex<HashMap<Uuid, oneshot::Sender<String>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -113,7 +112,7 @@ pub(crate) async fn handle_daemon_ws(
                         &mut dropped_debug_frames,
                         &clock,
                         &cmd_tx,
-                        &mut close_tx,
+                        &mut close_rx,
                         &pending_replies,
                         &store,
                         &mut tracked_daemon_id,
@@ -136,7 +135,7 @@ pub(crate) async fn handle_daemon_ws(
             // Keep the backlog so one-shot reports already read before the
             // reconnect still drain; connection-state events remain guarded by
             // `DaemonScoped` / `connection_id` (#4721).
-            _ = close_rx.wait_for(|&closed| closed), if tracked_daemon_id.is_some() => {
+            _ = async { let _ = close_rx.wait_for(|&closed| closed).await; }, if tracked_daemon_id.is_some() => {
                 tracing::info!("daemon WS connection superseded or dropped for `{:?}`", tracked_daemon_id);
                 break;
             }
@@ -265,11 +264,6 @@ impl Default for EventBacklog {
 }
 
 impl EventBacklog {
-    fn clear(&mut self) {
-        self.events.clear();
-        self.bytes = 0;
-    }
-
     fn push(&mut self, event: Event, size: usize) {
         if matches!(unwrap_scoped(&event), Event::Log(_))
             && self.bytes + size > MAX_BACKLOG_BYTES_BEFORE_DROPPING_LOGS
@@ -419,7 +413,7 @@ async fn handle_daemon_request(
     dropped_debug_frames: &mut DroppedEvents,
     clock: &HLC,
     cmd_tx: &mpsc::Sender<String>,
-    close_tx: &mut Option<tokio::sync::watch::Sender<bool>>,
+    close_rx: &mut tokio::sync::watch::Receiver<bool>,
     pending_replies: &Arc<Mutex<HashMap<Uuid, oneshot::Sender<String>>>>,
     store: &Arc<dyn CoordinatorStore>,
     tracked_daemon_id: &mut Option<DaemonId>,
@@ -481,7 +475,12 @@ async fn handle_daemon_request(
             // the registry — the next daemon's register reply, built later on
             // the same serial event loop, therefore already contains it.
             connection.zenoh_listen_endpoint = zenoh_listen_endpoint;
-            connection.close_signal = close_tx.take();
+            // Fresh watch pair per Register attempt so a rejected Register
+            // cannot leave a later successful Register on the same socket
+            // with a dropped sender.
+            let (new_close_tx, new_close_rx) = tokio::sync::watch::channel(false);
+            *close_rx = new_close_rx;
+            connection.close_signal = Some(new_close_tx);
             // Capture the connection_id before moving `connection` into the event.
             let connection_id = connection.connection_id;
             let (daemon_id_tx, daemon_id_rx) = oneshot::channel();
@@ -1093,7 +1092,8 @@ mod reply_routing_tests {
         for _ in 0..8 {
             assert!(matches!(
                 event_rx.recv().await,
-                Some(Event::DaemonHeartbeat { .. })
+                Some(Event::DaemonScoped { event, .. })
+                    if matches!(event.as_ref(), Event::DaemonHeartbeat { .. })
             ));
         }
     }
@@ -1232,7 +1232,7 @@ mod reported_endpoint_tests {
                 file: None,
                 line: None,
                 message: "hello".to_string(),
-                timestamp: dora_core::uhlc::HLC::default().new_timestamp(),
+                timestamp: Default::default(),
                 fields: Default::default(),
             }),
             conn_id,
