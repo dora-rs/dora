@@ -333,20 +333,21 @@ pub struct NodeZenohPeering {
 ///
 /// `planned` holds the endpoints the other dataflows on this daemon have
 /// planned. They are as unbound as this dataflow's own until their nodes
-/// start, so a probe that returns one of them is retried (#4242).
+/// start, so a probe that returns one of them is retried (#4242). So is one
+/// that returns a port already given to another node of this dataflow.
 pub fn reserve_node_listeners(
     nodes: &BTreeMap<NodeId, ResolvedNode>,
     local_nodes: &BTreeSet<NodeId>,
     routable_addr: Option<IpAddr>,
     planned: &BTreeSet<String>,
 ) -> BTreeMap<NodeId, NodeListeners> {
-    reserve_node_listeners_with(nodes, local_nodes, routable_addr, |addr| {
-        reserve_unplanned(
-            addr,
-            |endpoint| planned.contains(endpoint),
-            dora_core::topics::reserve_zenoh_endpoint,
-        )
-    })
+    reserve_node_listeners_with(
+        nodes,
+        local_nodes,
+        routable_addr,
+        planned,
+        dora_core::topics::reserve_zenoh_endpoint,
+    )
 }
 
 /// How often [`reserve_unplanned`] probes before giving up.
@@ -390,6 +391,7 @@ fn reserve_node_listeners_with(
     nodes: &BTreeMap<NodeId, ResolvedNode>,
     local_nodes: &BTreeSet<NodeId>,
     routable_addr: Option<IpAddr>,
+    planned: &BTreeSet<String>,
     reserve: impl Fn(IpAddr) -> std::io::Result<String>,
 ) -> BTreeMap<NodeId, NodeListeners> {
     let remotely_consumed = remotely_consumed_nodes(nodes, local_nodes);
@@ -400,6 +402,14 @@ fn reserve_node_listeners_with(
     // running on another machine would point a local consumer at this host's
     // 127.0.0.1 — either a failed dial or, worse, an unrelated local process.
     let mut listeners: BTreeMap<NodeId, NodeListeners> = BTreeMap::new();
+    // Ports reserved for earlier nodes in this loop are unbound again too, so
+    // the OS can hand one of them out a second time.
+    let mut taken = planned.clone();
+    let mut reserve = |addr| {
+        let endpoint = reserve_unplanned(addr, |endpoint| taken.contains(endpoint), &reserve)?;
+        taken.insert(endpoint.clone());
+        Ok::<_, std::io::Error>(endpoint)
+    };
     for (node_id, node) in nodes {
         if node.kind.dynamic() || !local_nodes.contains(node_id) {
             continue;
@@ -1274,7 +1284,8 @@ mod tests {
         // Default: every node is local to this daemon, so nothing needs a
         // routable listener.
         let local: BTreeSet<NodeId> = nodes.keys().cloned().collect();
-        let listeners = reserve_node_listeners_with(&nodes, &local, None, fake_reserve);
+        let listeners =
+            reserve_node_listeners_with(&nodes, &local, None, &BTreeSet::new(), fake_reserve);
         build_peering_plan(&nodes, &listeners, daemon, &BTreeMap::new())
     }
 
@@ -1330,7 +1341,8 @@ mod tests {
             .resolve_aliases_and_set_defaults()
             .expect("resolve nodes");
         let local: BTreeSet<NodeId> = local.iter().map(|id| node(id)).collect();
-        let listeners = reserve_node_listeners_with(&nodes, &local, routable, reserve);
+        let listeners =
+            reserve_node_listeners_with(&nodes, &local, routable, &BTreeSet::new(), reserve);
         build_peering_plan(&nodes, &listeners, daemon, remote_endpoints)
     }
 
@@ -1343,6 +1355,30 @@ mod tests {
         static NEXT_PORT: AtomicU16 = AtomicU16::new(40_000);
         let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
         Ok(dora_core::topics::zenoh_endpoint(addr, port))
+    }
+
+    /// A probed port is released again, so the OS can hand it out twice. The
+    /// planner must skip ports planned by other dataflows (#4242) and those it
+    /// already gave to another node of this dataflow.
+    #[test]
+    fn planner_never_hands_out_a_port_twice() {
+        let descriptor: Descriptor =
+            serde_yaml::from_str("nodes: [{id: a, path: a}, {id: b, path: b}]")
+                .expect("parse descriptor");
+        let nodes = descriptor
+            .resolve_aliases_and_set_defaults()
+            .expect("resolve nodes");
+        let local: BTreeSet<NodeId> = nodes.keys().cloned().collect();
+        let planned = BTreeSet::from(["tcp/127.0.0.1:41000".to_owned()]);
+        let ports = std::cell::RefCell::new(vec![41000, 41001, 41001, 41000, 41002].into_iter());
+        let reserve = |addr: IpAddr| {
+            let port = ports.borrow_mut().next().expect("unexpected extra probe");
+            Ok(dora_core::topics::zenoh_endpoint(addr, port))
+        };
+
+        let listeners = reserve_node_listeners_with(&nodes, &local, None, &planned, reserve);
+        let endpoints: Vec<_> = listeners.values().map(|l| l.loopback.as_str()).collect();
+        assert_eq!(endpoints, ["tcp/127.0.0.1:41001", "tcp/127.0.0.1:41002"]);
     }
 
     /// The loopback listener, which every planned node has.
