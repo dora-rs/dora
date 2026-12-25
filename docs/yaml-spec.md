@@ -316,7 +316,7 @@ Standard (`path:`) and dynamic (`path: dynamic`) nodes accept an optional `confi
 - **Supported node kinds:** `config:` is only allowed on standard (`path:`) and dynamic (`path: dynamic`) nodes. It is rejected on `module:`, `operator:`, `operators:`, and `ros2:` nodes.
 - **Per-node delivery:** Each node receives only its own `config:` block; `config:` is stripped from the shared `dataflow_descriptor()` so large or sensitive configs do not affect sibling nodes.
 - **No `$VAR` expansion:** Unlike `env:`, `$VAR` / `${VAR}` environment-variable expansion is **not** performed on `config:`. Strings in `config:` are delivered verbatim.
-- **Size limit:** A node's serialized `config:` YAML must not exceed 64 KiB (`65536` bytes), enforced by `dora validate`, descriptor resolution, and node spawn. Store larger configurations in a separate file and pass its path instead.
+- **Size limit:** A node's serialized `config:` YAML must not exceed 64 KiB (`65536` bytes), enforced by `dora validate`, descriptor resolution, and node spawn. All `config:` blocks of a dataflow must also fit in the 1 MiB message that `dora start` (and a `dora build` that uses a coordinator) sends to the coordinator; `dora validate` rejects a dataflow whose blocks total more than 960 KiB. `dora run` has no such total limit. Store larger configurations in a separate file and pass its path instead.
 - **Reading at runtime:**
   - Rust: `node.user_config()` (returns `Option<&NodeUserConfig>`) or `node.user_config_as::<T>()`
   - Python: `node.user_config()` (returns the deserialized Python object, or `None` when unset)

@@ -1,6 +1,7 @@
 use crate::DaemonCoordinatorEvent;
 use dora_core::uhlc::HLC;
 use dora_message::{
+    MAX_CONTROL_MESSAGE_BYTES,
     common::{DaemonId, Timestamped},
     coordinator_to_daemon::RegisterResult,
     daemon_to_coordinator::{
@@ -35,10 +36,10 @@ pub struct CoordinatorEvent {
 /// Capacity of the outbound topic debug channel. Frames beyond it are dropped.
 const TOPIC_DEBUG_CHANNEL_CAPACITY: usize = 64;
 /// Largest message the coordinator accepts on the daemon socket
-/// (`MAX_CONTROL_MESSAGE_BYTES` in its `ws_server`). A larger one makes it
-/// close the connection, so a topic debug frame past it is dropped here
-/// instead of taking the control plane down with it.
-pub(crate) const MAX_COORDINATOR_MESSAGE_BYTES: usize = 1024 * 1024;
+/// ([`MAX_CONTROL_MESSAGE_BYTES`]). A larger one makes it close the connection,
+/// so a topic debug frame past it is dropped here instead of taking the control
+/// plane down with it.
+pub(crate) const MAX_COORDINATOR_MESSAGE_BYTES: usize = MAX_CONTROL_MESSAGE_BYTES;
 
 /// The most payload bytes a message can carry as a JSON number array: each
 /// byte takes at least two characters (a digit and a comma), so a larger

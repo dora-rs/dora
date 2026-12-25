@@ -8,6 +8,7 @@ use axum::{
 };
 use dora_coordinator_store::CoordinatorStore;
 use dora_core::uhlc::HLC;
+use dora_message::MAX_CONTROL_MESSAGE_BYTES;
 use dora_message::auth::AuthToken;
 use std::{
     collections::HashMap,
@@ -71,9 +72,6 @@ impl axum::serve::Listener for KeepaliveListener {
         self.0.local_addr()
     }
 }
-
-/// Maximum message size for control plane JSON messages (1 MiB).
-const MAX_CONTROL_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// Maximum concurrent WebSocket connections, per endpoint.
 ///
