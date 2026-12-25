@@ -123,9 +123,10 @@ chrt -f 50 dora daemon
 nice -n -20 dora daemon
 ```
 
-Unlike `--rt`, both commands also apply to every node that the daemon spawns.
-See [Scope of `--rt`](#scope-of---rt-daemon-process-only) for why that can be
-risky with `SCHED_FIFO`.
+Both commands also apply to every node that the daemon spawns, while `--rt`
+leaves nodes started by `dora start` at normal priority. See
+[Scope of `--rt`](#scope-of---rt-daemon-process-only) for why real-time nodes
+can be risky.
 
 ### Memory Locking
 
@@ -221,8 +222,9 @@ priority and without batching. Do not set `transport/unicast/lowlatency`:
 
 - With only that setting, the daemon does not start, because Zenoh rejects it
   while QoS is enabled.
-- With QoS disabled as well, messages over 64 KiB are lost between machines,
-  although the dataflow still finishes successfully.
+- With QoS disabled as well, messages of about 64 KiB or more are always lost
+  between machines. Each one also breaks the connection, so smaller messages
+  are lost too until it is restored. The dataflow still finishes successfully.
 
 For other Zenoh settings, see
 [Custom Zenoh Configuration](distributed-deployment.md#custom-zenoh-configuration).
