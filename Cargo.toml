@@ -95,6 +95,7 @@ members = [
     "tests/fault_tolerance/stop_delay_node",
     "tests/fault_tolerance/timed_burst_source_node",
     "tests/fault_tolerance/timer_tick_recorder_node",
+    "tests/topic_relay/payload_source_node",
     "xtask",
 ]
 

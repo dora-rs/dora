@@ -1,0 +1,24 @@
+[package]
+name = "payload-source-node"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+description.workspace = true
+documentation.workspace = true
+license.workspace = true
+publish = false
+
+# Test-only node: every `$DORA_TEST_INTERVAL_MS`, emits one `payload` output of
+# `$DORA_TEST_PAYLOAD_BYTES` bytes. The load generator for
+# `tests/topic-relay-stress-e2e.rs` (dora-rs/dora#4578).
+
+[[bin]]
+name = "payload-source-node"
+path = "src/main.rs"
+
+[dependencies]
+dora-node-api = { workspace = true, default-features = false }
+eyre = { workspace = true }
+
+[lints]
+workspace = true

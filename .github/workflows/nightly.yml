@@ -1226,6 +1226,34 @@ jobs:
       - name: Run multi-daemon late-subscriber E2E
         run: cargo test -p dora-examples --test multi-daemon-e2e -- --test-threads=1
 
+  topic-relay-stress:
+    # Keeps the topic relay stress test (#4578) working: it reads the `ALL`
+    # row of `dora topic hz` and the control replies, which other crates own.
+    # Assertions only: every relay subscriber received frames and the control
+    # plane kept answering. The phase is too short, the load too light and the
+    # runner too noisy for the numbers to mean anything. Same slot model as
+    # `multi-daemon-late-subscriber`: builds its own CLI + fixtures.
+    name: topic relay stress end-to-end (short)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # One cache per runner image (ImageOS, e.g. ubuntu24): a build
+          # restored on another image can link libraries it lacks.
+          env-vars: ImageOS
+          save-if: false
+      - name: Run topic relay stress test (short)
+        env:
+          DORA_STRESS_PROFILE: debug
+          DORA_STRESS_PHASE_SECS: "5"
+          DORA_STRESS_TICK_MS: "100"
+        run: cargo test -p dora-examples --test topic-relay-stress-e2e -- --include-ignored --nocapture --test-threads=1
+
   repeated-start-stop-routing:
     # Regression anchor for #3201: repeated `dora start`/`dora stop` cycles of
     # the same dataflow against a single long-lived daemon must keep
@@ -2408,6 +2436,7 @@ jobs:
       - daemon-reconnect-smoke
       - state-reconstruction-smoke
       - multi-daemon-late-subscriber
+      - topic-relay-stress
       - repeated-start-stop-routing
       - kani-proofs
       - miri
@@ -2490,6 +2519,9 @@ jobs:
                 ;;
               multi-daemon-late-subscriber)
                 echo 'cargo test -p dora-examples --test multi-daemon-e2e -- --test-threads=1'
+                ;;
+              topic-relay-stress)
+                echo 'DORA_STRESS_PROFILE=debug DORA_STRESS_PHASE_SECS=5 DORA_STRESS_TICK_MS=100 cargo test -p dora-examples --test topic-relay-stress-e2e -- --include-ignored --nocapture --test-threads=1'
                 ;;
               repeated-start-stop-routing)
                 echo 'cargo test -p dora-examples --test start-stop-cycle-routing-e2e -- --test-threads=1'
@@ -2581,6 +2613,7 @@ jobs:
               daemon-reconnect-smoke) echo '^daemon auto-reconnect end-to-end \(Linux\)$' ;;
               state-reconstruction-smoke) echo '^state reconstruction end-to-end \(partial\)$' ;;
               multi-daemon-late-subscriber) echo '^multi-daemon late subscriber end-to-end$' ;;
+              topic-relay-stress) echo '^topic relay stress end-to-end \(short\)$' ;;
               repeated-start-stop-routing) echo '^repeated start/stop routing end-to-end$' ;;
               kani-proofs) echo '^Kani formal-verification proofs$' ;;
               miri) echo '^Miri UB check$' ;;
@@ -2991,6 +3024,7 @@ jobs:
       - daemon-reconnect-smoke
       - state-reconstruction-smoke
       - multi-daemon-late-subscriber
+      - topic-relay-stress
       - repeated-start-stop-routing
       - kani-proofs
       - miri
