@@ -474,7 +474,7 @@ impl Daemon {
                                         continue;
                                     };
                                     // Startup-handshake markers ride the real data
-                                    // topic (empty payload); consumers filter them
+                                    // topic (without data); consumers filter them
                                     // before decode and so must this inspection
                                     // path, or `dora topic echo`/`hz` would show
                                     // spurious empty frames and inflated rates

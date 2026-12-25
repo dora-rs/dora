@@ -255,7 +255,7 @@ so the payload does not pass through the daemon (the *direct path*):
 - A payload of 4 KiB or more that cannot get an SHM buffer (the pool is momentarily full, or no SHM provider could be created at startup) is sent on the daemon path instead of Zenoh, because a fragmented Zenoh publish could be dropped silently (dora-rs/dora#2366). The node does not wait for the pool to drain
 - After each direct publish the node sends a small `OutputSent` request to the daemon, which uses it for input deadlines and circuit-breaker recovery. The payload itself is not copied through the daemon
 
-**Direct path or daemon path.** Before the dataflow starts, each node publishes startup markers on its outputs and its required consumers acknowledge them (the startup handshake, bounded by `ZENOH_STARTUP_GRACE`, 500 ms). An output uses the direct path only once its routes are proven this way, and the choice is then fixed for the node's lifetime. Otherwise the output uses the daemon path (node → daemon → receivers over TCP, payload carried in `DataMessage::Vec`, limited to `MAX_MESSAGE_BYTES`). The daemon pins an output to the daemon path when it spawns the dataflow (`binaries/daemon/src/output_routing.rs`) if:
+**Direct path or daemon path.** Before the dataflow starts, each node publishes startup markers on its outputs and its required consumers acknowledge them (the startup handshake, bounded by `ZENOH_STARTUP_GRACE`, 500 ms). An output uses the direct path only once its routes are proven this way. The choice is then fixed for the node's lifetime, unless a consumer turns out not to be able to open the node's SHM pool (see below). Otherwise the output uses the daemon path (node → daemon → receivers over TCP, payload carried in `DataMessage::Vec`, limited to `MAX_MESSAGE_BYTES`). The daemon pins an output to the daemon path when it spawns the dataflow (`binaries/daemon/src/output_routing.rs`) if:
 
 - a consumer declares `queue_policy: backpressure`
 - a consumer runs under another daemon and is dynamic, declares `input_timeout`, or the producer has no endpoint that consumer's machine can dial
@@ -264,6 +264,7 @@ The node also keeps an output on the daemon path when:
 
 - the startup handshake does not complete within its window
 - the node has no Zenoh session (interactive or testing mode)
+- a required consumer can't open the node's SHM pool, for example because it would exceed its locked-memory limit (`ulimit -l`). The node checks this once per output, before the first payload of 4 KiB or more, and logs a warning (`apis/rust/node/src/node/pool_check.rs`)
 
 ### Daemon to Node (Local)
 

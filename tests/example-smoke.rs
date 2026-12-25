@@ -2605,6 +2605,36 @@ fn contract_backpressure_commit_survives_timer_pressure() {
     );
 }
 
+/// A receiver that may not lock enough memory to open a sender's shared memory
+/// must still get every message, in order.
+#[cfg(target_os = "linux")]
+#[test]
+fn contract_messages_survive_locked_memory_limit() {
+    ensure_cli_built();
+    let status = Command::new("cargo")
+        .args([
+            "test",
+            "--locked",
+            "-p",
+            "dora-node-api",
+            "--test",
+            "shared_memory_limit",
+            "receiver_gets_every_message_without_access_to_the_pool",
+            "--",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("DORA_SHM_LIMIT_TEST_CLI", dora_bin())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .expect("run shared memory limit regression");
+    assert!(
+        status.success(),
+        "messages were lost or reordered under a locked-memory limit"
+    );
+}
+
 /// Per-node `config:` declared in dataflow YAML must survive daemon spawning
 /// (`DORA_NODE_CONFIG` YAML encoding alongside `DaemonCommunication::Tcp`) and
 /// be readable via `DoraNode::user_config_as::<T>()` with full YAML fidelity.

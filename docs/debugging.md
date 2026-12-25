@@ -136,6 +136,7 @@ the next useful signal.
 | `there is already a running dataflow with ID ...` | A new start request reused an ID that is still active. | Run `dora list`, stop the existing dataflow if it is stale, or start with a different name/ID. |
 | `failed to infer JSON schema` | JSON supplied to a topic or interactive input could not be mapped to an Arrow schema. | Check that the JSON is valid and homogeneous, or publish data with an explicit schema-aware producer. |
 | `Arrow IPC stream contained no record batches` | A producer sent an empty or invalid Arrow IPC payload. | Verify the upstream node output and replay/recording file before debugging downstream consumers. |
+| `consumers can't open the shared memory of this node` | Usually the receiver's locked-memory limit (`ulimit -l`) is too low for the sender's shared-memory pool. Messages still arrive, but take the slower daemon path. | Raise the limit as described in [Memory Locking](realtime-tuning.md#memory-locking), then restart the dataflow. |
 | `zenoh publish failed` | Direct Zenoh publishing failed before the node could deliver data over the fast path. | Check Zenoh/network configuration and node logs; Dora may fall back to the daemon path for some publish failures. |
 
 ---
