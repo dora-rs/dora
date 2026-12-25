@@ -240,14 +240,18 @@ impl Executable for Daemon {
                     // (dora-rs/adora#170).
                     let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
                     param.sched_priority = 50;
-                    let sched_result =
-                        unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) };
-                    if sched_result == 0 {
+                    // `sched_setscheduler` always fails with ENOSYS on musl.
+                    // SAFETY: `param` is initialized and outlives the call, which
+                    // only reads it. `pthread_self` is always a valid thread.
+                    let errno = unsafe {
+                        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param)
+                    };
+                    if errno == 0 {
                         eprintln!("RT: SCHED_FIFO priority 50 enabled");
                     } else {
                         eprintln!(
                             "RT: sched_setscheduler failed: {}. Ensure CAP_SYS_NICE.",
-                            std::io::Error::last_os_error()
+                            std::io::Error::from_raw_os_error(errno)
                         );
                     }
                 }
