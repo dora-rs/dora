@@ -142,6 +142,9 @@ DoraNodeFailed event_as_node_failed(rust::Box<DoraEvent> event);
 // Id of the upstream node that restarted. Throws if the event is not
 // NodeRestarted.
 rust::String event_as_node_restarted(rust::Box<DoraEvent> event);
+
+// Id of the input that closed. Throws if the event is not InputClosed.
+rust::String event_as_input_closed(rust::Box<DoraEvent> event);
 ```
 
 ### DoraEventType
@@ -150,7 +153,7 @@ rust::String event_as_node_restarted(rust::Box<DoraEvent> event);
 enum class DoraEventType : uint8_t {
     Stop,             // graceful shutdown requested
     Input,            // new data arrived on an input
-    InputClosed,      // a single input was closed
+    InputClosed,      // a single input was closed (use event_as_input_closed for its id)
     Error,            // an error occurred
     Unknown,          // unrecognized event variant
     AllInputsClosed,  // all inputs closed (stream ended)

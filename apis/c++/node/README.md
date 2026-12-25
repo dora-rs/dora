@@ -61,6 +61,11 @@ Instead, use the following functions to read and destructure the event:
 
 - `event_type(event)` returns a `DoraEventType`, which describes the kind of event. For example, an event could be an input or a stop instruction.
   - when receiving a `DoraEventType::AllInputsClosed`, the node should exit and not call `next` anymore
+- Events of type `DoraEventType::InputClosed` carry the closed input's id. Read it with `event_as_input_closed`:
+  ```c++
+  auto id = event_as_input_closed(std::move(event));
+  ```
+  The function throws if the event is not `InputClosed`.
 - Events of type `DoraEventType::Input` can be downcasted using `event_as_input`:
   ```c++
   auto input = event_as_input(std::move(event));

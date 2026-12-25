@@ -166,17 +166,11 @@ pub unsafe extern "C" fn read_dora_input_id(
     let event: Option<&Event> = unsafe { event.cast::<Event>().as_ref() };
     match event {
         Some(Event::Input { id, .. }) => {
-            let id = id.as_str().as_bytes();
-            let ptr = id.as_ptr();
-            let len = id.len();
             // SAFETY: per the `# Safety` contract, `out_ptr` and `out_len` are
             // non-null, aligned and valid for writes. The stored pointer
             // borrows the id string owned by the boxed event, which stays put
             // until `free_dora_event`.
-            unsafe {
-                *out_ptr = ptr;
-                *out_len = len;
-            }
+            unsafe { write_borrowed_id(id.as_str(), out_ptr, out_len) }
         }
         // SAFETY: `out_ptr` and `out_len` are non-null, aligned and valid for
         // writes per the `# Safety` contract.
@@ -184,6 +178,62 @@ pub unsafe extern "C" fn read_dora_input_id(
             *out_ptr = ptr::null();
             *out_len = 0;
         },
+    }
+}
+
+/// Reads out the ID of the given input-closed event.
+///
+/// Writes the `out_ptr` and `out_len` with the start pointer and length of the
+/// ID string of the closed input. The ID is guaranteed to be valid UTF-8.
+///
+/// Writes a null pointer and length `0` if the given event is null or not an
+/// [`Event::InputClosed`].
+///
+/// This is a separate reader from [`read_dora_input_id`] so that function
+/// keeps its 1.x contract: it returns an id only for [`Event::Input`].
+///
+/// ## Safety
+///
+/// The safety contract is the same as [`read_dora_input_id`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn read_dora_input_closed_id(
+    event: *const (),
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) {
+    // SAFETY: per the `# Safety` contract, `event` is null or points to a
+    // live boxed `Event` from `dora_next_event`; `as_ref` maps null to `None`,
+    // and the event is only read here.
+    let event: Option<&Event> = unsafe { event.cast::<Event>().as_ref() };
+    match event {
+        Some(Event::InputClosed { id }) => {
+            // SAFETY: per the `# Safety` contract, `out_ptr` and `out_len` are
+            // non-null, aligned and valid for writes. The stored pointer
+            // borrows the id string owned by the boxed event, which stays put
+            // until `free_dora_event`.
+            unsafe { write_borrowed_id(id.as_str(), out_ptr, out_len) }
+        }
+        // SAFETY: `out_ptr` and `out_len` are non-null, aligned and valid for
+        // writes per the `# Safety` contract.
+        _ => unsafe {
+            *out_ptr = ptr::null();
+            *out_len = 0;
+        },
+    }
+}
+
+/// Writes a borrowed UTF-8 id into the caller-owned out pointers.
+///
+/// ## Safety
+///
+/// `out_ptr` and `out_len` must be non-null, aligned, and valid for writes.
+/// `id` must stay alive for as long as the caller uses `*out_ptr`.
+unsafe fn write_borrowed_id(id: &str, out_ptr: *mut *const u8, out_len: *mut usize) {
+    let id = id.as_bytes();
+    // SAFETY: the caller guarantees `out_ptr` and `out_len` are valid for writes.
+    unsafe {
+        *out_ptr = id.as_ptr();
+        *out_len = id.len();
     }
 }
 
@@ -593,6 +643,15 @@ mod tests {
         let mut out_len: usize = 42;
         // SAFETY: as above.
         unsafe {
+            read_dora_input_closed_id(event, &mut out_ptr, &mut out_len);
+        }
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
+
+        let mut out_ptr: *const u8 = &sentinel;
+        let mut out_len: usize = 42;
+        // SAFETY: as above.
+        unsafe {
             read_dora_input_data(event, &mut out_ptr, &mut out_len);
         }
         assert!(out_ptr.is_null());
@@ -600,6 +659,87 @@ mod tests {
 
         // SAFETY: a null event is allowed.
         assert_eq!(unsafe { read_dora_input_timestamp(event) }, 0);
+    }
+
+    /// `read_dora_input_id` is frozen to return an id only for `Input`.
+    /// `InputClosed` must keep writing NULL / 0 so a 1.x caller that treats
+    /// a non-NULL id as "this is an Input" stays correct (#4756 review).
+    #[test]
+    fn read_dora_input_id_input_closed_returns_null() {
+        let event = Event::InputClosed {
+            id: "frames".into(),
+        };
+        let sentinel: u8 = 0;
+        let mut out_ptr: *const u8 = &sentinel;
+        let mut out_len: usize = 42;
+        // SAFETY: the pointer refers to the live local `event`, and the
+        // out-pointers are live, aligned locals.
+        unsafe {
+            read_dora_input_id((&event as *const Event).cast(), &mut out_ptr, &mut out_len);
+        }
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
+    }
+
+    /// `InputClosed` carries the id of the input that ended. A C node with
+    /// more than one input cannot tell which stream closed unless
+    /// `read_dora_input_closed_id` returns that id (#4756).
+    #[test]
+    fn read_dora_input_closed_id_returns_id_for_input_closed() {
+        let event = Event::InputClosed {
+            id: "frames".into(),
+        };
+        let mut out_ptr: *const u8 = ptr::null();
+        let mut out_len: usize = 0;
+        // SAFETY: the pointer refers to the live local `event`, and the
+        // out-pointers are live, aligned locals.
+        unsafe {
+            read_dora_input_closed_id((&event as *const Event).cast(), &mut out_ptr, &mut out_len);
+        }
+        assert!(!out_ptr.is_null());
+        // SAFETY: `out_ptr`/`out_len` were written by `read_dora_input_closed_id`
+        // from the id owned by `event`, which is still alive.
+        let id = unsafe { std::str::from_utf8(slice::from_raw_parts(out_ptr, out_len)).unwrap() };
+        assert_eq!(id, "frames");
+    }
+
+    /// The closed-id reader must not return an `Input` id, so a caller that
+    /// branched on the wrong event type is told rather than handed a
+    /// plausible id.
+    #[test]
+    fn read_dora_input_closed_id_input_returns_null() {
+        let event = Event::Input {
+            id: "frames".into(),
+            metadata: Metadata::new(HLC::default().new_timestamp()),
+            data: DoraArray::from(Arc::new(UInt8Array::from(vec![1u8])) as ArrayRef),
+        };
+        let sentinel: u8 = 0;
+        let mut out_ptr: *const u8 = &sentinel;
+        let mut out_len: usize = 42;
+        // SAFETY: the pointer refers to the live local `event`, and the
+        // out-pointers are live, aligned locals.
+        unsafe {
+            read_dora_input_closed_id((&event as *const Event).cast(), &mut out_ptr, &mut out_len);
+        }
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
+    }
+
+    /// Events that carry no input id must keep writing NULL / 0, including
+    /// `Stop`, so a caller that only reads the id on `Input` is unchanged.
+    #[test]
+    fn read_dora_input_id_stop_returns_null() {
+        let event = Event::Stop(dora_node_api::StopCause::Manual);
+        let sentinel: u8 = 0;
+        let mut out_ptr: *const u8 = &sentinel;
+        let mut out_len: usize = 42;
+        // SAFETY: the pointer refers to the live local `event`, and the
+        // out-pointers are live, aligned locals.
+        unsafe {
+            read_dora_input_id((&event as *const Event).cast(), &mut out_ptr, &mut out_len);
+        }
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
     }
 
     /// Regression test for #2030: a non-UInt8 input (e.g. Int32 from another

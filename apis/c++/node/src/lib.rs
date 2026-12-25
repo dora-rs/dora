@@ -250,6 +250,12 @@ mod ffi {
         /// `event_type` wrongly is told rather than handed something
         /// plausible.
         fn event_as_node_restarted(event: Box<DoraEvent>) -> Result<String>;
+        /// Id of the input that closed, for an `InputClosed` event.
+        ///
+        /// Errors for any other event, so a caller that branched on
+        /// `event_type` wrongly is told rather than handed something
+        /// plausible.
+        fn event_as_input_closed(event: Box<DoraEvent>) -> Result<String>;
         /// Selectively close one or more of this node's outputs without
         /// shutting the whole node down. Subsequent downstream
         /// subscribers see the corresponding `InputClosed` event.
@@ -806,6 +812,14 @@ fn event_as_node_failed(event: Box<DoraEvent>) -> eyre::Result<ffi::DoraNodeFail
 fn event_as_node_restarted(event: Box<DoraEvent>) -> eyre::Result<String> {
     let EventOrReason::Event(Event::NodeRestarted { id }) = event.0 else {
         bail!("not a NodeRestarted event");
+    };
+    Ok(id.to_string())
+}
+
+#[allow(clippy::boxed_local)] // `Box<DoraEvent>` is mandated by the cxx bridge signature.
+fn event_as_input_closed(event: Box<DoraEvent>) -> eyre::Result<String> {
+    let EventOrReason::Event(Event::InputClosed { id }) = event.0 else {
+        bail!("not an InputClosed event");
     };
     Ok(id.to_string())
 }
@@ -2555,6 +2569,34 @@ mod tests {
         ))));
         assert!(
             event_as_node_restarted(event).is_err(),
+            "a caller that branched wrongly must be told, not handed a plausible id"
+        );
+    }
+
+    /// Regression test for #4756: `InputClosed` carries the id of the input
+    /// that ended, and a C++ node with more than one input cannot tell which
+    /// stream closed unless that id is readable.
+    #[test]
+    fn input_closed_reports_the_closed_input_id() {
+        let event = Box::new(DoraEvent(EventOrReason::Event(Event::InputClosed {
+            id: "frames".into(),
+        })));
+        assert!(matches!(
+            event_type(&event),
+            ffi::DoraEventType::InputClosed
+        ));
+
+        let id = event_as_input_closed(event).expect("an InputClosed event carries its id");
+        assert_eq!(id, "frames");
+    }
+
+    #[test]
+    fn event_as_input_closed_rejects_other_events() {
+        let event = Box::new(DoraEvent(EventOrReason::Event(Event::Stop(
+            dora_node_api::StopCause::Manual,
+        ))));
+        assert!(
+            event_as_input_closed(event).is_err(),
             "a caller that branched wrongly must be told, not handed a plausible id"
         );
     }
