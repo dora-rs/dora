@@ -85,7 +85,7 @@ impl Metadata {
 
     /// Metadata for a startup route-probe **ack**: the consumer-side reply to a
     /// startup marker, identifying which consumer input received it (see
-    /// [`STARTUP_ACK_PARAM`]).
+    /// [`STARTUP_ACK_PARAM`]). `timestamp` is the timestamp of that marker.
     pub fn startup_ack(timestamp: uhlc::Timestamp, consumer_node: &str, input_id: &str) -> Self {
         Self::from_parameters(
             timestamp,
@@ -161,9 +161,13 @@ impl Metadata {
 /// stops marking an output — and switches it to the direct zenoh path — once
 /// all its required consumers have acked, but only within a bounded startup
 /// window: an output still un-acked when the window closes is pinned to the
-/// daemon path for the rest of the run, so a topic's messages never straddle a
-/// path switch (dora-rs/dora#2891). A route that never proves itself just keeps
-/// the output on the daemon path.
+/// daemon path for the rest of the run, so a topic never moves to the faster
+/// path mid-stream (dora-rs/dora#2891). A route that never proves itself just
+/// keeps the output on the daemon path.
+///
+/// The producer sends markers once more before an output's first shared-memory
+/// payload, to find out whether its required consumers can open that shared
+/// memory (dora-rs/dora#4749). Some of them have a payload, which carries no data.
 ///
 /// The `__dora_` prefix is reserved; user parameters must not use it. Receivers
 /// filter markers before decoding the payload, so they never reach user code.
@@ -186,7 +190,9 @@ pub const STARTUP_MARKER_PARAM: &str = "__dora_startup_marker";
 /// Acks travel as an empty-payload message whose attachment carries this flag
 /// plus the acking consumer's identity under [`STARTUP_ACK_CONSUMER_PARAM`] and
 /// [`STARTUP_ACK_INPUT_PARAM`] — the identity rides in the attachment rather
-/// than the zenoh key so consumer/input ids never need key escaping.
+/// than the zenoh key so consumer/input ids never need key escaping. The ack
+/// repeats the timestamp of the marker, so the producer can tell which of its
+/// markers arrived (consumers of dora 1.2 and older use their own clock instead).
 pub const STARTUP_ACK_PARAM: &str = "__dora_startup_ack";
 
 /// Reserved key carrying the acking consumer's node id as a

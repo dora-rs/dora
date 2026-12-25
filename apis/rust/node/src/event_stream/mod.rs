@@ -303,11 +303,12 @@ pub struct EventStream {
 /// Spawn the consumer half of the startup handshake: a thread that answers
 /// every startup marker with an ack on the marked output's `@ack` topic.
 ///
-/// The data callbacks `try_send` the input id of each received marker into
-/// `ack_rx` (a zenoh callback must never `put` itself — it runs on zenoh's IO
-/// worker); this thread publishes the corresponding ack, identifying this
-/// (node, input) in the attachment. The producer switches the output from the
-/// lossless daemon path to direct zenoh once all its required consumers acked.
+/// The data callbacks `try_send` the input id and timestamp of each received
+/// marker into `ack_rx` (a zenoh callback must never `put` itself — it runs on
+/// zenoh's IO worker); this thread publishes the corresponding ack, identifying
+/// this (node, input) and the marker in the attachment. The producer switches
+/// the output from the lossless daemon path to direct zenoh once all its
+/// required consumers acked.
 ///
 /// The thread acks *every* marker for the stream's whole lifetime, so late
 /// producers (dynamic nodes, restarts) get their acks whenever they run their
@@ -322,8 +323,7 @@ pub struct EventStream {
 fn spawn_startup_acker(
     node_id: NodeId,
     ack_publishers: HashMap<DataId, zenoh::pubsub::Publisher<'static>>,
-    mut ack_rx: tokio::sync::mpsc::Receiver<DataId>,
-    clock: Arc<uhlc::HLC>,
+    mut ack_rx: tokio::sync::mpsc::Receiver<(DataId, uhlc::Timestamp)>,
 ) -> Option<std::thread::JoinHandle<()>> {
     use dora_message::metadata::Metadata;
     use zenoh::Wait;
@@ -334,15 +334,11 @@ fn spawn_startup_acker(
     let handle = std::thread::Builder::new()
         .name("dora-startup-acker".into())
         .spawn(move || {
-            while let Some(input_id) = ack_rx.blocking_recv() {
+            while let Some((input_id, marker)) = ack_rx.blocking_recv() {
                 let Some(publisher) = ack_publishers.get(&input_id) else {
                     continue;
                 };
-                let metadata = Metadata::startup_ack(
-                    clock.new_timestamp(),
-                    node_id.as_ref(),
-                    input_id.as_ref(),
-                );
+                let metadata = Metadata::startup_ack(marker, node_id.as_ref(), input_id.as_ref());
                 let attachment = match dora_message::encode(&metadata) {
                     Ok(bytes) => bytes,
                     Err(e) => {
@@ -576,11 +572,12 @@ impl EventStream {
         let mut zenoh_subscribers = Vec::new();
         let mut zenoh_schema_subscribers = Vec::new();
         // Consumer half of the startup handshake: the data callbacks enqueue
-        // the input id of every received startup marker here, and the
-        // `dora-startup-acker` thread answers each with an ack on the output's
-        // `@ack` topic (see `spawn_startup_acker`). Bounded and `try_send`-fed:
-        // a full queue just delays the ack until the producer's next marker.
-        let (ack_tx, ack_rx) = tokio::sync::mpsc::channel::<DataId>(256);
+        // the input id and timestamp of every received startup marker here, and
+        // the `dora-startup-acker` thread answers each with an ack on the
+        // output's `@ack` topic (see `spawn_startup_acker`). Bounded and
+        // `try_send`-fed: a full queue just delays the ack until the producer's
+        // next marker.
+        let (ack_tx, ack_rx) = tokio::sync::mpsc::channel::<(DataId, uhlc::Timestamp)>(256);
         let mut ack_publishers: HashMap<DataId, zenoh::pubsub::Publisher<'static>> = HashMap::new();
         // Populated per subscribed input below and moved into `EventStream`, so
         // `drain_drop_counts` can read what the zenoh IO workers recorded.
@@ -745,11 +742,12 @@ impl EventStream {
                                     // an ack (via the acker thread — a zenoh callback
                                     // must not `put` itself) so the producer can switch
                                     // the output to the direct zenoh path, and stop — a
-                                    // marker has no payload and must never reach the
+                                    // marker carries no data and must never reach the
                                     // (stateful) decoder or user code. A full ack queue
                                     // is fine: the producer's next marker retries.
                                     if metadata.is_startup_marker() {
-                                        let _ = ack_tx_cb.try_send(input_id_cb.clone());
+                                        let _ = ack_tx_cb
+                                            .try_send((input_id_cb.clone(), metadata.timestamp()));
                                         return;
                                     }
                                     observe_input_timestamp(&clock_cb, &metadata, &clock_warned);
@@ -907,8 +905,7 @@ impl EventStream {
         // the producer side). The acker runs for the stream's whole lifetime
         // so late producers (dynamic nodes, restarts) get acks too.
         drop(ack_tx); // the callbacks hold the only remaining senders
-        let startup_acker =
-            spawn_startup_acker(node_id.clone(), ack_publishers, ack_rx, clock.clone());
+        let startup_acker = spawn_startup_acker(node_id.clone(), ack_publishers, ack_rx);
 
         let reply = channel
             .request(&Timestamped {
@@ -2841,6 +2838,43 @@ mod tests {
 
     mod param_state;
     mod param_state_cost;
+
+    /// An ack repeats the timestamp of its marker: the producer sends markers
+    /// with and without a payload in shared memory, and has to tell which of
+    /// them arrived (dora-rs/dora#4749).
+    #[test]
+    fn an_ack_carries_the_timestamp_of_its_marker() {
+        use dora_message::metadata::Metadata;
+        use zenoh::Wait;
+
+        let session = crate::node::local_zenoh_session();
+        let acks = session.declare_subscriber("test/ack").wait().unwrap();
+        let input = DataId::from("camera".to_owned());
+        let publisher = session.declare_publisher("test/ack").wait().unwrap();
+        let (ack_tx, ack_rx) = tokio::sync::mpsc::channel(8);
+        let acker = spawn_startup_acker(
+            NodeId::from("sink".to_owned()),
+            HashMap::from([(input.clone(), publisher)]),
+            ack_rx,
+        )
+        .expect("spawns the acker");
+
+        let clock = uhlc::HLC::default();
+        let markers = [clock.new_timestamp(), clock.new_timestamp()];
+        for marker in markers {
+            ack_tx.try_send((input.clone(), marker)).unwrap();
+        }
+        drop(ack_tx);
+        acker.join().unwrap();
+
+        for marker in markers {
+            let sample = acks.recv().unwrap();
+            let ack: Metadata =
+                dora_message::decode(&sample.attachment().unwrap().to_bytes()).unwrap();
+            assert_eq!(ack.startup_ack_identity(), Some(("sink", "camera")));
+            assert_eq!(ack.timestamp(), marker);
+        }
+    }
 
     /// The `@schema` callback must hand the decoder its own copy: the
     /// zero-copy view `zenoh_payload_to_buffer` makes would keep the sample's

@@ -37,8 +37,9 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -52,6 +53,7 @@ use tracing::{debug, error, info, warn};
 pub mod arrow_utils;
 mod control_channel;
 mod peering;
+mod pool_check;
 
 /// Runtime type checking mode, controlled by `DORA_RUNTIME_TYPE_CHECK` env var.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,10 +253,36 @@ struct DirectOutput {
     publisher: zenoh::pubsub::Publisher<'static>,
     /// `false` until the startup handshake proves this output's routes — every
     /// required consumer acked one of its markers (see [`StartupHandshake`]).
-    /// Settled by [`wait_for_grace`] before `init` returns and immutable from
-    /// then on, so every send of a given output takes the same path: direct
-    /// zenoh when `true`, the reliable daemon path when `false`.
+    /// Settled by [`wait_for_grace`] before `init` returns, so every send of a
+    /// given output takes the same path: direct zenoh when `true`, the reliable
+    /// daemon path when `false`. The one exception is a consumer that can't open
+    /// this node's shared memory: [`pool_check`] then resets the flag for good.
     ready: Arc<AtomicBool>,
+    /// The acks of the required consumers, `None` if the output has none.
+    ack_state: Option<Arc<AckState>>,
+}
+
+impl DirectOutput {
+    /// Publishes a startup marker on the output's topic. Returns its timestamp,
+    /// which the acks repeat.
+    fn put_marker(&self, payload: zenoh::bytes::ZBytes, clock: &uhlc::HLC) -> uhlc::Timestamp {
+        use zenoh::Wait;
+
+        let marker = clock.new_timestamp();
+        let topic = self.publisher.key_expr();
+        let attachment = match dora_message::encode(&Metadata::startup_marker(marker)) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                debug!(%topic, "failed to serialize startup marker ({e})");
+                return marker;
+            }
+        };
+        if let Err(e) = self.publisher.put(payload).attachment(attachment).wait() {
+            // Expected while the route is still coming up.
+            tracing::trace!(%topic, "startup marker put failed ({e})");
+        }
+        marker
+    }
 }
 
 type ZenohPublishers = HashMap<DataId, DirectOutput>;
@@ -327,14 +355,22 @@ fn declare_output_publishers(
         {
             Ok(publisher) => {
                 let ready = Arc::new(AtomicBool::new(output_routing.required_ackers.is_empty()));
-                if !output_routing.required_ackers.is_empty() {
-                    ack_states.push(Arc::new(AckState::new(
+                let ack_state = (!output_routing.required_ackers.is_empty()).then(|| {
+                    Arc::new(AckState::new(
                         output_id.clone(),
                         &output_routing.required_ackers,
                         ready.clone(),
-                    )));
-                }
-                publishers.insert(output_id.clone(), DirectOutput { publisher, ready });
+                    ))
+                });
+                ack_states.extend(ack_state.clone());
+                publishers.insert(
+                    output_id.clone(),
+                    DirectOutput {
+                        publisher,
+                        ready,
+                        ack_state,
+                    },
+                );
             }
             Err(e) => {
                 warn!(output = %output_id, "failed to declare zenoh publisher ({e}); falling back to daemon path");
@@ -357,13 +393,16 @@ struct AckState {
     required: BTreeSet<(String, String)>,
     /// Identities that have acked so far.
     received: Mutex<BTreeSet<(String, String)>>,
-    /// The same flag as the output's [`DirectOutput::ready`]; flipped exactly
-    /// once, when `received` covers `required` before the freeze.
+    /// The same flag as the output's [`DirectOutput::ready`]; set when
+    /// `received` covers `required` before the freeze.
     ready: Arc<AtomicBool>,
-    /// Set once the grace boundary passed with this output still un-acked: the
-    /// output is pinned to the daemon path and can never upgrade (see
-    /// [`Self::freeze`]).
+    /// Set once the output is pinned to the daemon path and can never upgrade:
+    /// the grace boundary passed with this output still un-acked (see
+    /// [`Self::freeze`]), or a consumer can't open this node's shared memory
+    /// (see [`Self::leave_direct_path`]).
     frozen: AtomicBool,
+    /// Passes acks on to the [`pool_check`], which sets this when it runs.
+    pool_check: OnceLock<mpsc::Sender<pool_check::Ack>>,
 }
 
 impl AckState {
@@ -381,6 +420,7 @@ impl AckState {
             received: Mutex::new(BTreeSet::new()),
             ready,
             frozen: AtomicBool::new(false),
+            pool_check: OnceLock::new(),
         }
     }
 
@@ -433,6 +473,15 @@ impl AckState {
         }
         self.frozen.store(true, Ordering::Relaxed);
         true
+    }
+
+    /// Moves this output from the direct to the daemon path for the rest of the
+    /// run. Messages can overtake each other if a consumer has not received yet
+    /// what was sent on the direct path, see [`pool_check`].
+    fn leave_direct_path(&self) {
+        let _guard = self.received();
+        self.frozen.store(true, Ordering::Relaxed);
+        self.ready.store(false, Ordering::Relaxed);
     }
 
     /// Whether this output was frozen on the daemon path (marker-thread view;
@@ -489,6 +538,11 @@ fn declare_ack_subscribers(
                 }
                 if let Some((consumer, input)) = metadata.startup_ack_identity() {
                     state_cb.record(consumer, input);
+                    if let Some(pool_check) = state_cb.pool_check.get() {
+                        let consumer = (consumer.to_owned(), input.to_owned());
+                        // Fails once the check is over.
+                        let _ = pool_check.send((consumer, metadata.timestamp()));
+                    }
                 }
             })
             .wait();
@@ -532,9 +586,10 @@ fn declare_ack_subscribers(
 /// what makes cycles (`a -> b -> a`, and self-loops) resolve rather than
 /// deadlock — no node ever waits on another node's post-barrier progress.
 ///
-/// Markers carry an empty payload (so they never touch shared memory) and are
-/// tagged with [`dora_message::metadata::STARTUP_MARKER_PARAM`], which
-/// consumers filter out before decoding — they never reach user code. This
+/// Markers carry an empty payload (so they never touch shared memory, and don't
+/// prove that a consumer can open it — see [`pool_check`]) and are tagged with
+/// [`dora_message::metadata::STARTUP_MARKER_PARAM`], which consumers filter out
+/// before decoding — they never reach user code. This
 /// works for late producers too: a dynamic node or a restarted producer runs
 /// the same handshake at join time against consumers that are already running
 /// (their ack publishers answer markers for the consumer's whole lifetime).
@@ -543,8 +598,9 @@ struct StartupHandshake {
     /// The outputs whose handshake is (or was) in flight.
     ack_states: Vec<Arc<AckState>>,
     handle: Option<std::thread::JoinHandle<()>>,
-    /// Per-output ack subscribers. Kept for the node's lifetime (idle once the
-    /// handshake resolves) and dropped before the session in `DoraNode::drop`.
+    /// Per-output ack subscribers. Kept for the node's lifetime, because
+    /// [`pool_check`] uses them after the handshake, and dropped before the
+    /// session in `DoraNode::drop`.
     ack_subscribers: Vec<zenoh::pubsub::Subscriber<()>>,
 }
 
@@ -557,8 +613,6 @@ impl StartupHandshake {
         mut ack_states: Vec<Arc<AckState>>,
         clock: Arc<uhlc::HLC>,
     ) -> Self {
-        use zenoh::Wait;
-
         let stop = Arc::new(AtomicBool::new(false));
         let ack_subscribers =
             declare_ack_subscribers(session, dataflow_id, node_id, &mut ack_states);
@@ -595,23 +649,7 @@ impl StartupHandshake {
                         let Some(output) = thread_publishers.get(&state.output_id) else {
                             continue;
                         };
-                        let metadata = Metadata::startup_marker(clock.new_timestamp());
-                        let attachment = match dora_message::encode(&metadata) {
-                            Ok(bytes) => bytes,
-                            Err(e) => {
-                                debug!(output = %state.output_id, "failed to serialize startup marker ({e})");
-                                continue;
-                            }
-                        };
-                        if let Err(e) = output
-                            .publisher
-                            .put(&[][..])
-                            .attachment(&attachment[..])
-                            .wait()
-                        {
-                            // Expected while the route is still coming up.
-                            tracing::trace!(output = %state.output_id, "startup marker put failed ({e})");
-                        }
+                        output.put_marker(zenoh::bytes::ZBytes::new(), &clock);
                     }
                     if !awaiting {
                         // Every output is acked or frozen: the handshake is over.
@@ -648,7 +686,7 @@ impl StartupHandshake {
     /// has not proven its routes. See [`wait_for_grace`].
     ///
     /// `DoraNode::init` **must** call this before returning to user code —
-    /// that is what makes an output's path constant for the run
+    /// that is what keeps an output from moving to the direct path mid-stream
     /// (dora-rs/dora#2891). It is a method (rather than only the free function
     /// the tests drive) so the requirement is discoverable from the type.
     fn settle(&self, grace: Duration) {
@@ -1948,8 +1986,9 @@ impl DoraNode {
         // daemon needs inter-daemon forwarding, which only daemon-path sends
         // feed — #2738 — or a consumer's `queue_policy: backpressure` needs the
         // lossless daemon ingress), or an output
-        // whose handshake did not complete before `init` returned and is
-        // therefore frozen there for the run. An SHM-backed sample is moved
+        // whose handshake did not complete before `init` returned, or whose
+        // consumers can't open this node's shared memory (see `pool_check`),
+        // and is therefore frozen there for the run. An SHM-backed sample is moved
         // straight into zenoh's `put` (no extra copy); only the daemon path
         // copies it out into a `DataMessage::Vec`.
         let delivery = match finalized {
@@ -2020,7 +2059,8 @@ impl DoraNode {
                          the {}-byte daemon transport limit (the output is on the daemon \
                          path: pinned for a consumer only forwarding can reach or one \
                          declaring `queue_policy: backpressure`, its startup handshake \
-                         did not complete, or no zenoh route is available)",
+                         did not complete, a consumer can't open this node's shared \
+                         memory, or no zenoh route is available)",
                         v.len(),
                         dora_message::MAX_MESSAGE_BYTES,
                     )));
@@ -2084,7 +2124,8 @@ impl DoraNode {
     /// (declared at init, not pinned to the daemon path) and the startup
     /// handshake proved its routes — see [`StartupHandshake`].
     ///
-    /// Constant for the node's lifetime — see [`wait_for_grace`].
+    /// Settled when `init` returns (see [`wait_for_grace`]). After that, an output
+    /// can only leave the direct path, once and for good (see [`pool_check`]).
     fn output_direct_ready(&self, output_id: &DataId) -> bool {
         self.zenoh_publishers
             .get(output_id)
@@ -2100,7 +2141,8 @@ impl DoraNode {
     /// traffic. Its routes were already proven by the startup handshake
     /// ([`StartupHandshake`]) before [`Self::output_direct_ready`] let the send
     /// take this path, so the first send here cannot be dropped for a
-    /// not-yet-established subscription.
+    /// not-yet-established subscription. Before the first payload from the SHM
+    /// pool, [`pool_check`] makes sure that the consumers can open it.
     ///
     /// `diag` enables the per-hop entry logging described in
     /// [`Self::send_output_sample`] (dora-rs/dora#2742); it is only ever set for
@@ -2123,9 +2165,10 @@ impl DoraNode {
         // at init, or the output is pinned to the daemon path: fall back to the
         // reliable daemon path (defense in depth — `output_direct_ready`
         // already gates the caller).
-        let Some(DirectOutput { publisher, .. }) = self.zenoh_publishers.get(output_id) else {
+        let Some(output) = self.zenoh_publishers.get(output_id) else {
             return Ok(PublishOutcome::NotPublished(finalized));
         };
+        let publisher = &output.publisher;
         let session = self
             .zenoh_session
             .as_ref()
@@ -2149,6 +2192,13 @@ impl DoraNode {
                 None
             }
         };
+
+        if finalized.byte_len() >= self.sample_allocator.zero_copy_threshold
+            && let Some(provider) = &self.sample_allocator.shm_provider
+            && !output.may_use_pool(provider, &self.clock, diag)
+        {
+            return Ok(PublishOutcome::NotPublished(finalized));
+        }
 
         match finalized {
             // The producer already wrote into shared memory. Move the SHM
@@ -3480,9 +3530,9 @@ enum PublishOutcome {
     /// The payload was delivered to zenoh (or, on a rare SHM put error,
     /// consumed and lost — see [`DoraNode::zenoh_publish`]).
     Published,
-    /// No matching subscriber, or a transport error before the payload was
-    /// consumed. The sample is returned so the caller can fall back to the
-    /// daemon path.
+    /// No matching subscriber, a consumer that can't open the SHM pool, or a
+    /// transport error before the payload was consumed. The sample is returned
+    /// so the caller can fall back to the daemon path.
     NotPublished(FinalizedSample),
 }
 
@@ -3966,6 +4016,19 @@ impl Default for StreamSegment {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Opens a local-only session: no scouting, no listener, no peer.
+#[cfg(test)]
+pub(crate) fn local_zenoh_session() -> zenoh::Session {
+    use zenoh::Wait;
+
+    let mut config = zenoh::Config::default();
+    config
+        .insert_json5("scouting/multicast/enabled", "false")
+        .unwrap();
+    config.insert_json5("listen/endpoints", "[]").unwrap();
+    zenoh::open(config).wait().unwrap()
 }
 
 #[cfg(test)]
@@ -4887,16 +4950,7 @@ mod tests {
     /// schema is still hashed and re-published.
     #[test]
     fn publish_schema_once_reuses_hash_of_unchanged_schema_block() {
-        use zenoh::Wait;
-
-        // Local-only session: no scouting, no listener, no peer.
-        let mut config = zenoh::Config::default();
-        config
-            .insert_json5("scouting/multicast/enabled", "false")
-            .unwrap();
-        config.insert_json5("listen/endpoints", "[]").unwrap();
-        let session = zenoh::open(config).wait().unwrap();
-
+        let session = local_zenoh_session();
         let mut publishers = HashMap::new();
         let mut state = HashMap::new();
         let dataflow_id = DataflowId::new_v4();
