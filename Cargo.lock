@@ -2280,12 +2280,18 @@ dependencies = [
  "dirs 6.0.0",
  "dora-core",
  "eyre",
+ "flate2",
+ "reqwest",
  "semver",
  "serde",
+ "serde_json",
  "serde_yaml",
+ "sha2 0.11.3",
+ "tar",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
+ "url",
 ]
 
 [[package]]

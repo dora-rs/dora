@@ -36,6 +36,12 @@ pub struct IndexEntry {
     /// Reason recorded when yanking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yank_reason: Option<String>,
+    /// SHA-256 of the registry source archive, when known. Materialized from
+    /// the sparse index's `cksum` and pinned in the lockfile's top-level
+    /// `hub_archive_sha256` map for registry-resolved nodes only; ignored for
+    /// git/path index entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_sha256: Option<String>,
 }
 
 /// The source pointer of a published version (spec §8.1).

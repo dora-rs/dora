@@ -152,6 +152,7 @@ impl Executable for Publish {
             published: Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
             yanked: false,
             yank_reason: None,
+            archive_sha256: None,
         };
         let entry_yaml =
             serde_yaml::to_string(&entry).context("failed to serialize index entry")?;

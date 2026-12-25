@@ -1,10 +1,12 @@
 # Custom & Enterprise Indexes
 
-By default the Hub resolves every namespace from the public catalog at
-[`dora-rs/dora-hub`](https://github.com/dora-rs/dora-hub). With **no config at
-all**, that is the only index. A `hub.toml` lets you add private or mirrored
-catalogs and bind namespaces to them — for an internal node registry, an
-air-gapped mirror, or an enterprise fork.
+By default unbound namespaces use the configured/default git index; there is no
+built-in registry. Set `DORA_HUB_REGISTRY_URL` (for example
+`https://hub.example.com`) to opt into the HTTP
+registry for unbound namespaces. A `hub.toml` can add private or mirrored
+**git/path catalogs** and bind namespaces to them — for an internal node
+registry, an air-gapped mirror, or an enterprise fork. Explicit namespace
+bindings take precedence over the registry URL.
 
 ## `hub.toml`
 
@@ -53,20 +55,27 @@ Resolution is **not** a search order — it's an exclusive mapping, which is wha
 prevents dependency-confusion attacks:
 
 - A namespace listed under an index resolves **only** there.
-- Any namespace **not** bound to a custom index resolves from the official
-  catalog.
+- Any namespace **not** bound to a custom index resolves from the HTTP
+  registry only when `DORA_HUB_REGISTRY_URL` is set and `hub.toml` does not
+  explicitly override the `official` index alias; otherwise it uses the
+  configured/default git index.
 - Binding the same namespace to two indexes is a **config error**.
-- The official `dora-rs` namespace always resolves to the official catalog; a
-  custom index cannot claim it.
+- The official `dora-rs` namespace cannot be claimed by a custom index; it
+  resolves against an explicit `official` mirror if configured, through
+  `DORA_HUB_REGISTRY_URL` when set (with no `official` override), or otherwise
+  against the default official git index.
 
 So `hub: acme/lidar` in the config above resolves from the `acme` index, while
-`hub: dora-yolo` still resolves from the official catalog — there is exactly one
-place each can come from.
+`hub: dora-yolo` resolves from the official source (or `DORA_HUB_REGISTRY_URL`
+when set without an `official` override) — there is exactly one place each can
+come from.
 
 ### Mirroring the official index
 
 Point the reserved `official` alias at an internal mirror to serve even the
-`dora-rs` namespace from your own infrastructure:
+`dora-rs` namespace from your own infrastructure (defining an explicit
+`official` index also disables HTTP registry resolution for all namespaces,
+even if `DORA_HUB_REGISTRY_URL` is set):
 
 ```toml
 [[index]]

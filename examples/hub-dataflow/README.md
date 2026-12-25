@@ -5,6 +5,15 @@ index with the `hub:` field — no `path:`, no `git:`, no manual `build:`.
 The local `camera.py` node generates synthetic RGB frames at 10 Hz, so this
 example does not require a physical camera or camera drivers.
 
+Registry resolution is opt-in and there is no built-in registry. Keep the
+git-index default, or opt in with:
+
+```bash
+export DORA_HUB_REGISTRY_URL=https://hub.example.com
+# or a local test registry:
+export DORA_HUB_REGISTRY_URL=http://127.0.0.1:8080
+```
+
 ```yaml
 # dataflow.yml
 nodes:
@@ -46,8 +55,9 @@ dora build dataflow.yml --locked --offline # robot: build from the cache, fail o
 
 - `hub:` is an unstable feature; its behavior may change.
 - The example references `dora-yolo`, which becomes available once the official
-  `dora-rs/dora-hub` index is bootstrapped (umbrella issue #2097). Until then,
-  point `hub.toml` (`~/.config/dora/hub.toml` on Linux, `~/Library/Application
-  Support/dora/hub.toml` on macOS, or any file via `DORA_HUB_CONFIG`) at a local
-  fixture index to try the flow — see
-  `tests/hub-smoke.rs` for a fully self-contained setup.
+  `dora-rs/dora-hub` git index is bootstrapped (umbrella issue #2097). Until
+  then, set `DORA_HUB_REGISTRY_URL` to a compatible HTTP registry or point
+  `hub.toml` (`~/.config/dora/hub.toml` on Linux,
+  `~/Library/Application Support/dora/hub.toml` on macOS, or any file via
+  `DORA_HUB_CONFIG`) at a local fixture index — see `tests/hub-smoke.rs` for a
+  fully self-contained setup.

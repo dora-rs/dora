@@ -11,6 +11,30 @@
 > marked *(seeking owner)* are open for anyone to claim — contributions from
 > the original proposal's author are explicitly invited on the items closest
 > to that design (P2.3 index bootstrap, category curation, P4.1 web).
+>
+> **Update (2026-11):** The client can resolve `hub:` through an HTTP
+> registry, but that path is **opt-in** and there is no built-in registry: set
+> `DORA_HUB_REGISTRY_URL` to a registry's base URL to use it for resolution and
+> discovery (`dora build/run/validate`, `dora hub search/info/outdated/fetch`);
+> without it, unbound namespaces keep resolving through the configured/default
+> git index. Git/path catalogs configured through `hub.toml` remain supported
+> for explicit namespace bindings. The guide (`guide/src/hub/`) is the
+> up-to-date user documentation; the git-catalog sections below describe that
+> compatibility path.
+>
+> **Security hardening (2026-11):** registry archive fallbacks apply only to
+> registry-resolved nodes and are accepted only after SHA-256 verification
+> (pinned in the lockfile under `--locked`, or taken from the live registry
+> response in unlocked builds); `--offline` skips the hosting-source probe and
+> the fallback; archive extraction enforces entry-count, expanded-size (actual
+> bytes written, including PAX `size`), entry-type, and path-containment limits
+> while staging commits atomically under a per-version lock. See
+> `guide/src/hub/`.
+>
+> **Known limitation (2026-11):** the archive fallback is package-subtree based;
+> monorepo packages that depend on their parent Cargo workspace may build from
+> the hosting repository but not from the fallback archive. The fallback fails
+> clearly rather than silently using a different tree.
 
 Dora Hub is dora's node packaging, discovery, and distribution system: node
 authors publish typed, versioned nodes once; dataflow authors find and use

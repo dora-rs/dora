@@ -29,10 +29,15 @@ The Hub is a **package manager for dora nodes**, deliberately cargo-style:
   that mutates a machine. A node is a dependency of *a dataflow*; you add `hub:`
   to the YAML and `dora build` resolves it. (`dora hub install` exists only to
   point you at this.)
-- **A git-backed index, not an artifact upload.** Publishing adds a small
-  *index entry* that points at a git commit of the node's source; it does not
-  upload a tarball. The default index is the public catalog at
-  [`dora-rs/dora-hub`](https://github.com/dora-rs/dora-hub).
+- **An opt-in HTTP registry.** By default `hub:` keeps resolving through the
+  configured git index; dora has no built-in registry. Opting in with
+  `DORA_HUB_REGISTRY_URL=<registry-url>` (your own or an enterprise registry)
+  makes unbound
+  namespaces resolve through the registry's sparse index; `hub.toml` can still
+  bind a namespace to a git/path catalog for enterprise and hermetic setups.
+  Each resolved version pins an immutable source commit and records its archive
+  SHA-256 in the lockfile; the registry archive fallback is used only after that
+  checksum verifies.
 - **Source-distributed by default.** A resolved node is cloned at its pinned
   commit and built on the machine that runs it. A node may *optionally* ship a
   prebuilt binary for a platform (see [Custom & Enterprise
@@ -43,6 +48,30 @@ The Hub is a **package manager for dora nodes**, deliberately cargo-style:
 - **Typed end-to-end.** A published node carries its dora input/output contracts
   in its manifest, so wiring it wrong fails at `dora build`/`dora validate` time,
   before anything runs.
+
+## Registry URL
+
+Registry resolution is opt-in and there is **no default registry**. Without
+`DORA_HUB_REGISTRY_URL` (or with it set to an empty value), unbound namespaces
+continue to use the configured/default git index:
+
+```bash
+# keep the existing git-index default
+dora build dataflow.yml
+
+# opt in to a registry
+DORA_HUB_REGISTRY_URL=https://hub.example.com dora build dataflow.yml
+
+# local registry
+DORA_HUB_REGISTRY_URL=http://127.0.0.1:8080 dora build dataflow.yml
+```
+
+`DORA_HUB_REGISTRY_URL` is honored by `dora build/run/validate` and the `dora hub`
+discovery commands (`search`, `info`, `outdated`, `fetch`). Explicit `[[index]]`
+bindings in `hub.toml` still win for their namespaces, and overriding the
+reserved `official` alias in `hub.toml` disables HTTP registry resolution for
+all namespaces. Plain HTTP is accepted for loopback hosts (local tests); for a
+trusted LAN registry, set `DORA_HUB_ALLOW_INSECURE_REGISTRY=1` (or `true`).
 
 ## A package reference
 

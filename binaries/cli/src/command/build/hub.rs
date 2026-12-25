@@ -24,6 +24,7 @@ use dora_hub_client::{
     config::ResolvedConfig,
     index::{IndexCatalog, current_platform},
     reference::PackageRef,
+    registry::{REGISTRY_URL_ENV, RegistryClient, configured_registry_url},
     transport::IndexFetcher,
 };
 use dora_message::{
@@ -47,6 +48,16 @@ pub struct HubResolution {
     /// nodes that resolved to a `binary` artifact — written to the lockfile so
     /// `--locked` reproduces the exact artifact (spec §8.2).
     pub binary_sources: BTreeMap<NodeId, BinaryPin>,
+    /// Per-node SHA-256 of the registry source archive, kept out of the
+    /// frozen `HubProvenance` wire type. Populated **only** for nodes resolved
+    /// through the opt-in HTTP registry so a bound private git/path index
+    /// entry carrying `archive_sha256` can never trigger a request to
+    /// `DORA_HUB_REGISTRY_URL`.
+    pub archive_sha256: BTreeMap<NodeId, String>,
+    /// Nodes resolved through the opt-in HTTP registry (`via_registry == true`).
+    /// Used under `--locked` to ensure lockfile `hub_archive_sha256` entries
+    /// only authorize fallbacks for nodes that still resolve via the registry.
+    pub registry_nodes: BTreeSet<NodeId>,
     /// Per-node local working dir for `--hub-override` substitutions (UC11):
     /// the node builds and runs from this checkout instead of a cloned commit.
     /// Threaded into the local builder so build + spawn root there.
@@ -94,6 +105,17 @@ fn manifest_digest(manifest: &NodeManifest) -> eyre::Result<String> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect())
+}
+
+/// "Should this namespace use the HTTP registry?" — delegates to the shared
+/// rule in `ResolvedConfig::registry_enabled_for` (also used by the `dora hub`
+/// discovery, publish and yank commands).
+fn registry_resolution_enabled(
+    namespace: &str,
+    config: &dora_hub_client::config::ResolvedConfig,
+    registry_configured: bool,
+) -> bool {
+    config.registry_enabled_for(namespace, registry_configured)
 }
 
 /// Resolve and desugar every `hub:` node in `dataflow`.
@@ -551,10 +573,10 @@ pub fn resolve_hub_nodes(
     locked: bool,
     overrides: &BTreeMap<String, PathBuf>,
 ) -> eyre::Result<HubResolution> {
-    let mut resolution = HubResolution::default();
     if !dataflow.nodes.iter().any(|n| n.hub.is_some()) {
         // No hub nodes — but if `--hub-override`s were given they match nothing,
         // so surface that rather than silently ignoring the flags.
+        let mut resolution = HubResolution::default();
         for key in overrides.keys() {
             resolution.warnings.push(format!(
                 "--hub-override `{key}` did not match any hub node in the dataflow"
@@ -562,14 +584,49 @@ pub fn resolve_hub_nodes(
         }
         return Ok(resolution);
     }
+    let config = ResolvedConfig::load_default().context("failed to load hub configuration")?;
+    // Registry resolution is opt-in and there is no built-in registry: only a
+    // non-blank `DORA_HUB_REGISTRY_URL` enables the HTTP transport for
+    // unbound namespaces. Without it the configured default git index remains
+    // the source, matching `registry_mode_for` in the discovery commands.
+    // Explicit `[[index]]` bindings always win.
+    let registry_configured = configured_registry_url().is_some();
+    resolve_hub_nodes_with_config(
+        dataflow,
+        registry,
+        offline,
+        pins,
+        binary_pins,
+        locked,
+        overrides,
+        &config,
+        registry_configured,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_hub_nodes_with_config(
+    dataflow: &mut Descriptor,
+    registry: &mut TypeRegistry,
+    offline: bool,
+    pins: Option<&BTreeMap<NodeId, GitSource>>,
+    binary_pins: Option<&BTreeMap<NodeId, BinaryPin>>,
+    locked: bool,
+    overrides: &BTreeMap<String, PathBuf>,
+    config: &ResolvedConfig,
+    registry_configured: bool,
+    mut registry_client: Option<RegistryClient>,
+) -> eyre::Result<HubResolution> {
+    let mut resolution = HubResolution::default();
     let mut used_overrides = BTreeSet::new();
     let mut shipped_by = BTreeMap::new();
     resolution
         .notes
         .push("`hub:` is an unstable feature — its behavior may change in future releases".into());
 
-    let config = ResolvedConfig::load_default().context("failed to load hub configuration")?;
     let mut fetcher = IndexFetcher::new(offline)?;
+    let mut registry_noted = false;
 
     for node in &mut dataflow.nodes {
         let Some(raw_reference) = node.hub.clone() else {
@@ -682,10 +739,32 @@ pub fn resolve_hub_nodes(
             );
         }
 
-        let index_config = config.index_for_namespace(&reference.namespace);
-        let catalog_dir = fetcher
-            .catalog_dir(index_config, &config.config_dir)
-            .with_context(|| format!("node `{}`: failed to fetch the hub index", node.id))?;
+        let via_registry =
+            registry_resolution_enabled(&reference.namespace, config, registry_configured);
+        let catalog_dir = if via_registry {
+            let registry = match registry_client.take() {
+                Some(registry) => registry,
+                None => RegistryClient::new(offline)?,
+            };
+            let registry = registry_client.insert(registry);
+            if !registry_noted {
+                resolution.notes.push(format!(
+                    "using registry {} (from {REGISTRY_URL_ENV})",
+                    registry.base_url()
+                ));
+                registry_noted = true;
+            }
+            registry
+                .catalog_dir(&reference.namespace, &reference.name)
+                .with_context(|| {
+                    format!("node `{}`: failed to fetch from the hub registry", node.id)
+                })?
+        } else {
+            let index_config = config.index_for_namespace(&reference.namespace);
+            fetcher
+                .catalog_dir(index_config, &config.config_dir)
+                .with_context(|| format!("node `{}`: failed to fetch the hub index", node.id))?
+        };
         let catalog = IndexCatalog::open(&catalog_dir)?;
 
         // a pinned-resolution helper may push warnings (yank, index-rewrite)
@@ -739,6 +818,19 @@ pub fn resolve_hub_nodes(
             }
             resolve_live(&catalog, &reference, &node.id, &raw_reference)?
         };
+
+        // Only nodes resolved through the opt-in HTTP registry may record an
+        // archive checksum or trigger a registry archive fallback. A bound
+        // private git/path index entry that happens to carry `archive_sha256`
+        // must never leak private package coordinates to `DORA_HUB_REGISTRY_URL`.
+        if via_registry {
+            resolution.registry_nodes.insert(node.id.clone());
+            if let Some(archive_sha256) = entry.archive_sha256.clone() {
+                resolution
+                    .archive_sha256
+                    .insert(node.id.clone(), archive_sha256);
+            }
+        }
 
         if let NodeBytes::Git(git) = &bytes
             && let Some(subdir) = &git.subdir
@@ -865,6 +957,202 @@ pub fn resolve_hub_nodes(
 #[cfg(test)]
 mod tests {
     use super::normalize_git_source_url;
+
+    #[test]
+    fn bound_index_archive_sha256_is_not_recorded_for_registry_fallback() {
+        use dora_core::descriptor::DescriptorExt;
+        use dora_hub_client::config::ResolvedConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog = tmp.path().join("private-index");
+        let pkg_dir = catalog.join("acme/sensor");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("1.0.0.yml"),
+            format!(
+                "manifest:\n  apiVersion: 1\n  name: sensor\n  namespace: acme\n  \
+                 runtime: python\n  entrypoint: sensor.py\n\
+                 source:\n  git: https://git.internal.example/acme/sensor.git\n  \
+                 rev: {}\n\
+                 archive_sha256: {}\n",
+                "a".repeat(40),
+                "b".repeat(64),
+            ),
+        )
+        .unwrap();
+        let hub_toml = tmp.path().join("hub.toml");
+        std::fs::write(
+            &hub_toml,
+            format!(
+                "[[index]]\nalias = \"acme\"\npath = {:?}\nnamespaces = [\"acme\"]\n",
+                catalog.display().to_string()
+            ),
+        )
+        .unwrap();
+        let config = ResolvedConfig::load_from(&hub_toml).unwrap();
+
+        let mut dataflow = dora_message::descriptor::Descriptor::parse(
+            b"nodes:\n  - id: sensor\n    hub: acme/sensor@^1\n".to_vec(),
+        )
+        .unwrap();
+        let mut type_registry = dora_core::types::TypeRegistry::new();
+
+        // Even with a registry configured globally for unbound namespaces, a
+        // package resolved from a bound private index must never record an
+        // archive_sha256 that would later query the public/env registry.
+        let resolution = super::resolve_hub_nodes_with_config(
+            &mut dataflow,
+            &mut type_registry,
+            true,
+            None,
+            None,
+            false,
+            &std::collections::BTreeMap::new(),
+            &config,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(
+            resolution.archive_sha256.is_empty(),
+            "bound index node must not populate archive_sha256: {:?}",
+            resolution.archive_sha256
+        );
+        assert!(
+            resolution.registry_nodes.is_empty(),
+            "bound index node must not be marked as a registry node: {:?}",
+            resolution.registry_nodes
+        );
+    }
+
+    #[test]
+    fn mixed_dataflow_records_archive_sha256_only_for_registry_nodes() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        use dora_core::descriptor::DescriptorExt;
+        use dora_hub_client::{config::ResolvedConfig, registry::RegistryClient};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog = tmp.path().join("private-index");
+        let pkg_dir = catalog.join("acme/sensor");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("1.0.0.yml"),
+            format!(
+                "manifest:\n  apiVersion: 1\n  name: sensor\n  namespace: acme\n  \
+                 runtime: python\n  entrypoint: sensor.py\n\
+                 source:\n  git: https://git.internal.example/acme/sensor.git\n  \
+                 rev: {}\n\
+                 archive_sha256: {}\n",
+                "a".repeat(40),
+                "b".repeat(64),
+            ),
+        )
+        .unwrap();
+        let hub_toml = tmp.path().join("hub.toml");
+        std::fs::write(
+            &hub_toml,
+            format!(
+                "[[index]]\nalias = \"acme\"\npath = {:?}\nnamespaces = [\"acme\"]\n",
+                catalog.display().to_string()
+            ),
+        )
+        .unwrap();
+        let config = ResolvedConfig::load_from(&hub_toml).unwrap();
+
+        let registry_cksum = "c".repeat(64);
+        let sparse_line = serde_json::json!({
+            "name": "detector",
+            "namespace": "dora-rs",
+            "vers": "1.2.0",
+            "manifest": {
+                "apiVersion": 1,
+                "name": "detector",
+                "namespace": "dora-rs",
+                "runtime": "python",
+                "entrypoint": "detector.py"
+            },
+            "source": {
+                "git": "https://github.com/dora-rs/detector.git",
+                "rev": "d".repeat(40)
+            },
+            "cksum": registry_cksum,
+            "yanked": false
+        })
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 4096];
+            let _ = stream.read(&mut req);
+            let body = format!("{sparse_line}\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let reg_cache = tmp.path().join("reg-cache");
+        let reg_client =
+            RegistryClient::with_base(&format!("http://{addr}"), reg_cache, false).unwrap();
+
+        let mut dataflow = dora_message::descriptor::Descriptor::parse(
+            b"nodes:\n  - id: sensor\n    hub: acme/sensor@^1\n  - id: detector\n    hub: dora-rs/detector@^1\n".to_vec(),
+        )
+        .unwrap();
+        let mut type_registry = dora_core::types::TypeRegistry::new();
+
+        let resolution = super::resolve_hub_nodes_with_config(
+            &mut dataflow,
+            &mut type_registry,
+            false,
+            None,
+            None,
+            false,
+            &std::collections::BTreeMap::new(),
+            &config,
+            true,
+            Some(reg_client),
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        let sensor_id: dora_message::id::NodeId = "sensor".parse().unwrap();
+        let detector_id: dora_message::id::NodeId = "detector".parse().unwrap();
+        assert!(resolution.registry_nodes.contains(&detector_id));
+        assert!(!resolution.registry_nodes.contains(&sensor_id));
+        assert_eq!(
+            resolution
+                .archive_sha256
+                .get(&detector_id)
+                .map(String::as_str),
+            Some(registry_cksum.as_str())
+        );
+        assert!(
+            !resolution.archive_sha256.contains_key(&sensor_id),
+            "bound index node must not populate archive_sha256"
+        );
+    }
+
+    #[test]
+    fn registry_resolution_requires_an_explicit_opt_in() {
+        use dora_hub_client::config::ResolvedConfig;
+        use tempfile::tempdir;
+
+        let tmp = tempdir().unwrap();
+        let config = ResolvedConfig::load_from(&tmp.path().join("hub.toml")).unwrap();
+        assert!(!super::registry_resolution_enabled(
+            "dora-rs", &config, false
+        ));
+        assert!(super::registry_resolution_enabled("dora-rs", &config, true));
+    }
 
     #[test]
     fn normalizes_scp_and_path_sources_to_parseable_urls() {

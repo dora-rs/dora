@@ -72,7 +72,7 @@ use crate::{
 };
 
 use distributed::{build_distributed_dataflow, wait_until_dataflow_built};
-use local::build_dataflow_locally;
+use local::{BuildLayout, build_dataflow_locally};
 use lockfile::BuildLockfile;
 
 mod distributed;
@@ -361,6 +361,8 @@ pub fn build(cfg: BuildConfig) -> eyre::Result<()> {
         locked,
         &hub_override_dirs,
     )?;
+    let hub_archive_sha256 =
+        select_hub_archive_sha256(locked, build_lockfile.as_ref(), &hub_resolution);
     let hub_override_node_dirs = hub_resolution.override_dirs.clone();
     for note in &hub_resolution.notes {
         println!("  {note}");
@@ -481,6 +483,7 @@ pub fn build(cfg: BuildConfig) -> eyre::Result<()> {
             &lockfile_path,
             &git_sources,
             &hub_resolution.binary_sources,
+            &hub_archive_sha256,
             &descriptor_fingerprint,
         )
         .with_context(|| {
@@ -553,7 +556,11 @@ pub fn build(cfg: BuildConfig) -> eyre::Result<()> {
                 dataflow_descriptor,
                 &git_sources,
                 &dataflow_session,
-                local_working_dir,
+                BuildLayout {
+                    working_dir: local_working_dir,
+                    offline,
+                    hub_archive_sha256: hub_archive_sha256.clone(),
+                },
                 uv,
                 parallel,
                 &hub_override_node_dirs,
@@ -672,6 +679,36 @@ fn finalize_distributed_build_session(
         .context("failed to write out dataflow session file")?;
 
     Ok(())
+}
+
+/// Select the per-node registry archive checksums allowed to authorize a
+/// fallback download in this build.
+///
+/// The archive checksum is kept in CLI/lockfile state rather than the frozen
+/// `HubProvenance` wire type. Under `--locked`, only the lockfile's pinned
+/// checksums may authorize a fallback — AND only for nodes that still resolved
+/// through the opt-in HTTP registry (`hub_resolution.registry_nodes`), so a
+/// namespace later bound to a private git/path index in `hub.toml` can never
+/// leak its coordinates to `DORA_HUB_REGISTRY_URL`.
+fn select_hub_archive_sha256(
+    locked: bool,
+    build_lockfile: Option<&BuildLockfile>,
+    hub_resolution: &hub::HubResolution,
+) -> BTreeMap<NodeId, String> {
+    if locked {
+        build_lockfile
+            .map(|lockfile| {
+                lockfile
+                    .hub_archive_sha256
+                    .iter()
+                    .filter(|(id, _)| hub_resolution.registry_nodes.contains(*id))
+                    .map(|(id, sha)| (id.clone(), sha.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        hub_resolution.archive_sha256.clone()
+    }
 }
 
 #[cfg(test)]
@@ -878,6 +915,41 @@ mod tests {
         assert_eq!(
             persisted.build_fingerprint.as_deref(),
             Some("new-fingerprint")
+        );
+    }
+
+    #[test]
+    fn locked_archive_sha256_filters_out_non_registry_nodes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lockfile_path = tmp.path().join("dataflow.dora-lock.yaml");
+        let reg_id: NodeId = "public-node".parse().unwrap();
+        let priv_id: NodeId = "private-node".parse().unwrap();
+        let archive_hashes = BTreeMap::from([
+            (reg_id.clone(), "a".repeat(64)),
+            (priv_id.clone(), "b".repeat(64)),
+        ]);
+        BuildLockfile::write_git_sources(
+            &lockfile_path,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &archive_hashes,
+            "fp",
+        )
+        .unwrap();
+        let lockfile = BuildLockfile::read_from(&lockfile_path).unwrap();
+
+        let mut resolution = hub::HubResolution::default();
+        resolution.registry_nodes.insert(reg_id.clone());
+
+        let selected = select_hub_archive_sha256(true, Some(&lockfile), &resolution);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(
+            selected.get(&reg_id).map(String::as_str),
+            Some("a".repeat(64).as_str())
+        );
+        assert!(
+            !selected.contains_key(&priv_id),
+            "bound/non-registry node must not inherit lockfile archive_sha256"
         );
     }
 }
