@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use colored::Colorize;
 use dora_core::{
@@ -6,9 +9,10 @@ use dora_core::{
     descriptor::{Descriptor, DescriptorExt},
 };
 use dora_hub_client::registry::{
-    configured_registry_url, registry_fallback_source, source_available,
+    FallbackSource, configured_registry_url, materialize_fallback_checkout,
+    registry_fallback_source,
 };
-use dora_message::{common::GitSource, id::NodeId};
+use dora_message::{SessionId, common::GitSource, id::NodeId};
 use eyre::Context;
 
 use crate::session::DataflowSession;
@@ -77,84 +81,15 @@ async fn build_dataflow(
     for node in nodes.into_values() {
         let node_id = node.id.clone();
         let mut git_source = git_sources.get(&node_id).cloned();
-        let mut used_registry_fallback = false;
-        // Only probe for a registry fallback when one is actually possible:
-        // online, a registry is configured via `DORA_HUB_REGISTRY_URL`, and
-        // this node has a pinned archive SHA-256. Without a registry or
-        // checksum, probing cannot change the outcome and would only add a
-        // redundant `git fetch` on every cold build.
-        if !offline
-            && registry_configured
-            && let Some(source) = git_source.as_ref()
-            && let Some(hub) = source.hub.as_ref()
-            && let Some(expected_archive_sha256) = hub_archive_sha256.get(&node_id).cloned()
-        {
-            let repo = source.repo.clone();
-            let commit = source.commit_hash.clone();
-            // A warm clone already holds the pinned commit; do not pay for a
-            // network probe (and do not replace a reusable checkout just
-            // because the host is temporarily down).
-            let cached = GitManager::cached_clone_exists(&git_clone_root, &repo, &commit);
-            let available = cached
-                || tokio::task::spawn_blocking(move || source_available(&repo, &commit))
-                    .await
-                    .unwrap_or(false);
-            if !available {
-                let hub_name = hub.name.clone();
-                let hub_version = hub.version.clone();
-                let fallback = tokio::task::spawn_blocking(move || {
-                    registry_fallback_source(
-                        &hub_name,
-                        &hub_version,
-                        Some(&expected_archive_sha256),
-                        false,
-                    )
-                })
-                .await;
-                match fallback {
-                    Ok(Ok(Some(fallback))) => {
-                        eprintln!(
-                            "  warning: hosting source for `{node_id}` is unavailable; \
-                             using the checksum-verified registry archive fallback"
-                        );
-                        git_source = Some(GitSource {
-                            repo: fallback.repo,
-                            commit_hash: fallback.commit_hash,
-                            subdir: None,
-                            hub: Some(hub.clone()),
-                        });
-                        used_registry_fallback = true;
-                    }
-                    Ok(Ok(None)) => {
-                        eprintln!(
-                            "  warning: hosting source for `{node_id}` is unavailable and \
-                             the registry has no fallback archive"
-                        );
-                    }
-                    Ok(Err(error)) => {
-                        eprintln!("  warning: registry fallback for `{node_id}` failed: {error:#}");
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "  warning: registry fallback task for `{node_id}` failed: {error}"
-                        );
-                    }
-                }
-            }
-        }
         let prev_git_source = prev_git_sources.get(&node_id).cloned();
-        let prev_git = if used_registry_fallback {
-            None
-        } else {
-            prev_git_source.map(|prev_source| PrevGitSource {
-                // compare clone identity (repo + commit) only: hub provenance and
-                // subdir don't change which directory the clone occupies
-                still_needed_for_this_build: git_sources.values().any(|s| {
-                    s.repo == prev_source.repo && s.commit_hash == prev_source.commit_hash
-                }),
-                git_source: prev_source,
-            })
-        };
+        let mut prev_git = prev_git_source.map(|prev_source| PrevGitSource {
+            // compare clone identity (repo + commit) only: hub provenance and
+            // subdir don't change which directory the clone occupies
+            still_needed_for_this_build: git_sources
+                .values()
+                .any(|s| s.repo == prev_source.repo && s.commit_hash == prev_source.commit_hash),
+            git_source: prev_source,
+        });
 
         // `--hub-override` roots this node's build (and, via the recorded
         // working dir, its spawn) at a local checkout instead of the dataflow
@@ -162,6 +97,52 @@ async fn build_dataflow(
         let mut node_builder = builder.clone();
         if let Some(override_dir) = node_working_dir_overrides.get(&node_id) {
             node_builder.base_working_dir = override_dir.clone();
+        }
+
+        // Trigger the checksum-verified registry archive fallback only when
+        // the real `GitManager` clone/checkout actually fails — never via a
+        // separate throwaway probe that would double-download healthy repos or
+        // misfire on slow links / force-pushed commits.
+        if !offline
+            && registry_configured
+            && let Some(source) = git_source.as_ref()
+            && let Some(hub) = source.hub.as_ref()
+            && let Some(expected_archive_sha256) = hub_archive_sha256.get(&node_id).cloned()
+        {
+            let hub_name = hub.name.clone();
+            let hub_version = hub.version.clone();
+            let mut prepare_logger = LocalBuildLogger {
+                node_id: node_id.clone(),
+            };
+            match prepare_hub_source_or_fallback(
+                dataflow_session.session_id,
+                &node_id,
+                source,
+                prev_git.take(),
+                &git_clone_root,
+                &mut git_manager,
+                &mut prepare_logger,
+                move || {
+                    registry_fallback_source(
+                        &hub_name,
+                        &hub_version,
+                        Some(&expected_archive_sha256),
+                        false,
+                    )
+                },
+            )
+            .await?
+            {
+                PreparedHubSource::PrimaryReady => {
+                    // `clone_dir` is already checked out on disk; `build_node`
+                    // will reuse it directly with no network access and still
+                    // apply `subdir` validation/confinement.
+                }
+                PreparedHubSource::FallbackDir(short_dir) => {
+                    node_builder.base_working_dir = short_dir;
+                    git_source = None;
+                }
+            }
         }
 
         let task = node_builder
@@ -229,6 +210,90 @@ struct LocalBuildLogger {
     node_id: NodeId,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PreparedHubSource {
+    /// The primary hosting clone/checkout succeeded and is ready on disk.
+    PrimaryReady,
+    /// The primary hosting clone/checkout failed; use this short per-dataflow
+    /// working directory materialized from the checksum-verified fallback.
+    FallbackDir(PathBuf),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_hub_source_or_fallback<L, F>(
+    session_id: SessionId,
+    node_id: &NodeId,
+    source: &GitSource,
+    prev_git: Option<PrevGitSource>,
+    git_clone_root: &Path,
+    git_manager: &mut GitManager,
+    logger: &mut L,
+    fallback_fn: F,
+) -> eyre::Result<PreparedHubSource>
+where
+    L: BuildLogger,
+    F: FnOnce() -> eyre::Result<Option<FallbackSource>> + Send + 'static,
+{
+    let primary_err = match git_manager.choose_clone_dir(
+        session_id,
+        source.repo.clone(),
+        source.commit_hash.clone(),
+        prev_git,
+        git_clone_root,
+    ) {
+        Ok(git_folder) => match git_folder.prepare(logger).await {
+            Ok(_) => return Ok(PreparedHubSource::PrimaryReady),
+            Err(err) => err,
+        },
+        Err(err) => err,
+    };
+
+    let hub_key = source
+        .hub
+        .as_ref()
+        .map(|h| format!("{}@{}", h.name, h.version))
+        .unwrap_or_else(|| node_id.to_string());
+    let clone_root = git_clone_root.to_path_buf();
+    let fallback = tokio::task::spawn_blocking(move || {
+        let Some(fallback) = fallback_fn()? else {
+            return Ok(None);
+        };
+        let work_dir = materialize_fallback_checkout(
+            &fallback.repo_dir,
+            &fallback.commit_hash,
+            &clone_root,
+            &hub_key,
+        )?;
+        Ok::<_, eyre::Report>(Some(work_dir))
+    })
+    .await;
+
+    match fallback {
+        Ok(Ok(Some(work_dir))) => {
+            eprintln!(
+                "  warning: hosting source for `{node_id}` failed ({primary_err}); \
+                 using the checksum-verified registry archive fallback"
+            );
+            Ok(PreparedHubSource::FallbackDir(work_dir))
+        }
+        Ok(Ok(None)) => {
+            eprintln!(
+                "  warning: hosting source for `{node_id}` failed and \
+                 the registry has no fallback archive"
+            );
+            Err(primary_err).wrap_err_with(|| format!("failed to build node `{node_id}`"))
+        }
+        Ok(Err(error)) => {
+            eprintln!("  warning: registry fallback for `{node_id}` failed: {error:#}");
+            Err(primary_err).wrap_err_with(|| format!("failed to build node `{node_id}`"))
+        }
+        Err(error) => {
+            eprintln!("  warning: registry fallback task for `{node_id}` failed: {error}");
+            Err(primary_err).wrap_err_with(|| format!("failed to build node `{node_id}`"))
+        }
+    }
+}
+
 impl BuildLogger for LocalBuildLogger {
     type Clone = Self;
 
@@ -292,5 +357,187 @@ mod tests {
                 "parallel={parallel}: {err:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    fn init_local_git_repo(dir: &Path, filename: &str, content: &str) -> String {
+        let run = |args: &[&str]| {
+            let status = dora_hub_client::transport::git_command(Some(dir))
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join(filename), content).unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "init"]);
+        let out = dora_hub_client::transport::git_command(Some(dir))
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    fn file_repo_url(dir: &Path) -> String {
+        dora_hub_client::local_path_to_file_url(&dir.to_string_lossy()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn primary_clone_success_never_invokes_registry_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("primary");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let commit = init_local_git_repo(&repo_dir, "node.py", "print('primary')\n");
+
+        let source = GitSource {
+            repo: file_repo_url(&repo_dir),
+            commit_hash: commit,
+            subdir: None,
+            hub: Some(dora_message::common::HubProvenance {
+                name: "acme/node".into(),
+                version: "1.0.0".into(),
+                manifest_digest: None,
+            }),
+        };
+        let node_id: NodeId = "hub-node".parse().unwrap();
+        let clone_root = tmp.path().join("flow").join("git");
+        let mut git_manager = GitManager::default();
+        let mut logger = LocalBuildLogger {
+            node_id: node_id.clone(),
+        };
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_clone = called.clone();
+
+        let result = prepare_hub_source_or_fallback(
+            SessionId::generate(),
+            &node_id,
+            &source,
+            None,
+            &clone_root,
+            &mut git_manager,
+            &mut logger,
+            move || {
+                called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(None)
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result, PreparedHubSource::PrimaryReady);
+        assert!(
+            !called.load(std::sync::atomic::Ordering::SeqCst),
+            "fallback must not be called when primary clone succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_primary_clone_triggers_short_path_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fallback_repo = tmp.path().join("cached-fallback");
+        std::fs::create_dir_all(&fallback_repo).unwrap();
+        let fb_commit = init_local_git_repo(&fallback_repo, "node.py", "print('fallback')\n");
+
+        let missing_repo = tmp.path().join("missing-primary");
+        let source = GitSource {
+            repo: file_repo_url(&missing_repo),
+            commit_hash: "a".repeat(40),
+            subdir: None,
+            hub: Some(dora_message::common::HubProvenance {
+                name: "acme/node".into(),
+                version: "1.0.0".into(),
+                manifest_digest: None,
+            }),
+        };
+        let node_id: NodeId = "hub-node".parse().unwrap();
+        let clone_root = tmp.path().join("flow").join("git");
+        let mut git_manager = GitManager::default();
+        let mut logger = LocalBuildLogger {
+            node_id: node_id.clone(),
+        };
+        let fb_repo_url = file_repo_url(&fallback_repo);
+        let fb_repo_dir = fallback_repo.clone();
+        let fb_commit_clone = fb_commit.clone();
+
+        let result = prepare_hub_source_or_fallback(
+            SessionId::generate(),
+            &node_id,
+            &source,
+            None,
+            &clone_root,
+            &mut git_manager,
+            &mut logger,
+            move || {
+                Ok(Some(FallbackSource {
+                    repo: fb_repo_url,
+                    repo_dir: fb_repo_dir,
+                    commit_hash: fb_commit_clone,
+                }))
+            },
+        )
+        .await
+        .unwrap();
+
+        let PreparedHubSource::FallbackDir(work_dir) = result else {
+            panic!("expected FallbackDir, got {result:?}");
+        };
+        assert_eq!(
+            work_dir.parent(),
+            Some(clone_root.join("hub-fb").as_path()),
+            "fallback working dir should live directly under <git>/hub-fb/<hash>: {}",
+            work_dir.display()
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_dir.join("node.py")).unwrap(),
+            "print('fallback')\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_fallback_propagates_primary_clone_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_repo = tmp.path().join("missing-primary");
+        let source = GitSource {
+            repo: file_repo_url(&missing_repo),
+            commit_hash: "b".repeat(40),
+            subdir: None,
+            hub: Some(dora_message::common::HubProvenance {
+                name: "acme/node".into(),
+                version: "1.0.0".into(),
+                manifest_digest: None,
+            }),
+        };
+        let node_id: NodeId = "hub-node".parse().unwrap();
+        let clone_root = tmp.path().join("flow").join("git");
+        let mut git_manager = GitManager::default();
+        let mut logger = LocalBuildLogger {
+            node_id: node_id.clone(),
+        };
+
+        let err = prepare_hub_source_or_fallback(
+            SessionId::generate(),
+            &node_id,
+            &source,
+            None,
+            &clone_root,
+            &mut git_manager,
+            &mut logger,
+            || Ok(None),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("failed to build node `hub-node`"),
+            "unexpected error: {err:?}"
+        );
     }
 }

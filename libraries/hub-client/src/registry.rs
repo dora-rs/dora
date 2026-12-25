@@ -10,19 +10,23 @@
 //! transport **materializes a dora index catalog** under the user cache:
 //!
 //! ```text
-//! ~/.cache/dora/registry/<registry-key>/catalog/<ns>/<name>/<version>.yml
+//! ~/.cache/dora/registry/<registry-key>/snapshots/<ns>/<name>/<hash>/<ns>/<name>/<version>.yml
+//! ~/.cache/dora/registry/<registry-key>/pointers/<ns>/<name>.snapshot
 //! ```
 //!
-//! `IndexCatalog` then resolves/yanks/pins exactly as it does for git/path
-//! indexes. The cache is refreshed once per package per CLI invocation; with
-//! `--offline` it is used as-is and a cache miss is a hard error.
+//! Each refresh installs an immutable snapshot directory and atomically updates
+//! the pointer file, so concurrent readers keep reading their snapshot without
+//! seeing a renamed or deleted directory. `IndexCatalog` then resolves/yanks/
+//! pins exactly as it does for git/path indexes. The cache is refreshed once
+//! per package per CLI invocation; with `--offline` the latest pointer is used
+//! as-is and a cache miss is a hard error.
 
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use dora_core::manifest::NodeManifest;
@@ -132,7 +136,7 @@ pub struct RegistryClient {
     base: String,
     cache_root: PathBuf,
     offline: bool,
-    fetched: BTreeSet<(String, String)>,
+    fetched: BTreeMap<(String, String), PathBuf>,
     client: reqwest::blocking::Client,
 }
 
@@ -163,7 +167,7 @@ impl RegistryClient {
             base: normalized.as_str().trim_end_matches('/').to_string(),
             cache_root,
             offline,
-            fetched: BTreeSet::new(),
+            fetched: BTreeMap::new(),
             client,
         })
     }
@@ -172,46 +176,72 @@ impl RegistryClient {
         &self.base
     }
 
-    /// Materialize `namespace/name` and return the catalog root.
+    /// Materialize `namespace/name` and return an immutable snapshot catalog
+    /// root for this package.
     pub fn catalog_dir(&mut self, namespace: &str, name: &str) -> eyre::Result<PathBuf> {
-        self.ensure_package(namespace, name)?;
-        let root = self.cache_root.join("catalog");
-        fs::create_dir_all(&root)
-            .with_context(|| format!("failed to create `{}`", root.display()))?;
-        Ok(root)
+        self.ensure_package(namespace, name)
     }
 
-    fn ensure_package(&mut self, namespace: &str, name: &str) -> eyre::Result<()> {
+    fn ensure_package(&mut self, namespace: &str, name: &str) -> eyre::Result<PathBuf> {
         validate_component("namespace", namespace)?;
         validate_component("package name", name)?;
         let key = (namespace.to_string(), name.to_string());
-        if self.fetched.contains(&key) {
-            return Ok(());
+        if let Some(snapshot_root) = self.fetched.get(&key) {
+            return Ok(snapshot_root.clone());
         }
-        // Serialize refresh and offline reads per package. Without this, one
-        // process can see a removed package dir, a half-written version file,
-        // or a partial version set while another refreshes the cache.
+        // Serialize pointer updates and snapshot installs per package. Once
+        // installed, a snapshot directory is immutable and never moved or
+        // deleted out from under concurrent readers, so releasing this lock
+        // before `IndexCatalog::open`/`resolve` is safe across processes.
         let _cache_lock = lock_package_cache(&self.cache_root, namespace, name)?;
-        let package_dir = self.cache_root.join("catalog").join(namespace).join(name);
         if self.offline {
-            if !package_dir.is_dir() {
-                bail!(
-                    "`{namespace}/{name}` is not in the registry cache and `--offline` is set\n  \
-                     hint: run once with network access (registry: {})",
-                    self.base
-                );
-            }
-            self.fetched.insert(key);
-            return Ok(());
+            let snapshot_root = self.read_offline_snapshot(namespace, name)?;
+            self.fetched.insert(key, snapshot_root.clone());
+            return Ok(snapshot_root);
         }
 
-        self.fetch_package(namespace, name)
+        let snapshot_root = self
+            .fetch_package(namespace, name)
             .with_context(|| format!("failed to fetch `{namespace}/{name}` from {}", self.base))?;
-        self.fetched.insert(key);
-        Ok(())
+        self.fetched.insert(key, snapshot_root.clone());
+        Ok(snapshot_root)
     }
 
-    fn fetch_package(&mut self, namespace: &str, name: &str) -> eyre::Result<()> {
+    fn pointer_path(&self, namespace: &str, name: &str) -> PathBuf {
+        self.cache_root
+            .join("pointers")
+            .join(namespace)
+            .join(format!("{name}.snapshot"))
+    }
+
+    fn snapshot_root(&self, namespace: &str, name: &str, snapshot_id: &str) -> PathBuf {
+        self.cache_root
+            .join("snapshots")
+            .join(namespace)
+            .join(name)
+            .join(snapshot_id)
+    }
+
+    fn read_offline_snapshot(&self, namespace: &str, name: &str) -> eyre::Result<PathBuf> {
+        let pointer = self.pointer_path(namespace, name);
+        let snapshot_id = fs::read_to_string(&pointer)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit()));
+        if let Some(id) = snapshot_id {
+            let root = self.snapshot_root(namespace, name, &id);
+            if root.join(namespace).join(name).is_dir() {
+                return Ok(root);
+            }
+        }
+        bail!(
+            "`{namespace}/{name}` is not in the registry cache and `--offline` is set\n  \
+             hint: run once with network access (registry: {})",
+            self.base
+        );
+    }
+
+    fn fetch_package(&self, namespace: &str, name: &str) -> eyre::Result<PathBuf> {
         let url = self.sparse_index_url(namespace, name);
         let response = self
             .client
@@ -234,84 +264,129 @@ impl RegistryClient {
             format!("registry returned non-UTF-8 data for `{namespace}/{name}`")
         })?;
         let mut entries = Vec::new();
+        let mut first_error: Option<eyre::Report> = None;
         for (line_no, line) in body.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
-            let raw: SparseEntry = serde_json::from_str(line).with_context(|| {
-                format!(
-                    "invalid sparse-index line {} for `{namespace}/{name}`",
-                    line_no + 1
-                )
-            })?;
+            let raw: SparseEntry = match serde_json::from_str(line) {
+                Ok(raw) => raw,
+                Err(error) => {
+                    let err = eyre::Report::new(error).wrap_err(format!(
+                        "invalid sparse-index line {} for `{namespace}/{name}`",
+                        line_no + 1
+                    ));
+                    tracing::warn!(
+                        "skipping malformed sparse-index line {} for `{namespace}/{name}`: {}",
+                        line_no + 1,
+                        sanitize_registry_text(&format!("{err:#}"))
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    continue;
+                }
+            };
             if raw.namespace != namespace || raw.name != name {
-                bail!(
+                let err = eyre::eyre!(
                     "registry index entry for `{namespace}/{name}` declares `{}/{}` — \
                      refusing a mismatched entry",
-                    raw.namespace,
-                    raw.name
+                    sanitize_registry_text(&raw.namespace),
+                    sanitize_registry_text(&raw.name)
                 );
+                tracing::warn!("{err:#}");
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                continue;
             }
-            entries.push(raw.into_index_entry(namespace, name)?);
+            match raw.into_index_entry(namespace, name) {
+                Ok(entry) => entries.push(entry),
+                Err(err) => {
+                    tracing::warn!(
+                        "skipping invalid sparse-index entry at line {} for `{namespace}/{name}`: {}",
+                        line_no + 1,
+                        sanitize_registry_text(&format!("{err:#}"))
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
         }
         if entries.is_empty() {
+            if let Some(err) = first_error {
+                return Err(err);
+            }
             bail!("package `{namespace}/{name}` has no versions in the registry");
         }
 
-        let catalog_root = self.cache_root.join("catalog");
-        let package_dir = catalog_root.join(namespace).join(name);
-        fs::create_dir_all(&catalog_root)?;
-        // Build the new package view in a private staging directory, then swap
-        // it into place. The package lock in `ensure_package` makes concurrent
-        // readers/writers see a complete old or new view, never a partial one.
-        // Keep staging/locks outside `catalog/`: the index scanner treats every
-        // directory there as a namespace.
-        let staging = self
-            .cache_root
-            .join(format!(".{namespace}-{name}.{}.tmp", std::process::id()));
-        if staging.exists() {
-            fs::remove_dir_all(&staging)
-                .with_context(|| format!("failed to clear `{}`", staging.display()))?;
-        }
-        fs::create_dir_all(&staging)
-            .with_context(|| format!("failed to create `{}`", staging.display()))?;
-        for (version, entry) in entries {
-            let path = staging.join(format!("{version}.yml"));
-            let yaml = serde_yaml::to_string(&entry)
-                .with_context(|| format!("failed to serialize registry entry `{version}`"))?;
-            fs::write(&path, yaml)
-                .with_context(|| format!("failed to cache `{}`", path.display()))?;
-        }
-        let backup = self
-            .cache_root
-            .join(format!(".{namespace}-{name}.{}.old", std::process::id()));
-        if backup.exists() {
-            fs::remove_dir_all(&backup)
-                .with_context(|| format!("failed to clear `{}`", backup.display()))?;
-        }
-        if let Some(parent) = package_dir.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create `{}`", parent.display()))?;
-        }
-        if package_dir.exists() {
-            fs::rename(&package_dir, &backup).with_context(|| {
-                format!("failed to stage refresh of `{}`", package_dir.display())
-            })?;
-        }
-        if let Err(error) = fs::rename(&staging, &package_dir) {
-            // Restore the previous complete view if the final swap fails.
-            if backup.exists() {
-                let _ = fs::rename(&backup, &package_dir);
+        // Content-address the immutable snapshot directory by the response body.
+        // Because installed snapshots are never renamed or deleted while
+        // concurrent processes may be resolving from them, readers never race
+        // with a refresh on Unix or Windows.
+        let snapshot_id = &sha256_hex(body.as_bytes())[..16];
+        let snapshots_parent = self.cache_root.join("snapshots").join(namespace).join(name);
+        let snapshot_root = self.snapshot_root(namespace, name, snapshot_id);
+        let package_dir = snapshot_root.join(namespace).join(name);
+        if !package_dir.is_dir() {
+            fs::create_dir_all(&snapshots_parent)
+                .with_context(|| format!("failed to create `{}`", snapshots_parent.display()))?;
+            let staging = tempfile::Builder::new()
+                .prefix(&format!(".{snapshot_id}~"))
+                .tempdir_in(&snapshots_parent)
+                .with_context(|| {
+                    format!(
+                        "failed to create snapshot staging dir in `{}`",
+                        snapshots_parent.display()
+                    )
+                })?;
+            let staged_pkg = staging.path().join(namespace).join(name);
+            fs::create_dir_all(&staged_pkg)
+                .with_context(|| format!("failed to create `{}`", staged_pkg.display()))?;
+            for (version, entry) in entries {
+                let path = staged_pkg.join(format!("{version}.yml"));
+                let yaml = serde_yaml::to_string(&entry)
+                    .with_context(|| format!("failed to serialize registry entry `{version}`"))?;
+                fs::write(&path, yaml)
+                    .with_context(|| format!("failed to cache `{}`", path.display()))?;
             }
-            return Err(error)
-                .with_context(|| format!("failed to install `{}`", package_dir.display()));
+            let staging_path = staging.keep();
+            if let Err(error) = fs::rename(&staging_path, &snapshot_root) {
+                let _ = fs::remove_dir_all(&staging_path);
+                if !package_dir.is_dir() {
+                    return Err(error).with_context(|| {
+                        format!("failed to install `{}`", snapshot_root.display())
+                    });
+                }
+            }
         }
-        if backup.exists() {
-            fs::remove_dir_all(&backup)
-                .with_context(|| format!("failed to remove `{}`", backup.display()))?;
-        }
-        Ok(())
+
+        // Atomically update the offline pointer to this snapshot.
+        let pointer = self.pointer_path(namespace, name);
+        let pointer_parent = pointer
+            .parent()
+            .ok_or_else(|| eyre::eyre!("invalid pointer path `{}`", pointer.display()))?;
+        fs::create_dir_all(pointer_parent)
+            .with_context(|| format!("failed to create `{}`", pointer_parent.display()))?;
+        let mut pointer_tmp = tempfile::Builder::new()
+            .prefix(&format!(".{name}~"))
+            .tempfile_in(pointer_parent)
+            .with_context(|| {
+                format!(
+                    "failed to stage snapshot pointer in `{}`",
+                    pointer_parent.display()
+                )
+            })?;
+        std::io::Write::write_all(&mut pointer_tmp, format!("{snapshot_id}\n").as_bytes())
+            .with_context(|| format!("failed to write pointer `{}`", pointer.display()))?;
+        pointer_tmp
+            .persist(&pointer)
+            .map_err(|err| err.error)
+            .with_context(|| format!("failed to update pointer `{}`", pointer.display()))?;
+
+        Ok(snapshot_root)
     }
 
     fn sparse_index_url(&self, namespace: &str, name: &str) -> String {
@@ -332,11 +407,14 @@ impl RegistryClient {
                  configured index"
             );
         }
-        let mut request = self.client.get(format!("{}/api/v1/packages", self.base));
+        let mut url = Url::parse(&format!("{}/api/v1/packages", self.base))
+            .with_context(|| format!("invalid search URL for registry {}", self.base))?;
         if !query.trim().is_empty() {
-            request = request.query(&[("q", query.trim())]);
+            url.query_pairs_mut().append_pair("q", query.trim());
         }
-        let response = request
+        let response = self
+            .client
+            .get(url)
             .send()
             .with_context(|| format!("failed to reach registry {}", self.base))?;
         let value = json_response(response)?;
@@ -400,13 +478,15 @@ impl SparseEntry {
             .with_context(|| format!("invalid source for `{namespace}/{name}@{version}`"))?;
         let archive_sha256 = match self.cksum {
             Some(cksum) => {
-                if cksum.len() != 64 || !cksum.chars().all(|c| c.is_ascii_hexdigit()) {
-                    bail!(
-                        "registry returned a malformed archive checksum for \
-                         `{namespace}/{name}@{version}`"
+                if cksum.len() == 64 && cksum.chars().all(|c| c.is_ascii_hexdigit()) {
+                    Some(cksum.to_ascii_lowercase())
+                } else {
+                    tracing::warn!(
+                        "ignoring malformed archive checksum for `{namespace}/{name}@{version}`; \
+                         archive fallback disabled for this version"
                     );
+                    None
                 }
-                Some(cksum.to_ascii_lowercase())
             }
             None => None,
         };
@@ -579,10 +659,84 @@ fn json_response(response: reqwest::blocking::Response) -> eyre::Result<Value> {
 /// A source materialized from the registry's fallback archive.
 #[derive(Debug, Clone)]
 pub struct FallbackSource {
-    /// `file://` repository cloned by the build.
+    /// `file://` repository URL of the cached fallback repo.
     pub repo: String,
+    /// Local filesystem directory of the cached fallback git repo.
+    pub repo_dir: PathBuf,
     /// Commit created from the archive contents.
     pub commit_hash: String,
+}
+
+/// Clone/checkout a cached fallback repo into a short per-dataflow working
+/// directory `<dest_parent>/hub-fb/<16-hex-key>` so build outputs stay
+/// isolated per project while keeping paths short on Windows (avoiding
+/// `GitManager`'s deep `localhost/C_/Users/.../fallback/...` layout).
+pub fn materialize_fallback_checkout(
+    source_repo_dir: &Path,
+    commit_hash: &str,
+    dest_parent: &Path,
+    key_seed: &str,
+) -> eyre::Result<PathBuf> {
+    let key = &sha256_hex(format!("{key_seed}@{commit_hash}").as_bytes())[..16];
+    let fb_root = dest_parent.join("hub-fb");
+    fs::create_dir_all(&fb_root)
+        .with_context(|| format!("failed to create `{}`", fb_root.display()))?;
+    let target = fb_root.join(key);
+    if target.join(".git").is_dir()
+        && let Ok(head) = git(&target, &["rev-parse", "HEAD"])
+        && head == commit_hash
+    {
+        return Ok(target);
+    }
+
+    let staging = tempfile::Builder::new()
+        .prefix(&format!(".{key}~"))
+        .tempdir_in(&fb_root)
+        .with_context(|| format!("failed to create staging dir in `{}`", fb_root.display()))?;
+    let source_str = source_repo_dir.to_string_lossy();
+    let target_str = staging.path().to_string_lossy();
+    git(
+        &fb_root,
+        &[
+            "-c",
+            "core.hooksPath=",
+            "clone",
+            "--quiet",
+            "--no-tags",
+            "--",
+            &source_str,
+            &target_str,
+        ],
+    )
+    .with_context(|| {
+        format!(
+            "failed to clone verified fallback repo `{}`",
+            source_repo_dir.display()
+        )
+    })?;
+    git(
+        staging.path(),
+        &[
+            "-c",
+            "core.hooksPath=",
+            "checkout",
+            "--quiet",
+            "--detach",
+            commit_hash,
+        ],
+    )
+    .with_context(|| format!("failed to checkout fallback commit `{commit_hash}`"))?;
+
+    if target.exists() {
+        fs::remove_dir_all(&target)
+            .with_context(|| format!("failed to clear `{}`", target.display()))?;
+    }
+    let staging_path = staging.keep();
+    if let Err(error) = fs::rename(&staging_path, &target) {
+        let _ = fs::remove_dir_all(&staging_path);
+        return Err(error).with_context(|| format!("failed to install `{}`", target.display()));
+    }
+    Ok(target)
 }
 
 /// Fetch the registry's fallback archive for `hub_name@version` and turn it
@@ -658,6 +812,7 @@ impl RegistryClient {
                 let rev = git(&repo_dir, &["rev-parse", "HEAD"])?;
                 return Ok(Some(FallbackSource {
                     repo: file_url(&repo_dir)?,
+                    repo_dir,
                     commit_hash: rev,
                 }));
             }
@@ -773,6 +928,7 @@ impl RegistryClient {
 
         Ok(Some(FallbackSource {
             repo: file_url(&repo_dir)?,
+            repo_dir,
             commit_hash,
         }))
     }
@@ -1169,71 +1325,6 @@ fn is_unsafe_git_or_ntfs_component(name: &std::ffi::OsStr) -> bool {
     false
 }
 
-/// Cheap preflight used before building a hub node: is the hosting source
-/// reachable? A broken source triggers the registry archive fallback before
-/// the build pipeline tries (and fails) to clone it.
-pub fn source_available(repo: &str, commit: &str) -> bool {
-    if repo.contains(char::is_control) {
-        return false;
-    }
-    if repo.starts_with("file://") || repo.starts_with('/') {
-        let path = repo.strip_prefix("file://").unwrap_or(repo);
-        let mut command = git_command(Some(Path::new(path)));
-        command.args(["cat-file", "-e", &format!("{commit}^{{commit}}")]);
-        return git_status_with_timeout(command, Duration::from_secs(5));
-    }
-
-    // `git ls-remote` only advertises ref tips, and piping its 200 KB+ output
-    // while polling `try_wait()` deadlocks once the pipe buffer fills. Probe
-    // the pinned object itself in a scratch repository instead: `--depth 1`
-    // fetches the commit without touching the caller's clone cache, and
-    // quiet/null stdio keeps large output out of the timeout path.
-    let Ok(temp) = tempfile::TempDir::new() else {
-        return false;
-    };
-    let mut init = git_command(Some(temp.path()));
-    init.args(["init", "--quiet"]);
-    if !git_status_with_timeout(init, Duration::from_secs(5)) {
-        return false;
-    }
-    let mut fetch = git_command(Some(temp.path()));
-    fetch.args([
-        "fetch",
-        "--depth",
-        "1",
-        "--no-tags",
-        "--quiet",
-        "--",
-        repo,
-        commit,
-    ]);
-    git_status_with_timeout(fetch, Duration::from_secs(20))
-}
-
-fn git_status_with_timeout(mut command: std::process::Command, timeout: Duration) -> bool {
-    // No pipes: the source probe only needs the exit status, and a pipe would
-    // deadlock if the child wrote more than the OS buffer before exiting.
-    command.stdout(std::process::Stdio::null());
-    command.stderr(std::process::Stdio::null());
-    let Ok(mut child) = command.spawn() else {
-        return false;
-    };
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => {}
-            Err(_) => return false,
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1346,40 +1437,6 @@ mod tests {
         assert_eq!(resolved.version.to_string(), "0.1.0");
         assert_eq!(resolved.entry.manifest.entrypoint, "hello.py".to_string());
         server.join().unwrap();
-    }
-
-    #[test]
-    fn checks_local_source_availability() {
-        let dir = tempfile::tempdir().unwrap();
-        let run = |args: &[&str]| {
-            assert!(
-                git_command(Some(dir.path()))
-                    .args(args)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        };
-        run(&["init", "-q"]);
-        run(&["config", "user.email", "t@example.com"]);
-        run(&["config", "user.name", "t"]);
-        std::fs::write(dir.path().join("hello.py"), "print('hi')\n").unwrap();
-        run(&["add", "-A"]);
-        run(&["commit", "-q", "-m", "init"]);
-        let rev = String::from_utf8(
-            git_command(Some(dir.path()))
-                .args(["rev-parse", "HEAD"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap()
-        .trim()
-        .to_string();
-        let url = format!("file://{}", dir.path().display());
-        assert!(source_available(&url, &rev));
-        assert!(!source_available(&format!("{url}-missing"), &rev));
-        assert!(!source_available(&url, &"0".repeat(40)));
     }
 
     fn test_archive() -> Vec<u8> {
@@ -2003,5 +2060,205 @@ mod tests {
             prerelease_marker.is_file(),
             "marker temp file for prerelease `0.1.0-rc.1` must not be touched by `0.1.0` cleanup"
         );
+    }
+
+    #[test]
+    fn sparse_index_skips_bad_lines_and_degrades_malformed_cksum() {
+        use std::{io::Read, net::TcpListener, thread};
+
+        let valid_good = json!({
+            "name": "hello-world",
+            "namespace": "acme",
+            "vers": "0.1.0",
+            "manifest": {
+                "apiVersion": 1,
+                "namespace": "acme",
+                "name": "hello-world",
+                "runtime": "python",
+                "entrypoint": "hello.py"
+            },
+            "source": {
+                "kind": "git",
+                "git": "https://github.com/acme/hello-world.git",
+                "rev": "a".repeat(40)
+            },
+            "cksum": "not-a-valid-sha256",
+            "yanked": false
+        });
+        let wrong_ns = json!({
+            "name": "hello-world",
+            "namespace": "other",
+            "vers": "0.2.0",
+            "manifest": {
+                "apiVersion": 1,
+                "namespace": "other",
+                "name": "hello-world",
+                "runtime": "python",
+                "entrypoint": "hello.py"
+            },
+            "source": {
+                "kind": "git",
+                "git": "https://github.com/other/hello-world.git",
+                "rev": "b".repeat(40)
+            },
+            "yanked": false
+        });
+        let body = format!("{{not json}}\n{wrong_ns}\n{valid_good}\n");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let cache = tempfile::tempdir().unwrap();
+        let mut client = RegistryClient::with_base(
+            &format!("http://{address}"),
+            cache.path().to_path_buf(),
+            false,
+        )
+        .unwrap();
+        let dir = client.catalog_dir("acme", "hello-world").unwrap();
+        server.join().unwrap();
+
+        let catalog = crate::index::IndexCatalog::open(dir).unwrap();
+        let reference = crate::reference::PackageRef::parse("acme/hello-world@^0.1").unwrap();
+        let resolved = catalog.resolve(&reference).unwrap();
+        assert_eq!(resolved.version.to_string(), "0.1.0");
+        assert!(
+            resolved.entry.archive_sha256.is_none(),
+            "malformed cksum must degrade archive_sha256 to None rather than failing resolution"
+        );
+    }
+
+    #[test]
+    fn catalog_snapshots_stay_readable_across_refresh_and_offline() {
+        use std::{io::Read, net::TcpListener, thread};
+
+        let make_line = |vers: &str| {
+            json!({
+                "name": "hello-world",
+                "namespace": "acme",
+                "vers": vers,
+                "manifest": {
+                    "apiVersion": 1,
+                    "namespace": "acme",
+                    "name": "hello-world",
+                    "runtime": "python",
+                    "entrypoint": "hello.py"
+                },
+                "source": {
+                    "kind": "git",
+                    "git": "https://github.com/acme/hello-world.git",
+                    "rev": "a".repeat(40)
+                },
+                "yanked": false
+            })
+            .to_string()
+        };
+        let body_v1 = format!("{}\n", make_line("0.1.0"));
+        let body_v2 = format!("{}\n{}\n", make_line("0.1.0"), make_line("0.2.0"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for body in [body_v1, body_v2] {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        let cache = tempfile::tempdir().unwrap();
+        let base = format!("http://{address}");
+
+        // Client A fetches snapshot 1 (0.1.0 only) and holds its catalog path.
+        let mut client_a =
+            RegistryClient::with_base(&base, cache.path().to_path_buf(), false).unwrap();
+        let snapshot_a = client_a.catalog_dir("acme", "hello-world").unwrap();
+
+        // Client B refreshes the same package to snapshot 2 (0.1.0 + 0.2.0).
+        let mut client_b =
+            RegistryClient::with_base(&base, cache.path().to_path_buf(), false).unwrap();
+        let snapshot_b = client_b.catalog_dir("acme", "hello-world").unwrap();
+        server.join().unwrap();
+
+        assert_ne!(
+            snapshot_a, snapshot_b,
+            "distinct sparse-index bodies must install distinct immutable snapshots"
+        );
+
+        // Client A's earlier snapshot is untouched and still readable.
+        let catalog_a = crate::index::IndexCatalog::open(&snapshot_a).unwrap();
+        let req_any = crate::reference::PackageRef::parse("acme/hello-world@>=0.1").unwrap();
+        assert_eq!(
+            catalog_a.resolve(&req_any).unwrap().version.to_string(),
+            "0.1.0"
+        );
+
+        // An offline client reads the latest pointer (snapshot 2: 0.2.0).
+        let mut offline =
+            RegistryClient::with_base(&base, cache.path().to_path_buf(), true).unwrap();
+        let offline_dir = offline.catalog_dir("acme", "hello-world").unwrap();
+        assert_eq!(offline_dir, snapshot_b);
+        let catalog_off = crate::index::IndexCatalog::open(&offline_dir).unwrap();
+        assert_eq!(
+            catalog_off.resolve(&req_any).unwrap().version.to_string(),
+            "0.2.0"
+        );
+    }
+
+    #[test]
+    fn materialize_fallback_checkout_uses_short_path_and_reuses() {
+        let archive = test_archive();
+        let expected = sha256_hex(&archive);
+        let (base, server) = serve_archive_once(archive);
+        let cache = tempfile::tempdir().unwrap();
+        let client = RegistryClient::with_base(&base, cache.path().to_path_buf(), false).unwrap();
+        let fallback = client
+            .fallback_source("acme", "hello", "0.1.0", Some(&expected))
+            .unwrap()
+            .expect("fallback archive");
+        server.join().unwrap();
+
+        let work_root = tempfile::tempdir().unwrap();
+        let first = materialize_fallback_checkout(
+            &fallback.repo_dir,
+            &fallback.commit_hash,
+            work_root.path(),
+            "acme/hello@0.1.0",
+        )
+        .unwrap();
+        assert_eq!(
+            first.parent(),
+            Some(work_root.path().join("hub-fb").as_path())
+        );
+        assert_eq!(
+            fs::read_to_string(first.join("hello.py")).unwrap(),
+            "print('hi')\n"
+        );
+
+        let second = materialize_fallback_checkout(
+            &fallback.repo_dir,
+            &fallback.commit_hash,
+            work_root.path(),
+            "acme/hello@0.1.0",
+        )
+        .unwrap();
+        assert_eq!(first, second);
     }
 }
