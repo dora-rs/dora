@@ -66,6 +66,13 @@ fn doctor(args: Doctor) -> eyre::Result<()> {
     #[cfg(target_os = "linux")]
     check_shared_memory(&mut stdout)?;
 
+    // Locked-memory limit (Linux only). Zenoh mlocks every SHM segment into
+    // RAM in both the sender and receiver, so a finite `ulimit -l` can cause
+    // silent message loss when multiple senders or larger pools are active
+    // (dora-rs/dora#4749).
+    #[cfg(target_os = "linux")]
+    check_memlock_limit(&mut stdout)?;
+
     // `uv` availability. `dora build --uv` and the managed Python env flow
     // depend on the `uv` binary being on PATH. Pure Rust/C++ users do not
     // need it, so surface as WARN, not FAIL.
@@ -296,6 +303,157 @@ fn check_shared_memory(stdout: &mut termcolor::StandardStream) -> eyre::Result<(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitValue {
+    Unlimited,
+    Bytes(u64),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MemlockLimits {
+    soft: LimitValue,
+    hard: LimitValue,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum MemlockReport {
+    Pass(String),
+    Warn(String),
+}
+
+#[cfg(target_os = "linux")]
+fn parse_limit_value(token: &str) -> Option<LimitValue> {
+    if token == "unlimited" {
+        Some(LimitValue::Unlimited)
+    } else {
+        token.parse::<u64>().ok().map(LimitValue::Bytes)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_memlock_limits(proc_limits: &str) -> Option<MemlockLimits> {
+    for line in proc_limits.lines() {
+        let Some(rest) = line.strip_prefix("Max locked memory") else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let mut parts = rest.split_whitespace();
+        let soft = parse_limit_value(parts.next()?)?;
+        let hard = parse_limit_value(parts.next()?)?;
+        if let Some(units) = parts.next()
+            && units != "bytes"
+        {
+            return None;
+        }
+        return Some(MemlockLimits { soft, hard });
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn format_limit_bytes(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const KIB: u64 = 1024;
+    if bytes >= MIB && bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else if bytes >= KIB && bytes.is_multiple_of(KIB) {
+        format!("{} KiB", bytes / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn format_limit_value(value: LimitValue) -> String {
+    match value {
+        LimitValue::Unlimited => "unlimited".to_string(),
+        LimitValue::Bytes(bytes) => format_limit_bytes(bytes),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn has_cap_ipc_lock(proc_status: &str) -> bool {
+    const CAP_IPC_LOCK_BIT: u32 = 14;
+    for line in proc_status.lines() {
+        let Some(hex) = line.strip_prefix("CapEff:") else {
+            continue;
+        };
+        let Ok(mask) = u64::from_str_radix(hex.trim(), 16) else {
+            return false;
+        };
+        return (mask & (1u64 << CAP_IPC_LOCK_BIT)) != 0;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn evaluate_memlock_limits(limits: MemlockLimits) -> MemlockReport {
+    match limits.soft {
+        LimitValue::Unlimited => {
+            MemlockReport::Pass("Locked memory limit (this shell): unlimited".to_string())
+        }
+        LimitValue::Bytes(soft_bytes) => {
+            let soft_str = format_limit_bytes(soft_bytes);
+            let hard_str = format_limit_value(limits.hard);
+            let remediation = match limits.hard {
+                LimitValue::Unlimited => "raise it with `ulimit -l unlimited`",
+                LimitValue::Bytes(_) => {
+                    "raise the hard limit via /etc/security/limits.conf (`memlock unlimited`), \
+                     systemd `LimitMEMLOCK=infinity`, or Docker `--ulimit memlock=-1:-1`"
+                }
+            };
+            MemlockReport::Warn(format!(
+                "Locked memory limit (this shell): soft limit is {soft_str} (hard: {hard_str}) — \
+                 for `dora run` and nodes started from this shell, Zenoh shared memory mlocks \
+                 pools in every sender and receiver, so hitting this limit can silently drop \
+                 messages; {remediation} (see docs/realtime-tuning.md)"
+            ))
+        }
+    }
+}
+
+/// Check `RLIMIT_MEMLOCK` for this shell via `/proc/self/limits` (Linux only).
+///
+/// Zenoh locks every shared-memory segment into RAM in both the publisher and
+/// every subscriber. On systems with a small default `ulimit -l` (such as
+/// 8 MiB on Ubuntu 26.04), `mlock` can fail with `ENOMEM` and cause silent
+/// message loss during startup (dora-rs/dora#4749). If `CAP_IPC_LOCK` is
+/// effective in `/proc/self/status`, the kernel ignores `RLIMIT_MEMLOCK`.
+#[cfg(target_os = "linux")]
+fn check_memlock_limit(stdout: &mut termcolor::StandardStream) -> eyre::Result<()> {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+        && has_cap_ipc_lock(&status)
+    {
+        pass(
+            stdout,
+            "Locked memory limit (this shell): CAP_IPC_LOCK is set (RLIMIT_MEMLOCK ignored)",
+        )?;
+        return Ok(());
+    }
+    match std::fs::read_to_string("/proc/self/limits") {
+        Ok(contents) => match parse_memlock_limits(&contents) {
+            Some(limits) => match evaluate_memlock_limits(limits) {
+                MemlockReport::Pass(msg) => pass(stdout, &msg)?,
+                MemlockReport::Warn(msg) => warn(stdout, &msg)?,
+            },
+            None => warn(
+                stdout,
+                "Locked memory limit (this shell): could not parse Max locked memory from /proc/self/limits",
+            )?,
+        },
+        Err(e) => warn(
+            stdout,
+            &format!("Locked memory limit (this shell): could not read /proc/self/limits ({e})"),
+        )?,
+    }
+    Ok(())
+}
+
 /// Check that `uv` is on PATH.
 ///
 /// `dora build --uv` and the managed Python env flow (`<working-dir>/.dora/python-envs/<node-id>/`)
@@ -487,6 +645,113 @@ mod shm_tests {
         fs::create_dir(&shm).unwrap();
         fs::set_permissions(&shm, fs::Permissions::from_mode(0o1777)).unwrap();
         assert!(matches!(evaluate_shm(&shm), ShmState::Ok));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod memlock_tests {
+    use super::{
+        LimitValue, MemlockLimits, MemlockReport, evaluate_memlock_limits, has_cap_ipc_lock,
+        parse_memlock_limits,
+    };
+
+    const SAMPLE_LIMITS_FINITE: &str = "\
+Limit                     Soft Limit           Hard Limit           Units     
+Max cpu time              unlimited            unlimited            seconds   
+Max locked memory         8388608              8388608              bytes     
+Max open files            1024                 524288               files     
+";
+
+    const SAMPLE_LIMITS_UNLIMITED: &str = "\
+Limit                     Soft Limit           Hard Limit           Units     
+Max locked memory         unlimited            unlimited            bytes     
+";
+
+    #[test]
+    fn parses_finite_memlock_limits() {
+        assert_eq!(
+            parse_memlock_limits(SAMPLE_LIMITS_FINITE),
+            Some(MemlockLimits {
+                soft: LimitValue::Bytes(8 * 1024 * 1024),
+                hard: LimitValue::Bytes(8 * 1024 * 1024),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_unlimited_memlock_limits() {
+        assert_eq!(
+            parse_memlock_limits(SAMPLE_LIMITS_UNLIMITED),
+            Some(MemlockLimits {
+                soft: LimitValue::Unlimited,
+                hard: LimitValue::Unlimited,
+            })
+        );
+    }
+
+    #[test]
+    fn returns_none_when_entry_is_missing() {
+        assert_eq!(
+            parse_memlock_limits("Limit Soft Hard Units\nMax open files 1024 1024 files\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn warns_with_ulimit_hint_when_hard_limit_is_unlimited() {
+        let report = evaluate_memlock_limits(MemlockLimits {
+            soft: LimitValue::Bytes(8 * 1024 * 1024),
+            hard: LimitValue::Unlimited,
+        });
+        match report {
+            MemlockReport::Warn(msg) => {
+                assert!(msg.contains("this shell"), "{msg}");
+                assert!(msg.contains("8 MiB"), "{msg}");
+                assert!(msg.contains("hard: unlimited"), "{msg}");
+                assert!(msg.contains("ulimit -l unlimited"), "{msg}");
+            }
+            other => panic!("expected Warn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn warns_with_hard_limit_hint_when_hard_limit_is_finite() {
+        let report = evaluate_memlock_limits(MemlockLimits {
+            soft: LimitValue::Bytes(8 * 1024 * 1024),
+            hard: LimitValue::Bytes(8 * 1024 * 1024),
+        });
+        match report {
+            MemlockReport::Warn(msg) => {
+                assert!(msg.contains("this shell"), "{msg}");
+                assert!(msg.contains("8 MiB"), "{msg}");
+                assert!(msg.contains("hard: 8 MiB"), "{msg}");
+                assert!(!msg.contains("ulimit -l unlimited"), "{msg}");
+                assert!(msg.contains("LimitMEMLOCK=infinity"), "{msg}");
+            }
+            other => panic!("expected Warn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn passes_when_soft_limit_is_unlimited() {
+        assert_eq!(
+            evaluate_memlock_limits(MemlockLimits {
+                soft: LimitValue::Unlimited,
+                hard: LimitValue::Unlimited,
+            }),
+            MemlockReport::Pass("Locked memory limit (this shell): unlimited".to_string())
+        );
+    }
+
+    #[test]
+    fn detects_cap_ipc_lock_in_proc_status() {
+        assert!(has_cap_ipc_lock("Name:\tdora\nCapEff:\t0000000000004000\n"));
+        assert!(!has_cap_ipc_lock(
+            "Name:\tdora\nCapEff:\t0000000000000000\n"
+        ));
+        assert!(!has_cap_ipc_lock(
+            "Name:\tdora\nCapEff:\t0000000000800000\n"
+        ));
     }
 }
 
