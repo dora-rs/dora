@@ -402,6 +402,10 @@ impl fmt::Display for InputMapping {
     }
 }
 
+/// Longest interval a `dora/timer/...` input accepts: `u32::MAX` seconds
+/// (about 136 years). See the check in [`InputMapping::from_str`].
+const MAX_TIMER_INTERVAL: Duration = Duration::from_secs(u32::MAX as u64);
+
 impl FromStr for InputMapping {
     type Err = String;
 
@@ -475,6 +479,20 @@ impl FromStr for InputMapping {
                         return Err(format!(
                             "timer interval must be non-zero (`{unit}/{value}` \
                              produces a zero-length interval)"
+                        ));
+                    }
+                    // The timer task's `tokio::time::Interval` adds the period
+                    // to an `Instant` on every tick, which panics once the sum
+                    // overflows the platform's `Instant` (~`i64::MAX` seconds
+                    // on Linux) -- reachable with `secs/<huge u64>`. The panic
+                    // ends the timer task before its first tick, so the node
+                    // would silently never tick. Cap every unit at a bound far
+                    // below that limit and far above any useful period.
+                    if interval > MAX_TIMER_INTERVAL {
+                        return Err(format!(
+                            "timer interval `{unit}/{value}` is too long \
+                             (at most {} seconds, about 136 years)",
+                            MAX_TIMER_INTERVAL.as_secs()
                         ));
                     }
                     Self::Timer { interval }
@@ -1000,6 +1018,38 @@ mod tests {
         assert_eq!(
             Duration::try_from_secs_f64(1.0 / 1_000_000_000_000.0),
             Ok(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn parse_timer_rejects_interval_too_long_for_a_deadline() {
+        // `secs` takes any `u64`, but tokio's `Interval` adds the period to an
+        // `Instant` on every tick, and that addition panics once the sum
+        // leaves the platform's `Instant` range (~`i64::MAX` seconds on
+        // Linux). The panic killed the daemon's timer task before its first
+        // tick, so the node silently got no ticks at all.
+        for case in [
+            "dora/timer/secs/18446744073709551615",
+            "dora/timer/secs/9223372036854775807",
+            "dora/timer/secs/4294967296",
+            "dora/timer/millis/18446744073709551615",
+        ] {
+            let err = case.parse::<InputMapping>().unwrap_err();
+            assert!(
+                err.contains("too long"),
+                "`{case}` should be rejected as too long, got: {err}"
+            );
+        }
+        // The longest accepted interval still leaves room for the tick
+        // arithmetic, and parses.
+        let longest = format!("dora/timer/secs/{}", u32::MAX);
+        let InputMapping::Timer { interval } = longest.parse::<InputMapping>().unwrap() else {
+            panic!("`{longest}` should parse as a timer");
+        };
+        assert!(
+            std::time::Instant::now()
+                .checked_add(interval * 4)
+                .is_some()
         );
     }
 
