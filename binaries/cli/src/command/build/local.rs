@@ -74,6 +74,10 @@ async fn build_dataflow(
 
     let mut git_manager = GitManager::default();
     let prev_git_sources = &dataflow_session.git_sources;
+    // Reuse already-materialized fallback dirs when multiple nodes in the same
+    // dataflow share a hub package whose primary hosting source failed.
+    let mut fallback_dirs: BTreeMap<(String, String, String, String, String), PathBuf> =
+        BTreeMap::new();
 
     let mut tasks = Vec::new();
 
@@ -109,38 +113,52 @@ async fn build_dataflow(
             && let Some(hub) = source.hub.as_ref()
             && let Some(expected_archive_sha256) = hub_archive_sha256.get(&node_id).cloned()
         {
-            let hub_name = hub.name.clone();
-            let hub_version = hub.version.clone();
-            let mut prepare_logger = LocalBuildLogger {
-                node_id: node_id.clone(),
-            };
-            match prepare_hub_source_or_fallback(
-                dataflow_session.session_id,
-                &node_id,
-                source,
-                prev_git.take(),
-                &git_clone_root,
-                &mut git_manager,
-                &mut prepare_logger,
-                move || {
-                    registry_fallback_source(
-                        &hub_name,
-                        &hub_version,
-                        Some(&expected_archive_sha256),
-                        false,
-                    )
-                },
-            )
-            .await?
-            {
-                PreparedHubSource::PrimaryReady => {
-                    // `clone_dir` is already checked out on disk; `build_node`
-                    // will reuse it directly with no network access and still
-                    // apply `subdir` validation/confinement.
-                }
-                PreparedHubSource::FallbackDir(short_dir) => {
-                    node_builder.base_working_dir = short_dir;
-                    git_source = None;
+            let fallback_key = (
+                source.repo.clone(),
+                source.commit_hash.clone(),
+                hub.name.clone(),
+                hub.version.clone(),
+                expected_archive_sha256.clone(),
+            );
+            if let Some(short_dir) = fallback_dirs.get(&fallback_key) {
+                node_builder.base_working_dir = short_dir.clone();
+                git_source = None;
+                prev_git = None;
+            } else {
+                let hub_name = hub.name.clone();
+                let hub_version = hub.version.clone();
+                let mut prepare_logger = LocalBuildLogger {
+                    node_id: node_id.clone(),
+                };
+                match prepare_hub_source_or_fallback(
+                    dataflow_session.session_id,
+                    &node_id,
+                    source,
+                    prev_git.take(),
+                    &git_clone_root,
+                    &mut git_manager,
+                    &mut prepare_logger,
+                    move || {
+                        registry_fallback_source(
+                            &hub_name,
+                            &hub_version,
+                            Some(&expected_archive_sha256),
+                            false,
+                        )
+                    },
+                )
+                .await?
+                {
+                    PreparedHubSource::PrimaryReady => {
+                        // `clone_dir` is already checked out on disk; `build_node`
+                        // will reuse it directly with no network access and still
+                        // apply `subdir` validation/confinement.
+                    }
+                    PreparedHubSource::FallbackDir(short_dir) => {
+                        fallback_dirs.insert(fallback_key, short_dir.clone());
+                        node_builder.base_working_dir = short_dir;
+                        git_source = None;
+                    }
                 }
             }
         }
@@ -242,7 +260,17 @@ where
         git_clone_root,
     ) {
         Ok(git_folder) => match git_folder.prepare(logger).await {
-            Ok(_) => return Ok(PreparedHubSource::PrimaryReady),
+            // `GitManager::choose_clone_dir` records `clone_dir` in the
+            // session's `planned_clone_dirs` before `prepare()` runs. If an
+            // earlier node's clone failed, a second node for the same source
+            // takes the `Reuse` arm and gets back the non-existent path as
+            // `Ok`. Verify the directory actually exists before treating the
+            // primary checkout as ready.
+            Ok(dir) if dir.is_dir() => return Ok(PreparedHubSource::PrimaryReady),
+            Ok(dir) => eyre::eyre!(
+                "primary git clone directory `{}` is missing after prepare",
+                dir.display()
+            ),
             Err(err) => err,
         },
         Err(err) => err,
@@ -539,5 +567,67 @@ mod fallback_tests {
             format!("{err:?}").contains("failed to build node `hub-node`"),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn duplicate_hub_source_falls_back_for_both_nodes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fallback_repo = tmp.path().join("cached-fallback");
+        std::fs::create_dir_all(&fallback_repo).unwrap();
+        let fb_commit = init_local_git_repo(&fallback_repo, "node.py", "print('fallback')\n");
+
+        let missing_repo = tmp.path().join("missing-primary");
+        let source = GitSource {
+            repo: file_repo_url(&missing_repo),
+            commit_hash: "c".repeat(40),
+            subdir: None,
+            hub: Some(dora_message::common::HubProvenance {
+                name: "acme/node".into(),
+                version: "1.0.0".into(),
+                manifest_digest: None,
+            }),
+        };
+        let session_id = SessionId::generate();
+        let clone_root = tmp.path().join("flow").join("git");
+        let mut git_manager = GitManager::default();
+        let fb_repo_url = file_repo_url(&fallback_repo);
+
+        let mut dirs = Vec::new();
+        for id in ["hub-node-a", "hub-node-b"] {
+            let node_id: NodeId = id.parse().unwrap();
+            let mut logger = LocalBuildLogger {
+                node_id: node_id.clone(),
+            };
+            let url = fb_repo_url.clone();
+            let repo_dir = fallback_repo.clone();
+            let commit = fb_commit.clone();
+            let result = prepare_hub_source_or_fallback(
+                session_id,
+                &node_id,
+                &source,
+                None,
+                &clone_root,
+                &mut git_manager,
+                &mut logger,
+                move || {
+                    Ok(Some(FallbackSource {
+                        repo: url,
+                        repo_dir,
+                        commit_hash: commit,
+                    }))
+                },
+            )
+            .await
+            .unwrap();
+            let PreparedHubSource::FallbackDir(work_dir) = result else {
+                panic!("node `{id}` should fall back, got {result:?}");
+            };
+            assert_eq!(
+                std::fs::read_to_string(work_dir.join("node.py")).unwrap(),
+                "print('fallback')\n"
+            );
+            dirs.push(work_dir);
+        }
+        assert_eq!(dirs[0], dirs[1]);
     }
 }
