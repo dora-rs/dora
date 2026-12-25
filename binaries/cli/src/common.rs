@@ -9,9 +9,11 @@ use dora_core::{
 };
 use dora_download::download_file;
 use dora_message::{
+    MAX_CONTROL_MESSAGE_BYTES,
     cli_to_coordinator::ControlRequest,
     coordinator_to_cli::{ControlRequestReply, DataflowList, DataflowResult},
     descriptor::Deploy,
+    ws_protocol::WsRequest,
 };
 use eyre::{Context, bail};
 use std::{
@@ -88,6 +90,46 @@ pub(crate) fn request_carries_node_config(request: &ControlRequest) -> bool {
     }
 }
 
+/// Fail before sending a control request the coordinator will not read.
+///
+/// The coordinator closes the socket on a message larger than
+/// [`MAX_CONTROL_MESSAGE_BYTES`], which reaches the user as a bare connection
+/// error.
+fn check_request_size(request: &ControlRequest, encoded: &[u8]) -> eyre::Result<()> {
+    // `WsSession::request` sends `encoded` as the `params` of a `WsRequest`.
+    let envelope = serde_json::to_vec(&WsRequest {
+        id: Uuid::nil(),
+        method: "control".into(),
+        params: serde_json::Value::Null,
+    })?;
+    let size = envelope.len() - "null".len() + encoded.len();
+    if size <= MAX_CONTROL_MESSAGE_BYTES {
+        return Ok(());
+    }
+
+    let mut configs: Vec<_> = match request {
+        ControlRequest::Build { dataflow, .. } | ControlRequest::Start { dataflow, .. } => dataflow
+            .user_configs_yaml()?
+            .into_iter()
+            .map(|(id, yaml)| (id, yaml.len()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    configs.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+    let total: usize = configs.iter().map(|(_, size)| size).sum();
+    let largest: String = configs
+        .iter()
+        .take(3)
+        .map(|(id, size)| format!(", `{id}`: {size}"))
+        .collect();
+    bail!(
+        "the request is {size} bytes, but the coordinator accepts at most \
+         {MAX_CONTROL_MESSAGE_BYTES}. Per-node `config:` blocks account for {total} bytes \
+         of YAML{largest}. Large `config:` or `env:` values can be stored in files and \
+         passed by path"
+    )
+}
+
 /// Send a control request and deserialize the reply.
 ///
 /// Returns `Err` if the coordinator replies with
@@ -105,6 +147,7 @@ pub(crate) fn send_control_request(
     }
     let request_bytes = serde_json::to_vec(&request.to_wire_value()?)
         .wrap_err("failed to serialize control request")?;
+    check_request_size(request, &request_bytes)?;
     let reply_raw = session
         .request(&request_bytes)
         .wrap_err("failed to send control request")?;
@@ -789,5 +832,115 @@ mod coordinator_rejected_tests {
             format!("{err:#}").contains("does not support per-node `config:` delivery"),
             "{err:#}"
         );
+    }
+}
+
+#[cfg(test)]
+mod request_size_tests {
+    use super::{
+        MAX_CONTROL_MESSAGE_BYTES, WsRequest, check_request_size, connect_to_coordinator,
+        send_control_request,
+    };
+    use dora_message::{
+        SessionId,
+        cli_to_coordinator::ControlRequest,
+        descriptor::{Descriptor, Node, NodeUserConfig},
+    };
+    use uuid::Uuid;
+
+    fn start(nodes: Vec<Node>) -> ControlRequest {
+        ControlRequest::Start {
+            build_id: None,
+            session_id: SessionId::generate(),
+            dataflow: Descriptor::new(nodes),
+            name: None,
+            local_working_dir: None,
+            uv: false,
+            write_events_to: None,
+        }
+    }
+
+    #[test]
+    fn an_oversized_request_names_the_largest_configs() {
+        // Every one of these nodes is within the per-node `config:` limit.
+        let blob = "x".repeat(60 * 1024);
+        let nodes = (0..20).map(|index| {
+            let mut node = Node::new(format!("node_{index}").parse().unwrap());
+            node.config = Some(NodeUserConfig::from_yaml_text(&format!("blob: {blob}")).unwrap());
+            node
+        });
+        let request = start(nodes.collect());
+        let encoded = serde_json::to_vec(&request.to_wire_value().unwrap()).unwrap();
+
+        let err = check_request_size(&request, &encoded)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&MAX_CONTROL_MESSAGE_BYTES.to_string()) && err.contains("`node_"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_limit_applies_to_the_whole_websocket_message() {
+        let message_len = |params: &str| {
+            let message = WsRequest {
+                id: Uuid::new_v4(),
+                method: "control".into(),
+                params: serde_json::from_str(params).unwrap(),
+            };
+            serde_json::to_string(&message).unwrap().len()
+        };
+        let fill = MAX_CONTROL_MESSAGE_BYTES - message_len("\"\"");
+        let largest = format!("\"{}\"", "x".repeat(fill));
+        assert_eq!(message_len(&largest), MAX_CONTROL_MESSAGE_BYTES);
+
+        let request = start(Vec::new());
+        check_request_size(&request, largest.as_bytes()).unwrap();
+        let too_large = format!("\"{}\"", "x".repeat(fill + 1));
+        assert!(check_request_size(&request, too_large.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn send_control_request_refuses_an_oversized_request() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        // Accepts every request, so only the CLI's own check can fail.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let req: WsRequest = serde_json::from_str(&text).unwrap();
+                    let result = if req.params.get("Hello").is_some() {
+                        serde_json::json!({ "HelloOk": { "dora_version": "1.2.0" } })
+                    } else {
+                        serde_json::json!({ "DaemonConnected": true })
+                    };
+                    let reply = serde_json::json!({ "id": req.id, "result": result });
+                    ws.send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            });
+        });
+        let session = connect_to_coordinator(addr).unwrap();
+
+        // No `config:` here: the limit holds whatever filled the request.
+        let mut node = Node::new("node".parse().unwrap());
+        node.args = Some("x".repeat(MAX_CONTROL_MESSAGE_BYTES));
+        let err = send_control_request(&session, &start(vec![node])).unwrap_err();
+        assert!(err.to_string().contains("accepts at most"), "{err:#}");
+
+        send_control_request(&session, &start(Vec::new())).unwrap();
     }
 }

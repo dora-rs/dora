@@ -5,6 +5,7 @@ use crate::{
 };
 
 use dora_message::{
+    MAX_CONTROL_MESSAGE_BYTES,
     config::{Input, InputMapping, LogSubscriptionFilter, UserInputMapping, parse_byte_count},
     descriptor::{CoreNodeKind, DYNAMIC_SOURCE, OperatorSource, ResolvedNode, SHELL_SOURCE},
     id::{DataId, NodeId, OperatorId},
@@ -61,13 +62,17 @@ fn check_wiring_resolved(nodes: &BTreeMap<NodeId, ResolvedNode>) -> eyre::Result
 /// timing fields, input/output wiring, and log-output configuration.
 ///
 /// This is the subset of [`check_dataflow`] that `dora validate` can run
-/// before any build has happened. [`check_dataflow`] runs it as its first
-/// step and adds source-path existence and Python runtime checks on top.
+/// before any build has happened. [`check_dataflow`] runs the same checks
+/// first, except for the total `config:` size, and adds source-path existence
+/// and Python runtime checks on top.
 pub fn check_dataflow_static(dataflow: &Descriptor) -> eyre::Result<()> {
     // validate ROS2 bridge configs before resolution
     validate_ros2_configs(dataflow)?;
 
     let nodes = dataflow.resolve_aliases_and_set_defaults()?;
+    // Only here: `dora run` goes through `check_dataflow` and the coordinator's
+    // recovery through resolution, and neither sends a control message.
+    check_total_user_config_size(&nodes)?;
     check_dataflow_static_resolved(dataflow, &nodes)
 }
 
@@ -276,6 +281,54 @@ pub fn check_node_timing(node: &ResolvedNode) -> eyre::Result<()> {
 /// rest of the node's startup envelope and YAML quoting overhead, and fails
 /// fast with a clear message naming the node instead of `E2BIG` at spawn time.
 pub const MAX_NODE_USER_CONFIG_BYTES: usize = 64 * 1024;
+
+/// Maximum total size (in bytes) of every node's `config:` block in one
+/// dataflow, as the JSON strings that carry their YAML to the coordinator.
+///
+/// `dora build` and `dora start` send all of them in a single control message,
+/// so blocks that each pass [`MAX_NODE_USER_CONFIG_BYTES`] can still exceed
+/// [`MAX_CONTROL_MESSAGE_BYTES`] together. 64 KiB are held back for the rest of
+/// the request; the CLI checks the real size before it sends one.
+const MAX_TOTAL_USER_CONFIG_BYTES: usize = MAX_CONTROL_MESSAGE_BYTES - 64 * 1024;
+
+/// Reject a dataflow whose `config:` blocks together take more than
+/// [`MAX_TOTAL_USER_CONFIG_BYTES`].
+fn check_total_user_config_size(nodes: &BTreeMap<NodeId, ResolvedNode>) -> eyre::Result<()> {
+    let mut sizes = Vec::new();
+    for node in nodes.values() {
+        let Some(config) = &node.config else {
+            continue;
+        };
+        let yaml = config.to_yaml_text().with_context(|| {
+            format!(
+                "node `{}` has a `config:` block that could not be serialized to YAML",
+                node.id
+            )
+        })?;
+        // JSON escaping doubles every newline, quote and backslash.
+        sizes.push((&node.id, serde_json::to_string(&yaml)?.len()));
+    }
+
+    let total: usize = sizes.iter().map(|(_, size)| size).sum();
+    if total > MAX_TOTAL_USER_CONFIG_BYTES {
+        sizes.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+        let largest = sizes
+            .iter()
+            .take(3)
+            .map(|(id, size)| format!("`{id}` ({size} bytes)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "the `config:` blocks of this dataflow total {total} bytes across {} nodes, \
+             exceeding the {MAX_TOTAL_USER_CONFIG_BYTES}-byte limit: `dora build` and \
+             `dora start` send them to the coordinator in one message of at most \
+             {MAX_CONTROL_MESSAGE_BYTES} bytes. Largest: {largest}. Store large \
+             configurations in files and pass their paths instead",
+            sizes.len()
+        );
+    }
+    Ok(())
+}
 
 /// Reject a node whose `config:` block serializes to more than
 /// [`MAX_NODE_USER_CONFIG_BYTES`] bytes of YAML.
@@ -1718,6 +1771,59 @@ nodes:
             validate_err.contains("huge_node") && validate_err.contains("config:"),
             "validate error should name node and config limit: {validate_err}"
         );
+    }
+
+    /// `nodes` dynamic nodes, each with a `config:` of `len` times `fill`.
+    fn dataflow_with_configs(nodes: usize, fill: &str, len: usize) -> Descriptor {
+        let blob = fill.repeat(len);
+        let mut yaml = String::from("nodes:\n");
+        for index in 0..nodes {
+            yaml.push_str(&format!(
+                "  - id: node_{index}\n    path: dynamic\n    config:\n      blob: '{blob}'\n"
+            ));
+        }
+        serde_yaml::from_str(&yaml).unwrap()
+    }
+
+    #[test]
+    fn configs_that_only_fit_one_by_one_are_rejected_together() {
+        let dataflow = dataflow_with_configs(20, "x", 60 * 1024);
+
+        let err = check_dataflow_static(&dataflow).unwrap_err().to_string();
+        assert!(
+            err.contains(&MAX_TOTAL_USER_CONFIG_BYTES.to_string()) && err.contains("`node_"),
+            "error should name the limit and the largest nodes: {err}"
+        );
+
+        // `dora run` sends no control message, so it must keep accepting this.
+        check_dataflow(&dataflow, Path::new(".")).unwrap();
+    }
+
+    #[test]
+    fn total_config_size_counts_json_escaping() {
+        // 600 KiB of YAML, but every quote takes two bytes on the wire.
+        let dataflow = dataflow_with_configs(10, "\"", 60 * 1024);
+        assert!(check_dataflow_static(&dataflow).is_err());
+    }
+
+    #[test]
+    fn configs_just_under_the_total_limit_fit_in_one_control_message() {
+        use dora_message::{SessionId, cli_to_coordinator::ControlRequest};
+
+        let dataflow = dataflow_with_configs(15, "x", 63 * 1024);
+        check_dataflow_static(&dataflow).unwrap();
+
+        let request = ControlRequest::Start {
+            build_id: None,
+            session_id: SessionId::generate(),
+            dataflow,
+            name: None,
+            local_working_dir: None,
+            uv: false,
+            write_events_to: None,
+        };
+        let encoded = serde_json::to_vec(&request.to_wire_value().unwrap()).unwrap();
+        assert!(encoded.len() < MAX_CONTROL_MESSAGE_BYTES);
     }
 
     fn custom_node() -> dora_message::descriptor::CustomNode {
