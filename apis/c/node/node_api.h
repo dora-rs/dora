@@ -89,9 +89,9 @@ enum DoraEventType read_dora_event_type(void *dora_event);
  * other concurrent calls.
  * `dora_event` may be NULL (see read_dora_event_type); `out_ptr` and
  * `out_len` must be non-NULL, aligned and writable, and are written on every
- * call. For an input event, `*out_ptr` / `*out_len` receive the input id
- * (valid UTF-8, not NUL-terminated), borrowed from the event until
- * free_dora_event. For a NULL event or any other event they receive
+ * call. For an Input or InputClosed event, `*out_ptr` / `*out_len` receive
+ * the input id (valid UTF-8, not NUL-terminated), borrowed from the event
+ * until free_dora_event. For a NULL event or any other event they receive
  * NULL / 0. */
 void read_dora_input_id(void *dora_event, char **out_ptr, size_t *out_len);
 

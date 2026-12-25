@@ -42,7 +42,12 @@ int main()
         }
         else if (ty == DoraEventType_InputClosed)
         {
-            printf("[c sink] received InputClosed event\n");
+            char *id;
+            size_t id_len;
+            read_dora_input_id(event, &id, &id_len);
+            printf("[c sink] received InputClosed event for `");
+            fwrite(id, id_len, 1, stdout);
+            printf("`\n");
         }
         else if (ty == DoraEventType_Stop)
         {
