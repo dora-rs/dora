@@ -36,7 +36,8 @@
 //! with `--nocapture` to see the report:
 //!
 //! ```text
-//! cargo test -p dora-examples --test topic-relay-stress-e2e -- --ignored --nocapture
+//! cargo test -p dora-examples --test topic-relay-stress-e2e -- \
+//!     --ignored --nocapture control_plane_under_topic_relay_load
 //! ```
 //!
 //! The load can be tuned through environment variables (defaults in
@@ -58,10 +59,11 @@
 //! byte in it.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -72,9 +74,13 @@ use dora_message::{cli_to_coordinator::ControlRequest, coordinator_to_cli::Contr
 
 static BUILD: Once = Once::new();
 
-/// A control request left unanswered this long fails the test: the control
-/// plane is not slow but stuck.
+/// A control request left unanswered this long, or a `dora start` or `dora
+/// stop` that takes longer, fails the test: the control plane is not slow but
+/// stuck.
 const MAX_CONTROL_REPLY: Duration = Duration::from_secs(30);
+/// How long the teardown waits for `dora destroy` before it kills the
+/// coordinator and daemons itself.
+const MAX_DESTROY: Duration = Duration::from_secs(10);
 /// Pause between two samples of the control plane.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 /// Time for the dataflow, or the subscribers, to settle before sampling.
@@ -158,6 +164,27 @@ fn wait_until(mut f: impl FnMut() -> bool, timeout: Duration) -> bool {
     false
 }
 
+/// Wait for `child` to exit, or kill it after `timeout` and return `None`.
+///
+/// The `dora` CLI waits for the coordinator's replies without a timeout, so
+/// the test waits for every `dora` command through here: a stuck coordinator
+/// must fail the test rather than hang it. The short poll keeps the `dora stop`
+/// timing exact to about a millisecond.
+fn wait_within(child: &mut Child, timeout: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn request(session: &WsSession, request: &ControlRequest) -> eyre::Result<ControlRequestReply> {
     let data = serde_json::to_vec(request)?;
     Ok(serde_json::from_slice(&session.request(&data)?)?)
@@ -186,6 +213,31 @@ impl Deployment {
         let mut command = Command::new(&self.dora);
         command.env("DORA_TOPIC_DIRECT", "off");
         command
+    }
+
+    /// Run `dora <subcommand> <args>` against the coordinator, with its stderr
+    /// in `log`. Fails the test if the command fails, or is still running after
+    /// [`MAX_CONTROL_REPLY`].
+    fn run(&self, log: &Path, subcommand: &str, args: &[&OsStr]) {
+        let stderr = std::fs::File::create(log).expect("create dora log");
+        let status = self
+            .dora()
+            .arg(subcommand)
+            .args(args)
+            .arg("--coordinator-port")
+            .arg(self.coordinator_port())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .and_then(|mut child| wait_within(&mut child, MAX_CONTROL_REPLY))
+            .unwrap_or_else(|e| panic!("failed to run dora {subcommand}: {e}"));
+        let problem = match status {
+            Some(status) if status.success() => return,
+            Some(status) => format!("failed ({status})"),
+            None => format!("did not finish within {}s", MAX_CONTROL_REPLY.as_secs()),
+        };
+        let stderr = std::fs::read_to_string(log).unwrap_or_default();
+        self.fail(format!("dora {subcommand} {problem}: {stderr}"));
     }
 
     fn coordinator_port(&self) -> String {
@@ -264,17 +316,20 @@ fn count_before(line: &str, prefix: &str, suffix: &str) -> Option<u64> {
     head.rsplit_once(prefix)?.1.trim().parse().ok()
 }
 
-/// `destroy` first, so the daemons stop their own nodes; killing the daemons
-/// outright would leave those behind.
+/// `destroy` first, so the daemons stop their own nodes. With `--force`, as a
+/// failure usually leaves the dataflow running, and `destroy` refuses then. If
+/// it doesn't finish, as with a stuck coordinator, killing the daemons is what
+/// ends the nodes: a source exits once its daemon's connection closes.
 impl Drop for Deployment {
     fn drop(&mut self) {
-        let _ = Command::new(&self.dora)
-            .arg("destroy")
-            .arg("--coordinator-port")
-            .arg(self.coordinator_port.to_string())
+        let _ = self
+            .dora()
+            .args(["destroy", "--force", "--coordinator-port"])
+            .arg(self.coordinator_port())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .spawn()
+            .and_then(|mut child| wait_within(&mut child, MAX_DESTROY));
         for child in &mut self.children {
             let _ = child.kill();
             let _ = child.wait();
@@ -348,17 +403,23 @@ fn deploy(tmp: &Path, daemons: usize) -> Deployment {
     }
 
     let addr = deployment.coordinator_addr();
-    let registered = || -> eyre::Result<usize> {
+    let registered = move || -> eyre::Result<usize> {
         let session = WsSession::connect(addr)?;
         match request(&session, &ControlRequest::ConnectedMachines)? {
             ControlRequestReply::ConnectedDaemons(daemons) => Ok(daemons.len()),
             other => eyre::bail!("unexpected reply to ConnectedMachines: {other:?}"),
         }
     };
-    if !wait_until(
-        || registered().is_ok_and(|n| n >= daemons),
-        Duration::from_secs(30),
-    ) {
+    // On its own thread, like the sampler, as a request may never return. The
+    // channel closes without a message if the daemons don't register in time.
+    let timeout = Duration::from_secs(30);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        if wait_until(|| registered().is_ok_and(|n| n >= daemons), timeout) {
+            let _ = tx.send(());
+        }
+    });
+    if rx.recv_timeout(timeout).is_err() {
         deployment.fail(format!("{daemons} daemons did not register within 30s"));
     }
     deployment
@@ -713,23 +774,16 @@ fn run_phase(
 ) -> Phase {
     let dataflow = tmp.join("dataflow.yml");
     let dataflow_name = format!("relay-stress-{name}");
-    let start = deployment
-        .dora()
-        .arg("start")
-        .arg(&dataflow)
-        .arg("--name")
-        .arg(&dataflow_name)
-        .arg("--detach")
-        .arg("--coordinator-port")
-        .arg(deployment.coordinator_port())
-        .output()
-        .expect("failed to run dora start");
-    if !start.status.success() {
-        deployment.fail(format!(
-            "dora start failed: {}",
-            String::from_utf8_lossy(&start.stderr)
-        ));
-    }
+    deployment.run(
+        &tmp.join(format!("start-{name}.log")),
+        "start",
+        &[
+            dataflow.as_ref(),
+            "--name".as_ref(),
+            dataflow_name.as_ref(),
+            "--detach".as_ref(),
+        ],
+    );
     std::thread::sleep(WARMUP);
 
     // Long enough to cover its own warm-up, the sampling, and the stop.
@@ -771,23 +825,14 @@ fn run_phase(
     // its stop under load too.
     let stop_requested = SystemTime::now();
     let started = Instant::now();
-    let stop = deployment
-        .dora()
-        .arg("stop")
-        .arg(&dataflow_name)
-        .arg("--coordinator-port")
-        .arg(deployment.coordinator_port())
-        .output()
-        .expect("failed to run dora stop");
+    deployment.run(
+        &tmp.join(format!("stop-{name}.log")),
+        "stop",
+        &[dataflow_name.as_ref()],
+    );
     let stop_time = started.elapsed();
     let sent = sent_between(tmp, deployment.daemons, subscribed, SystemTime::now());
     let sent_before_stop = sent_between(tmp, deployment.daemons, subscribed, stop_requested);
-    if !stop.status.success() {
-        deployment.fail(format!(
-            "dora stop failed: {}",
-            String::from_utf8_lossy(&stop.stderr)
-        ));
-    }
 
     if subscribers > 0 && stop_time > STOP_MARGIN {
         println!(
@@ -801,7 +846,14 @@ fn run_phase(
     let mut client_dropped = Vec::with_capacity(subscribers);
     while !hz.0.is_empty() {
         // Out of the guard one at a time, so a failure still reaps the rest.
-        let (child, log) = hz.0.remove(0);
+        let (mut child, log) = hz.0.remove(0);
+        // Its `--duration` only starts once the coordinator has let it subscribe.
+        let timeout = Duration::from_secs(hz_secs) + MAX_CONTROL_REPLY;
+        let exited = wait_within(&mut child, timeout).expect("failed to wait for dora topic hz");
+        if exited.is_none() {
+            let stderr = std::fs::read_to_string(log).unwrap_or_default();
+            deployment.fail(format!("dora topic hz did not finish: {stderr}"));
+        }
         let output = child
             .wait_with_output()
             .expect("failed to wait for dora topic hz");
@@ -1004,6 +1056,29 @@ fn control_plane_under_topic_relay_load() {
     if let Ok(path) = std::env::var("DORA_STRESS_REPORT") {
         std::fs::write(&path, &report).expect("write DORA_STRESS_REPORT");
     }
+}
+
+/// A failing test must end even if the coordinator is what is stuck.
+#[test]
+#[ignore = "needs a dora build, run explicitly with --ignored"]
+fn teardown_ends_although_the_coordinator_is_stuck() {
+    ensure_built();
+    // The OS accepts connections to a listener, and nothing ever answers them.
+    let stuck = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a port");
+    let deployment = Deployment {
+        dora: bin("dora"),
+        coordinator_port: stuck.local_addr().expect("read the port").port(),
+        daemons: 0,
+        children: Vec::new(),
+        logs: Vec::new(),
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(deployment);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(30))
+        .expect("the teardown hung on a stuck coordinator");
 }
 
 #[test]
