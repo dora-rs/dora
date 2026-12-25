@@ -70,14 +70,22 @@ echo never | sudo tee /sys/kernel/mm/transparent_hugepage/defrag
 For sub-100us worst-case latency, use a PREEMPT_RT patched kernel:
 
 ```bash
-# Ubuntu 22.04+
-sudo apt install linux-lowlatency
+# Ubuntu 26.04+
+sudo apt install ubuntu-realtime
+
+# Ubuntu 22.04 and 24.04 (requires an Ubuntu Pro subscription)
+sudo pro enable realtime-kernel
 
 # Debian
 sudo apt install linux-image-rt-amd64
 
 # Or build from source with CONFIG_PREEMPT_RT=y
+
+# Verify after a reboot: the output must contain PREEMPT_RT
+uname -v
 ```
+
+Ubuntu's `linux-lowlatency` package is not a PREEMPT_RT kernel.
 
 ### Boot Parameters
 
@@ -115,13 +123,19 @@ chrt -f 50 dora daemon
 nice -n -20 dora daemon
 ```
 
+Both commands also apply to every node that the daemon spawns, while `--rt`
+leaves nodes started by `dora start` at normal priority. See
+[Scope of `--rt`](#scope-of---rt-daemon-process-only) for why real-time nodes
+can be risky.
+
 ### Memory Locking
 
 ```bash
-# Increase memlock limit (required for SHM + mlockall)
-ulimit -l unlimited
+# Increase memlock limit (required for SHM + mlockall) for the current shell.
+# `ulimit -l unlimited` only works if the hard limit (`ulimit -Hl`) allows it.
+sudo prlimit --pid $$ --memlock=unlimited:unlimited
 
-# Or in /etc/security/limits.conf:
+# Or permanently, in /etc/security/limits.conf (log in again afterwards):
 dora-user  soft  memlock  unlimited
 dora-user  hard  memlock  unlimited
 ```
@@ -203,22 +217,17 @@ dora daemon --worker-threads 4
 
 ## Zenoh Transport Tuning
 
-For distributed deployments, Zenoh transport settings affect latency:
+Dora already configures Zenoh for low latency: nodes publish with real-time
+priority and without batching. Do not set `transport/unicast/lowlatency`:
 
-```json5
-// zenoh-config.json5
-{
-  "transport": {
-    "unicast": {
-      "lowlatency": true     // Disable batching for lower latency
-    }
-  }
-}
-```
+- With only that setting, the daemon does not start, because Zenoh rejects it
+  while QoS is enabled.
+- With QoS disabled as well, messages of about 64 KiB or more are always lost
+  between machines. Each one also breaks the connection, so smaller messages
+  are lost too until it is restored. The dataflow still finishes successfully.
 
-```bash
-ZENOH_CONFIG=zenoh-config.json5 dora daemon
-```
+For other Zenoh settings, see
+[Custom Zenoh Configuration](distributed-deployment.md#custom-zenoh-configuration).
 
 ## Benchmarking Tips
 
@@ -260,9 +269,8 @@ automated, for two reasons:
 1. **Privilege.** `--rt` needs `CAP_SYS_NICE` and `CAP_IPC_LOCK`. GHA
    runners are unprivileged and refuse `sudo` for anything that touches
    scheduling or memory locking.
-2. **Kernel config.** `SCHED_FIFO` needs `CONFIG_RT_GROUP_SCHED` (and
-   ideally a PREEMPT_RT kernel for meaningful guarantees). GHA runners
-   use stock Ubuntu kernels.
+2. **Kernel config.** `SCHED_FIFO` works on the stock Ubuntu kernels that
+   GHA runners use, but meaningful guarantees need a PREEMPT_RT kernel.
 
 A self-hosted runner with an RT-patched kernel could run this, but the
 cost-benefit is poor until there's evidence of regressions in the RT
@@ -292,7 +300,8 @@ sleep 3
 dora list  # should show no dataflows, daemon registered
 
 # 3. Verify the daemon has mlockall applied.
-# VmLck should be non-zero and close to VmRSS if mlockall succeeded.
+# VmLck should be non-zero if mlockall succeeded. It is usually larger than
+# VmRSS, because it also counts reserved address space.
 grep -E '^(VmRSS|VmLck):' /proc/$(pgrep -f 'dora daemon')/status
 
 # 4. Verify SCHED_FIFO on the daemon's main thread.

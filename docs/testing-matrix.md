@@ -127,8 +127,8 @@ sudo dora daemon --rt       # requires CAP_SYS_NICE or root
 # With cpu_affinity + SCHED_FIFO in the dataflow YAML
 ```
 
-Not automated: requires specific kernel config (`CONFIG_RT_GROUP_SCHED`)
-and privileged execution, which GHA runners do not provide reliably.
+Not automated: requires root and, for meaningful latency numbers, a
+PREEMPT_RT kernel, which GHA runners do not have.
 
 Maintainer validation runbook lives in
 [`docs/realtime-tuning.md`](realtime-tuning.md#maintainer-validation-runbook).
