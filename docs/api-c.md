@@ -80,7 +80,7 @@ The returned pointer must not be dereferenced directly. Use the `read_dora_*` fu
 void free_dora_event(void *dora_event);
 ```
 
-Frees an event previously returned by `dora_next_event`. Each event must be freed exactly once. After freeing, the event pointer and all derived pointers (from `read_dora_input_id`, `read_dora_input_data`) become invalid. Passing `NULL` is a no-op.
+Frees an event previously returned by `dora_next_event`. Each event must be freed exactly once. After freeing, the event pointer and all derived pointers (from `read_dora_input_id`, `read_dora_input_closed_id`, `read_dora_input_data`) become invalid. Passing `NULL` is a no-op.
 
 ### Event Inspection
 
@@ -100,9 +100,21 @@ A `NULL` event, which `dora_next_event` returns once all event streams have clos
 void read_dora_input_id(void *dora_event, char **out_ptr, size_t *out_len);
 ```
 
-Reads the input ID from a `DoraEventType_Input` or `DoraEventType_InputClosed` event. `out_ptr` and `out_len` must be non-`NULL`. Writes the string start pointer to `*out_ptr` and its byte length to `*out_len`. The string is valid UTF-8 but **not** null-terminated; use `out_len` to determine its bounds.
+Reads the input ID from an `DoraEventType_Input` event. `out_ptr` and `out_len` must be non-`NULL`. Writes the string start pointer to `*out_ptr` and its byte length to `*out_len`. The string is valid UTF-8 but **not** null-terminated; use `out_len` to determine its bounds.
 
-If the event is `NULL` or neither an input nor an input-closed event, sets `*out_ptr = NULL` and `*out_len = 0`.
+If the event is `NULL` or not an input event, sets `*out_ptr = NULL` and `*out_len = 0`.
+
+The returned pointer borrows from the event. It becomes invalid after `free_dora_event` is called.
+
+#### `read_dora_input_closed_id`
+
+```c
+void read_dora_input_closed_id(void *dora_event, char **out_ptr, size_t *out_len);
+```
+
+Reads the closed input ID from a `DoraEventType_InputClosed` event. `out_ptr` and `out_len` must be non-`NULL`. Writes the string start pointer to `*out_ptr` and its byte length to `*out_len`. The string is valid UTF-8 but **not** null-terminated; use `out_len` to determine its bounds.
+
+If the event is `NULL` or not an input-closed event, sets `*out_ptr = NULL` and `*out_len = 0`.
 
 The returned pointer borrows from the event. It becomes invalid after `free_dora_event` is called.
 
@@ -185,7 +197,7 @@ Returns `0` on success, `-1` on error. Returns `-1` immediately if any pointer a
 enum DoraEventType {
     DoraEventType_Stop,        // Graceful shutdown requested
     DoraEventType_Input,       // New input data available
-    DoraEventType_InputClosed, // An input stream was closed (id via read_dora_input_id)
+    DoraEventType_InputClosed, // An input stream was closed (id via read_dora_input_closed_id)
     DoraEventType_Error,       // An error occurred
     DoraEventType_Unknown,     // Unrecognized event type
 };

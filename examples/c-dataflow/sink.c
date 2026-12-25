@@ -44,7 +44,7 @@ int main()
         {
             char *id;
             size_t id_len;
-            read_dora_input_id(event, &id, &id_len);
+            read_dora_input_closed_id(event, &id, &id_len);
             printf("[c sink] received InputClosed event for `");
             fwrite(id, id_len, 1, stdout);
             printf("`\n");

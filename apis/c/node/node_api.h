@@ -89,11 +89,20 @@ enum DoraEventType read_dora_event_type(void *dora_event);
  * other concurrent calls.
  * `dora_event` may be NULL (see read_dora_event_type); `out_ptr` and
  * `out_len` must be non-NULL, aligned and writable, and are written on every
- * call. For an Input or InputClosed event, `*out_ptr` / `*out_len` receive
- * the input id (valid UTF-8, not NUL-terminated), borrowed from the event
- * until free_dora_event. For a NULL event or any other event they receive
+ * call. For an input event, `*out_ptr` / `*out_len` receive the input id
+ * (valid UTF-8, not NUL-terminated), borrowed from the event until
+ * free_dora_event. For a NULL event or any other event they receive
  * NULL / 0. */
 void read_dora_input_id(void *dora_event, char **out_ptr, size_t *out_len);
+
+/* Thread-safe: yes (read-only on `dora_event`). Same caveat as
+ * read_dora_input_id about caller-owned out destinations.
+ * `dora_event` may be NULL; `out_ptr` and `out_len` must be non-NULL,
+ * aligned and writable, and are written on every call. For an InputClosed
+ * event, `*out_ptr` / `*out_len` receive the closed input id (valid UTF-8,
+ * not NUL-terminated), borrowed from the event until free_dora_event. For a
+ * NULL event or any other event they receive NULL / 0. */
+void read_dora_input_closed_id(void *dora_event, char **out_ptr, size_t *out_len);
 
 /* Thread-safe: yes (read-only on `dora_event`). Same caveat as
  * read_dora_input_id about caller-owned out destinations.
@@ -138,6 +147,7 @@ int dora_log(void *dora_context, const char *level_ptr, size_t level_len, const 
 #define free_dora_event             free_dora_event
 #define read_dora_event_type        read_dora_event_type
 #define read_dora_input_id          read_dora_input_id
+#define read_dora_input_closed_id   read_dora_input_closed_id
 #define read_dora_input_data        read_dora_input_data
 #define read_dora_input_timestamp   read_dora_input_timestamp
 #define dora_send_output            dora_send_output
