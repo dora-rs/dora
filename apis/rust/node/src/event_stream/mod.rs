@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     pin::pin,
     sync::{
@@ -286,6 +286,12 @@ pub struct EventStream {
     /// events are produced, so a pattern-aware wait on a failed server ends at
     /// once even when the caller's own loop already consumed the `NodeFailed`.
     failed_servers: BTreeMap<NodeId, String>,
+    /// Servers whose `NodeRestarted` a pattern-aware wait read but did not
+    /// report, because a reply queued behind it answered that wait. The next
+    /// wait on the server reports the restart instead, so a request the old
+    /// instance never answered fails fast rather than waiting out its timeout.
+    /// Cleared once the caller's loop receives the `NodeRestarted` itself.
+    unreported_restarts: BTreeSet<NodeId>,
     /// Set to true after an `Event::Stop` has been delivered. Zenoh
     /// subscriber threads hold clones of the event channel sender, so
     /// the daemon thread's sender drop alone is not enough to close
@@ -956,6 +962,7 @@ impl EventStream {
             input_type_checks,
             pending_passthrough: KeyedQueue::default(),
             failed_servers: BTreeMap::new(),
+            unreported_restarts: BTreeSet::new(),
             stop_received: false,
             manual_stop,
             testing_shutdown,
@@ -1104,7 +1111,11 @@ impl EventStream {
         if !self.pending_passthrough.is_empty() {
             self.absorb_ready_events();
         }
-        self.pending_passthrough.pop_first_ready(|_| true)
+        let event = self.pending_passthrough.pop_first_ready(|_| true);
+        if let Some(Event::NodeRestarted { id }) = &event {
+            self.unreported_restarts.remove(id);
+        }
+        event
     }
 
     /// Move the events already waiting in `receiver` into the scheduler without
@@ -1610,6 +1621,10 @@ impl EventStream {
     /// - `ServerRestarted(expected_server)` — the expected server node
     ///   restarted, which means its in-flight `request_id` correlation
     ///   was orphaned. The caller should retry against the new instance.
+    ///   A reply already queued when the restart is seen is still returned
+    ///   instead, so a request the server answered before it restarted is
+    ///   not resent; the next wait on that server then reports the restart,
+    ///   unless the caller's own loop has received the `NodeRestarted` first.
     /// - `StreamEnded` — the event stream closed (dataflow stopping)
     ///   before a response arrived. The terminal `Stop` event is still
     ///   returned to the caller's next `recv()`.
@@ -1975,6 +1990,12 @@ impl EventStream {
                 .take_queued_match(|event| is_match(event, needle))
                 .ok_or(PatternError::StreamError(message));
         }
+        // An earlier wait read this server's restart but returned a reply
+        // queued behind it instead; report the restart now (see the restart
+        // arm below), once.
+        if self.unreported_restarts.remove(expected_server) {
+            return Err(PatternError::ServerRestarted(expected_server.to_string()));
+        }
 
         // Compute the wait deadline, clamping a `timeout` so large that the
         // addition would overflow the monotonic clock, so a caller passing e.g.
@@ -2006,7 +2027,17 @@ impl EventStream {
                 CorrelationOutcome::Match => return Ok(event),
                 CorrelationOutcome::ServerRestarted => {
                     self.buffer_passthrough(event);
-                    return Err(PatternError::ServerRestarted(expected_server.to_string()));
+                    // As for `NodeFailed` below: a reply the server sent just
+                    // before it crashed and was restarted can still be queued
+                    // behind the `NodeRestarted`. Return it rather than tell
+                    // the caller to resend a request already answered. The
+                    // restart is then reported by the next wait on this server.
+                    let Some(reply) = self.take_queued_match(|event| is_match(event, needle))
+                    else {
+                        return Err(PatternError::ServerRestarted(expected_server.to_string()));
+                    };
+                    self.unreported_restarts.insert(expected_server.clone());
+                    return Ok(reply);
                 }
                 CorrelationOutcome::ServerFailed(message) => {
                     self.buffer_passthrough(event);
@@ -4479,6 +4510,93 @@ mod tests {
         );
         // The `NodeFailed` itself still reaches the caller's loop.
         assert!(matches!(events.recv(), Some(Event::NodeFailed { .. })));
+    }
+
+    /// A reply the server sent just before it crashed and was restarted is
+    /// queued behind the `NodeRestarted`, which the scheduler serves first.
+    /// The wait must return that reply, as it does for `NodeFailed`, rather
+    /// than tell the caller to resend a request the server already answered.
+    #[test]
+    fn recv_service_response_returns_a_reply_queued_before_the_restart() {
+        let calc = NodeId::from("calc".to_string());
+        let (_node, mut events) = test_event_stream();
+        events.push_scheduler_input_with_params_for_testing("response", request_id_params("req-1"));
+        events.push_scheduler_event_for_testing(
+            dora_message::daemon_to_node::NodeEvent::NodeRestarted { id: calc.clone() },
+        );
+
+        let response = futures::executor::block_on(events.recv_service_response(
+            "req-1",
+            &calc,
+            Duration::from_secs(5),
+        ));
+        assert!(
+            matches!(&response, Ok(Event::Input { id, .. }) if id.as_str() == "response"),
+            "expected the reply queued before the restart, got {response:?}"
+        );
+        // The `NodeRestarted` itself still reaches the caller's loop.
+        assert!(matches!(events.recv(), Some(Event::NodeRestarted { .. })));
+        // ...and since the caller has now seen it, a wait on a request sent
+        // to the new instance is not told about that restart again.
+        let response = futures::executor::block_on(events.recv_service_response(
+            "req-2",
+            &calc,
+            Duration::from_millis(100),
+        ));
+        assert!(
+            !matches!(&response, Err(PatternError::ServerRestarted(_))),
+            "a restart the caller already received must not be reported, got {response:?}"
+        );
+
+        // With no reply queued, the restart is still reported.
+        let (_node, mut events) = test_event_stream();
+        events.push_scheduler_event_for_testing(
+            dora_message::daemon_to_node::NodeEvent::NodeRestarted { id: calc.clone() },
+        );
+        let response = futures::executor::block_on(events.recv_service_response(
+            "req-1",
+            &calc,
+            Duration::from_secs(5),
+        ));
+        assert!(
+            matches!(&response, Err(PatternError::ServerRestarted(id)) if id == "calc"),
+            "expected ServerRestarted, got {response:?}"
+        );
+    }
+
+    /// A pipelined request the old instance never answered must still learn of
+    /// the restart: when the first wait returns a reply queued behind the
+    /// `NodeRestarted`, the next wait on that server reports the restart
+    /// instead of waiting out its whole timeout.
+    #[test]
+    fn restart_hidden_by_a_queued_reply_is_reported_to_the_next_wait() {
+        let calc = NodeId::from("calc".to_string());
+        let (_node, mut events) = test_event_stream();
+        events.push_scheduler_input_with_params_for_testing("response", request_id_params("req-1"));
+        events.push_scheduler_event_for_testing(
+            dora_message::daemon_to_node::NodeEvent::NodeRestarted { id: calc.clone() },
+        );
+
+        let first = futures::executor::block_on(events.recv_service_response(
+            "req-1",
+            &calc,
+            Duration::from_secs(5),
+        ));
+        assert!(matches!(&first, Ok(Event::Input { .. })), "got {first:?}");
+
+        let start = std::time::Instant::now();
+        let second = futures::executor::block_on(events.recv_service_response(
+            "req-2",
+            &calc,
+            Duration::from_secs(30),
+        ));
+        assert!(
+            matches!(&second, Err(PatternError::ServerRestarted(id)) if id == "calc"),
+            "expected ServerRestarted for the unanswered request, got {second:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5), "must fail fast");
+        // Reported once: the `NodeRestarted` still reaches the caller's loop.
+        assert!(matches!(events.recv(), Some(Event::NodeRestarted { .. })));
     }
 
     /// Draining the queue after a server failure must keep

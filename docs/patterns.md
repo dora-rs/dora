@@ -84,6 +84,8 @@ match events
     Err(PatternError::ServerRestarted(server)) => {
         // The server instance crashed and was restarted by fault tolerance.
         // The in-flight request_id is orphaned; retry against the new instance.
+        // (A reply the server sent before it crashed that is already queued
+        // is returned as `Ok` instead, so an answered request is not resent.)
         retry_with_new_instance()
     }
     Err(e) => return Err(e.into()),
