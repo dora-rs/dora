@@ -3,7 +3,12 @@
 
 use std::path::PathBuf;
 
-use dora_hub_client::{reference::PackageRef, semver::VersionReq};
+use dora_hub_client::{
+    index::IndexCatalog,
+    reference::PackageRef,
+    semver::{Version, VersionReq},
+};
+use eyre::WrapErr;
 
 use super::common::{HubContext, sanitize};
 use crate::command::{Executable, build::lockfile::BuildLockfile};
@@ -82,19 +87,13 @@ impl Executable for Outdated {
             };
             // the highest *non-yanked* version (ignoring the dataflow's range,
             // so a major bump still shows as available to upgrade to).
-            let reference = PackageRef {
-                namespace: namespace.to_string(),
-                name: name.to_string(),
-                requirement: VersionReq::STAR,
-            };
-            match catalog.resolve(&reference) {
-                Ok(latest) if latest.version > pinned => {
+            match latest_available(&catalog, namespace, name, &pinned) {
+                Ok(latest) if latest > pinned => {
                     outdated += 1;
                     println!(
-                        "{node}: {}/{} {pinned} -> {} (newer available)",
+                        "{node}: {}/{} {pinned} -> {latest} (newer available)",
                         sanitize(namespace),
-                        sanitize(name),
-                        latest.version
+                        sanitize(name)
                     );
                 }
                 Ok(_) => {} // up to date
@@ -127,5 +126,51 @@ impl Executable for Outdated {
             eyre::bail!("{errored} of {checked} hub package(s) could not be checked (see above)");
         }
         Ok(())
+    }
+}
+
+/// The highest non-yanked version a pinned package can be upgraded to.
+///
+/// Stable pins upgrade only to a newer stable release, since `*` never matches
+/// pre-releases (cargo convention). A pre-release pin can also move to a newer
+/// pre-release, so every non-yanked entry is considered for it.
+fn latest_available(
+    catalog: &IndexCatalog,
+    namespace: &str,
+    name: &str,
+    pinned: &Version,
+) -> eyre::Result<Version> {
+    let reference = PackageRef {
+        namespace: namespace.to_string(),
+        name: name.to_string(),
+        requirement: VersionReq::STAR,
+    };
+    if pinned.pre.is_empty() {
+        return Ok(catalog.resolve(&reference)?.version);
+    }
+    let versions = catalog.versions(namespace, name)?;
+    if versions.is_empty() {
+        // Let `resolve` produce its not-found / no-versions error.
+        return Ok(catalog.resolve(&reference)?.version);
+    }
+    // versions() returns ascending order; walk highest-first, skipping yanked
+    // and unreadable entries the same way `resolve` does.
+    let mut last_err = None;
+    for version in versions.into_iter().rev() {
+        match catalog.entry(namespace, name, &version) {
+            Ok(entry) if entry.yanked => continue,
+            Ok(_) => return Ok(version),
+            Err(err) => {
+                tracing::warn!(
+                    "skipping unreadable index entry for `{namespace}/{name}` {version}: {err:#}"
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+    match last_err {
+        Some(err) => Err(err)
+            .with_context(|| format!("could not read an index entry for `{namespace}/{name}`")),
+        None => eyre::bail!("no installable version of `{namespace}/{name}` in the index"),
     }
 }

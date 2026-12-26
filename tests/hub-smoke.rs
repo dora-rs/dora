@@ -1233,6 +1233,124 @@ fn hub_outdated_reports_newer_version() {
     );
 }
 
+/// A pre-release pin in a package that only publishes pre-releases is a
+/// complete check, not an error, and a newer pre-release is reported.
+#[test]
+fn hub_outdated_checks_prerelease_only_package() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("git not available — skipping hub outdated prerelease test");
+        return;
+    }
+    let fixture = build_fixture();
+    // the index only has a pre-release, which `*` never matches
+    let entry_010 = fixture.root.join("index/test/hub-smoke-hello/0.1.0.yml");
+    let entry_alpha1 = fixture
+        .root
+        .join("index/test/hub-smoke-hello/0.1.0-alpha.1.yml");
+    std::fs::rename(&entry_010, &entry_alpha1).unwrap();
+    write(
+        &fixture.root.join("flow/dataflow.yml"),
+        "nodes:\n  - id: hello\n    hub: test/hub-smoke-hello@^0.1.0-alpha.1\n",
+    );
+    let flow = fixture.root.join("flow/dataflow.yml");
+    // pin 0.1.0-alpha.1 in the lockfile
+    let out = dora(&fixture)
+        .args(["build", flow.to_str().unwrap(), "--write-lockfile"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "build --write-lockfile failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr(&out)
+    );
+
+    // only the pinned pre-release exists -> up to date, not an error
+    let out = dora(&fixture)
+        .args(["hub", "outdated", flow.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "outdated failed: {}", stderr(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("up to date"),
+        "expected up-to-date, got:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // publish a newer pre-release into the index
+    std::fs::copy(
+        &entry_alpha1,
+        fixture
+            .root
+            .join("index/test/hub-smoke-hello/0.1.0-alpha.2.yml"),
+    )
+    .unwrap();
+    let out = dora(&fixture)
+        .args(["hub", "outdated", flow.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "outdated failed: {}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("0.1.0-alpha.1 -> 0.1.0-alpha.2") && stdout.contains("newer available"),
+        "expected an outdated report, got:\n{stdout}"
+    );
+}
+
+/// A pre-release pin above the latest stable still sees a newer pre-release
+/// instead of being reported as up to date against the lower stable release.
+#[test]
+fn hub_outdated_reports_newer_prerelease_above_stable() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("git not available — skipping hub outdated prerelease test");
+        return;
+    }
+    let fixture = build_fixture();
+    // latest stable is 1.5.0, below the 2.0.0-beta.1 pin
+    let entry_010 = fixture.root.join("index/test/hub-smoke-hello/0.1.0.yml");
+    let entry_150 = fixture.root.join("index/test/hub-smoke-hello/1.5.0.yml");
+    std::fs::rename(&entry_010, &entry_150).unwrap();
+    let entry_beta1 = fixture
+        .root
+        .join("index/test/hub-smoke-hello/2.0.0-beta.1.yml");
+    std::fs::copy(&entry_150, &entry_beta1).unwrap();
+    write(
+        &fixture.root.join("flow/dataflow.yml"),
+        "nodes:\n  - id: hello\n    hub: test/hub-smoke-hello@^2.0.0-beta.1\n",
+    );
+    let flow = fixture.root.join("flow/dataflow.yml");
+    // pin 2.0.0-beta.1 in the lockfile
+    let out = dora(&fixture)
+        .args(["build", flow.to_str().unwrap(), "--write-lockfile"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "build --write-lockfile failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr(&out)
+    );
+
+    // publish 2.0.0-beta.2
+    std::fs::copy(
+        &entry_beta1,
+        fixture
+            .root
+            .join("index/test/hub-smoke-hello/2.0.0-beta.2.yml"),
+    )
+    .unwrap();
+    let out = dora(&fixture)
+        .args(["hub", "outdated", flow.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "outdated failed: {}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("2.0.0-beta.1 -> 2.0.0-beta.2") && stdout.contains("newer available"),
+        "expected an outdated report for the newer beta, got:\n{stdout}"
+    );
+}
+
 /// A check that can't complete (the pinned package is gone from the index) must
 /// exit non-zero and must NOT be summarized as "up to date" (P3.2).
 #[test]
