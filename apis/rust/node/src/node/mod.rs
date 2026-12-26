@@ -5224,8 +5224,11 @@ mod tests {
                     .join(",")
             )
         };
+        // Always set `listen/endpoints` (to `[]` when empty) so the connecting
+        // peer does not inherit zenoh's default `tcp/[::]:0` listener, which
+        // fails on hosts without IPv6.
+        c.insert_json5("listen/endpoints", &eps(listen)).unwrap();
         if !listen.is_empty() {
-            c.insert_json5("listen/endpoints", &eps(listen)).unwrap();
             c.insert_json5("listen/exit_on_failure", "false").unwrap();
         }
         if !connect.is_empty() {
