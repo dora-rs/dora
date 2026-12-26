@@ -819,6 +819,8 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
         .collect();
 
     let mut msg_count: u64 = 0;
+    // Frames skipped because they exceed `MAX_RECORD_BYTES`.
+    let mut oversized: u64 = 0;
     // Whether the stream ended on its own rather than because we asked it to.
     // The coordinator closes a subscriber that takes no frame for 10 s
     // (`MAX_TOPIC_SUBSCRIBER_STALL`), and the CLI sees that as a bare
@@ -865,7 +867,9 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
                     timestamp_offset_nanos: dora_recording::offset_since(start),
                     event_bytes,
                 };
-                writer.write_entry(&entry)?;
+                if !write_proxy_entry(&mut writer, &entry, &mut oversized)? {
+                    continue;
+                }
                 msg_count += 1;
 
                 if msg_count.is_multiple_of(100) {
@@ -906,6 +910,13 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
              seconds without accepting any frame."
         );
     }
+    if oversized > 0 {
+        eprintln!(
+            "Recording is missing {oversized} messages: each exceeded the {} MiB \
+             per-record limit.",
+            dora_recording::MAX_RECORD_BYTES / (1024 * 1024)
+        );
+    }
     let dropped = data_rx.dropped();
     if dropped > 0 {
         eprintln!(
@@ -920,6 +931,33 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
     );
 
     Ok(())
+}
+
+/// Append one `--proxy` frame to the recording, returning whether it was
+/// written.
+///
+/// A frame too large for one record is skipped, counted in `oversized` and
+/// warned about once, as the record node does, instead of ending the whole
+/// capture: the coordinator lets debug frames of up to 64 MiB through, and the
+/// entry's ids and header bytes can push one of those past
+/// [`dora_recording::MAX_RECORD_BYTES`]. I/O errors still end the recording.
+fn write_proxy_entry<W: std::io::Write>(
+    writer: &mut RecordingWriter<W>,
+    entry: &RecordEntry,
+    oversized: &mut u64,
+) -> eyre::Result<bool> {
+    let Some(len) = writer.write_entry_skip_oversized(entry)? else {
+        return Ok(true);
+    };
+    if *oversized == 0 {
+        eprintln!(
+            "warning: skipping a {len}-byte message from {}/{} that exceeds the \
+             per-record limit — this recording will be incomplete.",
+            entry.node_id, entry.output_id
+        );
+    }
+    *oversized += 1;
+    Ok(false)
 }
 
 fn find_record_node_binary() -> eyre::Result<PathBuf> {
@@ -1462,6 +1500,38 @@ mod tests {
                 output: "image".parse().unwrap(),
             })
         );
+    }
+
+    /// Regression: one oversized frame ended a `--proxy` recording with an
+    /// error, losing every later message and the footer.
+    #[test]
+    fn proxy_entry_over_record_limit_is_skipped_not_fatal() {
+        let header = RecordingHeader {
+            version: dora_recording::FORMAT_VERSION,
+            start_nanos: 0,
+            dataflow_id: uuid::Uuid::nil(),
+            descriptor_yaml: Vec::new(),
+        };
+        let mut buf = Vec::new();
+        let mut writer = RecordingWriter::new(&mut buf, &header).unwrap();
+        let entry = |event_bytes| RecordEntry {
+            node_id: "cam".into(),
+            output_id: "image".into(),
+            timestamp_offset_nanos: 0,
+            event_bytes,
+        };
+        let mut oversized = 0;
+
+        let big = entry(vec![0; dora_recording::MAX_RECORD_BYTES]);
+        assert!(!write_proxy_entry(&mut writer, &big, &mut oversized).unwrap());
+        assert!(!write_proxy_entry(&mut writer, &big, &mut oversized).unwrap());
+        assert_eq!(oversized, 2);
+        drop(big);
+
+        assert!(write_proxy_entry(&mut writer, &entry(vec![1, 2, 3]), &mut oversized).unwrap());
+        assert_eq!(oversized, 2);
+        let footer = writer.finish().unwrap();
+        assert_eq!(footer.total_messages, 1);
     }
 
     #[test]
