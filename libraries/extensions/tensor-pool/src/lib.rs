@@ -302,6 +302,12 @@ impl TensorPoolManager {
     /// Release every pool of `dataflow_id` that no live node can reach any
     /// more, and return the released ids.
     ///
+    /// Note that descriptors published through the generic extension seam
+    /// (`extension_store` in `python/src/seam.rs`) are **not** managed by this
+    /// method: the daemon stores them in `ExtensionTable` and reclaims them
+    /// immediately on the storing node's exit (clean or crash) via
+    /// `ExtensionTable::reclaim_owner` (see dora-rs/dora#3167).
+    ///
     /// A pool deliberately outlives the node that registered it: the normal
     /// lifecycle is that a sender registers a pool and a *receiver* reads
     /// and frees it, possibly well after the sender exited. Dropping a
