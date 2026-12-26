@@ -1892,6 +1892,13 @@ impl DoraNode {
         // self-describing stream to the schema-once decoder, hash-mismatch, and
         // silently drop it (dora-rs/dora#2366 review).
         parameters.remove(SCHEMA_HASH);
+        // Strip keys in the reserved `__dora_` namespace from user-supplied
+        // metadata without calling `strip_internal_parameters`, which would
+        // also drop `FRAMING` inserted by `send_output_raw` /
+        // `send_encoded_unchecked` / `SampleHandler::send`.
+        // Internal senders construct `Metadata` directly via
+        // `Metadata::startup_marker` / `Metadata::startup_ack`.
+        dora_message::metadata::strip_reserved_parameters(&mut parameters);
         // Auto-inject OpenTelemetry trace context when telemetry is enabled.
         // Uses the ambient OTel context, which is populated when the tracing
         // subscriber has an OpenTelemetry layer (e.g., via with_otlp_tracing).

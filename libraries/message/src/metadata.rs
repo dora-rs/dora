@@ -148,6 +148,14 @@ impl Metadata {
     }
 }
 
+/// Reserved prefix for internal Dora [`MetadataParameters`] keys.
+///
+/// User-supplied parameter maps must not use keys starting with this prefix.
+/// Internal control-plane constructors such as [`Metadata::startup_marker`] and
+/// [`Metadata::startup_ack`] build `Metadata` directly and are not affected by
+/// [`strip_reserved_parameters`].
+pub const RESERVED_PARAM_PREFIX: &str = "__dora_";
+
 /// Reserved [`MetadataParameters`] key marking a message as a **startup
 /// route-probe marker** rather than node data.
 ///
@@ -389,8 +397,16 @@ pub fn carries_pattern_correlation(params: &MetadataParameters) -> bool {
         || params.contains_key(GOAL_STATUS)
 }
 
+/// Remove keys carrying the reserved [`RESERVED_PARAM_PREFIX`] (`"__dora_"`)
+/// from a user-supplied parameter map, preserving ordinary user keys and
+/// single-underscore framing keys (such as [`FRAMING`]).
+pub fn strip_reserved_parameters(params: &mut MetadataParameters) {
+    params.retain(|key, _| !key.starts_with(RESERVED_PARAM_PREFIX));
+}
+
 /// Remove internal wire-protocol keys ([`SCHEMA_HASH`], [`FRAMING`], and the
-/// debug-frame [`WIRE_SIZE`] stamp) from a parameter map. Call this at every
+/// debug-frame [`WIRE_SIZE`] stamp) as well as any reserved
+/// [`RESERVED_PARAM_PREFIX`] keys from a parameter map. Call this at every
 /// wire→user boundary: the keys are meaningless after decode, and a stale
 /// [`SCHEMA_HASH`] forwarded from an input's metadata into `send_output`
 /// parameters (a standard pattern, e.g. replay) would ride onto outputs that
@@ -404,6 +420,7 @@ pub fn strip_internal_parameters(params: &mut MetadataParameters) {
     params.remove(SCHEMA_HASH);
     params.remove(FRAMING);
     params.remove(WIRE_SIZE);
+    strip_reserved_parameters(params);
 }
 
 /// FNV-1a-64 hash with a fixed seed (cross-process deterministic). Used to
@@ -725,5 +742,72 @@ mod tests {
             debug_frame_wire_size(&MetadataParameters::default(), None),
             0
         );
+    }
+
+    #[test]
+    fn strip_reserved_parameters_removes_only_reserved_prefix_keys() {
+        let mut params = MetadataParameters::from([
+            (STARTUP_MARKER_PARAM.to_string(), Parameter::Bool(true)),
+            (STARTUP_ACK_PARAM.to_string(), Parameter::Bool(true)),
+            (
+                STARTUP_ACK_CONSUMER_PARAM.to_string(),
+                Parameter::String("c".into()),
+            ),
+            (
+                STARTUP_ACK_INPUT_PARAM.to_string(),
+                Parameter::String("i".into()),
+            ),
+            ("__dora_future".to_string(), Parameter::Integer(1)),
+            (
+                FRAMING.to_string(),
+                Parameter::String(FRAMING_ARROW_IPC.into()),
+            ),
+            (REQUEST_ID.to_string(), Parameter::String("req-1".into())),
+            ("user_key".to_string(), Parameter::Integer(7)),
+            ("foo__dora_bar".to_string(), Parameter::Bool(false)),
+        ]);
+
+        strip_reserved_parameters(&mut params);
+
+        assert!(!params.contains_key(STARTUP_MARKER_PARAM));
+        assert!(!params.contains_key(STARTUP_ACK_PARAM));
+        assert!(!params.contains_key(STARTUP_ACK_CONSUMER_PARAM));
+        assert!(!params.contains_key(STARTUP_ACK_INPUT_PARAM));
+        assert!(!params.contains_key("__dora_future"));
+        // Framing and ordinary user fields (including substring matches) remain.
+        assert_eq!(
+            params.get(FRAMING),
+            Some(&Parameter::String(FRAMING_ARROW_IPC.into()))
+        );
+        assert_eq!(
+            params.get(REQUEST_ID),
+            Some(&Parameter::String("req-1".into()))
+        );
+        assert_eq!(params.get("user_key"), Some(&Parameter::Integer(7)));
+        assert_eq!(params.get("foo__dora_bar"), Some(&Parameter::Bool(false)));
+    }
+
+    #[test]
+    fn strip_internal_parameters_removes_framing_and_reserved_keys() {
+        let mut params = MetadataParameters::from([
+            (SCHEMA_HASH.to_string(), Parameter::Integer(123)),
+            (
+                FRAMING.to_string(),
+                Parameter::String(FRAMING_ARROW_IPC.into()),
+            ),
+            (WIRE_SIZE.to_string(), Parameter::Integer(42)),
+            (STARTUP_MARKER_PARAM.to_string(), Parameter::Bool(true)),
+            ("__dora_custom".to_string(), Parameter::String("x".into())),
+            ("ok".to_string(), Parameter::Bool(true)),
+        ]);
+
+        strip_internal_parameters(&mut params);
+
+        assert!(!params.contains_key(SCHEMA_HASH));
+        assert!(!params.contains_key(FRAMING));
+        assert!(!params.contains_key(WIRE_SIZE));
+        assert!(!params.contains_key(STARTUP_MARKER_PARAM));
+        assert!(!params.contains_key("__dora_custom"));
+        assert_eq!(params.get("ok"), Some(&Parameter::Bool(true)));
     }
 }
