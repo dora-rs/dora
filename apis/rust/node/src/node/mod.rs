@@ -5142,6 +5142,317 @@ mod tests {
              reintroduces dora-rs/dora#2742"
         );
     }
+
+    // -------------------------------------------------------------------------
+    // Regression tests for dora-rs/dora#4630: reserved `__dora_` metadata keys
+    // -------------------------------------------------------------------------
+
+    type TestingDaemonTx = tokio::sync::mpsc::Sender<(
+        dora_message::node_to_daemon::Timestamped<dora_message::node_to_daemon::DaemonRequest>,
+        tokio::sync::oneshot::Sender<dora_message::daemon_to_node::DaemonReply>,
+    )>;
+
+    /// Spawns an in-process responder for `DaemonCommunicationWrapper::Testing`.
+    /// Exits cleanly once all senders are dropped.
+    fn spawn_testing_daemon(
+        capture_sends: bool,
+    ) -> (
+        TestingDaemonTx,
+        std::sync::mpsc::Receiver<(DataId, Metadata)>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use dora_message::daemon_to_node::DaemonReply;
+        use dora_message::node_to_daemon::DaemonRequest;
+
+        let (tx, mut rx): (TestingDaemonTx, _) = tokio::sync::mpsc::channel(16);
+        let (cap_tx, cap_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            while let Some((request, reply)) = rx.blocking_recv() {
+                let reply_value = match request.inner {
+                    DaemonRequest::NextEvent => DaemonReply::NextEvents(Vec::new()),
+                    DaemonRequest::SendMessage {
+                        output_id,
+                        metadata,
+                        ..
+                    } if capture_sends => {
+                        let _ = cap_tx.send((output_id, metadata));
+                        DaemonReply::Empty
+                    }
+                    _ => DaemonReply::Result(Ok(())),
+                };
+                if reply.send(reply_value).is_err() {
+                    break;
+                }
+            }
+        });
+        (tx, cap_rx, handle)
+    }
+
+    /// Owns both endpoints of a loopback Zenoh pair and tears them down in
+    /// dependency order so no session is leaked and every thread is joined.
+    struct DirectZenohPair {
+        producer: Option<DoraNode>,
+        producer_events: Option<crate::EventStream>,
+        consumer_stream: Option<crate::EventStream>,
+        consumer_session: Option<zenoh::Session>,
+        consumer_daemon: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for DirectZenohPair {
+        fn drop(&mut self) {
+            drop(self.producer.take());
+            drop(self.producer_events.take());
+            // Subscribers and the acker thread must exit before closing the session.
+            drop(self.consumer_stream.take());
+            drop(self.consumer_session.take());
+            if let Some(handle) = self.consumer_daemon.take() {
+                handle.join().expect("consumer daemon responder panicked");
+            }
+        }
+    }
+
+    fn loopback_zenoh_config(listen: &[&str], connect: &[&str]) -> zenoh::Config {
+        let mut c = zenoh::Config::default();
+        c.insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let eps = |xs: &[&str]| {
+            format!(
+                "[{}]",
+                xs.iter()
+                    .map(|s| format!("\"{s}\""))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        if !listen.is_empty() {
+            c.insert_json5("listen/endpoints", &eps(listen)).unwrap();
+            c.insert_json5("listen/exit_on_failure", "false").unwrap();
+        }
+        if !connect.is_empty() {
+            c.insert_json5("connect/endpoints", &eps(connect)).unwrap();
+        }
+        c
+    }
+
+    fn setup_direct_zenoh_pair() -> DirectZenohPair {
+        use dora_message::config::{Input, InputMapping, UserInputMapping};
+        use dora_message::daemon_to_node::{OutputRouting, RequiredAcker};
+        use zenoh::Wait;
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let endpoint = format!("tcp/127.0.0.1:{port}");
+        let dataflow_id = DataflowId::new_v4();
+        let producer_id: NodeId = "producer".parse().unwrap();
+        let consumer_id: NodeId = "consumer".parse().unwrap();
+        let output_id: DataId = "out".into();
+        let input_id: DataId = "in".into();
+
+        let consumer_session = zenoh::open(loopback_zenoh_config(&[endpoint.as_str()], &[]))
+            .wait()
+            .unwrap();
+        let (daemon_tx, _cap_rx, consumer_daemon) = spawn_testing_daemon(false);
+        let consumer_input_cfg = BTreeMap::from([(
+            input_id.clone(),
+            Input {
+                mapping: InputMapping::User(UserInputMapping {
+                    source: producer_id.clone(),
+                    output: output_id.clone(),
+                }),
+                queue_size: None,
+                queue_policy: None,
+                input_timeout: None,
+            },
+        )]);
+        let daemon_comm = DaemonCommunicationWrapper::Testing {
+            channel: daemon_tx,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        let consumer_stream = crate::EventStream::init(
+            dataflow_id,
+            &consumer_id,
+            &daemon_comm,
+            consumer_input_cfg,
+            &BTreeMap::new(),
+            Arc::new(uhlc::HLC::default()),
+            None,
+            Some(&consumer_session),
+        )
+        .unwrap();
+        drop(daemon_comm);
+
+        let producer_session = zenoh::open(loopback_zenoh_config(&[], &[endpoint.as_str()]))
+            .wait()
+            .unwrap();
+        let (mut producer, producer_events, _producer_rx) = test_node();
+        producer.dataflow_id = dataflow_id;
+        producer.id = producer_id.clone();
+
+        let outputs = BTreeSet::from([output_id.clone()]);
+        let routing = BTreeMap::from([(
+            output_id.clone(),
+            OutputRouting {
+                daemon_only: false,
+                required_ackers: BTreeSet::from([RequiredAcker {
+                    node_id: consumer_id,
+                    input_id,
+                }]),
+            },
+        )]);
+        let (publishers, ack_states) = declare_output_publishers(
+            &producer_session,
+            dataflow_id,
+            &producer_id,
+            &outputs,
+            &routing,
+        );
+        let publishers = Arc::new(publishers);
+        let handshake = StartupHandshake::start(
+            &producer_session,
+            dataflow_id,
+            &producer_id,
+            &publishers,
+            ack_states,
+            producer.clock.clone(),
+        );
+        handshake.settle(Duration::from_secs(5));
+        producer.zenoh_session = Some(producer_session);
+        producer.zenoh_publishers = publishers;
+        producer.startup_handshake = Some(handshake);
+        assert!(
+            producer.output_direct_ready(&output_id),
+            "startup handshake must complete so output uses direct zenoh"
+        );
+
+        DirectZenohPair {
+            producer: Some(producer),
+            producer_events: Some(producer_events),
+            consumer_stream: Some(consumer_stream),
+            consumer_session: Some(consumer_session),
+            consumer_daemon: Some(consumer_daemon),
+        }
+    }
+
+    fn next_input_event(stream: &mut crate::EventStream) -> (DataId, Metadata, Vec<u8>) {
+        use arrow::array::UInt8Array;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("timed out waiting for Event::Input on direct zenoh path");
+            if let crate::Event::Input { id, metadata, data } = stream
+                .recv_timeout(remaining)
+                .expect("event stream closed or timed out waiting for Event::Input")
+            {
+                let bytes = data
+                    .as_array()
+                    .as_any()
+                    .downcast_ref::<UInt8Array>()
+                    .expect("expected UInt8Array payload")
+                    .values()
+                    .to_vec();
+                return (id, metadata, bytes);
+            }
+        }
+    }
+
+    /// Daemon path (dora-rs/dora#4630): `send_output_raw` / `send_output_bytes`
+    /// must strip reserved `__dora_*` keys (and `SCHEMA_HASH`) while keeping
+    /// ordinary user parameters and `_framing` intact on `SendMessage`.
+    #[test]
+    fn send_output_strips_reserved_prefix_and_preserves_framing_on_daemon_path() {
+        use dora_message::metadata::{FRAMING, FRAMING_ARROW_IPC, STARTUP_MARKER_PARAM};
+
+        let (mut node, events, _rx) = test_node();
+        assert!(!node.output_direct_ready(&"out".into()));
+
+        let (daemon_tx, captured_rx, responder) = spawn_testing_daemon(true);
+        let old_cc = std::mem::replace(
+            &mut node.control_channel,
+            crate::node::control_channel::ControlChannel::init_on_channel(
+                node.dataflow_id,
+                &node.id,
+                crate::daemon_connection::DaemonChannel::IntegrationTestChannel(daemon_tx),
+                node.clock.clone(),
+            )
+            .unwrap(),
+        );
+
+        let params = MetadataParameters::from([
+            (STARTUP_MARKER_PARAM.to_string(), Parameter::Bool(true)),
+            ("__dora_custom".to_string(), Parameter::String("x".into())),
+            (SCHEMA_HASH.to_string(), Parameter::Integer(99)),
+            ("ok".to_string(), Parameter::Integer(2)),
+        ]);
+        node.send_output_bytes("out".into(), params, 4, &[9, 8, 7, 6])
+            .unwrap();
+        let (out_id, meta) = captured_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Restore original control channel so `test_node`'s daemon shuts down cleanly.
+        drop(std::mem::replace(&mut node.control_channel, old_cc));
+        drop(node);
+        drop(events);
+        responder.join().expect("daemon responder panicked");
+
+        assert_eq!(<DataId as AsRef<str>>::as_ref(&out_id), "out");
+        assert!(!meta.parameters.contains_key(STARTUP_MARKER_PARAM));
+        assert!(!meta.parameters.contains_key("__dora_custom"));
+        assert!(!meta.parameters.contains_key(SCHEMA_HASH));
+        assert_eq!(meta.parameters.get("ok"), Some(&Parameter::Integer(2)));
+        assert_eq!(
+            meta.parameters.get(FRAMING),
+            Some(&Parameter::String(FRAMING_ARROW_IPC.to_string()))
+        );
+    }
+
+    /// Direct Zenoh path (dora-rs/dora#4630): completes the real marker/`@ack`
+    /// handshake, confirms baseline delivery, then asserts a message sent with
+    /// `__dora_startup_marker: true` is delivered ahead of a sentinel with the
+    /// reserved key stripped and user metadata preserved.
+    #[test]
+    fn send_output_strips_reserved_prefix_without_dropping_on_direct_zenoh_path() {
+        use dora_message::metadata::STARTUP_MARKER_PARAM;
+
+        let mut pair = setup_direct_zenoh_pair();
+        let producer = pair.producer.as_mut().unwrap();
+        let consumer_stream = pair.consumer_stream.as_mut().unwrap();
+
+        // Baseline: normal metadata arrives over the direct Zenoh route.
+        let base_params = MetadataParameters::from([("ok".to_string(), Parameter::Integer(1))]);
+        producer
+            .send_output_bytes("out".into(), base_params, 4, &[1, 2, 3, 4])
+            .unwrap();
+        let (id, meta, bytes) = next_input_event(consumer_stream);
+        assert_eq!(<DataId as AsRef<str>>::as_ref(&id), "in");
+        assert_eq!(bytes, vec![1, 2, 3, 4]);
+        assert_eq!(meta.parameters.get("ok"), Some(&Parameter::Integer(1)));
+
+        // Repro: reserved key is stripped on send, so consumer delivers the payload.
+        let repro_params = MetadataParameters::from([
+            (STARTUP_MARKER_PARAM.to_string(), Parameter::Bool(true)),
+            ("probe".to_string(), Parameter::String("repro".into())),
+        ]);
+        producer
+            .send_output_bytes("out".into(), repro_params, 4, &[9, 8, 7, 6])
+            .unwrap();
+        let sentinel_params =
+            MetadataParameters::from([("sentinel".to_string(), Parameter::Bool(true))]);
+        producer
+            .send_output_bytes("out".into(), sentinel_params, 4, &[5, 5, 5, 5])
+            .unwrap();
+
+        let (id, meta, bytes) = next_input_event(consumer_stream);
+        assert_eq!(<DataId as AsRef<str>>::as_ref(&id), "in");
+        assert_eq!(bytes, vec![9, 8, 7, 6]);
+        assert!(!meta.parameters.contains_key(STARTUP_MARKER_PARAM));
+        assert_eq!(
+            meta.parameters.get("probe"),
+            Some(&Parameter::String("repro".into()))
+        );
+    }
 }
 
 /// Ownership invariant at the operator -> runtime boundary (dora-rs/dora#2742).
