@@ -165,8 +165,12 @@ impl ExtensionTable {
 
     /// Drop everything owned by `node` in `dataflow_id`, for when it exits.
     ///
-    /// Returns each dropped key with its notification set. Entries the node
-    /// merely *read* are left alone: they belong to someone still running.
+    /// Returns each dropped key with its notification set. Entries are dropped
+    /// on both clean exits and crashes, even when no downstream consumer has
+    /// loaded the key yet (`touched_by` then contains only the owner, so a
+    /// consumer whose first load arrives after exit gets `None` and no drop
+    /// notification; see dora-rs/dora#3167). Entries the node merely *read*
+    /// are left alone: they belong to someone still running.
     pub fn reclaim_owner(
         &mut self,
         dataflow_id: &str,
@@ -500,6 +504,30 @@ mod tests {
         assert_eq!(
             reclaimed[0].1,
             BTreeSet::from([node("other"), node("reader")])
+        );
+        assert_count_invariant(&t);
+    }
+
+    /// dora-rs/dora#3167: owner exit drops unread entries immediately, even
+    /// before a downstream consumer's first load. Only nodes already in
+    /// `touched_by` are returned for notification; a later load sees `None`.
+    #[test]
+    fn owner_exit_reclaims_unread_entry_before_consumer_load() {
+        let mut t = ExtensionTable::new();
+        t.store(
+            key("dora-tensor-pool", "pool_owner_1"),
+            b"desc".to_vec(),
+            &node("owner"),
+        )
+        .expect("store should succeed");
+
+        let reclaimed = t.reclaim_owner("df", &node("owner"));
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].0, key("dora-tensor-pool", "pool_owner_1"));
+        assert_eq!(reclaimed[0].1, BTreeSet::from([node("owner")]));
+        assert_eq!(
+            t.load(&key("dora-tensor-pool", "pool_owner_1"), &node("reader")),
+            None
         );
         assert_count_invariant(&t);
     }

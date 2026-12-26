@@ -69,6 +69,15 @@ them as free functions in `dora-node-api.h` with the Python names; see
   one. **Do not reuse key names**: give each stored value a unique key (a
   counter or id suffix, as `frame-7` above), and drain pending notifications
   before trusting a cached entry.
+- **Entries do not outlive their storing node's exit.**
+  `ExtensionTable::reclaim_owner` drops every entry owned by an exiting node
+  immediately — on a clean exit just as on a crash — even before a downstream
+  consumer calls `extension_load` for the first time. A consumer that tries to
+  load the key after that exit gets `None` and no drop notification (it was
+  not in `touched_by` yet). If a short-lived producer may exit before a
+  consumer's first read, carry the descriptor in the dataflow message itself or
+  avoid requiring a table lookup after exit (see
+  [dora-rs/dora#3167](https://github.com/dora-rs/dora/issues/3167)).
 
 ## Reaching an extension that runs in the daemon
 

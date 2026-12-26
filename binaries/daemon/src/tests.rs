@@ -4641,6 +4641,40 @@ fn reclaim_drops_owned_entries_and_notifies_readers() {
     );
 }
 
+/// dora-rs/dora#3167: a bounded producer exiting before a consumer's first
+/// `load` drops the descriptor immediately. Because the consumer never loaded
+/// the key, it is absent from `touched_by`, receives no drop notification, and
+/// sees `None` when it later looks up the descriptor.
+#[test]
+fn reclaim_drops_unread_entry_before_consumer_first_load() {
+    let mut df = test_dataflow();
+    let clock = test_clock();
+    let owner: NodeId = "owner".to_string().into();
+    let reader: NodeId = "reader".to_string().into();
+
+    let mut extensions = ExtensionTable::new();
+    extensions
+        .store(ext_key("pool_owner_1"), b"descriptor".to_vec(), &owner)
+        .expect("store should succeed");
+
+    let (tx, mut rx) = mpsc::channel(NODE_EVENT_CHANNEL_CAPACITY);
+    df.subscribe_channels.insert(reader.clone(), tx);
+
+    reclaim_extensions_of_exited_node(&mut extensions, Some(&df), Uuid::nil(), &owner, &clock);
+
+    assert_eq!(extensions.len(), 0, "the owner's entry must be gone");
+    assert_eq!(
+        extensions.load(&ext_key("pool_owner_1"), &reader),
+        None,
+        "consumer's first load after owner exit must miss"
+    );
+    let events = drain_events(&mut rx);
+    assert!(
+        events.is_empty(),
+        "consumer that never loaded the key must not be notified: {events:?}"
+    );
+}
+
 // -- Reload delivery errors (PR #3215, reload-only scope) -------------------
 //
 // The `Reload` control request (sent by `dora start --hot-reload`'s file

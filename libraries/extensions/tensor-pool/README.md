@@ -131,6 +131,22 @@ and copy or synchronization failures without requiring CUDA hardware.
 node crashes) is **fixed**, by #3014 plus the daemon-side reclamation described
 below.
 
+**Owner-exit descriptor lifetime
+([#3167](https://github.com/dora-rs/dora/issues/3167)):** descriptors published
+by `seam::store` live in the daemon's generic `ExtensionTable` rather than
+`TensorPoolManager::reclaim_unreachable`. When the producing node exits —
+cleanly or by crashing — `ExtensionTable::reclaim_owner` drops those
+descriptors immediately, even if a downstream consumer has not called
+`read_tensor_pool` yet (and sends no drop notification to a consumer that had
+not loaded the key). Read paths that require the stored descriptor, such as
+pools registered with an explicit `name=`, fail with `fast path retries
+exhausted — pool not ready after 500ms` once the producer has exited;
+auto-named local CPU pools still succeed only because `try_doradma_read`
+derives the default `/dev/shm/dora_pool_...` segment name and reads metadata
+from the DORADMA header without calling `seam::load_metadata`. Keep the
+producing node alive until downstream consumers have completed their first
+descriptor load when using descriptor-dependent reads.
+
 [#3015](https://github.com/dora-rs/dora/issues/3015) (pool ids collide across
 node restarts) is **fixed**: the per-process counter is now seeded from a
 random `u64` (`PINNED_COUNTER` in `python/src/transport.rs`), so a restarted
