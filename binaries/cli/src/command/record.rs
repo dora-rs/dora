@@ -395,12 +395,18 @@ const NODE_CONFIG_HEADROOM: usize = 16 * 1024;
 /// The raw legacy copy is left out when it would push the result near
 /// [`MAX_ENV_ENTRY_LEN`]. On Linux, a result over that limit is refused,
 /// since every node's spawn would otherwise fail with a bare `E2BIG`.
-/// Strip per-node `config:` blocks from `descriptor` before encoding it into
-/// `__dora_record__`'s environment variables (`DORA_RECORD_DESCRIPTOR*`).
+/// Strip per-node `config:` blocks from `descriptor` before it becomes a
+/// `.drec` header: through `__dora_record__`'s environment variables
+/// (`DORA_RECORD_DESCRIPTOR*`) or, with `--proxy`, written directly.
 ///
-/// The daemon embeds every node's `env:` in the shared descriptor inside
+/// Secrets kept in `config:` thus reach neither the recording nor an MCAP
+/// exported from it. On the record-node path it matters twice over: the
+/// daemon embeds every node's `env:` in the shared descriptor inside
 /// `DORA_NODE_CONFIG`, so leaving `config:` inside the record env would leak
 /// every node's secrets to every sibling node and eat into `NODE_CONFIG_HEADROOM`.
+///
+/// Warns when it strips anything, since `dora replay` then needs
+/// `--config-from` to give the configs back to live nodes.
 fn yaml_without_node_configs(
     descriptor: &serde_yaml::Value,
     raw_yaml: &[u8],
@@ -421,51 +427,14 @@ fn yaml_without_node_configs(
     if !removed_any {
         return Ok(raw_yaml.to_vec());
     }
+    eprintln!(
+        "warning: per-node `config:` blocks are omitted from the `.drec` recording \
+         descriptor to avoid storing secrets; pass `--config-from <dataflow.yml>` \
+         to `dora replay` to restore them on live nodes"
+    );
     serde_yaml::to_string(&stripped)
         .map(String::into_bytes)
         .wrap_err("failed to serialize descriptor without node configs for recording")
-}
-
-/// Tell the user that the `.drec` header leaves out per-node `config:`
-/// blocks, when `descriptor` has any (see [`yaml_without_node_configs`]).
-fn warn_if_node_configs_omitted(descriptor: &serde_yaml::Value) {
-    let has_node_configs = descriptor
-        .get("nodes")
-        .and_then(|v| v.as_sequence())
-        .is_some_and(|nodes| {
-            nodes.iter().any(|n| {
-                n.as_mapping().is_some_and(|m| {
-                    m.contains_key(serde_yaml::Value::String("config".to_string()))
-                })
-            })
-        });
-    if has_node_configs {
-        eprintln!(
-            "warning: per-node `config:` blocks are omitted from the `.drec` recording \
-             descriptor to avoid storing secrets; pass `--config-from <dataflow.yml>` \
-             to `dora replay` to restore them on live nodes"
-        );
-    }
-}
-
-/// The `.drec` header written by `dora record --proxy`.
-///
-/// Like the record node's header, its descriptor leaves out every node's
-/// `config:` block, so secrets kept there reach neither the `.drec` file nor
-/// an MCAP exported from it, and `dora replay` needs `--config-from` to give
-/// them back to live nodes.
-fn proxy_recording_header(
-    start_nanos: u64,
-    dataflow_id: uuid::Uuid,
-    descriptor: &serde_yaml::Value,
-    raw_yaml: &[u8],
-) -> eyre::Result<RecordingHeader> {
-    Ok(RecordingHeader {
-        version: dora_recording::FORMAT_VERSION,
-        start_nanos,
-        dataflow_id,
-        descriptor_yaml: yaml_without_node_configs(descriptor, raw_yaml)?,
-    })
 }
 
 fn descriptor_with_record_node(
@@ -597,8 +566,6 @@ fn run_record(args: Record) -> eyre::Result<()> {
         serde_yaml::Value::Mapping(env_mapping),
     );
 
-    warn_if_node_configs_omitted(&descriptor);
-
     let modified_yaml = descriptor_with_record_node(descriptor, record_node, &yaml_bytes)?;
 
     // If --output-yaml, just write and exit
@@ -661,10 +628,9 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
 
     let descriptor: serde_yaml::Value =
         serde_yaml::from_slice(&yaml_bytes).wrap_err("failed to parse descriptor YAML")?;
-    // Taken before module expansion replaces `descriptor` below: the header
+    // Built before module expansion replaces `descriptor` below: the header
     // keeps the file as the user wrote it, minus its node configs.
-    let header_descriptor = descriptor.clone();
-    warn_if_node_configs_omitted(&header_descriptor);
+    let header_yaml = yaml_without_node_configs(&descriptor, &yaml_bytes)?;
 
     // A second, typed parse, used only to translate wire output ids back to
     // public ones below. Deliberately non-fatal: the untyped walk above is what
@@ -791,7 +757,12 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
     // Monotonic base for entry offsets (see `dora_recording::offset_since`).
     let start = Instant::now();
 
-    let header = proxy_recording_header(start_nanos, dataflow_id, &header_descriptor, &yaml_bytes)?;
+    let header = RecordingHeader {
+        version: dora_recording::FORMAT_VERSION,
+        start_nanos,
+        dataflow_id,
+        descriptor_yaml: header_yaml,
+    };
 
     let file = std::fs::File::create(&output_file)
         .wrap_err_with(|| format!("failed to create {output_file}"))?;
@@ -1491,15 +1462,15 @@ mod tests {
 
     /// Regression: `dora record --proxy` wrote the dataflow file into the
     /// `.drec` header verbatim, `config:` secrets included, while the record
-    /// node's header leaves them out.
+    /// node's header leaves them out. The proxy header is now this output.
     #[test]
-    fn proxy_recording_header_strips_per_node_user_configs() {
+    fn header_yaml_strips_per_node_user_configs() {
         let raw_yaml = b"nodes:\n  - id: worker\n    path: ./worker\n    config:\n      token: hunter2-secret\n";
         let descriptor: serde_yaml::Value = serde_yaml::from_slice(raw_yaml).unwrap();
 
-        let header = proxy_recording_header(7, uuid::Uuid::nil(), &descriptor, raw_yaml).unwrap();
+        let header_yaml = yaml_without_node_configs(&descriptor, raw_yaml).unwrap();
 
-        let header_yaml = std::str::from_utf8(&header.descriptor_yaml).unwrap();
+        let header_yaml = std::str::from_utf8(&header_yaml).unwrap();
         assert!(
             !header_yaml.contains("hunter2-secret"),
             "proxy .drec header leaked node config: {header_yaml}"
@@ -1507,18 +1478,17 @@ mod tests {
         let parsed: serde_yaml::Value = serde_yaml::from_str(header_yaml).unwrap();
         assert_eq!(parsed["nodes"][0]["id"].as_str(), Some("worker"));
         assert!(parsed["nodes"][0].get("config").is_none());
-        assert_eq!(header.start_nanos, 7);
     }
 
     /// A dataflow without node configs keeps its header byte-for-byte.
     #[test]
-    fn proxy_recording_header_keeps_config_free_yaml_verbatim() {
+    fn header_yaml_keeps_config_free_yaml_verbatim() {
         let raw_yaml = b"# comment kept\nnodes:\n  - id: worker\n    path: ./worker\n";
         let descriptor: serde_yaml::Value = serde_yaml::from_slice(raw_yaml).unwrap();
 
-        let header = proxy_recording_header(0, uuid::Uuid::nil(), &descriptor, raw_yaml).unwrap();
+        let header_yaml = yaml_without_node_configs(&descriptor, raw_yaml).unwrap();
 
-        assert_eq!(header.descriptor_yaml, raw_yaml);
+        assert_eq!(header_yaml, raw_yaml);
     }
 
     #[test]
