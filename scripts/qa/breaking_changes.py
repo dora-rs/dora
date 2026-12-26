@@ -1512,6 +1512,15 @@ ACCEPTED_FINDINGS: dict[str, list[tuple[str, str, str]]] = {
             "dora-schema.json #/$defs/UserInputMapping: removed from the schema",
         ]
     ],
+    "v1.2.0": [
+        (
+            "Wire format (dora-message)",
+            "`descriptor::Raw` removed from the wire protocol",
+            "a function-local helper enum inside EnvValue's Deserialize, never "
+            "named in a message; EnvValue's Serialize is unchanged and its "
+            "hand-written visitor accepts the same values",
+        ),
+    ],
 }
 
 

@@ -2206,10 +2206,11 @@ pub fn deserialize_module_yaml<'de, T: Deserialize<'de>>(
     serde_yaml::from_slice(yaml)
 }
 
-fn expand_env_value<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
-    let raw = String::deserialize(de)?;
+/// Expand `$VAR` / `${VAR}` / `${VAR:-default}` references in an `env:`
+/// string, resolving `$MODULE_DIR` while a module is being decoded.
+fn expand_env_str(raw: &str) -> Result<String, shellexpand::LookupError<std::env::VarError>> {
     MODULE_DIR.with_borrow(|dir| {
-        shellexpand::env_with_context(&raw, |name| {
+        shellexpand::env_with_context(raw, |name| {
             if name == "MODULE_DIR"
                 && let Some(dir) = dir
             {
@@ -2218,37 +2219,64 @@ fn expand_env_value<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D
             std::env::var(name).map(Some)
         })
         .map(|value| value.into_owned())
-        .map_err(serde::de::Error::custom)
     })
 }
 
 impl<'de> Deserialize<'de> for EnvValue {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Raw {
-            Bool(bool),
-            Integer(i64),
-            // Before `Float`, which would round it to the nearest `f64`.
-            Unsigned(u64),
-            Float(f64),
-            #[serde(deserialize_with = "expand_env_value")]
-            String(String),
+        // A hand-written visitor rather than a `#[serde(untagged)]` enum: an
+        // untagged enum discards each variant's error, so a failed `$VAR`
+        // lookup surfaced only as "data did not match any variant of
+        // untagged enum", naming neither the variable nor the cause.
+        struct EnvValueVisitor;
+
+        impl serde::de::Visitor<'_> for EnvValueVisitor {
+            type Value = EnvValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a bool, a number or a string")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, b: bool) -> Result<EnvValue, E> {
+                Ok(EnvValue::Bool(b))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, i: i64) -> Result<EnvValue, E> {
+                Ok(EnvValue::Integer(i))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, u: u64) -> Result<EnvValue, E> {
+                Ok(match i64::try_from(u) {
+                    Ok(i) => EnvValue::Integer(i),
+                    // Above `i64::MAX`, so `Integer` cannot hold it: keep its
+                    // digits rather than rounding it through `f64`.
+                    Err(_) => EnvValue::String(u.to_string()),
+                })
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, f: f64) -> Result<EnvValue, E> {
+                Ok(if f.is_finite() {
+                    EnvValue::Float(f)
+                } else {
+                    // A non-finite native float (`.inf`, `.nan`, or a literal
+                    // such as `1e400` that overflows): JSON has no encoding for
+                    // it (serde_json writes `null`), so a `Float` would not
+                    // survive the CLI -> coordinator hop. Keep the text that
+                    // `Float` prints as (`inf`, `-inf`, `NaN`), i.e. what the
+                    // node's env var would have held.
+                    EnvValue::String(f.to_string())
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<EnvValue, E> {
+                // The lookup error names the variable but not the raw value,
+                // which may hold an inline secret next to the reference.
+                let expanded = expand_env_str(s).map_err(E::custom)?;
+                Ok(EnvValue::from_string_lossless(expanded))
+            }
         }
-        Ok(match Raw::deserialize(deserializer)? {
-            Raw::Bool(b) => EnvValue::Bool(b),
-            Raw::Integer(i) => EnvValue::Integer(i),
-            // Above `i64::MAX`, so `Integer` cannot hold it: keep its digits.
-            Raw::Unsigned(u) => EnvValue::String(u.to_string()),
-            Raw::Float(f) if f.is_finite() => EnvValue::Float(f),
-            // A non-finite native float (`.inf`, `.nan`, or a literal such as
-            // `1e400` that overflows): JSON has no encoding for it (serde_json
-            // writes `null`), so a `Float` would not survive the CLI ->
-            // coordinator hop. Keep the text that `Float` prints as (`inf`,
-            // `-inf`, `NaN`), i.e. what the node's env var would have held.
-            Raw::Float(f) => EnvValue::String(f.to_string()),
-            Raw::String(s) => EnvValue::from_string_lossless(s),
-        })
+
+        deserializer.deserialize_any(EnvValueVisitor)
     }
 }
 
@@ -2710,6 +2738,36 @@ mod tests {
             EnvValue::String("v2".into())
         );
         assert!(serde_yaml::from_str::<EnvValue>("\"$DORA_TEST_ENV_VALUE_UNSET_VAR\"").is_err());
+    }
+
+    /// An unset variable must be named in the error. The untagged enum the
+    /// value used to decode through threw the lookup error away and reported
+    /// only "data did not match any variant of untagged enum Raw".
+    #[test]
+    fn env_value_names_an_unset_variable() {
+        for yaml in [
+            "\"$DORA_TEST_ENV_VALUE_UNSET_VAR\"",
+            "x${DORA_TEST_ENV_VALUE_UNSET_VAR}",
+        ] {
+            let err = serde_yaml::from_str::<EnvValue>(yaml)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("DORA_TEST_ENV_VALUE_UNSET_VAR") && !err.contains("untagged"),
+                "yaml {yaml}: {err}"
+            );
+        }
+        let yaml = "env:\n  A: $DORA_TEST_ENV_VALUE_UNSET_VAR\nnodes: []\n";
+        let err = serde_yaml::from_str::<Descriptor>(yaml)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("DORA_TEST_ENV_VALUE_UNSET_VAR"), "{err}");
+
+        // A value that is not a scalar at all still names what was expected.
+        let err = serde_yaml::from_str::<EnvValue>("[1, 2]")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("untagged"), "{err}");
     }
 
     /// A string whose expansion contains `$` must not be expanded again by
