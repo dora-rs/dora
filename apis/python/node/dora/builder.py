@@ -1,6 +1,25 @@
 from __future__ import annotations
 
+import re
+
 import yaml
+
+
+class _DataflowDumper(yaml.Dumper):
+    """Quotes strings that the dora CLI would otherwise read as numbers.
+
+    PyYAML follows YAML 1.1, where `60e2`, `0o17` and `+.9` are strings, so it
+    writes them unquoted. The CLI's parser reads them as numbers.
+    """
+
+
+_DataflowDumper.add_implicit_resolver(
+    "tag:yaml.org,2002:float",
+    re.compile(
+        r"^[-+]?(?:0o[0-7]+|[0-9]+\.?[0-9]*[eE][-+]?[0-9]+|\.[0-9]+(?:[eE][-+]?[0-9]+)?)$"
+    ),
+    list("-+.0123456789"),
+)
 
 
 class DataflowBuilder:
@@ -21,10 +40,10 @@ class DataflowBuilder:
         dataflow_spec = {"nodes": [node.to_dict() for node in self.nodes]}
         if path:
             with open(path, "w") as f:
-                yaml.dump(dataflow_spec, f)
+                yaml.dump(dataflow_spec, f, Dumper=_DataflowDumper)
             return None
         else:
-            return yaml.dump(dataflow_spec)
+            return yaml.dump(dataflow_spec, Dumper=_DataflowDumper)
 
     def __enter__(self):
         return self

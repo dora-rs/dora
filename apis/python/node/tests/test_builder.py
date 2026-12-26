@@ -129,3 +129,30 @@ def test_to_yaml_file(tmp_path):
     with open(path) as f:
         output = yaml.safe_load(f)
     assert output["nodes"][0]["id"] == "n"
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["60e2", "1e-3", "1E+3", "1.5e3", ".5e1", "-2e4", "0o17", "-0o17", "+.9", "-.9"],
+)
+def test_numeric_looking_string_is_quoted(value):
+    """The dora CLI would read these as numbers if they were written unquoted."""
+    builder = DataflowBuilder()
+    builder.add_node("n").path("n.py").env({"KEY": value})
+    text = builder.to_yaml()
+    assert f"KEY: '{value}'" in text
+    assert yaml.safe_load(text)["nodes"][0]["env"]["KEY"] == value
+
+
+def test_numbers_and_plain_strings_stay_unquoted():
+    builder = DataflowBuilder()
+    builder.add_node("n").env({"A": 1000, "B": 0.001, "C": 1e20, "D": "12e4-rc1"})
+    text = builder.to_yaml()
+    assert "'" not in text
+    assert "!!" not in text
+    assert yaml.safe_load(text)["nodes"][0]["env"] == {
+        "A": 1000,
+        "B": 0.001,
+        "C": 1e20,
+        "D": "12e4-rc1",
+    }
