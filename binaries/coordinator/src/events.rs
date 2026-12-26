@@ -93,6 +93,14 @@ pub enum Event {
         node_id: NodeId,
         clean_stop: bool,
     },
+    /// A daemon event tagged with the connection that produced it, so the
+    /// coordinator main loop can drop events from a superseded WebSocket
+    /// connection before dispatching them (dora-rs/dora#4721).
+    DaemonScoped {
+        daemon_id: DaemonId,
+        connection_id: Uuid,
+        event: Box<Event>,
+    },
     /// The daemon's answer (or the failure to get one) for the topology change
     /// in flight on a dataflow is ready, sent by the task that waited for it so
     /// the event loop does not (see `topology_lane`). The answer itself stays
@@ -110,6 +118,7 @@ impl Event {
     pub fn log(&self) -> bool {
         match self {
             Event::DaemonHeartbeatInterval => false,
+            Event::DaemonScoped { event, .. } => event.log(),
             _ => true,
         }
     }
@@ -132,6 +141,7 @@ impl Event {
             Event::DaemonStatusReport { .. } => "DaemonStatusReport",
             Event::DaemonStateCatchUpAck { .. } => "DaemonStateCatchUpAck",
             Event::DaemonNodeStopped { .. } => "DaemonNodeStopped",
+            Event::DaemonScoped { event, .. } => event.kind(),
             Event::TopologyReply { .. } => "TopologyReply",
         }
     }

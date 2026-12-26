@@ -109,9 +109,9 @@ impl DaemonConnections {
                 None => peer_addrs.remove(&daemon_id.to_string()),
             };
         }
-        let previous = self.daemons.insert(daemon_id.clone(), connection);
-        if previous.is_some() {
+        if let Some(previous) = self.daemons.insert(daemon_id.clone(), connection) {
             tracing::info!("closing previous connection `{daemon_id}` on new register");
+            previous.signal_close();
         }
     }
 
@@ -156,7 +156,11 @@ impl DaemonConnections {
 
     pub(crate) fn remove(&mut self, daemon_id: &DaemonId) -> Option<DaemonConnection> {
         self.peer_addrs_mut().remove(&daemon_id.to_string());
-        self.daemons.remove(daemon_id)
+        let removed = self.daemons.remove(daemon_id);
+        if let Some(ref conn) = removed {
+            conn.signal_close();
+        }
+        removed
     }
 
     /// Returns the `connection_id` of the currently-registered connection for
@@ -386,6 +390,10 @@ pub(crate) struct DaemonConnection {
     /// replies to a concurrent replay. Per connection, so writes to different
     /// daemons never wait on each other.
     pub(crate) param_write_lock: Arc<Mutex<()>>,
+    /// Signaled when this connection is replaced in `DaemonConnections`, waking
+    /// its `handle_daemon_ws` task to close the superseded socket
+    /// (dora-rs/dora#4721).
+    pub(crate) close_signal: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 /// A request queued to a daemon by [`DaemonConnection::send_request`] whose
@@ -493,6 +501,13 @@ impl DaemonConnection {
             zenoh_listen_endpoint: None,
             consecutive_heartbeat_send_timeouts: 0,
             param_write_lock: Default::default(),
+            close_signal: None,
+        }
+    }
+
+    pub(crate) fn signal_close(&self) {
+        if let Some(tx) = &self.close_signal {
+            let _ = tx.send(true);
         }
     }
 

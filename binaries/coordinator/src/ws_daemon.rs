@@ -38,6 +38,7 @@ pub(crate) async fn handle_daemon_ws(
 
     // Channel for coordinator -> daemon commands
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<String>(64);
+    let (_initial_close_tx, mut close_rx) = tokio::sync::watch::channel(false);
     let pending_replies: Arc<Mutex<HashMap<Uuid, oneshot::Sender<String>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -111,6 +112,7 @@ pub(crate) async fn handle_daemon_ws(
                         &mut dropped_debug_frames,
                         &clock,
                         &cmd_tx,
+                        &mut close_rx,
                         &pending_replies,
                         &store,
                         &mut tracked_daemon_id,
@@ -126,6 +128,16 @@ pub(crate) async fn handle_daemon_ws(
                     // Response to coordinator command
                     handle_daemon_response(&text, &pending_replies).await;
                 }
+            }
+            // Coordinator replaced, removed, or dropped this DaemonConnection
+            // (including `DaemonConnections::drain()`): break on both `Ok` and
+            // `Err` so the loop stops reading new frames and never busy-spins.
+            // Keep the backlog so one-shot reports already read before the
+            // reconnect still drain; connection-state events remain guarded by
+            // `DaemonScoped` / `connection_id` (#4721).
+            _ = async { let _ = close_rx.wait_for(|&closed| closed).await; }, if tracked_daemon_id.is_some() => {
+                tracing::info!("daemon WS connection superseded or dropped for `{:?}`", tracked_daemon_id);
+                break;
             }
             // Outgoing commands from coordinator to daemon
             Some(cmd_json) = cmd_rx.recv() => {
@@ -175,6 +187,13 @@ pub(crate) async fn handle_daemon_ws(
     }
 }
 
+fn unwrap_scoped(event: &Event) -> &Event {
+    match event {
+        Event::DaemonScoped { event, .. } => event.as_ref(),
+        other => other,
+    }
+}
+
 /// Hand a daemon event to the main loop, never waiting for it. Returns false
 /// if the connection should close, on the channel it belongs on closing.
 ///
@@ -190,7 +209,7 @@ fn queue_daemon_event(
     topic_debug_tx: &mpsc::Sender<Event>,
     dropped_debug_frames: &mut DroppedEvents,
 ) -> bool {
-    match event {
+    match unwrap_scoped(&event) {
         Event::TopicDebugData { .. } => match topic_debug_tx.try_send(event) {
             Err(mpsc::error::TrySendError::Full(_)) => {
                 dropped_debug_frames.record();
@@ -198,14 +217,14 @@ fn queue_daemon_event(
             }
             result => result.is_ok(),
         },
-        event if backlog.is_empty() => match event_tx.try_send(event) {
+        _ if backlog.is_empty() => match event_tx.try_send(event) {
             Err(mpsc::error::TrySendError::Full(event)) => {
                 backlog.push(event, size);
                 true
             }
             result => result.is_ok(),
         },
-        event => {
+        _ => {
             backlog.push(event, size);
             true
         }
@@ -246,7 +265,7 @@ impl Default for EventBacklog {
 
 impl EventBacklog {
     fn push(&mut self, event: Event, size: usize) {
-        if matches!(event, Event::Log(_))
+        if matches!(unwrap_scoped(&event), Event::Log(_))
             && self.bytes + size > MAX_BACKLOG_BYTES_BEFORE_DROPPING_LOGS
         {
             self.dropped_logs.record();
@@ -394,6 +413,7 @@ async fn handle_daemon_request(
     dropped_debug_frames: &mut DroppedEvents,
     clock: &HLC,
     cmd_tx: &mpsc::Sender<String>,
+    close_rx: &mut tokio::sync::watch::Receiver<bool>,
     pending_replies: &Arc<Mutex<HashMap<Uuid, oneshot::Sender<String>>>>,
     store: &Arc<dyn CoordinatorStore>,
     tracked_daemon_id: &mut Option<DaemonId>,
@@ -455,6 +475,12 @@ async fn handle_daemon_request(
             // the registry — the next daemon's register reply, built later on
             // the same serial event loop, therefore already contains it.
             connection.zenoh_listen_endpoint = zenoh_listen_endpoint;
+            // Fresh watch pair per Register attempt so a rejected Register
+            // cannot leave a later successful Register on the same socket
+            // with a dropped sender.
+            let (new_close_tx, new_close_rx) = tokio::sync::watch::channel(false);
+            *close_rx = new_close_rx;
+            connection.close_signal = Some(new_close_tx);
             // Capture the connection_id before moving `connection` into the event.
             let connection_id = connection.connection_id;
             let (daemon_id_tx, daemon_id_rx) = oneshot::channel();
@@ -619,7 +645,8 @@ fn translate_daemon_event(
     event: DaemonEvent,
     connection_id: Uuid,
 ) -> Option<Event> {
-    match event {
+    let scoped_id = daemon_id.clone();
+    let translated = match event {
         DaemonEvent::AllNodesReady {
             dataflow_id,
             exited_before_subscribe,
@@ -645,16 +672,20 @@ fn translate_daemon_event(
             endpoint,
             loopback_endpoint,
             ..
-        } => Some(Event::DaemonZenohEndpoint {
-            daemon_id,
-            connection_id,
-            endpoint: accept_reported_zenoh_endpoint(endpoint, loopback_endpoint, "connected"),
-        }),
+        } => {
+            return Some(Event::DaemonZenohEndpoint {
+                daemon_id,
+                connection_id,
+                endpoint: accept_reported_zenoh_endpoint(endpoint, loopback_endpoint, "connected"),
+            });
+        }
         DaemonEvent::Log(message) => Some(Event::Log(message)),
-        DaemonEvent::Exit => Some(Event::DaemonExit {
-            daemon_id,
-            connection_id,
-        }),
+        DaemonEvent::Exit => {
+            return Some(Event::DaemonExit {
+                daemon_id,
+                connection_id,
+            });
+        }
         DaemonEvent::NodeMetrics {
             dataflow_id,
             metrics,
@@ -716,7 +747,26 @@ fn translate_daemon_event(
             tracing::debug!("ignoring unrecognized daemon event from `{daemon_id}`");
             None
         }
-    }
+    };
+    let scoped = matches!(
+        translated,
+        Some(
+            Event::DaemonHeartbeat { .. }
+                | Event::DaemonStatusReport { .. }
+                | Event::DaemonStateCatchUpAck { .. }
+        )
+    );
+    translated.map(|event| {
+        if scoped {
+            Event::DaemonScoped {
+                daemon_id: scoped_id,
+                connection_id,
+                event: Box::new(event),
+            }
+        } else {
+            event
+        }
+    })
 }
 
 async fn handle_daemon_response(
@@ -1042,7 +1092,8 @@ mod reply_routing_tests {
         for _ in 0..8 {
             assert!(matches!(
                 event_rx.recv().await,
-                Some(Event::DaemonHeartbeat { .. })
+                Some(Event::DaemonScoped { event, .. })
+                    if matches!(event.as_ref(), Event::DaemonHeartbeat { .. })
             ));
         }
     }
@@ -1132,5 +1183,62 @@ mod reported_endpoint_tests {
     #[test]
     fn an_explicit_withdrawal_passes_through() {
         assert_eq!(translate(None), None);
+    }
+
+    /// Regression test for dora-rs/dora#4721 + #3535/#3983: `DaemonScoped`
+    /// wrapping in `translate_daemon_event` must preserve `TopicDebugData`
+    /// routing to `topic_debug_tx` and `Log` shedding in `EventBacklog::push`.
+    #[test]
+    fn translate_daemon_event_preserves_topic_debug_routing_and_log_shedding() {
+        let daemon_id = DaemonId::new(Some("worker".to_string()));
+        let conn_id = Uuid::new_v4();
+
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        let (topic_debug_tx, mut topic_debug_rx) = mpsc::channel(1);
+        let mut backlog = EventBacklog::default();
+        let mut dropped_debug = DroppedEvents::new("debug");
+
+        let debug_ev = translate_daemon_event(
+            daemon_id.clone(),
+            DaemonEvent::TopicDebugData {
+                dataflow_id: Uuid::new_v4(),
+                subscription_ids: vec![Uuid::new_v4()],
+                payload: vec![1, 2, 3],
+            },
+            conn_id,
+        )
+        .unwrap();
+        assert!(queue_daemon_event(
+            debug_ev,
+            16,
+            &event_tx,
+            &mut backlog,
+            &topic_debug_tx,
+            &mut dropped_debug,
+        ));
+        assert!(topic_debug_rx.try_recv().is_ok());
+        assert!(backlog.is_empty());
+
+        let log_ev = translate_daemon_event(
+            daemon_id,
+            DaemonEvent::Log(dora_message::common::LogMessage {
+                build_id: None,
+                dataflow_id: None,
+                node_id: None,
+                daemon_id: None,
+                level: dora_message::common::LogLevelOrStdout::Stdout,
+                target: None,
+                module_path: None,
+                file: None,
+                line: None,
+                message: "hello".to_string(),
+                timestamp: Default::default(),
+                fields: Default::default(),
+            }),
+            conn_id,
+        )
+        .unwrap();
+        backlog.push(log_ev, MAX_BACKLOG_BYTES_BEFORE_DROPPING_LOGS + 1);
+        assert!(backlog.is_empty());
     }
 }
