@@ -78,7 +78,7 @@ from dora import Node
 node = Node()
 for event in node:
     if event["type"] == "INPUT" and event["id"] == "logs":
-        raw = bytes(event["value"]).decode("utf-8")
+        raw = event["value"][0].as_py()
         log = json.loads(raw)
         print(f"[{log['level']}][{log['node_id']}] {log['message']}")
 ```

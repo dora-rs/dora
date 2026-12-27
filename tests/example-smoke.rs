@@ -933,6 +933,25 @@ fn smoke_local_log_aggregator() {
 }
 
 #[test]
+fn contract_local_log_aggregator_decodes_log_entries() {
+    let (status, stdout, stderr) = run_dora_capture(
+        "local-log-aggregator-contract",
+        "examples/log-aggregator/dataflow.yml",
+        10,
+        true,
+    );
+    assert!(
+        status.success(),
+        "dora run exited non-zero: {status:?}\n---- stdout ----\n{stdout}\n---- stderr ----\n{stderr}"
+    );
+    assert!(
+        stdout.contains("][sensor] ") && !stdout.contains("[RAW]"),
+        "log viewer did not decode the `dora/logs` entries.\n\
+         ---- stdout ----\n{stdout}\n---- stderr ----\n{stderr}"
+    );
+}
+
+#[test]
 fn smoke_local_typed_dataflow() {
     run_smoke_test_local(
         "local-typed-dataflow",
