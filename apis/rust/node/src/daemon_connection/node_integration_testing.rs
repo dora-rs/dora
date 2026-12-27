@@ -1062,6 +1062,85 @@ mod tests {
     }
 
     #[test]
+    fn fixed_size_list_floats_preserve_values_when_sliced() {
+        // `FixedSizeListArray` eagerly slices its child `values` array and
+        // always reports `offset() == 0`, so `restore_float_values` indexes
+        // child elements directly by `i * size` (dora-rs/dora#4718).
+        use arrow::array::{ArrayData, FixedSizeListArray};
+
+        let encode = |array: ArrayRef| {
+            let mut json = serde_json::Map::new();
+            append_arrow_array_json(&mut json, array).expect("should encode FixedSizeListArray");
+            json.remove("data").expect("encoder always writes `data`")
+        };
+
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![
+            1.5,
+            2.5,
+            f64::NAN,
+            4.5,
+            5.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            8.5,
+        ]));
+        let field = Arc::new(Field::new_list_field(DataType::Float64, true));
+        let full = FixedSizeListArray::new(field.clone(), 2, values.clone(), None);
+
+        assert_eq!(
+            encode(Arc::new(full.clone())),
+            serde_json::json!([
+                [1.5, 2.5],
+                ["NaN", 4.5],
+                [5.5, "Infinity"],
+                ["-Infinity", 8.5],
+            ]),
+        );
+
+        // Slice covering NaN, +Infinity, and -Infinity while dropping row 0.
+        let sliced = full.slice(1, 3);
+        // Guard the assumption `restore_float_values` relies on if Arrow ever
+        // changes `FixedSizeListArray` to keep a non-zero parent offset.
+        assert_eq!(sliced.offset(), 0);
+        assert_eq!(
+            encode(Arc::new(sliced.clone())),
+            serde_json::json!([["NaN", 4.5], [5.5, "Infinity"], ["-Infinity", 8.5]]),
+        );
+
+        // Round-trip the sliced array through the reader, including -Infinity.
+        let back = FixedSizeListArray::from(roundtrip(Arc::new(sliced)).expect("should replay"));
+        assert_eq!(back.len(), 3);
+        assert_eq!(back.null_count(), 0);
+        let row0 = Float64Array::from(back.value(0).to_data());
+        let row1 = Float64Array::from(back.value(1).to_data());
+        let row2 = Float64Array::from(back.value(2).to_data());
+        assert!(row0.value(0).is_nan());
+        assert_eq!(row0.value(1), 4.5);
+        assert_eq!(row1.value(0), 5.5);
+        assert_eq!(row1.value(1), f64::INFINITY);
+        assert_eq!(row2.value(0), f64::NEG_INFINITY);
+        assert_eq!(row2.value(1), 8.5);
+        assert_eq!(row0.null_count(), 0);
+        assert_eq!(row1.null_count(), 0);
+        assert_eq!(row2.null_count(), 0);
+
+        // Built from `ArrayData` with a non-zero parent offset, dropping both
+        // row 0 and row 3.
+        let list_data = ArrayData::builder(DataType::FixedSizeList(field, 2))
+            .len(2)
+            .offset(1)
+            .add_child_data(values.to_data())
+            .build()
+            .expect("should build ArrayData with non-zero offset");
+        let from_offset_data = FixedSizeListArray::from(list_data);
+        assert_eq!(from_offset_data.offset(), 0);
+        assert_eq!(
+            encode(Arc::new(from_offset_data)),
+            serde_json::json!([["NaN", 4.5], [5.5, "Infinity"]]),
+        );
+    }
+
+    #[test]
     fn non_empty_array_still_round_trips() {
         // Guard against the empty-array short-circuit affecting the normal path.
         let array: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
