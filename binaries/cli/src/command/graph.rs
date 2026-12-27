@@ -112,7 +112,7 @@ pub fn visualize_as_mermaid(dataflow: &Path) -> eyre::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::file_url;
+    use super::{file_url, visualize_as_html};
 
     #[test]
     fn file_url_points_at_the_file() {
@@ -122,5 +122,44 @@ mod tests {
         assert_eq!(url.fragment(), None);
         assert_eq!(url.query(), None);
         assert_eq!(url.to_file_path(), Ok(path));
+    }
+
+    #[test]
+    fn visualize_as_html_includes_diagram_and_accessible_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dataflow = dir.path().join("dataflow.yml");
+        std::fs::write(
+            &dataflow,
+            r#"
+nodes:
+  - id: source
+    path: ./source
+    outputs:
+      - tick
+  - id: sink
+    path: ./sink
+    inputs:
+      tick: source/tick
+"#,
+        )
+        .expect("write dataflow");
+
+        let html = visualize_as_html(&dataflow).expect("visualize_as_html");
+
+        assert!(html.contains("flowchart TB"), "expected Mermaid diagram");
+        assert!(html.contains("source"), "expected source node in diagram");
+        assert!(html.contains("sink"), "expected sink node in diagram");
+        assert!(
+            html.contains("<title>") && html.contains("</title>"),
+            "expected <title> in HTML head"
+        );
+        assert!(
+            html.contains(r#"<meta name="viewport""#),
+            "expected viewport meta tag in HTML head"
+        );
+        assert!(
+            html.contains("<main") && html.contains("</main>"),
+            "expected <main> semantic landmark in HTML body"
+        );
     }
 }
