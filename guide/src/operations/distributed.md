@@ -335,9 +335,11 @@ dora cluster upgrade <PATH>
 For each machine sequentially:
 
 1. SCP the local `dora` binary to a staging file (`~/.dora-upgrade-<id>`) on the target machine.
-2. Install it as `/usr/local/bin/dora` with `sudo install`, then delete the staging file.
+2. Install it as `/usr/local/bin/dora` with `sudo install`, but only if it runs there (checked with `--version`). Then delete the staging file.
 3. Restart the systemd service via `sudo systemctl restart dora-daemon-<id>`.
 4. Poll the coordinator until the daemon reconnects (30s timeout, 500ms intervals).
+
+If the new binary can't be installed on a machine, for example because it was built for another CPU, that machine keeps its old `dora` and the upgrade continues with the next one.
 
 Nodes on other machines continue running while each machine is being upgraded.
 
@@ -517,9 +519,10 @@ dora cluster upgrade cluster.yml
 
 For each machine, sequentially:
 
-1. **SCP** the local `dora` binary to `/usr/local/bin/dora` on the target.
-2. **Restart** the systemd service (`systemctl restart dora-daemon-<id>`).
-3. **Poll** the coordinator until the daemon reconnects (30s timeout).
+1. **SCP** the local `dora` binary to a staging file on the target.
+2. **Install** it as `/usr/local/bin/dora`, but only if it runs there. Otherwise, the target keeps its old `dora`.
+3. **Restart** the systemd service (`systemctl restart dora-daemon-<id>`).
+4. **Poll** the coordinator until the daemon reconnects (30s timeout).
 
 Because machines are upgraded one at a time, nodes on other machines continue running. After the daemon reconnects, auto-recovery re-spawns any dataflow nodes that were running on that machine.
 
@@ -527,6 +530,7 @@ Because machines are upgraded one at a time, nodes on other machines continue ru
 
 - Daemons must be installed as systemd services (`dora cluster install`).
 - The local `dora` binary must be compatible with the cluster's coordinator version.
+- The local `dora` binary must run on the target machines (same operating system and CPU architecture). A `dora` from the `dora-rs-cli` Python package can't be copied, so the command refuses to run from it.
 - SSH access with `sudo` permissions on all target machines.
 
 ---
