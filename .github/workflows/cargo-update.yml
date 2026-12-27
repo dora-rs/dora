@@ -16,6 +16,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      # The runner image's Rust can be older than the workspace's MSRV.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
       - name: Run cargo update
         run: cargo update
 
@@ -59,6 +64,12 @@ jobs:
         run: |
           PR_EXISTS=$(gh pr list --head fix-cargo-clippy --base ${{ github.ref_name }} --json number -q '.[0].number')
           echo "exists=$([ -n "$PR_EXISTS" ] && echo 'true' || echo 'false')" >> $GITHUB_OUTPUT
+
+      # The runner image's Rust can be older than the workspace's MSRV.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
 
       - name: Run cargo clippy fix
         if: steps.check_pr.outputs.exists == 'false'

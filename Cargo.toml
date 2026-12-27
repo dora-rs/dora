@@ -100,10 +100,10 @@ members = [
 
 [workspace.package]
 edition = "2024"
-# Raising this does not raise `dora-message`, which pins its own lower
-# `rust-version` so Kani's bundled toolchain can still build the proof
-# harnesses (#3090). Bump that one only against Kani's rustc.
-rust-version = "1.95.0"
+# Keep this at or below the rustc that the latest Kani release bundles, or the
+# proof harnesses in `dora-message` stop building (#3090). See
+# `docs/formal-verification.md`.
+rust-version = "1.101.0"
 # Python packages derive version from CARGO_PKG_VERSION automatically.
 version = "1.2.0"
 description = "`dora` goal is to be a low latency, composable, and distributed data flow."
@@ -114,12 +114,10 @@ repository = "https://github.com/dora-rs/dora/"
 
 [workspace.dependencies]
 dora-node-api = { version = "=1.2.0", path = "apis/rust/node", default-features = false }
-dora-node-api-python = { version = "=1.2.0", path = "apis/python/node", default-features = false }
 dora-operator-api = { version = "=1.2.0", path = "apis/rust/operator", default-features = false }
 dora-operator-api-macros = { version = "=1.2.0", path = "apis/rust/operator/macros" }
 dora-operator-api-types = { version = "=1.2.0", path = "apis/rust/operator/types" }
 dora-operator-api-python = { version = "=1.2.0", path = "apis/python/operator" }
-dora-operator-api-c = { version = "=1.2.0", path = "apis/c/operator" }
 dora-node-api-c = { version = "=1.2.0", path = "apis/c/node" }
 dora-core = { version = "=1.2.0", path = "libraries/core" }
 dora-hub-client = { version = "=1.2.0", path = "libraries/hub-client" }
@@ -215,7 +213,6 @@ serde = { version = "1", features = ["derive"] }
 tracing = "0.1.44"
 uuid = { version = "1.23", features = ["serde", "v7"] }
 futures = { version = "0.3.32", default-features = false, features = ["std", "async-await"] }
-fs2 = "0.4.3"
 redb = "4.1"
 postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }
 flume = "0.12.0"
@@ -262,7 +259,6 @@ futures = { workspace = true }
 tokio-stream = "0.1.18"
 tempfile = { workspace = true }
 redb = { workspace = true }
-fs2 = { workspace = true }
 assert2 = "0.4.0"
 tokio-tungstenite = "0.29"
 libloading = "0.9"
@@ -351,6 +347,9 @@ path = "tests/finish-straggler-e2e.rs"
 
 [profile.release]
 lto = "thin"
+# Keep absolute build paths (home directory, cargo registry) out of shipped
+# binaries and libraries. Needs cargo 1.101: older versions reject this manifest.
+trim-paths = "object"
 
 # The profile that 'dist' will build with
 [profile.dist]

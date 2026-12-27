@@ -56,8 +56,10 @@ on:
       - "trunk-merge/**"
 
 env:
-  RUST_VERSION: "1.97.1"
-  RUST_TOOLCHAIN_DIR: "1.97.1-x86_64-unknown-linux-gnu"
+  # maturin-action otherwise builds with the runner image's Rust, which can be
+  # older than the workspace's MSRV.
+  RUST_VERSION: "1.101.0"
+  RUST_TOOLCHAIN_DIR: "1.101.0-x86_64-unknown-linux-gnu"
   # The workspace pins PyO3's abi3 floor to Python 3.11.
   PYTHON_VERSION: "3.11"
 
@@ -177,6 +179,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
+          rust-toolchain: ${{ env.RUST_VERSION }}
           args: --release --out dist
           sccache: "false"
           manylinux: musllinux_1_2
@@ -219,6 +222,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
+          rust-toolchain: ${{ env.RUST_VERSION }}
           manylinux: auto
           container: off
           args: --release -o dist
@@ -253,6 +257,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
+          rust-toolchain: ${{ env.RUST_VERSION }}
           args: --release --out dist -i ${{ env.PYTHON_VERSION }}
           # Was "true" — sccache floods the 10 GB repo cache with
           # per-object entries that evict PR CI's workspace caches. See
@@ -288,6 +293,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
+          rust-toolchain: ${{ env.RUST_VERSION }}
           args: --release --out dist -i ${{ env.PYTHON_VERSION }}
           # Explicit: never enable the sccache GitHub-cache backend here
           # (floods the 10 GB repo cache). See the linux job for details.
@@ -316,6 +322,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           command: sdist
+          rust-toolchain: ${{ env.RUST_VERSION }}
           args: --out dist
           working-directory: ${{ matrix.repository.path }}
       - name: Upload sdist

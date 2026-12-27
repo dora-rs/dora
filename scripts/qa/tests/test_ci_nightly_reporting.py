@@ -38,7 +38,7 @@ on:
     - cron: "0 3 * * *"
 
 env:
-  RUST_VERSION: "1.97.1"
+  RUST_VERSION: "1.101.0"
 
 jobs:
   alpha:

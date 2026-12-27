@@ -4,6 +4,7 @@
 
 ### Upgrade notes
 
+- **Building dora from source needs Rust 1.101 or newer** (was 1.95), including crates that depend on `dora-node-api` or another dora crate. The published binaries and wheels are unaffected. Release builds now set cargo's `trim-paths`, so binaries and libraries no longer contain the absolute paths of the machine that built them.
 - **ROS 2 `.msg`/`.srv`/`.action` files are read the way rosidl reads them: a `#` always starts a comment** ([#4431](https://github.com/dora-rs/dora/issues/4431), [#4432](https://github.com/dora-rs/dora/issues/4432)). In 1.2.0, a `#` inside a quoted `string`/`wstring` default or constant was kept. rosidl cuts every line at the first `#`, so rclcpp and rclpy got a different default from the same file. A string default or constant is also unquoted the way rosidl does it: outer quotes are removed only when the value both starts and ends with one. A file that relied on a quoted `#` now gets the truncated default rclcpp/rclpy see (`string greeting "a#b"` defaults to `"a`), or a parse error for a string array, the same as with colcon.
 
 ## v1.2.0 (2026-12-03)

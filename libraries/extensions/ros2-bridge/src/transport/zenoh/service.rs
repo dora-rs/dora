@@ -270,16 +270,12 @@ impl RawServiceClient {
             self.outstanding.fetch_sub(1, Ordering::AcqRel);
             return Err(ServiceError::PendingLimit { limit: self.limit });
         }
-        struct Guard<'a>(&'a AtomicUsize);
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        let _guard = Guard(&self.outstanding);
+        let _guard = std::mem::DropGuard::new(&self.outstanding, |outstanding| {
+            outstanding.fetch_sub(1, Ordering::AcqRel);
+        });
         let sequence_number = self
             .sequence
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| ServiceError::Zenoh("service sequence exhausted".into()))?;

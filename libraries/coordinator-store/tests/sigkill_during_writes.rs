@@ -151,7 +151,8 @@ fn writer_child() {
     let store = RedbStore::open(Path::new(&path)).expect("writer opens store");
     let (dataflow, node) = (dataflow(), node());
     let mut stdout = std::io::stdout().lock();
-    for n in 0.. {
+    let mut n = 0;
+    loop {
         match op(n) {
             Op::Set { key, value } => store.put_node_param(&dataflow, &node, &key, &value),
             Op::Delete { key } => store.delete_node_param(&dataflow, &node, &key),
@@ -159,6 +160,7 @@ fn writer_child() {
         .expect("write commits");
         writeln!(stdout, "{ACK_PREFIX}{n}").expect("write ack");
         stdout.flush().expect("flush ack");
+        n += 1;
     }
 }
 

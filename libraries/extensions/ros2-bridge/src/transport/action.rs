@@ -30,7 +30,7 @@ impl ConcurrentGoalLimit {
     }
     pub fn try_acquire(&self) -> Result<GoalPermit, ActionError> {
         self.count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < self.limit).then_some(count + 1)
             })
             .map_err(|_| ActionError::GoalLimit { limit: self.limit })?;

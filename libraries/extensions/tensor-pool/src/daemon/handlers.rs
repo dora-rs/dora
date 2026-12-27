@@ -687,13 +687,9 @@ impl PoolState {
                     // Re-arm the net once the relayed frame is out,
                     // however the publish ends. Declared before `message`, so
                     // the frame is freed first.
-                    struct RearmNet(Arc<CrossWriteNet>);
-                    impl Drop for RearmNet {
-                        fn drop(&mut self) {
-                            self.0.arm(tokio::time::Instant::now() + CROSS_ACK_MARGIN);
-                        }
-                    }
-                    let _rearm = RearmNet(net);
+                    let _rearm = std::mem::DropGuard::new(net, |net| {
+                        net.arm(tokio::time::Instant::now() + CROSS_ACK_MARGIN);
+                    });
                     let message = PeerMessage::Write {
                         shared_memory_id: shared_memory_id.clone(),
                         tensor_data,

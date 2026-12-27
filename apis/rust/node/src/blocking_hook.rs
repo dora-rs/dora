@@ -21,7 +21,7 @@
 //! This exists for the dora Python bindings. It is `#[doc(hidden)]` and not
 //! part of the 1.x API guarantee, so it may change in a minor release.
 
-use std::cell::Cell;
+use std::{cell::Cell, mem::DropGuard};
 
 /// A hook for [`with_hook`].
 ///
@@ -60,17 +60,9 @@ thread_local! {
 ///
 /// The standard library has no scoped thread-local: no `LocalKey` method
 /// sets a value for the length of a closure. So this is `LocalKey::replace`
-/// with a guard that puts the old value back.
+/// with a [`DropGuard`] that puts the old value back.
 pub fn with_hook<R>(hook: Hook, f: impl FnOnce() -> R) -> R {
-    // TODO: once the MSRV reaches 1.100, replace `Restore` with
-    // `std::mem::DropGuard::new(HOOK.replace(Some(hook)), |old| HOOK.set(old))`.
-    struct Restore(Option<Hook>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            HOOK.set(self.0);
-        }
-    }
-    let _restore = Restore(HOOK.replace(Some(hook)));
+    let _restore = DropGuard::new(HOOK.replace(Some(hook)), |old| HOOK.set(old));
     f()
 }
 

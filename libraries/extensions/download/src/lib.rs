@@ -11,6 +11,7 @@
 //!
 use eyre::{Context, ContextCompat};
 use sha2::{Digest, Sha256};
+use std::mem::DropGuard;
 #[cfg(unix)]
 use std::os::unix::prelude::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -428,7 +429,11 @@ where
     // runtime shut down on Ctrl-C). The file is created synchronously so the
     // guard cannot race tokio's blocking-pool `File::create`.
     let file = std::fs::File::create(&tmp_path).wrap_err("failed to create target file")?;
-    let mut tmp_guard = RemoveOnDrop(Some(tmp_path.clone()));
+    // A synchronous `remove_file`, because `Drop` cannot await; it is a single
+    // unlink, and failure (already gone) is ignored.
+    let tmp_guard = DropGuard::new(tmp_path.clone(), |path| {
+        let _ = std::fs::remove_file(path);
+    });
     let mut hasher = Sha256::new();
     let mut response = response;
     let stream_to_tmp = async {
@@ -483,22 +488,9 @@ where
         .await
         .wrap_err("failed to move downloaded file into place")?;
     // Renamed into place: nothing left to clean up.
-    tmp_guard.0 = None;
+    DropGuard::dismiss(tmp_guard);
 
     Ok(path.to_path_buf())
-}
-
-/// Deletes the file at the held path when dropped, unless the path was taken
-/// out first. A synchronous `remove_file` is used because `Drop` cannot await;
-/// it is a single unlink, and failure (already gone) is ignored.
-struct RemoveOnDrop(Option<PathBuf>);
-
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }
 
 #[cfg(test)]
