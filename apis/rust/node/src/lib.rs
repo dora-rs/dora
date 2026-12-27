@@ -177,6 +177,15 @@ pub mod integration_testing;
 mod node;
 mod orphan_guard;
 
+/// Plumbing for the dora operator runtimes; not part of the 1.x API guarantee.
+///
+/// Call on the process's main thread: it is the only thread that can clear the
+/// parent-death signal the daemon sets at spawn (dora-rs/dora#4703).
+#[doc(hidden)]
+pub fn arm_orphan_guard() {
+    orphan_guard::arm_if_run_child();
+}
+
 pub use error::{NodeError, NodeResult, PatternError};
 
 /// Backward-compatible alias for [`Event`], so code using the old `DoraEvent`

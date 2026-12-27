@@ -43,3 +43,10 @@ allow-breaking-changes = true
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
+
+[[test]]
+name = "parent_death_signal"
+harness = false

@@ -47,6 +47,9 @@
 //!   node may live for hours — the poll guard below is the safer owner. This
 //!   module therefore clears the signal (see [`clear_parent_death_signal`]) the
 //!   moment that guard is running, bounding the fragile window to startup.
+//!   The kernel keeps the signal per thread and it is set on the main thread,
+//!   so a node that calls `init` from any other thread stays exposed. The
+//!   operator runtime arms the guard from its main thread for this reason.
 //! - It is Linux-only; on macOS the pre-`init` window remains a gap.
 //!
 //! # Why `SIGKILL` rather than a `SIGTERM` grace period first

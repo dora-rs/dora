@@ -48,6 +48,11 @@ pub use operator::{
 /// [`OperatorRunner::run_operator`] on the main thread. Each per-language
 /// backend calls this with its own runner.
 pub fn main(runner: impl OperatorRunner) -> eyre::Result<()> {
+    // `DoraNode::init` runs on the event-loop thread spawned below, which cannot
+    // clear this thread's parent-death signal (dora-rs/dora#4703). Arming here
+    // also guards the node while the operator is still loading.
+    dora_node_api::arm_orphan_guard();
+
     let config: RuntimeConfig = {
         let raw = std::env::var("DORA_RUNTIME_CONFIG")
             .wrap_err("env variable DORA_RUNTIME_CONFIG must be set")?;
