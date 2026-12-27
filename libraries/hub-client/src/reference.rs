@@ -93,7 +93,8 @@ impl PackageRef {
         // a trailing `.` from a path component, so `acme.` would also miss the
         // `acme` binding, resolve against the official index, and open the
         // public `acme/<name>` entry there. Accept only what a published
-        // package can be named, which rules out every such alias.
+        // package can be named: lowercase, with no leading or trailing
+        // punctuation, so neither kind of alias can parse.
         if let Some(problem) = dora_core::manifest::validate::check_namespace(&namespace) {
             eyre::bail!("invalid package reference `{reference}`: namespace {problem}");
         }
