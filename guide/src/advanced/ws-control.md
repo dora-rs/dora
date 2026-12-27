@@ -435,7 +435,7 @@ CLI                    WsSession              Coordinator
 
 | Constant | Value | File | Purpose |
 |----------|-------|------|---------|
-| `MAX_CONTROL_MESSAGE_BYTES` | 1 MiB (1,048,576) | `ws_server.rs` | Max WebSocket frame size |
+| `MAX_CONTROL_MESSAGE_BYTES` | 1 MiB (1,048,576) | `libraries/message/src/lib.rs` | Max WebSocket frame size |
 | `MAX_WS_CONNECTIONS` | 256 | `ws_server.rs` | Open WebSocket connections per endpoint |
 
 ### Server setup

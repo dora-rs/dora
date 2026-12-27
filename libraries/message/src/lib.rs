@@ -100,6 +100,15 @@ pub fn decode<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> eyre::Result<T>
 /// which bypasses this limit via zero-copy IPC.
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum size of one control plane JSON message (1 MiB).
+///
+/// The coordinator closes a CLI or daemon connection that sends a larger one.
+///
+/// Public only so that dora's own crates share one value. It is not part of the
+/// supported API and may change.
+#[doc(hidden)]
+pub const MAX_CONTROL_MESSAGE_BYTES: usize = 1024 * 1024;
+
 /// Read timeout for TCP/socket connections (30 seconds).
 pub const TCP_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 

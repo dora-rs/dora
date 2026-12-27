@@ -9,9 +9,11 @@ use dora_core::{
 };
 use dora_download::download_file;
 use dora_message::{
+    MAX_CONTROL_MESSAGE_BYTES,
     cli_to_coordinator::ControlRequest,
     coordinator_to_cli::{ControlRequestReply, DataflowList, DataflowResult},
     descriptor::Deploy,
+    ws_protocol::WsRequest,
 };
 use eyre::{Context, bail};
 use std::{
@@ -88,6 +90,48 @@ pub(crate) fn request_carries_node_config(request: &ControlRequest) -> bool {
     }
 }
 
+/// Explain a failed control request that was larger than the coordinator accepts.
+///
+/// The coordinator closes the socket on such a message, so all the CLI sees is a
+/// closed connection. The request is still sent first: a newer coordinator may
+/// accept more than [`MAX_CONTROL_MESSAGE_BYTES`].
+///
+/// Returns `None` if the request is within the limit.
+fn oversized_request_hint(request: &ControlRequest, encoded: &[u8]) -> Option<String> {
+    // `WsSession::request` sends `encoded` as the `params` of a `WsRequest`.
+    let envelope = serde_json::to_vec(&WsRequest {
+        id: Uuid::nil(),
+        method: "control".into(),
+        params: serde_json::Value::Null,
+    })
+    .ok()?;
+    let size = envelope.len() - "null".len() + encoded.len();
+    if size <= MAX_CONTROL_MESSAGE_BYTES {
+        return None;
+    }
+
+    let mut configs: Vec<_> = match request {
+        ControlRequest::Build { dataflow, .. } | ControlRequest::Start { dataflow, .. } => dataflow
+            .user_configs_yaml()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, yaml)| (id, yaml.len()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    configs.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+    let largest: String = configs
+        .iter()
+        .take(3)
+        .map(|(id, size)| format!(" `{id}` has a {size}-byte `config:`."))
+        .collect();
+    Some(format!(
+        "the request is {size} bytes, and the coordinator closes the connection on messages \
+         over its limit ({MAX_CONTROL_MESSAGE_BYTES} bytes in this dora version).{largest} \
+         Large `config:` or `env:` values can be stored in files and passed by path"
+    ))
+}
+
 /// Send a control request and deserialize the reply.
 ///
 /// Returns `Err` if the coordinator replies with
@@ -105,9 +149,10 @@ pub(crate) fn send_control_request(
     }
     let request_bytes = serde_json::to_vec(&request.to_wire_value()?)
         .wrap_err("failed to serialize control request")?;
-    let reply_raw = session
-        .request(&request_bytes)
-        .wrap_err("failed to send control request")?;
+    let reply_raw = session.request(&request_bytes).wrap_err_with(|| {
+        oversized_request_hint(request, &request_bytes)
+            .unwrap_or_else(|| "failed to send control request".into())
+    })?;
     let reply: ControlRequestReply =
         serde_json::from_slice(&reply_raw).wrap_err("failed to parse reply")?;
     match reply {
@@ -789,5 +834,117 @@ mod coordinator_rejected_tests {
             format!("{err:#}").contains("does not support per-node `config:` delivery"),
             "{err:#}"
         );
+    }
+}
+
+#[cfg(test)]
+mod request_size_tests {
+    use super::{
+        MAX_CONTROL_MESSAGE_BYTES, WsRequest, connect_to_coordinator, oversized_request_hint,
+        send_control_request,
+    };
+    use crate::ws_client::WsSession;
+    use dora_message::{
+        SessionId,
+        cli_to_coordinator::ControlRequest,
+        descriptor::{Descriptor, Node, NodeUserConfig},
+    };
+    use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
+    use uuid::Uuid;
+
+    /// A `Start` whose nodes are each within the per-node `config:` limit.
+    fn start(nodes: usize) -> ControlRequest {
+        let blob = "x".repeat(60 * 1024);
+        let nodes = (0..nodes).map(|index| {
+            let mut node = Node::new(format!("node_{index}").parse().unwrap());
+            node.config = Some(NodeUserConfig::from_yaml_text(&format!("blob: {blob}")).unwrap());
+            node
+        });
+        ControlRequest::Start {
+            build_id: None,
+            session_id: SessionId::generate(),
+            dataflow: Descriptor::new(nodes.collect()),
+            name: None,
+            local_working_dir: None,
+            uv: false,
+            write_events_to: None,
+        }
+    }
+
+    /// Connect to a coordinator that accepts messages up to `max_message_size`.
+    fn connect(max_message_size: usize) -> WsSession {
+        use futures::{SinkExt, StreamExt};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let config = WebSocketConfig::default().max_message_size(Some(max_message_size));
+                let mut ws = tokio_tungstenite::accept_async_with_config(stream, Some(config))
+                    .await
+                    .unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let req: WsRequest = serde_json::from_str(&text).unwrap();
+                    let result = if req.params.get("Hello").is_some() {
+                        serde_json::json!({
+                            "HelloOk": { "dora_version": "1.2.0", "supports_node_config": true }
+                        })
+                    } else {
+                        serde_json::json!({ "DaemonConnected": true })
+                    };
+                    let reply = serde_json::json!({ "id": req.id, "result": result });
+                    ws.send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            });
+        });
+        connect_to_coordinator(addr).unwrap()
+    }
+
+    #[test]
+    fn a_rejected_oversized_request_is_explained() {
+        let session = connect(MAX_CONTROL_MESSAGE_BYTES);
+        send_control_request(&session, &start(10)).unwrap();
+
+        let err = send_control_request(&session, &start(20)).unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&MAX_CONTROL_MESSAGE_BYTES.to_string()) && err.contains("`node_"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_coordinator_with_a_higher_limit_gets_the_request() {
+        let session = connect(4 * MAX_CONTROL_MESSAGE_BYTES);
+        send_control_request(&session, &start(20)).unwrap();
+    }
+
+    #[test]
+    fn the_limit_applies_to_the_whole_websocket_message() {
+        let message_len = |params: &str| {
+            let message = WsRequest {
+                id: Uuid::new_v4(),
+                method: "control".into(),
+                params: serde_json::from_str(params).unwrap(),
+            };
+            serde_json::to_string(&message).unwrap().len()
+        };
+        let fill = MAX_CONTROL_MESSAGE_BYTES - message_len("\"\"");
+        let largest = format!("\"{}\"", "x".repeat(fill));
+        assert_eq!(message_len(&largest), MAX_CONTROL_MESSAGE_BYTES);
+
+        let request = start(0);
+        assert_eq!(oversized_request_hint(&request, largest.as_bytes()), None);
+        let too_large = format!("\"{}\"", "x".repeat(fill + 1));
+        assert!(oversized_request_hint(&request, too_large.as_bytes()).is_some());
     }
 }
