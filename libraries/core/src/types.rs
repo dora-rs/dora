@@ -238,8 +238,9 @@ pub struct ParsedUrn {
 /// - `std/media/v1/AudioFrame[sample_type=f32,channels=2]` (multiple params)
 ///
 /// Returns `None` for malformed input: a `[` with no closing `]`, empty
-/// brackets `[]`, an empty parameter key or value, or a `[params]` block with
-/// no base type (e.g. `[sample_type=f32]`).
+/// brackets `[]`, an empty parameter key or value, a `[params]` block with no
+/// base type (e.g. `[sample_type=f32]`), a repeated parameter key, or an extra
+/// `[`, `]`, or `=` inside the parameters.
 ///
 /// ```
 /// use dora_core::types::parse_urn;
@@ -261,6 +262,8 @@ pub struct ParsedUrn {
 /// assert!(parse_urn("std/media/v1/AudioFrame[]").is_none()); // empty brackets
 /// assert!(parse_urn("std/media/v1/AudioFrame[=f32]").is_none()); // empty key
 /// assert!(parse_urn("[sample_type=f32]").is_none()); // no base type
+/// assert!(parse_urn("std/media/v1/AudioFrame[channels=1,channels=2]").is_none()); // repeated key
+/// assert!(parse_urn("std/media/v1/AudioFrame[channels=2]]").is_none()); // extra bracket
 /// assert!(parse_urn("").is_none());
 /// ```
 pub fn parse_urn(urn: &str) -> Option<ParsedUrn> {
@@ -284,16 +287,21 @@ pub fn parse_urn(urn: &str) -> Option<ParsedUrn> {
     if params_str.is_empty() {
         return None; // malformed: empty brackets
     }
+    if params_str.contains(['[', ']']) {
+        return None; // malformed: extra bracket or a second `[params]` block
+    }
     let mut params = BTreeMap::new();
     for part in params_str.split(',') {
         let part = part.trim();
         let (k, v) = part.split_once('=')?;
         let k = k.trim();
         let v = v.trim();
-        if k.is_empty() || v.is_empty() {
+        if k.is_empty() || v.is_empty() || v.contains('=') {
             return None;
         }
-        params.insert(k.to_string(), v.to_string());
+        if params.insert(k.to_string(), v.to_string()).is_some() {
+            return None; // malformed: repeated key
+        }
     }
     Some(ParsedUrn { base, params })
 }
@@ -1067,6 +1075,14 @@ mod tests {
         assert!(parse_urn("foo[]").is_none()); // empty brackets
         assert!(parse_urn("foo[=val]").is_none()); // empty key
         assert!(parse_urn("foo[key=]").is_none()); // empty value
+        assert!(parse_urn("foo[a=1,a=2]").is_none()); // repeated key
+        assert!(parse_urn("foo[a=1,b=2, a =1]").is_none()); // repeated key, same value
+        assert!(parse_urn("foo[a=1]]").is_none()); // extra closing bracket
+        assert!(parse_urn("foo[a=[1]").is_none()); // extra opening bracket
+        assert!(parse_urn("foo[a=[1]]").is_none()); // nested brackets
+        assert!(parse_urn("foo[[a=1]").is_none()); // bracket in key
+        assert!(parse_urn("foo[a=1][b=2]").is_none()); // second parameter block
+        assert!(parse_urn("foo[a=b=c]").is_none()); // extra `=`
     }
 
     #[test]
@@ -1430,6 +1446,16 @@ mod tests {
         let def = reg.resolve("std/media/v1/AudioFrame[sample_type=f32]");
         assert!(def.is_some());
         assert_eq!(def.unwrap().arrow, "Struct");
+    }
+
+    #[test]
+    fn resolve_rejects_malformed_params() {
+        // The base type is known, but the parameter block is malformed.
+        let reg = TypeRegistry::new();
+        for params in ["[encoding=jpeg]]", "[encoding=jpeg,encoding=png]"] {
+            let urn = format!("std/media/v1/Image{params}");
+            assert!(reg.resolve(&urn).is_none(), "`{urn}` should not resolve");
+        }
     }
 
     // --- resolve_field_type tests ---
