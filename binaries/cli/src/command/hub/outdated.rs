@@ -87,7 +87,31 @@ impl Executable for Outdated {
                 name: name.to_string(),
                 requirement: VersionReq::STAR,
             };
-            match catalog.resolve(&reference) {
+            let mut latest = catalog.resolve(&reference);
+            if !pinned.pre.is_empty() {
+                // `*` follows the cargo convention and never matches
+                // pre-releases, so also consider versions at or above the
+                // pinned pre-release within its major.minor.patch.
+                if let Ok(requirement) = VersionReq::parse(&format!(">={pinned}")) {
+                    let prerelease_reference = PackageRef {
+                        namespace: namespace.to_string(),
+                        name: name.to_string(),
+                        requirement,
+                    };
+                    match (latest, catalog.resolve(&prerelease_reference)) {
+                        (Ok(stable), Ok(prerelease)) => {
+                            latest = Ok(if prerelease.version > stable.version {
+                                prerelease
+                            } else {
+                                stable
+                            });
+                        }
+                        (Err(_), Ok(prerelease)) => latest = Ok(prerelease),
+                        (stable_result, Err(_)) => latest = stable_result,
+                    }
+                }
+            }
+            match latest {
                 Ok(latest) if latest.version > pinned => {
                     outdated += 1;
                     println!(

@@ -1272,6 +1272,91 @@ fn hub_outdated_errors_when_pin_unresolvable() {
     );
 }
 
+/// A lockfile can pin a pre-release, which `*` never matches. `hub outdated`
+/// must still report newer pre-releases instead of failing or calling the pin
+/// up to date.
+#[test]
+fn hub_outdated_considers_newer_prereleases() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("git not available - skipping hub outdated prerelease test");
+        return;
+    }
+    let fixture = build_fixture();
+    let pkg_dir = fixture.root.join("index/test/hub-smoke-hello");
+    // Only a pre-release exists, so `*` cannot resolve anything.
+    std::fs::rename(pkg_dir.join("0.1.0.yml"), pkg_dir.join("0.1.0-alpha.1.yml")).unwrap();
+    write(
+        &fixture.root.join("flow/dataflow.yml"),
+        "nodes:\n  - id: hello\n    hub: test/hub-smoke-hello@=0.1.0-alpha.1\n",
+    );
+    let flow = fixture.root.join("flow/dataflow.yml");
+    let out = dora(&fixture)
+        .args(["build", flow.to_str().unwrap(), "--write-lockfile"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "build --write-lockfile should succeed: {}\n{}",
+        stderr(&out),
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    std::fs::copy(
+        pkg_dir.join("0.1.0-alpha.1.yml"),
+        pkg_dir.join("0.1.0-alpha.2.yml"),
+    )
+    .unwrap();
+    let out = dora(&fixture)
+        .args(["hub", "outdated", flow.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "outdated failed: {}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("0.1.0-alpha.1 -> 0.1.0-alpha.2") && stdout.contains("newer available"),
+        "expected an outdated report for the newer pre-release, got:\n{stdout}"
+    );
+
+    // A pin above the latest stable must still see newer pre-releases:
+    // pinned 2.0.0-beta.1, stable 1.5.0, newer pre-release 2.0.0-beta.2.
+    std::fs::copy(
+        pkg_dir.join("0.1.0-alpha.1.yml"),
+        pkg_dir.join("2.0.0-beta.1.yml"),
+    )
+    .unwrap();
+    write(
+        &fixture.root.join("flow/dataflow.yml"),
+        "nodes:\n  - id: hello\n    hub: test/hub-smoke-hello@=2.0.0-beta.1\n",
+    );
+    let out = dora(&fixture)
+        .args(["build", flow.to_str().unwrap(), "--write-lockfile"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "build --write-lockfile should succeed: {}\n{}",
+        stderr(&out),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    std::fs::copy(
+        pkg_dir.join("0.1.0-alpha.1.yml"),
+        pkg_dir.join("2.0.0-beta.2.yml"),
+    )
+    .unwrap();
+    std::fs::copy(pkg_dir.join("0.1.0-alpha.1.yml"), pkg_dir.join("1.5.0.yml")).unwrap();
+
+    let out = dora(&fixture)
+        .args(["hub", "outdated", flow.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "outdated failed: {}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("2.0.0-beta.1 -> 2.0.0-beta.2") && stdout.contains("newer available"),
+        "expected the newer pre-release to beat the lower stable, got:\n{stdout}"
+    );
+}
+
 /// `dora hub update` re-resolves hub pins to the latest in-range version and
 /// rewrites the lockfile without building; a later `dora build --locked` then
 /// accepts the refreshed lockfile, and re-running update is a no-op (P3.2).
