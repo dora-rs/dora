@@ -55,11 +55,11 @@ Once inside the container, you can:
 ## Create a virtual environment
 uv venv --seed -p 3.11
 
-## Install nodes dependencies of a remote graph
-dora build https://raw.githubusercontent.com/dora-rs/dora/refs/heads/main/examples/object-detection/yolo.yml --uv
-
-## Run yolo graph
-dora run yolo.yml --uv
+## Run the Python YOLO detection example
+git clone --depth 1 https://github.com/dora-rs/dora.git
+cd dora/examples/python-yolo-detection
+dora build dataflow.yml --uv
+dora run dataflow.yml --uv
 ```
 
 This container is designed to provide a consistent environment for Dora development without requiring complex setup on the host machine.
