@@ -44,6 +44,13 @@ int main()
         {
             printf("[c sink] received InputClosed event\n");
         }
+        else if (ty == DoraEventType_Error)
+        {
+            char *message;
+            size_t message_len;
+            read_dora_error(event, &message, &message_len);
+            printf("[c sink] received error: %.*s\n", (int)message_len, message);
+        }
         else if (ty == DoraEventType_Stop)
         {
             printf("[c sink] received stop event\n");

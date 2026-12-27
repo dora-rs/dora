@@ -53,7 +53,7 @@ Both forms block until the next event arrives and return an owned `DoraEvent`.
 
 ### DoraEvent
 
-Opaque Rust type. Inspect its kind with `event_type()`, then downcast with `event_as_input()` or `event_as_arrow_input()`.
+Opaque Rust type. Inspect its kind with `event_type()`, then downcast with `event_as_input()`, `event_as_arrow_input()`, or `event_as_error()`.
 
 ```cpp
 // Determine the event kind.
@@ -61,6 +61,9 @@ DoraEventType event_type(const rust::Box<DoraEvent>& event);
 
 // Downcast to a raw-byte input. Throws if the event is not Input.
 DoraInput event_as_input(rust::Box<DoraEvent> event);
+
+// Message of a stream error or receive timeout. Throws if the event is not Error.
+rust::String event_as_error(rust::Box<DoraEvent> event);
 
 // Downcast to an Arrow FFI input (writes Arrow C Data Interface structs).
 // out_array and out_schema must point to valid ArrowArray / ArrowSchema structs.
@@ -84,7 +87,7 @@ enum class DoraEventType : uint8_t {
     Stop,             // graceful shutdown requested
     Input,            // new data arrived on an input
     InputClosed,      // a single input was closed
-    Error,            // an error occurred
+    Error,            // a stream error or receive timeout (use event_as_error for the message)
     Unknown,          // unrecognized event variant
     AllInputsClosed,  // all inputs closed (stream ended)
 };
