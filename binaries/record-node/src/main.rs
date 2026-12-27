@@ -400,11 +400,9 @@ fn encode_recorded_ipc(
             if skip_oversized_ipc(prepared.byte_len(), summary, warned, node, output) {
                 return Ok(None);
             }
-            let mut buf: AVec<u8, ConstAlign<128>> = AVec::__from_elem(128, 0, prepared.byte_len());
-            prepared
-                .encode_into(&mut buf)
-                .wrap_err("failed to Arrow-IPC-encode recorded output")?;
-            Ok(Some(buf))
+            // Appends each byte once, rather than zero-filling a buffer of
+            // `byte_len()` that `encode_into` then overwrites in full.
+            Ok(Some(prepared.encode_to_aligned_vec()))
         }
         None => {
             let ipc_bytes = arrow_utils::ipc_encode::encode_ipc_to_vec(array)
@@ -725,6 +723,35 @@ mod tests {
             timestamp_offset_nanos: 0,
             event_bytes: payload,
         }
+    }
+
+    #[test]
+    fn fast_path_encode_round_trips() {
+        // The fast path builds the stream by appending into an empty buffer;
+        // every byte (headers, padding, validity bitmap, end-of-stream marker)
+        // must come out exactly as decodable as before.
+        use dora_node_api::arrow_v59::array::{Array, Int32Array, StringArray};
+        let (node, output): (NodeId, DataId) =
+            ("camera".parse().unwrap(), "image".parse().unwrap());
+        let mut summary = RunSummary::default();
+        let mut warned = false;
+        let arrays: Vec<std::sync::Arc<dyn Array>> = vec![
+            std::sync::Arc::new(Int32Array::from(vec![Some(1), None, Some(3), Some(4)])),
+            std::sync::Arc::new(StringArray::from(vec!["a", "longer value", ""])),
+            std::sync::Arc::new(Int32Array::from(Vec::<i32>::new())),
+        ];
+        for array in arrays {
+            let array: dora_node_api::DoraArray = array.into();
+            let prepared = arrow_utils::ipc_encode::PreparedIpc::new(&array)
+                .expect("a plain array takes the fast path");
+            let encoded = encode_recorded_ipc(&array, &mut summary, &mut warned, &node, &output)
+                .unwrap()
+                .expect("a small frame is recorded");
+            assert_eq!(encoded.len(), prepared.byte_len());
+            let decoded = arrow_utils::decode_arrow_ipc(&encoded).unwrap();
+            assert_eq!(decoded.as_array(), array.as_array());
+        }
+        assert_eq!(summary.oversized_dropped, 0);
     }
 
     #[test]

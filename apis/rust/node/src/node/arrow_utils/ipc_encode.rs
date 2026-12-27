@@ -521,8 +521,9 @@ impl PreparedIpc {
     /// [`encode_into`](Self::encode_into).
     ///
     /// Each byte is written once. Zero-filling a buffer of `byte_len()` and
-    /// then calling `encode_into` would write the whole payload twice.
-    pub(crate) fn encode_to_aligned_vec(&self) -> AVec<u8, ConstAlign<128>> {
+    /// then calling `encode_into` would write the whole payload twice, so
+    /// prefer this whenever the destination is a fresh heap buffer.
+    pub fn encode_to_aligned_vec(&self) -> AVec<u8, ConstAlign<128>> {
         let mut out = AVec::with_capacity(128, self.0.total);
         write_prepared(&self.0, &mut out);
         debug_assert_eq!(out.len(), self.0.total);
