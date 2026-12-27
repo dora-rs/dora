@@ -61,7 +61,7 @@ Instead, use the following functions to read and destructure the event:
 
 - `event_type(event)` returns a `DoraEventType`, which describes the kind of event. For example, an event could be an input or a stop instruction.
   - when receiving a `DoraEventType::AllInputsClosed`, the node should exit and not call `next` anymore
-- Events of type `DoraEventType::Error` carry the stream-failure or timeout message. Read it with `event_as_error`:
+- Events of type `DoraEventType::Error` carry the message for an input conversion failure, a ParamUpdate deserialize failure, an unrecognized daemon event, or a fatal event-stream error. Read it with `event_as_error`. A `next_event_timeout` deadline is `DoraEventType::Timeout`, not `Error`:
   ```c++
   auto message = event_as_error(std::move(event));
   ```

@@ -44,8 +44,10 @@ mod ffi {
         Stop,
         Input,
         InputClosed,
-        /// A stream error or receive timeout. Use `event_as_error` for the
-        /// message.
+        /// An input conversion failure, a ParamUpdate deserialize failure,
+        /// an unrecognized daemon event, or a fatal event-stream error.
+        /// Use `event_as_error` for the message. A `next_event_timeout`
+        /// deadline is `Timeout`, not `Error`.
         Error,
         Unknown,
         AllInputsClosed,
@@ -252,7 +254,12 @@ mod ffi {
         /// `event_type` wrongly is told rather than handed something
         /// plausible.
         fn event_as_node_restarted(event: Box<DoraEvent>) -> Result<String>;
-        /// Message of an `Error` event (stream failure or receive timeout).
+        /// Message of an `Error` event: an input conversion failure, a
+        /// ParamUpdate deserialize failure, an unrecognized daemon event,
+        /// or a fatal event-stream error.
+        ///
+        /// A `next_event_timeout` deadline is `Timeout`, not `Error`.
+        /// Calling this on that event fails.
         ///
         /// Errors for any other event, so a caller that branched on
         /// `event_type` wrongly is told rather than handed something
@@ -2575,18 +2582,19 @@ mod tests {
         );
     }
 
-    /// Regression test for #4781: `Error` carries the stream-failure or
-    /// timeout message, and a C++ node cannot log or branch on that reason
-    /// unless the message is readable.
+    /// Regression test for #4781: `Error` carries the conversion, deserialize,
+    /// unrecognized-event, or fatal-stream message, and a C++ node cannot log
+    /// or branch on that reason unless the message is readable. A timed
+    /// receive is `Timeout`, not `Error`.
     #[test]
     fn error_event_reports_the_message() {
         let event = Box::new(DoraEvent(EventOrReason::Event(Event::Error(
-            "receiver timed out".into(),
+            "failed to convert input data".into(),
         ))));
         assert!(matches!(event_type(&event), ffi::DoraEventType::Error));
 
         let message = event_as_error(event).expect("an Error event carries its message");
-        assert_eq!(message, "receiver timed out");
+        assert_eq!(message, "failed to convert input data");
     }
 
     #[test]

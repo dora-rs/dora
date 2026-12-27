@@ -666,12 +666,14 @@ mod tests {
         assert_eq!(unsafe { read_dora_input_timestamp(event) }, 0);
     }
 
-    /// `Error` carries the reason the stream failed or timed out. A C node
-    /// cannot log or branch on that reason unless `read_dora_error` returns
-    /// the message (#4781).
+    /// `Error` carries the reason an input could not be converted, a
+    /// ParamUpdate failed to deserialize, the daemon sent an unrecognized
+    /// event, or the event stream hit a fatal error. A C node cannot log
+    /// or branch on that reason unless `read_dora_error` returns the
+    /// message (#4781). The C API has no timed receive.
     #[test]
     fn read_dora_error_returns_message_for_error() {
-        let event = Event::Error("receiver timed out".into());
+        let event = Event::Error("failed to convert input data".into());
         let mut out_ptr: *const u8 = ptr::null();
         let mut out_len: usize = 0;
         // SAFETY: the pointer refers to the live local `event`, and the
@@ -684,7 +686,7 @@ mod tests {
         // the message owned by `event`, which is still alive.
         let message =
             unsafe { std::str::from_utf8(slice::from_raw_parts(out_ptr, out_len)).unwrap() };
-        assert_eq!(message, "receiver timed out");
+        assert_eq!(message, "failed to convert input data");
     }
 
     /// The error reader must not return a payload from a non-error event, so

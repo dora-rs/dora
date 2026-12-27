@@ -102,6 +102,8 @@ void read_dora_error(void *dora_event, char **out_ptr, size_t *out_len);
 
 Reads the error message from a `DoraEventType_Error` event. Writes the string start pointer to `*out_ptr` and its byte length to `*out_len`. The string is valid UTF-8 but **not** null-terminated; use `out_len` to determine its bounds.
 
+An `Error` event is produced when input data cannot be converted, a `ParamUpdate` value fails to deserialize, the daemon sends an unrecognized event, or the event stream hits a fatal error. The C API has no timed receive, so a timeout is not reported as `Error`.
+
 If the event is not an error event, sets `*out_ptr = NULL` and `*out_len = 0`.
 
 The returned pointer borrows from the event. It becomes invalid after `free_dora_event` is called.
@@ -186,7 +188,7 @@ enum DoraEventType {
     DoraEventType_Stop,        // Graceful shutdown requested
     DoraEventType_Input,       // New input data available
     DoraEventType_InputClosed, // An input stream was closed
-    DoraEventType_Error,       // An error occurred (message via read_dora_error)
+    DoraEventType_Error,       // Conversion, deserialize, unrecognized, or fatal stream error (message via read_dora_error)
     DoraEventType_Unknown,     // Unrecognized event type
 };
 ```
