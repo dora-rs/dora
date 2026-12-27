@@ -17,6 +17,10 @@ use super::{
 /// It must be threaded into `ExecStart` here — a systemd-installed daemon needs
 /// the same `--zenoh-listen`/`--zenoh-connect` clique that `dora cluster up`
 /// passes over SSH, or the cluster silently falls back to multicast discovery.
+///
+/// `OOMPolicy=continue` limits the damage when the kernel kills a node that uses
+/// too much memory. Nodes are part of the daemon's service, so systemd's default
+/// (`stop`) would stop the daemon and every other node along with it.
 fn daemon_unit_file(config: &ClusterConfig, machine: &MachineConfig, mesh_arg: &str) -> String {
     let labels_arg = format_labels_arg(&machine.labels);
     let daemon_port_arg = format_daemon_port_arg(machine.daemon_port);
@@ -32,6 +36,7 @@ Type=simple
 ExecStart=dora daemon --machine-id {id} --coordinator-addr {addr} --coordinator-port {port}{daemon_port_arg}{zenoh_peer_arg}{mesh_arg}{labels} --quiet
 Restart=on-failure
 RestartSec=5
+OOMPolicy=continue
 
 [Install]
 WantedBy=multi-user.target
@@ -181,6 +186,28 @@ mod tests {
         assert!(
             !exec_start.contains("--zenoh-listen") && !exec_start.contains("--zenoh-connect"),
             "single-machine unit must not carry mesh flags: {exec_start}"
+        );
+    }
+
+    /// Without `OOMPolicy=continue`, one node that the kernel kills for using too
+    /// much memory takes down the daemon and every other node on the machine.
+    /// The test only looks at `[Service]`, because systemd ignores the setting in
+    /// other sections.
+    #[test]
+    fn install_unit_survives_an_oom_killed_node() {
+        let f = write_yaml(
+            "coordinator:\n  addr: 100.64.0.1\nmachines:\n  - id: solo\n    host: 100.64.0.2\n",
+        );
+        let config = ClusterConfig::load(f.path()).unwrap();
+
+        let unit = daemon_unit_file(&config, &config.machines[0], "");
+        let service = unit
+            .split("\n\n")
+            .find(|section| section.starts_with("[Service]"))
+            .expect("unit has a [Service] section");
+        assert!(
+            service.lines().any(|l| l == "OOMPolicy=continue"),
+            "one node running out of memory must not stop the service: {service}"
         );
     }
 }
