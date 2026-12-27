@@ -1532,7 +1532,7 @@ msgstr ""
 
 #: src/concepts/architecture.md:30
 msgid ""
-"**Rust edition 2024, MSRV 1.85.0, workspace version 0.1.0.** All crates "
+"**Rust edition 2024, MSRV 1.101.0.** All crates "
 "share the workspace version."
 msgstr ""
 
@@ -21705,7 +21705,7 @@ msgid "Linux or macOS (shared memory IPC)"
 msgstr ""
 
 #: src/operations/performance.md:59
-msgid "Rust 1.85+ with release profile"
+msgid "Rust 1.101+ with release profile"
 msgstr ""
 
 #: src/operations/performance.md:60

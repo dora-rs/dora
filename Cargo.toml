@@ -347,8 +347,10 @@ path = "tests/finish-straggler-e2e.rs"
 
 [profile.release]
 lto = "thin"
-# Keep absolute build paths (home directory, cargo registry) out of shipped
-# binaries and libraries. Needs cargo 1.101: older versions reject this manifest.
+# Trim source paths in panic messages and debug info, so shipped binaries and
+# libraries don't expose the build machine's directories. `env!` values such as
+# `CARGO_MANIFEST_DIR` are not trimmed. Needs cargo 1.101: older versions
+# reject this manifest.
 trim-paths = "object"
 
 # The profile that 'dist' will build with
