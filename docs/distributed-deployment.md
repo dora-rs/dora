@@ -473,6 +473,7 @@ Wants=network-online.target
 ExecStart=dora daemon --machine-id <id> --coordinator-addr <addr> --coordinator-port <port> --labels k1=v1,k2=v2 --quiet
 Restart=on-failure
 RestartSec=5
+OOMPolicy=continue
 
 [Install]
 WantedBy=multi-user.target
@@ -644,6 +645,7 @@ dora cluster install cluster.yml
 Creates a systemd unit file on each machine (see [dora cluster install](#dora-cluster-install) for the full unit template). Key properties:
 
 - **Restart=on-failure** with **RestartSec=5**: daemon auto-restarts if it crashes.
+- **OOMPolicy=continue**: if the kernel kills a node for using too much memory, the daemon and the other nodes keep running. By default, systemd would stop the whole service.
 - **After=network-online.target**: waits for network before starting.
 - **WantedBy=multi-user.target**: starts on boot.
 

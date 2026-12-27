@@ -156,6 +156,10 @@ AmbientCapabilities=CAP_SYS_NICE CAP_IPC_LOCK
 Restart=always
 RestartSec=1
 
+# If the kernel kills a node for using too much memory, keep the daemon and
+# the other nodes running (by default, systemd stops the whole service)
+OOMPolicy=continue
+
 [Install]
 WantedBy=multi-user.target
 ```
