@@ -1356,8 +1356,16 @@ fn hub_outdated_considers_newer_prereleases() {
         "expected the newer pre-release to beat the lower stable, got:\n{stdout}"
     );
 
-    // A pin must also see pre-releases of a later major.minor.patch: a
-    // `>=0.2.0-beta.1` requirement only matches pre-releases of 0.2.0 itself.
+    // A pre-release-only package must also see pre-releases of a later
+    // major.minor.patch: a `>=0.2.0-beta.1` requirement only matches
+    // pre-releases of 0.2.0 itself. Clear the earlier versions from the index
+    // so the only candidates are the pin and 0.3.0-beta.1.
+    for entry in std::fs::read_dir(&pkg_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap() != "0.1.0-alpha.1.yml" {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
     std::fs::copy(
         pkg_dir.join("0.1.0-alpha.1.yml"),
         pkg_dir.join("0.2.0-beta.1.yml"),
@@ -1368,6 +1376,7 @@ fn hub_outdated_considers_newer_prereleases() {
         pkg_dir.join("0.3.0-beta.1.yml"),
     )
     .unwrap();
+    std::fs::remove_file(pkg_dir.join("0.1.0-alpha.1.yml")).unwrap();
     write(
         &fixture.root.join("flow/dataflow.yml"),
         "nodes:\n  - id: hello\n    hub: test/hub-smoke-hello@=0.2.0-beta.1\n",
@@ -1389,7 +1398,9 @@ fn hub_outdated_considers_newer_prereleases() {
     assert!(out.status.success(), "outdated failed: {}", stderr(&out));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("0.2.0-beta.1 -> 2.0.0-beta.2") && stdout.contains("newer available"),
+        stdout.contains("0.2.0-beta.1 -> 0.3.0-beta.1")
+            && stdout.contains("newer available")
+            && !stdout.contains("2.0.0-beta.2"),
         "expected a pre-release of a later major.minor.patch to count, got:\n{stdout}"
     );
 }
