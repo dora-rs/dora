@@ -82,11 +82,11 @@ mod cross_pool_write_tests {
     /// handshake contract out from under them mid-flight.
     static CROSS_DATA_AUTH_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Unsets the auth token when dropped. Hold `CROSS_DATA_AUTH_ENV_LOCK` for
-    /// as long as the returned guard lives.
-    fn clear_auth_token_on_drop() -> impl Drop {
-        // SAFETY: the caller holds `CROSS_DATA_AUTH_ENV_LOCK`, which every test
-        // that reads or writes this variable takes.
+    /// Unsets the auth token when dropped. `_lock` must be a guard of
+    /// `CROSS_DATA_AUTH_ENV_LOCK`; the result can't outlive it.
+    fn clear_auth_token_on_drop<'a>(_lock: &'a std::sync::MutexGuard<'_, ()>) -> impl Drop + 'a {
+        // SAFETY: the returned guard borrows the lock that every test reading
+        // or writing this variable takes.
         std::mem::DropGuard::new((), |()| unsafe {
             std::env::remove_var("DORA_MEMORY_POOL_AUTH_TOKEN")
         })
@@ -1181,7 +1181,7 @@ mod cross_pool_write_tests {
         // guard runs on this test's own thread and is never awaited on.
         let _env_lock = CROSS_DATA_AUTH_ENV_LOCK.lock().unwrap();
         unsafe { std::env::remove_var("DORA_MEMORY_POOL_AUTH_TOKEN") };
-        let _token_guard = clear_auth_token_on_drop();
+        let _token_guard = clear_auth_token_on_drop(&_env_lock);
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1412,7 +1412,7 @@ mod cross_pool_write_tests {
         // SAFETY (env mutation in tests): serialized by `CROSS_DATA_AUTH_ENV_LOCK`.
         let _env_lock = CROSS_DATA_AUTH_ENV_LOCK.lock().unwrap();
         unsafe { std::env::set_var("DORA_MEMORY_POOL_AUTH_TOKEN", "test-token") };
-        let _token_guard = clear_auth_token_on_drop();
+        let _token_guard = clear_auth_token_on_drop(&_env_lock);
         // A tiny frame: only the unanswered handshake can stall the send.
         let (err, elapsed) = send_to_silent_peer(64);
         assert!(err.contains("deadline"), "unexpected error: {err}");
@@ -1516,7 +1516,7 @@ mod cross_pool_write_tests {
         // (never awaited on), so it cannot deadlock the async body.
         let _env_lock = CROSS_DATA_AUTH_ENV_LOCK.lock().unwrap();
         unsafe { std::env::set_var("DORA_MEMORY_POOL_AUTH_TOKEN", "test-shared-secret") };
-        let _guard = clear_auth_token_on_drop();
+        let _guard = clear_auth_token_on_drop(&_env_lock);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1583,7 +1583,7 @@ mod cross_pool_write_tests {
     async fn auth_gate_rejects_wrong_token_through_real_socket() {
         let _env_lock = CROSS_DATA_AUTH_ENV_LOCK.lock().unwrap();
         unsafe { std::env::set_var("DORA_MEMORY_POOL_AUTH_TOKEN", "test-shared-secret") };
-        let _guard = clear_auth_token_on_drop();
+        let _guard = clear_auth_token_on_drop(&_env_lock);
 
         // Wrong token: the gate must reject, mirroring the listener's
         // drop-before-serving behavior.
@@ -1798,7 +1798,7 @@ mod cross_pool_write_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         unsafe { std::env::set_var("DORA_MEMORY_POOL_AUTH_TOKEN", "test-shared-secret") };
-        let _guard = clear_auth_token_on_drop();
+        let _guard = clear_auth_token_on_drop(&_env_lock);
         let wait = std::time::Duration::from_secs(10);
 
         // Room for every connection the silent peer opens, had it been let
@@ -1938,7 +1938,7 @@ mod cross_pool_write_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         unsafe { std::env::set_var("DORA_MEMORY_POOL_AUTH_TOKEN", "test-shared-secret") };
-        let _guard = clear_auth_token_on_drop();
+        let _guard = clear_auth_token_on_drop(&_env_lock);
         let wait = std::time::Duration::from_secs(10);
 
         let (addr, mut admitted, accept) = admitting_listener(1).await;
