@@ -702,21 +702,7 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
 
     // List running dataflows, find the one that matches our descriptor name
     // For proxy mode, the user should have already started the dataflow
-    let list_raw = session
-        .request(
-            &serde_json::to_vec(&dora_message::cli_to_coordinator::ControlRequest::List)
-                .wrap_err("failed to serialize List request")?,
-        )
-        .wrap_err("failed to list dataflows")?;
-    let list_reply: dora_message::coordinator_to_cli::ControlRequestReply =
-        serde_json::from_slice(&list_raw).wrap_err("failed to parse list reply")?;
-
-    let active_ids = match list_reply {
-        dora_message::coordinator_to_cli::ControlRequestReply::DataflowList(list) => {
-            list.get_active()
-        }
-        _ => bail!("unexpected reply to List"),
-    };
+    let active_ids = crate::common::query_running_dataflows(&session)?.get_active();
 
     if active_ids.is_empty() {
         bail!(
