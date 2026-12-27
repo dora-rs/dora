@@ -271,8 +271,11 @@ impl NodeManifest {
 }
 
 /// Package names: lowercase alphanumeric plus `-`, `_`, `.`; must start and
-/// end alphanumeric (PEP 503-normalized names satisfy this).
-fn check_package_name(name: &str) -> Option<String> {
+/// end alphanumeric (PEP 503-normalized names satisfy this). Returns a
+/// description of the problem, or `None` when `name` is valid.
+///
+/// Also used by `dora-hub-client` to validate `hub:` package references.
+pub fn check_package_name(name: &str) -> Option<String> {
     if name.is_empty() {
         return Some("must not be empty".into());
     }

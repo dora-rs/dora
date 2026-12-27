@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use dora_hub_client::{reference::PackageRef, semver::VersionReq};
+use dora_hub_client::reference::PackageRef;
 
 use super::common::{HubContext, sanitize};
 use crate::command::{Executable, build::lockfile::BuildLockfile};
@@ -50,11 +50,21 @@ impl Executable for Outdated {
             // hostile entry could otherwise inject terminal escapes). Treat a
             // malformed pin as "can't check".
             let node = sanitize(node_id.as_ref());
-            let Some((namespace, name)) = hub.name.split_once('/') else {
+            // Parsed like a `hub:` reference, so a name the filesystem would
+            // read as another package's (`acme./lidar` on Windows) is refused
+            // here too instead of resolving against the official index. A
+            // lockfile name is always `namespace/name`, never a bare name or
+            // one carrying `@version-req`.
+            let well_formed = hub.name.contains('/') && !hub.name.contains('@');
+            let Some(reference) = well_formed
+                .then(|| PackageRef::parse(&hub.name).ok())
+                .flatten()
+            else {
                 println!("{node}: malformed hub name `{}`", sanitize(&hub.name));
                 errored += 1;
                 continue;
             };
+            let (namespace, name) = (reference.namespace.as_str(), reference.name.as_str());
             let pinned = match hub.version.parse::<dora_hub_client::semver::Version>() {
                 Ok(v) => v,
                 Err(_) => {
@@ -80,13 +90,9 @@ impl Executable for Outdated {
                     continue;
                 }
             };
-            // the highest *non-yanked* version (ignoring the dataflow's range,
-            // so a major bump still shows as available to upgrade to).
-            let reference = PackageRef {
-                namespace: namespace.to_string(),
-                name: name.to_string(),
-                requirement: VersionReq::STAR,
-            };
+            // the highest *non-yanked* version, ignoring the dataflow's range
+            // so a major bump still shows as available to upgrade to (the
+            // parsed reference's requirement is `*`).
             match catalog.resolve(&reference) {
                 Ok(latest) if latest.version > pinned => {
                     outdated += 1;
