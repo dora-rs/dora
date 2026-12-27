@@ -1056,7 +1056,6 @@ mod real_dataflow {
     use dora_message::{
         cli_to_coordinator::ControlRequest, coordinator_to_cli::ControlRequestReply,
     };
-    use fs2::FileExt as _;
     use redb::{Database, ReadableDatabase, TableDefinition};
     use std::net::SocketAddr;
     use std::path::Path;
@@ -1349,7 +1348,7 @@ mod real_dataflow {
             .truncate(false)
             .open(lock_path)
             .expect("open recreation lock");
-        lock.lock_exclusive().expect("hold recreation lock");
+        lock.lock().expect("hold recreation lock");
 
         let (first, first_stdout, first_stderr) = spawn_dora_isolated(
             &dora,
@@ -1396,7 +1395,7 @@ mod real_dataflow {
             backup_files(&store_dir).is_empty(),
             "backup created while the external lock was held"
         );
-        fs2::FileExt::unlock(&lock).expect("release recreation lock");
+        lock.unlock().expect("release recreation lock");
 
         let (first_status, first_stdout, first_stderr) =
             wait_for_dora_isolated(first.into_inner(), first_stdout, first_stderr);

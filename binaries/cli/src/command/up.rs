@@ -486,8 +486,6 @@ fn archive_default_coordinator_store() -> eyre::Result<()> {
 
 #[cfg(feature = "redb-backend")]
 fn archive_coordinator_store(path: &Path) -> eyre::Result<()> {
-    use fs2::FileExt as _;
-
     if !path.exists() {
         println!(
             "no coordinator store at `{}`; nothing to archive",
@@ -504,7 +502,7 @@ fn archive_coordinator_store(path: &Path) -> eyre::Result<()> {
     // opener can slip in between check and archive.
     let store_file = fs::File::open(path)
         .with_context(|| format!("failed to open coordinator store `{}`", path.display()))?;
-    if store_file.try_lock_exclusive().is_err() {
+    if store_file.try_lock().is_err() {
         bail!(
             "refusing to archive coordinator store `{}`: another process still \
              has it open\n\n  \
@@ -544,8 +542,6 @@ fn lock_default_coordinator_store_recreation() -> eyre::Result<fs::File> {
 
 #[cfg(feature = "redb-backend")]
 fn lock_coordinator_store_recreation(path: &Path) -> eyre::Result<fs::File> {
-    use fs2::FileExt as _;
-
     let file_name = path
         .file_name()
         .context("coordinator store path has no file name")?
@@ -566,9 +562,9 @@ fn lock_coordinator_store_recreation(path: &Path) -> eyre::Result<fs::File> {
     // Announce contention before blocking: the holder keeps the lock through
     // coordinator + daemon startup, so the wait is seconds in the normal case
     // and would otherwise look like a silent hang.
-    if lock.try_lock_exclusive().is_err() {
+    if lock.try_lock().is_err() {
         println!("waiting for another `dora up --recreate-store` to finish...");
-        lock.lock_exclusive().with_context(|| {
+        lock.lock().with_context(|| {
             format!(
                 "failed to lock coordinator store recreation at `{}`",
                 lock_path.display()
@@ -1047,14 +1043,12 @@ mod tests {
 
     #[test]
     fn archive_refused_while_store_file_is_locked() {
-        use fs2::FileExt as _;
-
         let dir = tempfile::tempdir().expect("create temporary store directory");
         let store = dir.path().join("coordinator.redb");
         std::fs::write(&store, [1u8]).expect("create store file");
         let holder = std::fs::File::open(&store).expect("open store file");
         holder
-            .try_lock_exclusive()
+            .try_lock()
             .expect("lock store file like an open database would");
 
         let err = archive_coordinator_store(&store)
@@ -1065,7 +1059,7 @@ mod tests {
         );
         assert!(store.exists(), "locked store must not be renamed");
 
-        fs2::FileExt::unlock(&holder).expect("release store lock");
+        holder.unlock().expect("release store lock");
         archive_coordinator_store(&store).expect("archive must succeed once the lock is free");
         assert!(!store.exists(), "store was not renamed");
         assert!(

@@ -203,10 +203,7 @@ impl IndexCatalog {
         };
         // Fast path: a fully existing path canonicalizes directly.
         if let Ok(real) = path.canonicalize() {
-            return real
-                .starts_with(&self.canonical_root)
-                .then_some(())
-                .ok_or_else(escapes);
+            return real.starts_with(&self.canonical_root).ok_or_else(escapes);
         }
         // The leaf (or some tail component) doesn't exist yet, so
         // `canonicalize` failed on the whole path without resolving

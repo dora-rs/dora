@@ -86,7 +86,7 @@ impl PublisherState {
     pub fn metadata_at(&self, source_timestamp_ns: i64) -> Result<MessageMetadata, PubSubError> {
         let sequence_number = self
             .sequence
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| PubSubError::SequenceExhausted)?;

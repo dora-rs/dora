@@ -20,6 +20,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: r7kamura/rust-problem-matchers@v1.5.1
+      # The runner image's Rust can be older than the workspace's MSRV.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
       - run: cargo --version --verbose
 
       - uses: Swatinem/rust-cache@v2

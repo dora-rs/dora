@@ -2103,7 +2103,7 @@ fn ensure_marker_absent(marker: &std::path::Path) {
 /// last-resort guard for accidental in-process parallel invocations.
 /// It does NOT protect against multi-process runners like `cargo
 /// nextest run` or sharded CI — those would need a file lock
-/// (`fs2::FileExt::lock_exclusive` or similar).
+/// (`std::fs::File::lock` or similar).
 static SHELL_GATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]

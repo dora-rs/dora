@@ -2196,13 +2196,10 @@ pub fn deserialize_module_yaml<'de, T: Deserialize<'de>>(
 ) -> Result<T, serde_yaml::Error> {
     // Serde's nested EnvValue visitor has no context parameter. Confine the
     // override to this synchronous decode, including nesting and unwinding.
-    struct Restore(Option<String>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            MODULE_DIR.replace(self.0.take());
-        }
-    }
-    let _restore = Restore(MODULE_DIR.replace(Some(module_dir.to_owned())));
+    let _restore = std::mem::DropGuard::new(
+        MODULE_DIR.replace(Some(module_dir.to_owned())),
+        |previous| MODULE_DIR.set(previous),
+    );
     serde_yaml::from_slice(yaml)
 }
 

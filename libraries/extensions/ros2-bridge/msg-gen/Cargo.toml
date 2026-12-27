@@ -16,7 +16,6 @@ regex = "1"
 syn = { version = "2.0", features = ["full", "parsing"] }
 thiserror = "2.0"
 glob = "0.3.3"
-tracing = { workspace = true }
 # Format generated bindings with prettyplease + syn 2 directly. The `verbatim`
 # feature is required: the generated `extern "C++"` blocks contain foreign type
 # aliases (`type X = crate::..;`) that syn represents as `ForeignItem::Verbatim`,

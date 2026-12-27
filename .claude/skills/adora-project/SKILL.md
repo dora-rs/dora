@@ -202,7 +202,7 @@ cargo clippy --all --exclude dora-node-api-python --exclude dora-operator-api-py
 
 ## Key Conventions
 
-- Rust edition 2024, MSRV 1.85.0
+- Rust edition 2024, MSRV 1.101.0
 - Workspace version 0.2.0 (all crates share it)
 - `flume` bounded MPSC for internal event routing
 - `tokio` async runtime with full features
