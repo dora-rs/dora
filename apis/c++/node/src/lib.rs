@@ -44,6 +44,10 @@ mod ffi {
         Stop,
         Input,
         InputClosed,
+        /// An input conversion failure, a ParamUpdate deserialize failure,
+        /// an unrecognized daemon event, or a fatal event-stream error.
+        /// Use `event_as_error` for the message. A `next_event_timeout`
+        /// deadline is `Timeout`, not `Error`.
         Error,
         Unknown,
         AllInputsClosed,
@@ -250,6 +254,17 @@ mod ffi {
         /// `event_type` wrongly is told rather than handed something
         /// plausible.
         fn event_as_node_restarted(event: Box<DoraEvent>) -> Result<String>;
+        /// Message of an `Error` event: an input conversion failure, a
+        /// ParamUpdate deserialize failure, an unrecognized daemon event,
+        /// or a fatal event-stream error.
+        ///
+        /// A `next_event_timeout` deadline is `Timeout`, not `Error`.
+        /// Calling this on that event fails.
+        ///
+        /// Errors for any other event, so a caller that branched on
+        /// `event_type` wrongly is told rather than handed something
+        /// plausible.
+        fn event_as_error(event: Box<DoraEvent>) -> Result<String>;
         /// Selectively close one or more of this node's outputs without
         /// shutting the whole node down. Subsequent downstream
         /// subscribers see the corresponding `InputClosed` event.
@@ -808,6 +823,14 @@ fn event_as_node_restarted(event: Box<DoraEvent>) -> eyre::Result<String> {
         bail!("not a NodeRestarted event");
     };
     Ok(id.to_string())
+}
+
+#[allow(clippy::boxed_local)] // `Box<DoraEvent>` is mandated by the cxx bridge signature.
+fn event_as_error(event: Box<DoraEvent>) -> eyre::Result<String> {
+    let EventOrReason::Event(Event::Error(message)) = event.0 else {
+        bail!("not an Error event");
+    };
+    Ok(message)
 }
 
 /// Parse a caller-supplied output id via `FromStr` instead of the panicking
@@ -2556,6 +2579,32 @@ mod tests {
         assert!(
             event_as_node_restarted(event).is_err(),
             "a caller that branched wrongly must be told, not handed a plausible id"
+        );
+    }
+
+    /// Regression test for #4781: `Error` carries the conversion, deserialize,
+    /// unrecognized-event, or fatal-stream message, and a C++ node cannot log
+    /// or branch on that reason unless the message is readable. A timed
+    /// receive is `Timeout`, not `Error`.
+    #[test]
+    fn error_event_reports_the_message() {
+        let event = Box::new(DoraEvent(EventOrReason::Event(Event::Error(
+            "failed to convert input data".into(),
+        ))));
+        assert!(matches!(event_type(&event), ffi::DoraEventType::Error));
+
+        let message = event_as_error(event).expect("an Error event carries its message");
+        assert_eq!(message, "failed to convert input data");
+    }
+
+    #[test]
+    fn event_as_error_rejects_other_events() {
+        let event = Box::new(DoraEvent(EventOrReason::Event(Event::Stop(
+            dora_node_api::StopCause::Manual,
+        ))));
+        assert!(
+            event_as_error(event).is_err(),
+            "a caller that branched wrongly must be told, not handed a plausible message"
         );
     }
 

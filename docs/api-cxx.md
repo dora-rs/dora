@@ -142,6 +142,12 @@ DoraNodeFailed event_as_node_failed(rust::Box<DoraEvent> event);
 // Id of the upstream node that restarted. Throws if the event is not
 // NodeRestarted.
 rust::String event_as_node_restarted(rust::Box<DoraEvent> event);
+
+// Message of an Error event: input conversion failure, ParamUpdate
+// deserialize failure, unrecognized daemon event, or fatal event-stream
+// error. Throws if the event is not Error. A next_event_timeout deadline
+// is Timeout, not Error.
+rust::String event_as_error(rust::Box<DoraEvent> event);
 ```
 
 ### DoraEventType
@@ -151,7 +157,7 @@ enum class DoraEventType : uint8_t {
     Stop,             // graceful shutdown requested
     Input,            // new data arrived on an input
     InputClosed,      // a single input was closed
-    Error,            // an error occurred
+    Error,            // conversion, deserialize, unrecognized, or fatal stream error (use event_as_error; timeouts are Timeout)
     Unknown,          // unrecognized event variant
     AllInputsClosed,  // all inputs closed (stream ended)
     Empty,            // try_next_event / drained_events_next found no event ready

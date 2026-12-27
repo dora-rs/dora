@@ -187,6 +187,61 @@ pub unsafe extern "C" fn read_dora_input_id(
     }
 }
 
+/// Reads out the message of the given error event.
+///
+/// Writes the `out_ptr` and `out_len` with the start pointer and length of the
+/// error string. The string is guaranteed to be valid UTF-8.
+///
+/// Writes a null pointer and length `0` if the given event is null or not an
+/// error event.
+///
+/// ## Safety
+///
+/// - The `event` argument must be null or a dora event received through
+///   [`dora_next_event`]. The event must be still valid, i.e., not
+///   freed yet. The returned `out_ptr` must not be used after
+///   freeing the `event`, since it points directly into the event's
+///   memory.
+///
+/// - `out_ptr` and `out_len` must be non-null, properly aligned, and valid
+///   for writes of one `*const u8` and one `usize` respectively. They are
+///   written on every path.
+///
+/// - Note: `out_ptr` is not a null-terminated string. The length of the
+///   string is given by `out_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn read_dora_error(
+    event: *const (),
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) {
+    // SAFETY: per the `# Safety` contract, `event` is null or points to a
+    // live boxed `Event` from `dora_next_event`; `as_ref` maps null to `None`,
+    // and the event is only read here.
+    let event: Option<&Event> = unsafe { event.cast::<Event>().as_ref() };
+    match event {
+        Some(Event::Error(message)) => {
+            let message = message.as_bytes();
+            let ptr = message.as_ptr();
+            let len = message.len();
+            // SAFETY: per the `# Safety` contract, `out_ptr` and `out_len` are
+            // non-null, aligned and valid for writes. The stored pointer
+            // borrows the error string owned by the boxed event, which stays
+            // put until `free_dora_event`.
+            unsafe {
+                *out_ptr = ptr;
+                *out_len = len;
+            }
+        }
+        // SAFETY: `out_ptr` and `out_len` are non-null, aligned and valid for
+        // writes per the `# Safety` contract.
+        _ => unsafe {
+            *out_ptr = ptr::null();
+            *out_len = 0;
+        },
+    }
+}
+
 /// Reads out the data of the given input event.
 ///
 /// Writes the `out_ptr` and `out_len` with the start pointer and length of the
@@ -598,8 +653,62 @@ mod tests {
         assert!(out_ptr.is_null());
         assert_eq!(out_len, 0);
 
+        let mut out_ptr: *const u8 = &sentinel;
+        let mut out_len: usize = 42;
+        // SAFETY: as above.
+        unsafe {
+            read_dora_error(event, &mut out_ptr, &mut out_len);
+        }
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
+
         // SAFETY: a null event is allowed.
         assert_eq!(unsafe { read_dora_input_timestamp(event) }, 0);
+    }
+
+    /// `Error` carries the reason an input could not be converted, a
+    /// ParamUpdate failed to deserialize, the daemon sent an unrecognized
+    /// event, or the event stream hit a fatal error. A C node cannot log
+    /// or branch on that reason unless `read_dora_error` returns the
+    /// message (#4781). The C API has no timed receive.
+    #[test]
+    fn read_dora_error_returns_message_for_error() {
+        let event = Event::Error("failed to convert input data".into());
+        let mut out_ptr: *const u8 = ptr::null();
+        let mut out_len: usize = 0;
+        // SAFETY: the pointer refers to the live local `event`, and the
+        // out-pointers are live, aligned locals.
+        unsafe {
+            read_dora_error((&event as *const Event).cast(), &mut out_ptr, &mut out_len);
+        }
+        assert!(!out_ptr.is_null());
+        // SAFETY: `out_ptr`/`out_len` were written by `read_dora_error` from
+        // the message owned by `event`, which is still alive.
+        let message =
+            unsafe { std::str::from_utf8(slice::from_raw_parts(out_ptr, out_len)).unwrap() };
+        assert_eq!(message, "failed to convert input data");
+    }
+
+    /// The error reader must not return a payload from a non-error event, so
+    /// a caller that branched on the wrong event type is told rather than
+    /// handed a plausible string.
+    #[test]
+    fn read_dora_error_input_returns_null() {
+        let event = Event::Input {
+            id: "frames".into(),
+            metadata: Metadata::new(HLC::default().new_timestamp()),
+            data: DoraArray::from(Arc::new(UInt8Array::from(vec![1u8])) as ArrayRef),
+        };
+        let sentinel: u8 = 0;
+        let mut out_ptr: *const u8 = &sentinel;
+        let mut out_len: usize = 42;
+        // SAFETY: the pointer refers to the live local `event`, and the
+        // out-pointers are live, aligned locals.
+        unsafe {
+            read_dora_error((&event as *const Event).cast(), &mut out_ptr, &mut out_len);
+        }
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
     }
 
     /// Regression test for #2030: a non-UInt8 input (e.g. Int32 from another
