@@ -1355,6 +1355,43 @@ fn hub_outdated_considers_newer_prereleases() {
         stdout.contains("2.0.0-beta.1 -> 2.0.0-beta.2") && stdout.contains("newer available"),
         "expected the newer pre-release to beat the lower stable, got:\n{stdout}"
     );
+
+    // A pin must also see pre-releases of a later major.minor.patch: a
+    // `>=0.2.0-beta.1` requirement only matches pre-releases of 0.2.0 itself.
+    std::fs::copy(
+        pkg_dir.join("0.1.0-alpha.1.yml"),
+        pkg_dir.join("0.2.0-beta.1.yml"),
+    )
+    .unwrap();
+    std::fs::copy(
+        pkg_dir.join("0.1.0-alpha.1.yml"),
+        pkg_dir.join("0.3.0-beta.1.yml"),
+    )
+    .unwrap();
+    write(
+        &fixture.root.join("flow/dataflow.yml"),
+        "nodes:\n  - id: hello\n    hub: test/hub-smoke-hello@=0.2.0-beta.1\n",
+    );
+    let out = dora(&fixture)
+        .args(["build", flow.to_str().unwrap(), "--write-lockfile"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "build --write-lockfile should succeed: {}\n{}",
+        stderr(&out),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = dora(&fixture)
+        .args(["hub", "outdated", flow.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "outdated failed: {}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("0.2.0-beta.1 -> 2.0.0-beta.2") && stdout.contains("newer available"),
+        "expected a pre-release of a later major.minor.patch to count, got:\n{stdout}"
+    );
 }
 
 /// `dora hub update` re-resolves hub pins to the latest in-range version and

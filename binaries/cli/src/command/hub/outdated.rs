@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use dora_hub_client::{reference::PackageRef, semver::VersionReq};
+use dora_hub_client::{index::IndexCatalog, semver::Version};
 
 use super::common::{HubContext, sanitize};
 use crate::command::{Executable, build::lockfile::BuildLockfile};
@@ -80,45 +80,19 @@ impl Executable for Outdated {
                     continue;
                 }
             };
-            // the highest *non-yanked* version (ignoring the dataflow's range,
-            // so a major bump still shows as available to upgrade to).
-            let reference = PackageRef {
-                namespace: namespace.to_string(),
-                name: name.to_string(),
-                requirement: VersionReq::STAR,
-            };
-            let mut latest = catalog.resolve(&reference);
-            if !pinned.pre.is_empty() {
-                // `*` follows the cargo convention and never matches
-                // pre-releases, so also consider versions at or above the
-                // pinned pre-release within its major.minor.patch.
-                if let Ok(requirement) = VersionReq::parse(&format!(">={pinned}")) {
-                    let prerelease_reference = PackageRef {
-                        namespace: namespace.to_string(),
-                        name: name.to_string(),
-                        requirement,
-                    };
-                    match (latest, catalog.resolve(&prerelease_reference)) {
-                        (Ok(stable), Ok(prerelease)) => {
-                            latest = Ok(if prerelease.version > stable.version {
-                                prerelease
-                            } else {
-                                stable
-                            });
-                        }
-                        (Err(_), Ok(prerelease)) => latest = Ok(prerelease),
-                        (stable_result, Err(_)) => latest = stable_result,
-                    }
-                }
-            }
+            // The highest *non-yanked* version (ignoring the dataflow's range,
+            // so a major bump still shows as available to upgrade to). Walk the
+            // published versions directly: `resolve` with `*` never matches
+            // pre-releases, and no single requirement matches pre-releases of a
+            // later major.minor.patch than the pin.
+            let latest = latest_version(&catalog, namespace, name, &pinned);
             match latest {
-                Ok(latest) if latest.version > pinned => {
+                Ok(Some(latest)) if latest > pinned => {
                     outdated += 1;
                     println!(
-                        "{node}: {}/{} {pinned} -> {} (newer available)",
+                        "{node}: {}/{} {pinned} -> {latest} (newer available)",
                         sanitize(namespace),
                         sanitize(name),
-                        latest.version
                     );
                 }
                 Ok(_) => {} // up to date
@@ -152,4 +126,41 @@ impl Executable for Outdated {
         }
         Ok(())
     }
+}
+
+/// The highest non-yanked, readable version of `namespace/name` that is newer
+/// than `pinned`, or `None` when the pin is already the latest.
+///
+/// A stable pin is only offered stable versions, matching the cargo
+/// convention that `*` follows. A pre-release pin is offered any newer
+/// version, including pre-releases of a later `major.minor.patch`
+/// (`0.2.0-beta.1` -> `0.3.0-beta.1`). Unreadable entries are skipped with a
+/// warning, as in `IndexCatalog::resolve`.
+fn latest_version(
+    catalog: &IndexCatalog,
+    namespace: &str,
+    name: &str,
+    pinned: &Version,
+) -> eyre::Result<Option<Version>> {
+    let versions = catalog.versions(namespace, name)?;
+    if versions.is_empty() {
+        eyre::bail!("package `{namespace}/{name}` not found in the index");
+    }
+    // `versions()` is ascending, so walk highest-first.
+    for version in versions.into_iter().rev() {
+        if version <= *pinned {
+            break;
+        }
+        if !version.pre.is_empty() && pinned.pre.is_empty() {
+            continue;
+        }
+        match catalog.entry(namespace, name, &version) {
+            Ok(entry) if !entry.yanked => return Ok(Some(version)),
+            Ok(_) => {}
+            Err(err) => tracing::warn!(
+                "skipping unreadable index entry for `{namespace}/{name}` {version}: {err:#}"
+            ),
+        }
+    }
+    Ok(None)
 }
