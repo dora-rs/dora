@@ -394,20 +394,24 @@ impl Listener {
             match message.wrap_err("failed to receive DaemonRequest") {
                 Ok(Some(message)) => {
                     if let Err(err) = self.handle_message(message, &mut connection).await {
-                        tracing::warn!("{err:?}");
+                        // The node may be blocked on a reply that was not sent,
+                        // or only in part, and it waits with no timeout. Close
+                        // the connection so that it sees a broken channel.
+                        tracing::warn!("closing node connection: {err:?}");
+                        break;
                     }
                 }
                 Err(err) => {
                     tracing::warn!("{err:?}");
                 }
-                Ok(None) => {
-                    // The node's last `SendMessage` may still have deliveries
-                    // waiting for room; it is gone, but they need not be.
-                    self.flush_deferred().await;
-                    break; // disconnected
-                }
+                Ok(None) => break, // disconnected
             }
         }
+        // Close first: the flush can take as long as a stalled receiver does.
+        drop(connection);
+        // The node's last `SendMessage` may still have deliveries waiting for
+        // room; its connection is gone, but they need not be.
+        self.flush_deferred().await;
         Ok(())
     }
 
@@ -1670,6 +1674,41 @@ mod tests {
         assert_eq!(batch.len(), LISTENER_QUEUE_MAX_EVENTS);
         listener.handle_events().await.unwrap();
         assert_eq!(listener.queue.len(), 5, "room again: the channel drains");
+    }
+
+    /// A node blocked on the reply to its one `NextEvent` request: the reply
+    /// cannot be written, and the node sends nothing more while it waits.
+    struct FailingReply(Option<Timestamped<DaemonRequest>>);
+
+    impl Connection for FailingReply {
+        async fn receive_message(&mut self) -> eyre::Result<Option<Timestamped<DaemonRequest>>> {
+            match self.0.take() {
+                Some(request) => Ok(Some(request)),
+                None => std::future::pending().await,
+            }
+        }
+        async fn send_reply(&mut self, _message: DaemonReply) -> eyre::Result<()> {
+            eyre::bail!("No buffer space available")
+        }
+    }
+
+    /// A reply that could not be written leaves the node waiting for it with
+    /// no timeout. The listener must close the connection, so that the node
+    /// sees a broken channel instead of hanging.
+    #[tokio::test]
+    async fn a_failed_reply_closes_the_connection() {
+        let (mut listener, tx) = listener();
+        let clock = listener.clock.clone();
+        tx.try_send(input(&clock, 0)).unwrap();
+        let connection = FailingReply(Some(Timestamped {
+            inner: DaemonRequest::NextEvent,
+            timestamp: clock.new_timestamp(),
+        }));
+
+        tokio::time::timeout(Duration::from_secs(5), listener.run_inner(connection))
+            .await
+            .expect("the connection must be closed after a failed reply")
+            .unwrap();
     }
 
     /// A connection that yields one request, then reports a disconnect.
