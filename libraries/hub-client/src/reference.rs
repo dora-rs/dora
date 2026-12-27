@@ -78,18 +78,31 @@ impl PackageRef {
         if namespace.is_empty() || name.is_empty() {
             eyre::bail!("invalid package reference `{reference}`: empty namespace or name");
         }
+        // Namespaces are lowercase (`hub.toml` bindings and published
+        // manifests are checked for it). Kept as written, `ACME` would miss an
+        // `acme` binding and resolve against the official index, where a
+        // case-insensitive filesystem (macOS, Windows) opens the public
+        // `acme/<name>` entry for the catalog path `ACME/<name>`.
+        let namespace = namespace.to_ascii_lowercase();
+        // Package names are lowercase too (enforced at publish). Kept as
+        // written, `Lidar` would resolve on case-insensitive filesystems but
+        // fail on Linux, and `key()` would diverge from the on-disk entry,
+        // breaking provenance, lockfile and `--hub-override` lookups.
+        let name = name.to_ascii_lowercase();
+        // Lowercasing is not the only alias a filesystem allows: Windows drops
+        // a trailing `.` from a path component, so `acme.` would also miss the
+        // `acme` binding, resolve against the official index, and open the
+        // public `acme/<name>` entry there. Accept only what a published
+        // package can be named, which rules out every such alias.
+        if let Some(problem) = dora_core::manifest::validate::check_namespace(&namespace) {
+            eyre::bail!("invalid package reference `{reference}`: namespace {problem}");
+        }
+        if let Some(problem) = dora_core::manifest::validate::check_package_name(&name) {
+            eyre::bail!("invalid package reference `{reference}`: package name {problem}");
+        }
         Ok(Self {
-            // Namespaces are lowercase (`hub.toml` bindings and published
-            // manifests are checked for it). Kept as written, `ACME` would
-            // miss an `acme` binding and resolve against the official index,
-            // where a case-insensitive filesystem (macOS, Windows) opens the
-            // public `acme/<name>` entry for the catalog path `ACME/<name>`.
-            namespace: namespace.to_ascii_lowercase(),
-            // Package names are lowercase too (enforced at publish). Kept as
-            // written, `Lidar` would resolve on case-insensitive filesystems
-            // but fail on Linux, and `key()` would diverge from the on-disk
-            // entry, breaking provenance, lockfile and `--hub-override` lookups.
-            name: name.to_ascii_lowercase(),
+            namespace,
+            name,
             requirement,
         })
     }
@@ -155,5 +168,28 @@ mod tests {
         for bad in ["", "@1.0", "a/b/c@1", "a/@1", "/b@1", "x@not-a-req"] {
             assert!(PackageRef::parse(bad).is_err(), "{bad:?} should fail");
         }
+    }
+
+    /// A namespace or name a filesystem reads as another one must not parse:
+    /// Windows strips a trailing `.`, so `acme./lidar` would skip the `acme`
+    /// binding and open the official index's public `acme/lidar` entry.
+    #[test]
+    fn rejects_filesystem_aliases() {
+        for bad in [
+            "acme./lidar@1",
+            "acme/lidar.@1",
+            "acme_/lidar@1",
+            "ac.me/lidar@1",
+            "-acme/lidar@1",
+            "acme/-lidar@1",
+            "acme /lidar@1",
+            "lidar.",
+        ] {
+            let err = PackageRef::parse(bad).expect_err(bad).to_string();
+            assert!(err.contains("invalid package reference"), "{bad:?}: {err}");
+        }
+        // Real names keep parsing, including `_` and `.` inside a name.
+        let r = PackageRef::parse("acme-labs/lidar_fusion.v2@1").unwrap();
+        assert_eq!(r.key(), "acme-labs/lidar_fusion.v2");
     }
 }
