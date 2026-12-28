@@ -126,6 +126,22 @@ and copy or synchronization failures without requiring CUDA hardware.
 |---|---|
 | [#2935](https://github.com/dora-rs/dora/issues/2935) | Cross-process free cleanup can be silently skipped |
 | [#2890](https://github.com/dora-rs/dora/issues/2890) | The seqlock overflow fix (#2866) is incomplete: two inline end-write paths still use non-wrapping `old_gen + 1` |
+| [#3167](https://github.com/dora-rs/dora/issues/3167) | On the producer's host, unread GPU/CUDA pools (auto-named or explicit `name=`) and explicit-`name=` CPU pools fail after owner exit (`fast path retries exhausted` / `pool not ready after 500ms`) |
+
+Details on [#3167](https://github.com/dora-rs/dora/issues/3167): descriptors
+published via `seam::store` live in the daemon's generic `ExtensionTable`
+rather than `TensorPoolManager::reclaim_unreachable`. When the producing node
+exits (cleanly or by crashing), `ExtensionTable::reclaim_owner` drops them
+immediately, even before a consumer's first `read_tensor_pool`, without
+notifying consumers that had not loaded the key. On the producer's host,
+`GPU_BUF_SIZES` is populated only from `seam::load_metadata`, so GPU/CUDA
+pools (auto-named or not) fail closed in `check_capacity_gpu_pool` with
+`NoTrustedEntry`, and explicit-`name=` CPU pools cannot be found by
+`try_doradma_read`'s derived `/dev/shm/dora_pool_...` names; only auto-named
+CPU pools still succeed from the DORADMA header alone. In practice, users can
+only use auto-named CPU pools or avoid producers that exit early (no API
+currently notifies a producer when a consumer completes its first
+`extension_load`).
 
 [#2881](https://github.com/dora-rs/dora/issues/2881) (pools not released when a
 node crashes) is **fixed**, by #3014 plus the daemon-side reclamation described

@@ -165,8 +165,13 @@ impl ExtensionTable {
 
     /// Drop everything owned by `node` in `dataflow_id`, for when it exits.
     ///
-    /// Returns each dropped key with its notification set. Entries the node
-    /// merely *read* are left alone: they belong to someone still running.
+    /// Returns each dropped key with its notification set. Currently, entries
+    /// are dropped on both clean exits and crashes, even when no downstream
+    /// consumer has loaded the key yet (`touched_by` then contains only the
+    /// owner, so a consumer whose first load arrives after exit gets `None`
+    /// and no drop notification; whether tensor-pool descriptors should
+    /// outlive a clean owner exit is open in dora-rs/dora#3167). Entries the
+    /// node merely *read* are left alone: they belong to someone still running.
     pub fn reclaim_owner(
         &mut self,
         dataflow_id: &str,

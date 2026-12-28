@@ -69,6 +69,17 @@ them as free functions in `dora-node-api.h` with the Python names; see
   one. **Do not reuse key names**: give each stored value a unique key (a
   counter or id suffix, as `frame-7` above), and drain pending notifications
   before trusting a cached entry.
+- **Unread entries are currently reclaimed on owner exit.**
+  `ExtensionTable::reclaim_owner` drops every entry owned by an exiting node
+  immediately (on a clean exit just as on a crash), even before a downstream
+  consumer calls `extension_load` for the first time. A consumer whose first
+  load arrives after that exit gets `None` and no drop notification because
+  it was not in `touched_by` yet. Custom extensions that need small metadata
+  to survive a short-lived producer's exit can carry it in the dataflow
+  message itself; `tensor-pool` callers cannot do that because they only pass
+  the pool id (see its README for affected pool types). Whether unread
+  descriptors should instead outlive a clean owner exit is still open in
+  [dora-rs/dora#3167](https://github.com/dora-rs/dora/issues/3167).
 
 ## Reaching an extension that runs in the daemon
 
