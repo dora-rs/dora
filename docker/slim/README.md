@@ -52,14 +52,12 @@ docker run --rm  --device=/dev/video0 dora-slim dora --help
 Once inside the container, you can:
 
 ```bash
-## Create a virtual environment
-uv venv --seed -p 3.11
+## Create a Python dataflow from the built-in template
+dora new my-app --lang python
+cd my-app
 
-## Run the Python YOLO detection example
-git clone --depth 1 https://github.com/dora-rs/dora.git
-cd dora/examples/python-yolo-detection
-dora build dataflow.yml --uv
-dora run dataflow.yml --uv
+## Run it
+dora run dataflow.yml --stop-after 10s
 ```
 
 This container is designed to provide a consistent environment for Dora development without requiring complex setup on the host machine.
