@@ -4976,3 +4976,73 @@ async fn dynamic_node_handshake_delivers_per_node_user_config_yaml() {
         NodeUserConfig::from_yaml_text(node_config.user_config.as_deref().unwrap()).unwrap();
     assert_eq!(parsed, rich);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn trigger_manual_stop_stops_remaining_dataflows_when_one_stop_all_fails() {
+    let (coordinator_sender, coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    drop(coordinator_rx);
+    let mut daemon = daemon_reporting_to(coordinator_sender, Arc::new(HLC::default())).await;
+
+    let failing_id = Uuid::from_u128(1);
+    let mut failing_df = RunningDataflow::new(failing_id, Descriptor::new(vec![]));
+    let dyn_node: NodeId = "pending-dyn".to_string().into();
+    failing_df.dynamic_nodes.insert(dyn_node.clone());
+    failing_df.pending_nodes = PendingNodes::new(failing_id);
+    failing_df.pending_nodes.insert(dyn_node);
+
+    let healthy_a = Uuid::from_u128(2);
+    let healthy_b = Uuid::from_u128(3);
+    let df_a = RunningDataflow::new(healthy_a, Descriptor::new(vec![]));
+    let df_b = RunningDataflow::new(healthy_b, Descriptor::new(vec![]));
+    let mut shutdown_a = df_a.listener_shutdown_tx.subscribe();
+    let mut shutdown_b = df_b.listener_shutdown_tx.subscribe();
+
+    daemon.running.insert(failing_id, failing_df);
+    daemon.running.insert(healthy_a, df_a);
+    daemon.running.insert(healthy_b, df_b);
+
+    let result = daemon.trigger_manual_stop().await;
+
+    assert!(
+        result.is_err(),
+        "manual stop should still surface the stop_all error"
+    );
+    assert!(
+        daemon.exit_when_all_finished,
+        "exit_when_all_finished must still be set even when a dataflow fails to stop"
+    );
+    assert!(
+        !daemon.running.contains_key(&healthy_a) && !daemon.running.contains_key(&healthy_b),
+        "remaining dataflows must still be stopped and finished"
+    );
+    assert!(*shutdown_a.borrow_and_update());
+    assert!(*shutdown_b.borrow_and_update());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn trigger_manual_stop_finishes_all_ready_dataflows_when_finish_fails() {
+    let (coordinator_sender, coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    drop(coordinator_rx);
+    let mut daemon = daemon_reporting_to(coordinator_sender, Arc::new(HLC::default())).await;
+
+    let id_a = Uuid::from_u128(10);
+    let id_b = Uuid::from_u128(11);
+    daemon
+        .running
+        .insert(id_a, RunningDataflow::new(id_a, Descriptor::new(vec![])));
+    daemon
+        .running
+        .insert(id_b, RunningDataflow::new(id_b, Descriptor::new(vec![])));
+
+    let result = daemon.trigger_manual_stop().await;
+
+    assert!(
+        result.is_err(),
+        "manual stop should still surface the finish_dataflow error"
+    );
+    assert!(daemon.exit_when_all_finished);
+    assert!(
+        daemon.running.is_empty(),
+        "all ready dataflows must be finished even if an earlier finish_dataflow errors"
+    );
+}
