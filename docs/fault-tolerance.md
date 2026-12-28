@@ -476,6 +476,7 @@ Spawn failure or spawn timeout   -->  Failed { error, terminal: true }
 Coordinator restart              -->  Recovering   (any non-final status)
 All its daemons disconnect       -->  Recovering
 A daemon reports it running      -->  Running      (from Recovering, Pending, or a non-terminal Failed)
+Stop command while Recovering    -->  Succeeded  or  Failed { error, terminal: true }
 Still Recovering after 60 s      -->  Failed { error: "recovery timeout (60s): no daemon reconnected", terminal: true }
 ```
 
@@ -490,7 +491,7 @@ The coordinator writes to the store at these moments in the event loop:
 1. **Dataflow started** (`ControlRequest::Start`) -- record created with status `Pending`
 2. **Dataflow spawned** (`DataflowSpawnResult` success from all daemons) -- updated to `Running`
 3. **Spawn failed** (`DataflowSpawnResult` error) -- updated to `Failed` with the actual error message
-4. **Stop requested** (`ControlRequest::Stop` or `StopByName`) -- updated to `Stopping`
+4. **Stop requested** (`ControlRequest::Stop` or `StopByName`) -- updated to `Stopping`, or to a final status if the dataflow is `Recovering`
 5. **All nodes finished** (`DataflowFinishedOnDaemon`) -- updated to `Succeeded` or `Failed` with per-node error details
 6. **Graceful shutdown** (Ctrl-C or `Destroy` command) -- all running dataflows marked `Stopping` before stop messages are sent
 7. **Start barrier released** (every node subscribed) -- the release and the nodes that exited before subscribing, so a daemon that missed the release gets it replayed after a restart
@@ -498,7 +499,7 @@ The coordinator writes to the store at these moments in the event loop:
 9. **All daemons of a dataflow disconnected** -- updated to `Recovering`
 10. **Param set or deleted** (`dora param set`, `dora param delete`) -- written before the change is forwarded to the node
 
-If a dataflow record write fails, the coordinator logs a warning and continues operating with in-memory state. This prevents a store failure from blocking the dataflow lifecycle. A param write is different: if it fails, the request returns the error and the change is not forwarded.
+If a dataflow record write fails, the coordinator logs a warning and continues operating with in-memory state. This prevents a store failure from blocking the dataflow lifecycle. A param write is different: if it fails, the request returns the error and the change is not forwarded. Stopping a dataflow that is not running also returns the error if the store cannot be read or the final status of a `Recovering` dataflow cannot be written.
 
 ### Startup Recovery
 
@@ -508,11 +509,13 @@ When the coordinator starts on a store that holds data from a previous run:
 
 1. It clears the stored daemon records; daemons register again when they reconnect.
 2. Every dataflow record with a non-final status (`Pending`, `Running`, `Stopping`, `Recovering`) is marked `Recovering` and written back. `Succeeded` and `Failed` records are left unchanged.
-3. When a daemon reconnects, it reports the dataflows it is still running. The coordinator moves each reported `Recovering` record back to `Running` and rebuilds the dataflow from the record and the nodes the daemon reported, so `dora list`, `dora stop` and `dora logs` work for it again. A record that is `Succeeded`, or `Failed` with `terminal: true`, is not revived; the coordinator stops its nodes instead.
+3. When a daemon reconnects, it reports the dataflows it is still running. The coordinator moves each reported `Recovering` record back to `Running` and rebuilds the dataflow from the record and the nodes the daemon reported, so `dora list` and `dora logs` work for it again. A record that is `Succeeded`, or `Failed` with `terminal: true`, is not revived; the coordinator stops its nodes instead.
 4. The rebuilt dataflow gets its persisted params again: a daemon that missed the start barrier release gets the release and the params replayed, and a dataflow that runs on a single daemon gets its params replayed when that daemon reports. Params deleted while a daemon was away are removed from its nodes.
 5. A record no daemon has reported 60 seconds after it became `Recovering` is marked `Failed { error: "recovery timeout (60s): no daemon reconnected", terminal: true }`.
 
 The same `Recovering` path covers a running coordinator that loses every daemon of a dataflow (for example during a network partition): the record waits 60 seconds for a daemon to report it again.
+
+`dora stop` works on a `Recovering` dataflow by UUID or by name. A name matches a running dataflow first, then a `Recovering` one, then a finished one. The coordinator settles the record right away as `Succeeded`, or as `Failed` with `terminal: true` if a daemon that already finished reported a node error. A daemon that later returns with the dataflow still running is told to stop it with the default grace period, and a restarted daemon does not respawn its nodes.
 
 `dora list` shows only the dataflows the coordinator holds in memory: the running ones and the last 200 that finished since it started. It does not read the store. A `Recovering` record is not listed while it waits, a record that hits the recovery timeout is not listed at all, and dataflows that finished before a restart stay in the store file but no longer appear in `dora list`. `dora clean` deletes the finished and failed records from the store.
 
@@ -886,7 +889,7 @@ dora coordinator --store redb
 2. Finds `my-pipeline` with status `Running`, marks it `Recovering` and increments generation
 3. Logs: `INFO coordinator restarted: dataflow <uuid> (Some("my-pipeline")) -> Recovering (waiting for daemon reconnect)`
 4. The daemons reconnect and report `my-pipeline` as running; the record goes back to `Running`
-5. `dora list`, `dora stop` and `dora logs` work for `my-pipeline` again, and its nodes kept their processes. Params set before the crash are replayed to the nodes
+5. `dora list` and `dora logs` work for `my-pipeline` again, and its nodes kept their processes. Params set before the crash are replayed to the nodes
 6. If no daemon reports `my-pipeline` within 60 seconds, its record in the store is marked `Failed` with `recovery timeout (60s): no daemon reconnected`. `dora list` does not show it
 
 The key benefit: a coordinator restart does not stop running dataflows. The records of finished dataflows also stay in the store file, but `dora list` does not show them after a restart. With `--store memory`, the restarted coordinator has no record of what was running before the crash.

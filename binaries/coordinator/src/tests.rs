@@ -8435,18 +8435,6 @@ async fn orphan_reclaim_keeps_earlier_finish_reports_out_of_dataflow_results() {
         list.0
     );
 
-    // `dora stop` must not report a successful stop it never sent.
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    coordinator
-        .handle_stop(dataflow_id, None, false, tx)
-        .await
-        .expect("handle stop");
-    let reply = rx.await.unwrap();
-    assert!(
-        !matches!(reply, Ok(ControlRequestReply::DataflowStopped { .. })),
-        "stop must not reply success for a dataflow still Recovering: {reply:?}"
-    );
-
     // Finished history filling up must not evict the earlier daemon's results.
     for _ in 0..=MAX_DATAFLOW_RESULTS {
         coordinator
@@ -11681,4 +11669,388 @@ async fn failed_stop_does_not_respawn_restarted_daemon() {
         .await
         .expect("m2 status report");
     assert_no_spawn(&mut m2_rx, "the user already asked to stop");
+}
+
+async fn stop_by_uuid(
+    coordinator: &mut Coordinator,
+    dataflow_id: DataflowId,
+) -> eyre::Result<ControlRequestReply> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    coordinator
+        .handle_stop(dataflow_id, None, false, tx)
+        .await
+        .expect("handle stop");
+    rx.await.expect("stop reply")
+}
+
+fn store_status(coordinator: &Coordinator, dataflow_id: DataflowId) -> StoreDataflowStatus {
+    coordinator
+        .store
+        .get_dataflow(&dataflow_id)
+        .expect("store lookup")
+        .expect("record present")
+        .status
+}
+
+async fn report_finish(
+    coordinator: &mut Coordinator,
+    dataflow_id: DataflowId,
+    daemon_id: DaemonId,
+    node: &str,
+    result: Result<(), NodeError>,
+) {
+    let result = finish_result(
+        &coordinator.clock,
+        BTreeMap::from([(node.to_string().into(), result)]),
+    );
+    coordinator
+        .handle_dataflow_event(
+            dataflow_id,
+            DataflowEvent::DataflowFinishedOnDaemon { daemon_id, result },
+        )
+        .await
+        .expect("finish report");
+}
+
+/// Connect a new daemon process for `machine` and send its status report.
+async fn return_daemon(
+    coordinator: &mut Coordinator,
+    machine: &str,
+    reported: Vec<dora_message::daemon_to_coordinator::DataflowStatusEntry>,
+) -> (DaemonId, tokio::sync::mpsc::Receiver<String>) {
+    let (daemon_id, rx) = connected_test_daemon(&mut coordinator.daemon_connections, machine);
+    coordinator
+        .handle_daemon_status_report(daemon_id.clone(), reported)
+        .await
+        .expect("status report");
+    (daemon_id, rx)
+}
+
+fn assert_stopped_orphan(rx: &mut tokio::sync::mpsc::Receiver<String>, dataflow_id: DataflowId) {
+    let events = received_daemon_events(rx);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            DaemonCoordinatorEvent::StopDataflow { dataflow_id: id, .. } if *id == dataflow_id
+        )),
+        "the returning daemon must be told to stop the dataflow, got {events:#?}"
+    );
+}
+
+async fn reclaimed_m1_coordinator() -> (Coordinator, DataflowId) {
+    let mut daemon_connections = DaemonConnections::default();
+    let (m1, _m1_rx) = connected_test_daemon(&mut daemon_connections, "m1");
+    let (coordinator, _store, dataflow_id, _spawn_nodes) =
+        reclaimed_single_daemon_coordinator(m1, daemon_connections, known_launch_context()).await;
+    (coordinator, dataflow_id)
+}
+
+#[tokio::test]
+async fn stop_settles_a_recovering_dataflow_and_prevents_respawn() {
+    let (mut coordinator, dataflow_id) = reclaimed_m1_coordinator().await;
+
+    let reply = stop_by_uuid(&mut coordinator, dataflow_id).await;
+    assert!(
+        matches!(reply, Ok(ControlRequestReply::DataflowStopped { uuid, .. }) if uuid == dataflow_id),
+        "stop must succeed for a Recovering dataflow, got {reply:?}"
+    );
+    assert_eq!(
+        store_status(&coordinator, dataflow_id),
+        StoreDataflowStatus::Succeeded
+    );
+
+    let (_m1, mut m1_rx) = return_daemon(&mut coordinator, "m1", vec![]).await;
+    assert_no_spawn(&mut m1_rx, "the user stopped this dataflow");
+    assert!(!coordinator.running_dataflows.contains_key(&dataflow_id));
+
+    let reply = stop_by_uuid(&mut coordinator, dataflow_id).await;
+    assert!(
+        matches!(reply, Ok(ControlRequestReply::DataflowStopped { .. })),
+        "a second stop must succeed too, got {reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn stop_on_recovering_dataflow_stops_live_nodes_of_a_returning_daemon() {
+    let (mut coordinator, dataflow_id) = reclaimed_m1_coordinator().await;
+    stop_by_uuid(&mut coordinator, dataflow_id)
+        .await
+        .expect("stop succeeds");
+
+    let (_m1, mut m1_rx) = return_daemon(
+        &mut coordinator,
+        "m1",
+        vec![status_entry(dataflow_id, "sender")],
+    )
+    .await;
+    assert_stopped_orphan(&mut m1_rx, dataflow_id);
+    assert!(
+        !coordinator.running_dataflows.contains_key(&dataflow_id),
+        "a stopped dataflow must not be re-established"
+    );
+    assert_eq!(
+        store_status(&coordinator, dataflow_id),
+        StoreDataflowStatus::Succeeded
+    );
+}
+
+#[tokio::test]
+async fn stop_on_recovering_dataflow_with_a_parked_error_is_terminal() {
+    let (mut coordinator, dataflow_id, m1) = two_daemon_coordinator_without_m2().await;
+    simulate_daemon_exit(&mut coordinator, &m1).await;
+    let error = NodeError {
+        timestamp: coordinator.clock.new_timestamp(),
+        cause: NodeErrorCause::Other {
+            stderr: "receiver failed".to_string(),
+        },
+        exit_status: NodeExitStatus::Unknown,
+    };
+    report_finish(
+        &mut coordinator,
+        dataflow_id,
+        DaemonId::new(Some("m2".to_string())),
+        "receiver",
+        Err(error),
+    )
+    .await;
+    assert_eq!(
+        store_status(&coordinator, dataflow_id),
+        StoreDataflowStatus::Recovering
+    );
+
+    stop_by_uuid(&mut coordinator, dataflow_id)
+        .await
+        .expect("stop succeeds");
+    let status = store_status(&coordinator, dataflow_id);
+    assert!(
+        matches!(status, StoreDataflowStatus::Failed { terminal: true, .. }),
+        "a stopped Recovering dataflow with an error must be terminally Failed, got {status:?}"
+    );
+
+    // A coordinator restart drops the in-memory archive, so only the store
+    // record keeps the dataflow from coming back.
+    let mut restarted = coordinator_with_store(coordinator.store.clone());
+    let (_m1, mut m1_rx) = return_daemon(
+        &mut restarted,
+        "m1",
+        vec![status_entry(dataflow_id, "sender")],
+    )
+    .await;
+    assert_stopped_orphan(&mut m1_rx, dataflow_id);
+    assert!(!restarted.running_dataflows.contains_key(&dataflow_id));
+}
+
+#[tokio::test]
+async fn stop_by_name_prefers_a_recovering_dataflow_over_an_archived_one() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let recovering_id = DataflowId::from(Uuid::new_v4());
+    let archived_id = DataflowId::from(Uuid::new_v4());
+    let record = recovering_record(
+        recovering_id,
+        BTreeMap::from([(
+            "sender".to_string().into(),
+            DaemonId::new(Some("m1".to_string())),
+        )]),
+    );
+    store.put_dataflow(&record).expect("seed recovering record");
+    let mut coordinator = coordinator_with_store(store);
+    coordinator.archived_dataflows.insert(
+        archived_id,
+        crate::state::ArchivedDataflow {
+            name: record.name.clone(),
+            nodes: BTreeMap::new(),
+            node_to_daemon: BTreeMap::new(),
+            spawn_error: None,
+        },
+    );
+    coordinator
+        .dataflow_results
+        .insert(archived_id, BTreeMap::new());
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    coordinator
+        .handle_stop_by_name("recovering".to_string(), None, false, tx)
+        .await
+        .expect("handle stop by name");
+    let reply = rx.await.expect("stop reply");
+    assert!(
+        matches!(reply, Ok(ControlRequestReply::DataflowStopped { uuid, .. }) if uuid == recovering_id),
+        "stop by name must stop the Recovering dataflow, got {reply:?}"
+    );
+    assert_eq!(
+        store_status(&coordinator, recovering_id),
+        StoreDataflowStatus::Succeeded
+    );
+}
+
+#[tokio::test]
+async fn stop_reports_a_store_read_failure() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(FailingReadStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    store
+        .put_dataflow(&recovering_record(
+            dataflow_id,
+            BTreeMap::from([(
+                "sender".to_string().into(),
+                DaemonId::new(Some("m1".to_string())),
+            )]),
+        ))
+        .expect("seed recovering record");
+    let mut coordinator = coordinator_with_store(store);
+    // Leftover results would otherwise let the already stopped path reply success.
+    coordinator
+        .dataflow_results
+        .insert(dataflow_id, BTreeMap::new());
+
+    let err = stop_by_uuid(&mut coordinator, dataflow_id)
+        .await
+        .expect_err("stop must fail when the store cannot be read");
+    assert!(
+        format!("{err:#}").contains("simulated transient store read error"),
+        "the reply must carry the store error, got {err:#}"
+    );
+}
+
+/// A Recovering two daemon dataflow where m2 finished `receiver` before both
+/// daemons went away.
+async fn reclaimed_two_daemon_coordinator_with_m2_finished() -> (Coordinator, DataflowId) {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let mut daemon_connections = DaemonConnections::default();
+    let (m1, _m1_rx) = connected_test_daemon(&mut daemon_connections, "m1");
+    let (m2, _m2_rx) = connected_test_daemon(&mut daemon_connections, "m2");
+    let mut df = spawned_running_dataflow(released_two_daemon_dataflow(dataflow_id, &m1, &m2));
+    df.launch = Some(known_launch_context());
+    store
+        .put_dataflow(
+            &df.make_record(StoreDataflowStatus::Running)
+                .expect("record"),
+        )
+        .expect("seed record");
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        daemon_connections,
+        store,
+    );
+
+    report_finish(
+        &mut coordinator,
+        dataflow_id,
+        m2.clone(),
+        "receiver",
+        Ok(()),
+    )
+    .await;
+    simulate_daemon_exit(&mut coordinator, &m2).await;
+    simulate_daemon_exit(&mut coordinator, &m1).await;
+    assert_eq!(
+        store_status(&coordinator, dataflow_id),
+        StoreDataflowStatus::Recovering
+    );
+    (coordinator, dataflow_id)
+}
+
+fn assert_single_sender_spawn(
+    rx: &mut tokio::sync::mpsc::Receiver<String>,
+    dataflow_id: DataflowId,
+) {
+    let spawns = received_spawns(rx);
+    let [spawn] = spawns.as_slice() else {
+        panic!("expected exactly one Spawn, got {}", spawns.len());
+    };
+    assert_eq!(spawn.dataflow_id, dataflow_id);
+    assert_eq!(
+        spawn.spawn_nodes,
+        BTreeSet::from(["sender".to_string().into()])
+    );
+}
+
+#[tokio::test]
+async fn finished_daemon_is_not_respawned_after_another_daemon_adopts() {
+    let (mut coordinator, dataflow_id) = reclaimed_two_daemon_coordinator_with_m2_finished().await;
+
+    let (_m1, mut m1_rx) = return_daemon(&mut coordinator, "m1", vec![]).await;
+    assert_single_sender_spawn(&mut m1_rx, dataflow_id);
+
+    let (m2, mut m2_rx) = return_daemon(&mut coordinator, "m2", vec![]).await;
+    assert_no_spawn(&mut m2_rx, "m2 already finished its nodes");
+    assert!(
+        !coordinator.running_dataflows[&dataflow_id]
+            .daemons
+            .contains(&m2)
+    );
+}
+
+#[tokio::test]
+async fn finished_daemon_returning_first_leaves_the_dataflow_recovering() {
+    let (mut coordinator, dataflow_id) = reclaimed_two_daemon_coordinator_with_m2_finished().await;
+
+    let (_m2, mut m2_rx) = return_daemon(&mut coordinator, "m2", vec![]).await;
+    assert_no_spawn(&mut m2_rx, "m2 already finished its nodes");
+    assert_eq!(
+        store_status(&coordinator, dataflow_id),
+        StoreDataflowStatus::Recovering
+    );
+
+    let (m1, mut m1_rx) = return_daemon(&mut coordinator, "m1", vec![]).await;
+    assert_single_sender_spawn(&mut m1_rx, dataflow_id);
+    assert!(
+        coordinator.running_dataflows[&dataflow_id]
+            .daemons
+            .contains(&m1)
+    );
+}
+
+#[tokio::test]
+async fn resent_finish_report_under_a_new_id_prevents_respawn() {
+    let (mut coordinator, dataflow_id, _m1) = two_daemon_coordinator_without_m2().await;
+
+    let (m2, mut m2_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m2");
+    report_finish(
+        &mut coordinator,
+        dataflow_id,
+        m2.clone(),
+        "receiver",
+        Ok(()),
+    )
+    .await;
+    coordinator
+        .handle_daemon_status_report(m2.clone(), vec![])
+        .await
+        .expect("m2 status report");
+    assert_no_spawn(&mut m2_rx, "m2 resent its finish report");
+    assert!(
+        !coordinator.running_dataflows[&dataflow_id]
+            .daemons
+            .contains(&m2)
+    );
+}
+
+#[tokio::test]
+async fn resent_finish_report_while_recovering_prevents_respawn() {
+    let (mut coordinator, dataflow_id, m1) = two_daemon_coordinator_without_m2().await;
+    simulate_daemon_exit(&mut coordinator, &m1).await;
+
+    let (m2, mut m2_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m2");
+    report_finish(
+        &mut coordinator,
+        dataflow_id,
+        m2.clone(),
+        "receiver",
+        Ok(()),
+    )
+    .await;
+    assert_eq!(
+        store_status(&coordinator, dataflow_id),
+        StoreDataflowStatus::Recovering
+    );
+    coordinator
+        .handle_daemon_status_report(m2, vec![])
+        .await
+        .expect("m2 status report");
+    assert_no_spawn(&mut m2_rx, "m2 resent its finish report");
+    assert_eq!(
+        store_status(&coordinator, dataflow_id),
+        StoreDataflowStatus::Recovering
+    );
 }

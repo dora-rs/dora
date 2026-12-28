@@ -338,7 +338,7 @@ impl Coordinator {
     /// `handle_dataflow_event` then drops the rest.
     fn record_resent_finish_report(
         &mut self,
-        mut record: DataflowRecord,
+        record: DataflowRecord,
         daemon_id: DaemonId,
         result: DataflowDaemonResult,
     ) {
@@ -410,15 +410,64 @@ impl Coordinator {
         }
 
         let status = dataflow_store_status(parked.values());
-        record.status = status;
-        record.generation += 1;
-        record.updated_at = now_millis();
-        if let Err(e) = self.store.put_dataflow(&record) {
+        if let Err(e) = self.settle_recovering_dataflow(record, nodes, status) {
             tracing::warn!("failed to persist finish of recovered dataflow {uuid}: {e}");
             return;
         }
+        tracing::info!("finalized recovered dataflow {uuid} from a resent finish report");
+    }
 
-        // Coverage is complete, so these are the dataflow's final results.
+    /// Settle a `Recovering` dataflow the user asked to stop. No daemon is
+    /// connected to receive the stop, so the final store record is what keeps
+    /// a returning daemon from bringing the dataflow back.
+    pub(crate) fn stop_recovering_dataflow(&mut self, uuid: Uuid) -> eyre::Result<()> {
+        let Some(record) = self
+            .store
+            .get_dataflow(&uuid)
+            .map_err(|e| eyre!("failed to look up dataflow `{uuid}`: {e:#}"))?
+        else {
+            return Ok(());
+        };
+        if record.status != StoreDataflowStatus::Recovering {
+            return Ok(());
+        }
+
+        let mut status = dataflow_store_status(
+            self.resent_finish_reports
+                .get(&uuid)
+                .into_iter()
+                .flat_map(|results| results.values()),
+        );
+        // A non-terminal Failed record could be revived by a returning daemon
+        // after a coordinator restart.
+        if let StoreDataflowStatus::Failed { terminal, .. } = &mut status {
+            *terminal = true;
+        }
+        let nodes = resolve_record_nodes(&record).unwrap_or_default();
+        self.settle_recovering_dataflow(record, nodes, status)
+            .map_err(|e| eyre!("failed to persist stop of dataflow `{uuid}`: {e:#}"))?;
+        // `dora list` and a repeated stop only see a finished dataflow here.
+        self.dataflow_results.entry(uuid).or_default();
+        cap_dataflow_results(&mut self.dataflow_results, &self.running_dataflows);
+        tracing::info!("stopped recovering dataflow {uuid}");
+        Ok(())
+    }
+
+    /// Persist the final `status` of a `Recovering` record and move the
+    /// dataflow into the finished history.
+    fn settle_recovering_dataflow(
+        &mut self,
+        mut record: DataflowRecord,
+        nodes: BTreeMap<NodeId, ResolvedNode>,
+        status: StoreDataflowStatus,
+    ) -> eyre::Result<()> {
+        let uuid = record.uuid;
+        record.status = status;
+        record.generation += 1;
+        record.updated_at = now_millis();
+        self.store.put_dataflow(&record)?;
+
+        // These are the dataflow's final results.
         // Move them where the rest of the coordinator reads finished
         // dataflows, and archive it like the normal finish path so `dora list`
         // keeps its name and `logs` / `stop` can still resolve it by name.
@@ -445,7 +494,7 @@ impl Coordinator {
         while self.archived_dataflows.len() > MAX_ARCHIVED_DATAFLOWS {
             self.archived_dataflows.shift_remove_index(0);
         }
-        tracing::info!("finalized recovered dataflow {uuid} from a resent finish report");
+        Ok(())
     }
 
     /// Move the finish reports parked for `uuid` into `dataflow_results`,

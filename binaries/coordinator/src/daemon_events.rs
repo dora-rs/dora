@@ -17,7 +17,8 @@ use dora_message::{
     common::DaemonId,
     coordinator_to_daemon::{DaemonCoordinatorEvent, RegisterResult, Timestamped},
     daemon_to_coordinator::{
-        DataflowStatusEntry, FaultToleranceSnapshot, NetworkMetrics, NodeMetrics,
+        DataflowDaemonResult, DataflowStatusEntry, FaultToleranceSnapshot, NetworkMetrics,
+        NodeMetrics,
     },
     id::NodeId,
 };
@@ -960,6 +961,16 @@ impl Coordinator {
                     {
                         continue;
                     }
+                    if slot_already_finished(
+                        self.resent_finish_reports.get(&record.uuid),
+                        daemon_id,
+                    ) {
+                        tracing::debug!(
+                            "skipping adoption of dataflow {} on daemon {daemon_id}: its nodes already finished",
+                            record.uuid
+                        );
+                        continue;
+                    }
                     // Adoption needs the kept launch context. A stopping
                     // dataflow must not get its nodes back.
                     match self.reclaimed_launches.get(&record.uuid) {
@@ -1054,6 +1065,12 @@ impl Coordinator {
             if previous.is_empty()
                 || !unnamed_restart_is_unambiguous(daemon_id, &previous, &self.daemon_connections)
             {
+                continue;
+            }
+            if slot_already_finished(self.dataflow_results.get(&uuid), daemon_id) {
+                tracing::debug!(
+                    "skipping adoption of dataflow {uuid} on daemon {daemon_id}: its nodes already finished"
+                );
                 continue;
             }
             // Same launch context requirement as above. A stopping dataflow
@@ -1213,6 +1230,16 @@ fn previous_daemon_ids_in_slot(
                 && connections.get(id).is_none()
         })
         .collect()
+}
+
+/// Whether a daemon in this machine slot already reported its share of the
+/// dataflow finished. Matched by slot because a resent finish report arrives
+/// under the new daemon id.
+fn slot_already_finished(
+    results: Option<&BTreeMap<DaemonId, DataflowDaemonResult>>,
+    reporting: &DaemonId,
+) -> bool {
+    results.is_some_and(|r| r.keys().any(|id| state::same_machine_slot(reporting, id)))
 }
 
 /// Unnamed daemons have no machine id, so a restart is only safe to adopt
