@@ -518,6 +518,12 @@ fn main() -> eyre::Result<()> {
                     Some(pair) => pair,
                     None => continue,
                 };
+                // Take the offset on arrival, before the IPC encode and the
+                // event serialization below. Both copy the whole payload, so
+                // taking it afterwards would push a large frame's offset later
+                // than a small one's by its own encode time, and replay
+                // (which paces on these offsets) would reproduce that skew.
+                let timestamp_offset_nanos = dora_recording::offset_since(start);
 
                 // Record the payload as a self-describing Arrow IPC stream so
                 // replay can reconstruct the array without a type sidecar.
@@ -567,7 +573,7 @@ fn main() -> eyre::Result<()> {
                 let entry = RecordEntry {
                     node_id: source_node.to_string(),
                     output_id: source_output.to_string(),
-                    timestamp_offset_nanos: dora_recording::offset_since(start),
+                    timestamp_offset_nanos,
                     event_bytes,
                 };
                 // A recorder attaches to a live dataflow whose direct

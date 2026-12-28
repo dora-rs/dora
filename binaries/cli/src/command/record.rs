@@ -833,6 +833,10 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
 
         match data_rx.recv_timeout(std::time::Duration::from_millis(100)) {
             Ok(Ok(payload)) => {
+                // Take the offset on arrival, before the decode and re-encode
+                // below, so their cost (which grows with the payload) does
+                // not shift a large frame later than a small one on replay.
+                let timestamp_offset_nanos = dora_recording::offset_since(start);
                 // The payload is already `Timestamped<InterDaemonEvent>` postcard bytes.
                 // Parse it to extract node_id and output_id for the recording entry.
                 let mut event = match Timestamped::deserialize_inter_daemon_event(&payload) {
@@ -862,7 +866,7 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
                 let entry = RecordEntry {
                     node_id,
                     output_id,
-                    timestamp_offset_nanos: dora_recording::offset_since(start),
+                    timestamp_offset_nanos,
                     event_bytes,
                 };
                 writer.write_entry(&entry)?;
