@@ -43,16 +43,24 @@ pub(crate) struct LaunchContext {
     pub write_events_to: Option<PathBuf>,
 }
 
-/// The [`LaunchContext`] of each dataflow that lost every daemon and was
-/// removed from `running_dataflows` by an orphan reclaim.
+/// What an orphan reclaim keeps for a dataflow that lost every daemon and
+/// was removed from `running_dataflows`.
 ///
-/// The persisted record does not carry it, so without this the entry that
-/// `reestablish_running_dataflow` rebuilds on reconnect would get
-/// [`LaunchContext::unknown`], and a later `dora restart` would relaunch with
-/// no build, a fresh session and no working directory. Kept in memory only:
-/// a coordinator restart still loses it. Entries whose dataflow is no longer
-/// `Recovering` are dropped by the recovery-timeout sweep.
-pub(crate) type ReclaimedLaunches = HashMap<DataflowId, LaunchContext>;
+/// The persisted record does not carry the launch context, so without this
+/// the entry that `reestablish_running_dataflow` rebuilds on reconnect would
+/// have no launch, and a later `dora restart` would relaunch with no build, a
+/// fresh session and no working directory. `stopping` is remembered so
+/// adoption still skips a dataflow that was already being stopped. Kept in
+/// memory only: a coordinator restart still loses both. Entries whose
+/// dataflow is no longer `Recovering` are dropped by the recovery timeout
+/// sweep.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReclaimedLaunch {
+    pub launch: LaunchContext,
+    pub stopping: bool,
+}
+
+pub(crate) type ReclaimedLaunches = HashMap<DataflowId, ReclaimedLaunch>;
 
 impl LaunchContext {
     /// For a dataflow whose launch context was not kept (one recovered from
@@ -691,8 +699,12 @@ pub(crate) struct RunningDataflow {
 
     /// Whether UV was used for this dataflow (needed for restart).
     pub(crate) uv: bool,
-    /// How the dataflow was launched (needed for restart).
-    pub(crate) launch: LaunchContext,
+    /// How the dataflow was launched (needed for restart). `None` if it was
+    /// not kept, for example after a coordinator restart.
+    pub(crate) launch: Option<LaunchContext>,
+    /// Whether a stop was already sent to this dataflow's daemons. Set by
+    /// `stop_dataflow` and restored across an orphan reclaim.
+    pub(crate) stopping: bool,
 
     // --- State catch-up replication log ---
     /// Monotonically increasing sequence counter for state mutations.
@@ -1052,7 +1064,8 @@ impl RunningDataflow {
             store_generation: record.generation,
             last_recovery_attempt: BTreeMap::new(),
             uv: record.uv,
-            launch: LaunchContext::unknown(),
+            launch: None,
+            stopping: false,
             state_log_sequence: 0,
             state_log: Vec::new(),
             daemon_ack_sequence: daemons.iter().map(|d| (d.clone(), 0)).collect(),

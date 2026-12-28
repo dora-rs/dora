@@ -339,7 +339,8 @@ fn test_running_dataflow(
         store_generation: 0,
         last_recovery_attempt: BTreeMap::new(),
         uv: false,
-        launch: crate::state::LaunchContext::unknown(),
+        launch: Some(crate::state::LaunchContext::unknown()),
+        stopping: false,
         state_log_sequence: 0,
         state_log: Vec::new(),
         daemon_ack_sequence: BTreeMap::new(),
@@ -2045,7 +2046,7 @@ async fn launch_context_survives_orphan_reclaim_and_reconnect() {
         write_events_to: Some("/home/user/events".into()),
     };
     let mut df = test_running_dataflow(dataflow_id, daemon_id.clone(), node_id.clone());
-    df.launch = launch.clone();
+    df.launch = Some(launch.clone());
     df.spawn_result
         .set_result(Ok(ControlRequestReply::DataflowSpawned {
             uuid: dataflow_id,
@@ -2088,7 +2089,7 @@ async fn launch_context_survives_orphan_reclaim_and_reconnect() {
         &daemon_id,
         std::slice::from_ref(&node_id),
     );
-    assert_eq!(running_dataflows[&dataflow_id].launch, launch);
+    assert_eq!(running_dataflows[&dataflow_id].launch, Some(launch));
     assert!(reclaimed_launches.is_empty());
 }
 
@@ -7209,7 +7210,7 @@ async fn restart_relaunches_with_the_original_launch_context() {
         write_events_to: Some("/home/user/events".into()),
     };
     let mut df = test_running_dataflow(dataflow_id, daemon_id, "sender".to_string().into());
-    df.launch = launch.clone();
+    df.launch = Some(launch.clone());
     let mut running_dataflows = HashMap::new();
     running_dataflows.insert(dataflow_id, df);
 
@@ -7254,7 +7255,7 @@ async fn restart_relaunches_with_the_original_launch_context() {
     assert_eq!(spawn.build_id, launch.build_id);
     assert_eq!(spawn.write_events_to, launch.write_events_to);
     // ... and kept on the replacement, so a second restart works too.
-    assert_eq!(new_dataflow.launch, launch);
+    assert_eq!(new_dataflow.launch, Some(launch));
 }
 
 /// Auto-recovery re-spawns a dataflow on a daemon that reconnects without
@@ -7279,7 +7280,7 @@ async fn auto_recovery_respawns_with_the_original_launch_context() {
         write_events_to: Some("/home/user/events".into()),
     };
     let mut df = test_running_dataflow(dataflow_id, daemon_id.clone(), "sender".to_string().into());
-    df.launch = launch.clone();
+    df.launch = Some(launch.clone());
     let mut running_dataflows = HashMap::new();
     running_dataflows.insert(dataflow_id, df);
 
@@ -10961,7 +10962,7 @@ async fn reclaimed_single_daemon_coordinator(
         daemon_id.clone(),
         node_id,
     ));
-    df.launch = launch;
+    df.launch = Some(launch);
     let spawn_nodes: BTreeSet<NodeId> = df.nodes.keys().cloned().collect();
     store
         .put_dataflow(
@@ -11257,4 +11258,340 @@ async fn other_machine_daemon_does_not_adopt_reclaimed_dataflow() {
         "the store record must stay Recovering, got {:?}",
         record.status
     );
+}
+
+fn status_entry(
+    dataflow_id: DataflowId,
+    node: &str,
+) -> dora_message::daemon_to_coordinator::DataflowStatusEntry {
+    dora_message::daemon_to_coordinator::DataflowStatusEntry {
+        dataflow_id,
+        running_nodes: vec![node.to_string().into()],
+    }
+}
+
+fn assert_no_spawn(rx: &mut tokio::sync::mpsc::Receiver<String>, why: &str) {
+    let spawns = received_spawns(rx);
+    assert!(spawns.is_empty(), "{why}, got {spawns:#?}");
+}
+
+/// State of a coordinator restarted while `sender` ran on m1 and `receiver`
+/// on m2: only a Recovering record, and m1 already back with `sender`.
+async fn coordinator_restarted_with_m1_back() -> (
+    Coordinator,
+    DataflowId,
+    DaemonId,
+    tokio::sync::mpsc::Receiver<String>,
+) {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let old_m1 = DaemonId::new(Some("m1".to_string()));
+    let old_m2 = DaemonId::new(Some("m2".to_string()));
+    let record = released_two_daemon_dataflow(dataflow_id, &old_m1, &old_m2)
+        .make_record(StoreDataflowStatus::Recovering)
+        .expect("make record");
+    store.put_dataflow(&record).expect("seed record");
+    let mut daemon_connections = DaemonConnections::default();
+    let (m1, m1_rx) = connected_test_daemon(&mut daemon_connections, "m1");
+    let mut coordinator = test_coordinator(HashMap::new(), daemon_connections, store);
+    coordinator
+        .handle_daemon_status_report(m1.clone(), vec![status_entry(dataflow_id, "sender")])
+        .await
+        .expect("m1 status report");
+    (coordinator, dataflow_id, m1, m1_rx)
+}
+
+#[tokio::test]
+async fn coordinator_restart_does_not_respawn_without_launch_context() {
+    let (mut coordinator, _dataflow_id, _m1, _m1_rx) = coordinator_restarted_with_m1_back().await;
+    let (m2, mut m2_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m2");
+    coordinator
+        .handle_daemon_status_report(m2, vec![])
+        .await
+        .expect("m2 status report");
+    assert_no_spawn(&mut m2_rx, "launch context is missing");
+}
+
+// Same coordinator restart, then m1 drops too. Reclaim must not keep a
+// missing launch context, so the recovered dataflow is not adopted.
+#[tokio::test]
+async fn coordinator_restart_reclaimed_dataflow_does_not_respawn_without_launch_context() {
+    let (mut coordinator, _dataflow_id, m1, _m1_rx) = coordinator_restarted_with_m1_back().await;
+    simulate_daemon_exit(&mut coordinator, &m1).await;
+    let (new_m1, mut m1_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m1");
+    coordinator
+        .handle_daemon_status_report(new_m1, vec![])
+        .await
+        .expect("m1 status report");
+    assert_no_spawn(&mut m1_rx, "launch context is missing");
+}
+
+/// A dataflow on two daemons with a known launch context, and m2 is gone.
+async fn two_daemon_coordinator_without_m2() -> (Coordinator, DataflowId, DaemonId) {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let mut daemon_connections = DaemonConnections::default();
+    let (m1, _m1_rx) = connected_test_daemon(&mut daemon_connections, "m1");
+    let (old_m2, _old_m2_rx) = connected_test_daemon(&mut daemon_connections, "m2");
+    let mut df = spawned_running_dataflow(released_two_daemon_dataflow(dataflow_id, &m1, &old_m2));
+    df.launch = Some(known_launch_context());
+    store
+        .put_dataflow(
+            &df.make_record(StoreDataflowStatus::Running)
+                .expect("record"),
+        )
+        .expect("seed record");
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        daemon_connections,
+        store,
+    );
+    simulate_daemon_exit(&mut coordinator, &old_m2).await;
+    (coordinator, dataflow_id, m1)
+}
+
+fn persist_stopping(coordinator: &mut Coordinator, dataflow_id: DataflowId) {
+    let df = coordinator
+        .running_dataflows
+        .get_mut(&dataflow_id)
+        .expect("running");
+    df.stopping = true;
+    let record = df
+        .make_record(StoreDataflowStatus::Stopping)
+        .expect("record");
+    coordinator.store.put_dataflow(&record).expect("persist");
+}
+
+#[tokio::test]
+async fn stopping_dataflow_does_not_respawn_restarted_daemon() {
+    let (mut coordinator, dataflow_id, m1) = two_daemon_coordinator_without_m2().await;
+    persist_stopping(&mut coordinator, dataflow_id);
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+    coordinator
+        .running_dataflows
+        .get_mut(&dataflow_id)
+        .unwrap()
+        .stop_reply_senders
+        .push(stop_tx);
+
+    let (m2, mut m2_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m2");
+    coordinator
+        .handle_daemon_status_report(m2, vec![])
+        .await
+        .expect("m2 status report");
+    let events = received_daemon_events(&mut m2_rx);
+    let spawned = events
+        .iter()
+        .any(|e| matches!(e, DaemonCoordinatorEvent::Spawn(_)));
+
+    coordinator
+        .handle_dataflow_event(
+            dataflow_id,
+            DataflowEvent::DataflowFinishedOnDaemon {
+                daemon_id: m1,
+                result: dora_message::daemon_to_coordinator::DataflowDaemonResult {
+                    timestamp: coordinator.clock.new_timestamp(),
+                    node_results: BTreeMap::new(),
+                },
+            },
+        )
+        .await
+        .expect("m1 finish");
+    let still_running = coordinator.running_dataflows.contains_key(&dataflow_id);
+    let answered = stop_rx.try_recv().is_ok();
+    assert!(!spawned, "a stopping dataflow must not get a Spawn");
+    assert!(
+        !still_running,
+        "the dataflow must finish after m1 reports it done"
+    );
+    assert!(answered, "the parked stop waiter must be answered");
+}
+
+// `dora restart` leaves Stopping in the store but no stop_reply_senders entry.
+#[tokio::test]
+async fn restarting_dataflow_does_not_respawn_restarted_daemon() {
+    let (mut coordinator, dataflow_id, _m1) = two_daemon_coordinator_without_m2().await;
+    persist_stopping(&mut coordinator, dataflow_id);
+    let (m2, mut m2_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m2");
+    coordinator
+        .handle_daemon_status_report(m2, vec![])
+        .await
+        .expect("m2 status report");
+    assert_no_spawn(&mut m2_rx, "dataflow is stopping for a restart");
+}
+
+// The only remaining daemon drops while stopping: Stopping -> Recovering.
+#[tokio::test]
+async fn stopping_reclaimed_dataflow_does_not_respawn_restarted_daemon() {
+    let (mut coordinator, dataflow_id, m1) = two_daemon_coordinator_without_m2().await;
+    persist_stopping(&mut coordinator, dataflow_id);
+    simulate_daemon_exit(&mut coordinator, &m1).await;
+    let (new_m1, mut m1_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m1");
+    coordinator
+        .handle_daemon_status_report(new_m1, vec![])
+        .await
+        .expect("m1 status report");
+    assert_no_spawn(&mut m1_rx, "the user already stopped this dataflow");
+}
+
+// Stop issued before m2 was ready; m2's exit then releases the barrier, which
+// writes Running over Stopping.
+#[tokio::test]
+async fn stop_before_barrier_release_does_not_respawn_restarted_daemon() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let mut daemon_connections = DaemonConnections::default();
+    let (m1, _m1_rx) = connected_test_daemon(&mut daemon_connections, "m1");
+    let (old_m2, _old_m2_rx) = connected_test_daemon(&mut daemon_connections, "m2");
+    let mut df = spawned_running_dataflow(released_two_daemon_dataflow(dataflow_id, &m1, &old_m2));
+    df.launch = Some(known_launch_context());
+    df.ready_barrier_released = false;
+    df.pending_daemons = BTreeSet::from([old_m2.clone()]);
+    df.stopping = true;
+    let (stop_tx, _stop_rx) = tokio::sync::oneshot::channel();
+    df.stop_reply_senders.push(stop_tx);
+    store
+        .put_dataflow(
+            &df.make_record(StoreDataflowStatus::Stopping)
+                .expect("record"),
+        )
+        .expect("seed record");
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        daemon_connections,
+        store,
+    );
+    simulate_daemon_exit(&mut coordinator, &old_m2).await;
+    let (m2, mut m2_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m2");
+    coordinator
+        .handle_daemon_status_report(m2, vec![])
+        .await
+        .expect("m2 status report");
+    assert_no_spawn(&mut m2_rx, "a stop is parked");
+}
+
+/// A reclaimed dataflow comes back with surviving nodes, the user restarts
+/// it, the daemon drops, and the daemon comes back with those nodes again.
+/// The rebuilt entry must still have the original launch context.
+#[tokio::test]
+async fn stopping_reclaim_keeps_the_launch_context() {
+    let launch = known_launch_context();
+    let mut daemon_connections = DaemonConnections::default();
+    let (old_id, _old_rx) = connected_test_daemon(&mut daemon_connections, "m1");
+    let (mut coordinator, _store, dataflow_id, _spawn_nodes) =
+        reclaimed_single_daemon_coordinator(old_id, daemon_connections, launch.clone()).await;
+
+    let (back_id, _back_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m1");
+    coordinator
+        .handle_daemon_status_report(back_id.clone(), vec![status_entry(dataflow_id, "sender")])
+        .await
+        .expect("surviving nodes");
+    assert_eq!(
+        coordinator.running_dataflows[&dataflow_id].launch,
+        Some(launch.clone()),
+        "the first reconnect must restore the launch context"
+    );
+
+    persist_stopping(&mut coordinator, dataflow_id);
+    simulate_daemon_exit(&mut coordinator, &back_id).await;
+
+    let (new_id, _new_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m1");
+    coordinator
+        .handle_daemon_status_report(new_id, vec![status_entry(dataflow_id, "sender")])
+        .await
+        .expect("surviving nodes after stopping reclaim");
+    assert_eq!(
+        coordinator.running_dataflows[&dataflow_id].launch,
+        Some(launch),
+        "a stopping reclaim must keep the original launch context"
+    );
+}
+
+// `dora restart` parks no stop waiter. A later barrier release writes Running
+// over Stopping. The restarted daemon must still not get a Spawn.
+#[tokio::test]
+async fn restart_then_barrier_release_does_not_respawn_restarted_daemon() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let mut daemon_connections = DaemonConnections::default();
+    let (m1, _m1_rx) = connected_test_daemon(&mut daemon_connections, "m1");
+    let (old_m2, _old_m2_rx) = connected_test_daemon(&mut daemon_connections, "m2");
+    let mut df = spawned_running_dataflow(released_two_daemon_dataflow(dataflow_id, &m1, &old_m2));
+    df.launch = Some(known_launch_context());
+    df.ready_barrier_released = false;
+    df.pending_daemons = BTreeSet::from([old_m2.clone()]);
+    store
+        .put_dataflow(
+            &df.make_record(StoreDataflowStatus::Running)
+                .expect("record"),
+        )
+        .expect("seed record");
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        daemon_connections,
+        store,
+    );
+    persist_stopping(&mut coordinator, dataflow_id);
+    simulate_daemon_exit(&mut coordinator, &old_m2).await;
+    let record = coordinator
+        .store
+        .get_dataflow(&dataflow_id)
+        .expect("store lookup")
+        .expect("record present");
+    assert!(
+        matches!(record.status, StoreDataflowStatus::Running),
+        "the barrier release must write Running over Stopping, got {:?}",
+        record.status
+    );
+    let (m2, mut m2_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m2");
+    coordinator
+        .handle_daemon_status_report(m2, vec![])
+        .await
+        .expect("m2 status report");
+    assert_no_spawn(&mut m2_rx, "a restart is in progress");
+}
+
+// Same daemon id stays registered, so auto recovery runs directly. A dataflow
+// recovered after a coordinator restart has no launch context.
+#[tokio::test]
+async fn auto_recovery_does_not_respawn_without_launch_context() {
+    let (mut coordinator, _dataflow_id, m1, mut m1_rx) = coordinator_restarted_with_m1_back().await;
+    coordinator
+        .handle_daemon_status_report(m1, vec![])
+        .await
+        .expect("m1 empty status report");
+    assert_no_spawn(&mut m1_rx, "launch context is missing");
+}
+
+// Same daemon id stays registered. A stopping dataflow must not be auto
+// recovered.
+#[tokio::test]
+async fn auto_recovery_does_not_respawn_while_stopping() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let mut daemon_connections = DaemonConnections::default();
+    let (m1, mut m1_rx) = connected_test_daemon(&mut daemon_connections, "m1");
+    let mut df = spawned_running_dataflow(test_running_dataflow(
+        dataflow_id,
+        m1.clone(),
+        "sender".to_string().into(),
+    ));
+    df.launch = Some(known_launch_context());
+    store
+        .put_dataflow(
+            &df.make_record(StoreDataflowStatus::Running)
+                .expect("record"),
+        )
+        .expect("seed record");
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        daemon_connections,
+        store,
+    );
+    persist_stopping(&mut coordinator, dataflow_id);
+    coordinator
+        .handle_daemon_status_report(m1, vec![])
+        .await
+        .expect("m1 empty status report");
+    assert_no_spawn(&mut m1_rx, "the dataflow is stopping");
 }

@@ -722,6 +722,11 @@ impl Coordinator {
                 df.last_recovery_attempt.remove(&daemon_id);
                 continue;
             }
+            // Do not auto recover a dataflow whose launch is missing or that
+            // is stopping. Check before any recovery state is changed.
+            if df.launch.is_none() || df.stopping {
+                continue;
+            }
             // Backoff: skip if we attempted recovery recently
             if let Some(last) = df.last_recovery_attempt.get(&daemon_id)
                 && now.duration_since(*last) < RECOVERY_BACKOFF
@@ -806,16 +811,20 @@ impl Coordinator {
             }
             // Same launch context as the original spawn, so the daemon runs
             // the nodes in the same working dir with the same build.
+            let launch = df
+                .launch
+                .clone()
+                .unwrap_or_else(state::LaunchContext::unknown);
             let spawn_command = dora_message::coordinator_to_daemon::SpawnDataflowNodes {
-                build_id: df.launch.build_id,
-                session_id: df.launch.session_id,
+                build_id: launch.build_id,
+                session_id: launch.session_id,
                 dataflow_id: *uuid,
-                local_working_dir: df.launch.local_working_dir.clone(),
+                local_working_dir: launch.local_working_dir,
                 nodes: nodes_for_daemon,
                 dataflow_descriptor: df.descriptor.clone(),
                 spawn_nodes,
                 uv: df.uv,
-                write_events_to: df.launch.write_events_to.clone(),
+                write_events_to: launch.write_events_to,
                 artifact_base_url: None,
             };
             let message = match serde_json::to_vec(&Timestamped {
@@ -918,9 +927,12 @@ impl Coordinator {
                     if reported_set.contains(&record.uuid)
                         || self.archived_dataflows.contains_key(&record.uuid)
                         || self.running_dataflows.contains_key(&record.uuid)
-                        // Adoption needs the kept launch context, which is
-                        // gone after a coordinator restart.
-                        || !self.reclaimed_launches.contains_key(&record.uuid)
+                        // Adoption needs the kept launch context. A stopping
+                        // dataflow must not get its nodes back.
+                        || self
+                            .reclaimed_launches
+                            .get(&record.uuid)
+                            .is_none_or(|reclaimed| reclaimed.stopping)
                     {
                         continue;
                     }
@@ -1006,7 +1018,10 @@ impl Coordinator {
             let Some(df) = self.running_dataflows.get(&uuid) else {
                 continue;
             };
-            if !df.spawn_result.is_cached_ok() {
+            // Same launch context requirement as above. A stopping dataflow
+            // must not get its nodes back: the restarted daemon never got the
+            // stop.
+            if !df.spawn_result.is_cached_ok() || df.launch.is_none() || df.stopping {
                 continue;
             }
             let previous = previous_daemon_ids_in_slot(
@@ -1029,8 +1044,7 @@ impl Coordinator {
             for previous_id in &previous {
                 rebind_daemon_id(df, previous_id, daemon_id);
             }
-            // Keep whatever status the store already has. A live dataflow can
-            // be Stopping, and writing Running here would undo that.
+            // Keep whatever status the store already has.
             df.persist_topology_change(&*self.store);
         }
     }

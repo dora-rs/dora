@@ -340,6 +340,8 @@ pub(crate) async fn stop_dataflow<'a>(
 
     tracing::info!("successfully send stop dataflow `{dataflow_uuid}` to all daemons");
 
+    dataflow.stopping = true;
+
     Ok(dataflow)
 }
 
@@ -789,7 +791,8 @@ pub(crate) async fn start_dataflow(
         store_generation: 0,
         last_recovery_attempt: BTreeMap::new(),
         uv,
-        launch,
+        launch: Some(launch),
+        stopping: false,
         state_log_sequence: 0,
         state_log: Vec::new(),
     })
@@ -1198,7 +1201,8 @@ mod tests {
             store_generation: 0,
             last_recovery_attempt: BTreeMap::new(),
             uv: false,
-            launch: state::LaunchContext::unknown(),
+            launch: Some(state::LaunchContext::unknown()),
+            stopping: false,
             state_log_sequence: 0,
             state_log: Vec::new(),
             daemon_ack_sequence: BTreeMap::new(),
