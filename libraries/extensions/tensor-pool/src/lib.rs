@@ -303,10 +303,11 @@ impl TensorPoolManager {
     /// more, and return the released ids.
     ///
     /// Note that descriptors published through the generic extension seam
-    /// (`extension_store` in `python/src/seam.rs`) are **not** managed by this
-    /// method: the daemon stores them in `ExtensionTable` and reclaims them
-    /// immediately on the storing node's exit (clean or crash) via
-    /// `ExtensionTable::reclaim_owner` (see dora-rs/dora#3167).
+    /// (`extension_store` in `python/src/seam.rs`) are currently **not**
+    /// managed by this method: the daemon stores them in `ExtensionTable`
+    /// and reclaims them immediately on the storing node's exit (clean or
+    /// crash) via `ExtensionTable::reclaim_owner` (whether they should
+    /// outlive a clean owner exit is open in dora-rs/dora#3167).
     ///
     /// A pool deliberately outlives the node that registered it: the normal
     /// lifecycle is that a sender registers a pool and a *receiver* reads
