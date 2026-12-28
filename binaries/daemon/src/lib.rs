@@ -1912,7 +1912,7 @@ impl Daemon {
                 }
                 Event::CtrlC => {
                     tracing::info!("received ctrlc signal -> stopping all dataflows");
-                    self.trigger_manual_stop().await?;
+                    self.trigger_manual_stop().await;
                     if self.running.is_empty() {
                         break;
                     }
@@ -1923,7 +1923,7 @@ impl Daemon {
                 }
                 Event::StopAfter(duration) => {
                     tracing::info!("stopping after {duration:?} as requested");
-                    self.trigger_manual_stop().await?;
+                    self.trigger_manual_stop().await;
                     if self.running.is_empty() {
                         break;
                     }
@@ -2183,10 +2183,9 @@ impl Daemon {
         }
     }
 
-    async fn trigger_manual_stop(&mut self) -> eyre::Result<()> {
+    async fn trigger_manual_stop(&mut self) {
         // Collect dataflow IDs that need immediate finishing
         let mut dataflows_to_finish = Vec::new();
-        let mut first_err: Option<eyre::Report> = None;
 
         for dataflow in self.running.values_mut() {
             let mut logger = self.logger.for_dataflow(dataflow.id);
@@ -2209,9 +2208,6 @@ impl Daemon {
                         dataflow_id = %dataflow.id,
                         "failed to stop dataflow during manual stop: {err:?}"
                     );
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
                 }
             }
         }
@@ -2223,17 +2219,10 @@ impl Daemon {
                     dataflow_id = %dataflow_id,
                     "failed to finish dataflow during manual stop: {err:?}"
                 );
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
             }
         }
 
         self.exit_when_all_finished = true;
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(())
     }
 
     async fn handle_inter_daemon_event(&mut self, event: InterDaemonEvent) -> eyre::Result<()> {

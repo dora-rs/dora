@@ -1138,7 +1138,7 @@ impl Daemon {
             }
         };
 
-        let status = dataflow
+        let status = match dataflow
             .pending_nodes
             .handle_node_stop(
                 node_id,
@@ -1147,7 +1147,18 @@ impl Daemon {
                 &mut dataflow.cascading_error_causes,
                 &mut logger,
             )
-            .await?;
+            .await
+        {
+            Ok(status) => status,
+            Err(err) if self.exit_when_all_finished => {
+                tracing::error!(
+                    %dataflow_id, %node_id,
+                    "failed to report node status during manual stop: {err:?}"
+                );
+                crate::pending::DataflowStatus::Pending
+            }
+            Err(err) => return Err(err),
+        };
 
         // If this death completed the startup barrier (the dying node was the
         // last cohort member yet to subscribe), the barrier resolves to
@@ -1246,8 +1257,16 @@ impl Daemon {
             }
         }
 
-        if should_finish {
-            self.finish_dataflow(dataflow_id).await?;
+        if should_finish && let Err(err) = self.finish_dataflow(dataflow_id).await {
+            // finish_dataflow has already cleaned up locally and queued the report.
+            // Keep waiting for the other dataflows during a manual stop.
+            if !self.exit_when_all_finished {
+                return Err(err);
+            }
+            tracing::error!(
+                dataflow_id = %dataflow_id,
+                "failed to finish dataflow during manual stop: {err:?}"
+            );
         }
 
         Ok(())

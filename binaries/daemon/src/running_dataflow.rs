@@ -856,7 +856,9 @@ impl RunningDataflow {
         force: bool,
         logger: &mut crate::log::DataflowLogger<'_>,
     ) -> eyre::Result<FinishDataflowWhen> {
-        self.pending_nodes
+        // A failed coordinator report must not prevent the local nodes from stopping.
+        if let Err(err) = self
+            .pending_nodes
             .handle_dataflow_stop(
                 coordinator_sender,
                 clock,
@@ -864,7 +866,13 @@ impl RunningDataflow {
                 &self.dynamic_nodes,
                 logger,
             )
-            .await?;
+            .await
+        {
+            tracing::error!(
+                dataflow_id = %self.id,
+                "failed to report dataflow status while stopping: {err:?}"
+            );
+        }
 
         for node in self.running_nodes.values_mut() {
             node.disable_restart();

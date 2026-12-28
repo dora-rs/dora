@@ -4978,71 +4978,182 @@ async fn dynamic_node_handshake_delivers_per_node_user_config_yaml() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn trigger_manual_stop_stops_remaining_dataflows_when_one_stop_all_fails() {
-    let (coordinator_sender, coordinator_rx) = coordinator::CoordinatorSender::for_test();
-    drop(coordinator_rx);
-    let mut daemon = daemon_reporting_to(coordinator_sender, Arc::new(HLC::default())).await;
+async fn manual_stop_waits_for_all_nodes_when_coordinator_reports_fail() {
+    for stop in [Event::CtrlC, Event::StopAfter(Duration::from_secs(1))] {
+        let (coordinator_sender, mut coordinator_rx) = coordinator::CoordinatorSender::for_test();
+        let clock = Arc::new(HLC::default());
+        let (mut daemon, mut dora_events_rx) =
+            daemon_and_events_rx(coordinator_sender, clock.clone()).await;
+        let node_id: NodeId = "test".to_string().into();
 
-    let failing_id = Uuid::from_u128(1);
-    let mut failing_df = RunningDataflow::new(failing_id, Descriptor::new(vec![]));
-    let dyn_node: NodeId = "pending-dyn".to_string().into();
-    failing_df.dynamic_nodes.insert(dyn_node.clone());
-    failing_df.pending_nodes = PendingNodes::new(failing_id);
-    failing_df.pending_nodes.insert(dyn_node);
+        let mut nodes = Vec::new();
+        let mut restarts = Vec::new();
+        for n in 1..=2 {
+            let id = Uuid::from_u128(n);
+            let mut df = RunningDataflow::new(id, Descriptor::new(vec![]));
+            df.pending_nodes.set_external_nodes(true);
+            let node = test_running_node();
+            restarts.push(node.disable_restart.clone());
+            df.running_nodes.insert(node_id.clone(), node);
+            let (tx, rx) = mpsc::channel(8);
+            if n == 1 {
+                // Stopping this dataflow fails to report the removed dynamic node.
+                let dyn_node: NodeId = "pending-dyn".to_string().into();
+                df.dynamic_nodes.insert(dyn_node.clone());
+                df.pending_nodes.insert(dyn_node);
+                df.subscribe_channels.insert(node_id.clone(), tx);
+            } else {
+                // This node has not started; reporting its exit fails later.
+                df.pending_nodes.insert(node_id.clone());
+            }
+            nodes.push((id, rx, df.listener_shutdown_tx.subscribe()));
+            daemon.running.insert(id, df);
+        }
 
-    let healthy_a = Uuid::from_u128(2);
-    let healthy_b = Uuid::from_u128(3);
-    let df_a = RunningDataflow::new(healthy_a, Descriptor::new(vec![]));
-    let df_b = RunningDataflow::new(healthy_b, Descriptor::new(vec![]));
-    let mut shutdown_a = df_a.listener_shutdown_tx.subscribe();
-    let mut shutdown_b = df_b.listener_shutdown_tx.subscribe();
+        let ready_id = Uuid::from_u128(3);
+        let ready = RunningDataflow::new(ready_id, Descriptor::new(vec![]));
+        let mut ready_shutdown = ready.listener_shutdown_tx.subscribe();
+        daemon.running.insert(ready_id, ready);
 
-    daemon.running.insert(failing_id, failing_df);
-    daemon.running.insert(healthy_a, df_a);
-    daemon.running.insert(healthy_b, df_b);
+        let (external_tx, external_rx) = mpsc::channel(8);
+        let driver_node = node_id.clone();
+        let driver = tokio::spawn(async move {
+            let send = |inner| Timestamped {
+                inner,
+                timestamp: clock.new_timestamp(),
+            };
+            // Lose the coordinator after the initial heartbeat, which is sent
+            // as soon as the event loop starts.
+            while let Some(message) = coordinator_rx.recv().await {
+                if message.contains("Heartbeat") {
+                    break;
+                }
+            }
+            drop(coordinator_rx);
+            external_tx.send(send(stop)).await.unwrap();
+            let stop_event = nodes[0].1.recv().await.expect("node channel closed");
+            assert!(matches!(stop_event.inner, NodeEvent::Stop));
+            ready_shutdown
+                .wait_for(|shutdown| *shutdown)
+                .await
+                .expect("ready dataflow should finish");
+            for (_, _, shutdown) in &nodes {
+                assert!(
+                    !*shutdown.borrow(),
+                    "dataflow finished before its node exited"
+                );
+            }
 
-    let result = daemon.trigger_manual_stop().await;
+            for i in 0..nodes.len() {
+                let id = nodes[i].0;
+                external_tx
+                    .send(send(Event::Dora(DoraEvent::SpawnedNodeResult {
+                        dataflow_id: id,
+                        node_id: driver_node.clone(),
+                        generation: 7,
+                        dynamic_node: false,
+                        exit_status: dora_message::common::NodeExitStatus::Success,
+                        restart: false,
+                        restart_count: 0,
+                        pid: 42,
+                    })))
+                    .await
+                    .unwrap();
+                nodes[i]
+                    .2
+                    .wait_for(|shutdown| *shutdown)
+                    .await
+                    .expect("dataflow should signal listener shutdown");
+                for (_, _, later) in &nodes[i + 1..] {
+                    assert!(!*later.borrow());
+                }
+            }
+            // Keep the external stream open until the daemon exits by itself.
+            external_tx.closed().await;
+        });
 
-    assert!(
-        result.is_err(),
-        "manual stop should still surface the stop_all error"
-    );
-    assert!(
-        daemon.exit_when_all_finished,
-        "exit_when_all_finished must still be set even when a dataflow fails to stop"
-    );
-    assert!(
-        !daemon.running.contains_key(&healthy_a) && !daemon.running.contains_key(&healthy_b),
-        "remaining dataflows must still be stopped and finished"
-    );
-    assert!(*shutdown_a.borrow_and_update());
-    assert!(*shutdown_b.borrow_and_update());
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            daemon.run_inner(
+                tokio_stream::wrappers::ReceiverStream::new(external_rx),
+                &mut dora_events_rx,
+                None,
+            ),
+        )
+        .await;
+        driver.abort();
+        if let Err(err) = driver.await
+            && err.is_panic()
+        {
+            std::panic::resume_unwind(err.into_panic());
+        }
+        result
+            .expect("daemon should exit after all nodes finish")
+            .expect("coordinator report failures must not abort a manual stop");
+        assert!(daemon.running.is_empty());
+        for flag in restarts {
+            assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+        }
+        assert!(daemon.pending_finished_dataflows.contains_key(&ready_id));
+        for n in 1..=2 {
+            let id = Uuid::from_u128(n);
+            let report = daemon
+                .pending_finished_dataflows
+                .get(&id)
+                .expect("finish report should be retained for retry");
+            assert!(report.node_results[&node_id].is_ok());
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn trigger_manual_stop_finishes_all_ready_dataflows_when_finish_fails() {
-    let (coordinator_sender, coordinator_rx) = coordinator::CoordinatorSender::for_test();
-    drop(coordinator_rx);
-    let mut daemon = daemon_reporting_to(coordinator_sender, Arc::new(HLC::default())).await;
+async fn manual_stop_finishes_all_ready_dataflows_when_finish_fails() {
+    for stop in [Event::CtrlC, Event::StopAfter(Duration::from_secs(1))] {
+        let (coordinator_sender, mut coordinator_rx) = coordinator::CoordinatorSender::for_test();
+        let clock = Arc::new(HLC::default());
+        let (mut daemon, mut dora_events_rx) =
+            daemon_and_events_rx(coordinator_sender, clock.clone()).await;
 
-    let id_a = Uuid::from_u128(10);
-    let id_b = Uuid::from_u128(11);
-    daemon
-        .running
-        .insert(id_a, RunningDataflow::new(id_a, Descriptor::new(vec![])));
-    daemon
-        .running
-        .insert(id_b, RunningDataflow::new(id_b, Descriptor::new(vec![])));
+        let mut shutdowns = Vec::new();
+        for n in 10..=12 {
+            let id = Uuid::from_u128(n);
+            let mut df = RunningDataflow::new(id, Descriptor::new(vec![]));
+            if n == 10 {
+                // No active nodes: this dataflow should finish immediately even
+                // though reporting the removed dynamic node fails.
+                let dyn_node: NodeId = "pending-dyn".to_string().into();
+                df.dynamic_nodes.insert(dyn_node.clone());
+                df.pending_nodes.insert(dyn_node);
+                df.pending_nodes.set_external_nodes(true);
+            }
+            shutdowns.push((id, df.listener_shutdown_tx.subscribe()));
+            daemon.running.insert(id, df);
+        }
 
-    let result = daemon.trigger_manual_stop().await;
+        let initial_stop = futures::stream::once(async move {
+            while let Some(message) = coordinator_rx.recv().await {
+                if message.contains("Heartbeat") {
+                    break;
+                }
+            }
+            Timestamped {
+                inner: stop,
+                timestamp: clock.new_timestamp(),
+            }
+        });
+        let external_events = Box::pin(initial_stop.chain(futures::stream::pending()));
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            daemon.run_inner(external_events, &mut dora_events_rx, None),
+        )
+        .await
+        .expect("daemon should exit when all dataflows finish immediately");
 
-    assert!(
-        result.is_err(),
-        "manual stop should still surface the finish_dataflow error"
-    );
-    assert!(daemon.exit_when_all_finished);
-    assert!(
-        daemon.running.is_empty(),
-        "all ready dataflows must be finished even if an earlier finish_dataflow errors"
-    );
+        result.expect("coordinator report failures must not fail a manual stop");
+        assert!(daemon.running.is_empty());
+        for (id, shutdown) in shutdowns {
+            assert!(*shutdown.borrow(), "dataflow {id} should finish");
+            assert!(daemon.pending_finished_dataflows.contains_key(&id));
+        }
+    }
 }
