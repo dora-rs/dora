@@ -29,6 +29,9 @@ use std::{
 };
 use uuid::Uuid;
 
+// How long a Recovering dataflow waits for a daemon before it is failed.
+const RECOVERY_TIMEOUT_SECS: u64 = 60;
+
 impl Coordinator {
     pub(crate) async fn handle_daemon_request(&mut self, event: DaemonRequest) -> eyre::Result<()> {
         match event {
@@ -227,7 +230,6 @@ impl Coordinator {
         // Recovery timeout: transition stale Recovering dataflows to Failed.
         // Dataflows are marked Recovering on coordinator startup and should
         // be reclaimed by reconnecting daemons within 60 seconds.
-        const RECOVERY_TIMEOUT_SECS: u64 = 60;
         let now_ms = state::now_millis();
         match self.store.list_dataflows() {
             Ok(records) => {
@@ -705,6 +707,10 @@ impl Coordinator {
             &self.clock,
         )
         .await;
+        // A restarted daemon registers under a new id, so the placement left
+        // by the disconnect still names the previous id. Rebind that slot
+        // before auto-recovery looks up nodes by the reporting id.
+        self.adopt_restarted_daemon_placement(&daemon_id, &reported_set);
         let now = Instant::now();
         let mut incompatible_recovery: Vec<(DataflowId, String, BTreeSet<DaemonId>)> = Vec::new();
         for (uuid, df) in &mut self.running_dataflows {
@@ -895,6 +901,140 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Reattach a restarted daemon to dataflows whose previous daemon id
+    /// occupied the same machine slot and is no longer connected.
+    fn adopt_restarted_daemon_placement(
+        &mut self,
+        daemon_id: &DaemonId,
+        reported_set: &BTreeSet<DataflowId>,
+    ) {
+        let now_ms = state::now_millis();
+        match self.store.list_dataflows() {
+            Ok(records) => {
+                for mut record in records {
+                    if record.status != StoreDataflowStatus::Recovering {
+                        continue;
+                    }
+                    if reported_set.contains(&record.uuid)
+                        || self.archived_dataflows.contains_key(&record.uuid)
+                        || self.running_dataflows.contains_key(&record.uuid)
+                        // Adoption needs the kept launch context, which is
+                        // gone after a coordinator restart.
+                        || !self.reclaimed_launches.contains_key(&record.uuid)
+                    {
+                        continue;
+                    }
+                    // The heartbeat sweep fails a stale Recovering record, but
+                    // a status report can arrive before that tick.
+                    if now_ms.saturating_sub(record.updated_at) > RECOVERY_TIMEOUT_SECS * 1000 {
+                        continue;
+                    }
+                    let previous = previous_daemon_ids_in_slot(
+                        record
+                            .node_to_daemon
+                            .values()
+                            .filter_map(|daemon| DaemonId::from_display_str(daemon)),
+                        daemon_id,
+                        &self.daemon_connections,
+                    );
+                    if previous.is_empty()
+                        || !unnamed_restart_is_unambiguous(
+                            daemon_id,
+                            &previous,
+                            &self.daemon_connections,
+                        )
+                    {
+                        continue;
+                    }
+                    tracing::info!(
+                        "reconciling dataflow {}: Recovering -> Running \
+                         (daemon {daemon_id} restarted into the previous machine slot)",
+                        record.uuid
+                    );
+                    record.status = StoreDataflowStatus::Running;
+                    record.generation += 1;
+                    record.updated_at = now_ms;
+                    if let Err(e) = self.store.put_dataflow(&record) {
+                        tracing::warn!("failed to reconcile dataflow {}: {e}", record.uuid);
+                    }
+                    // Do not replay the ready barrier here. The nodes are not
+                    // spawned yet; ReadyOnDaemon replays it after they start.
+                    let _ = reestablish_running_dataflow(
+                        &mut self.running_dataflows,
+                        &mut self.reclaimed_launches,
+                        &record,
+                        daemon_id,
+                        &[],
+                    );
+                    if self.running_dataflows.contains_key(&record.uuid) {
+                        // Finish reports parked by the orphan reclaim must be
+                        // folded back into dataflow_results once the dataflow
+                        // is running again.
+                        self.merge_resent_finish_reports(record.uuid);
+                    }
+                    if let Some(df) = self.running_dataflows.get_mut(&record.uuid) {
+                        for previous_id in &previous {
+                            rebind_daemon_id(df, previous_id, daemon_id);
+                        }
+                        // The record above was written before this rebind, so
+                        // its placement still names the dead daemon.
+                        // `make_record` advances `store_generation` with the write.
+                        if let Err(e) = df
+                            .make_record(StoreDataflowStatus::Running)
+                            .and_then(|r| self.store.put_dataflow(&r))
+                        {
+                            tracing::warn!(
+                                "failed to persist rebound placement for dataflow {}: {e}",
+                                record.uuid
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("failed to list dataflows for daemon restart recovery: {e}");
+            }
+        }
+
+        // Handles a dataflow that stayed running because another daemon was
+        // still connected (one of several daemons restarted).
+        let live_ids: Vec<DataflowId> = self.running_dataflows.keys().copied().collect();
+        for uuid in live_ids {
+            if reported_set.contains(&uuid) {
+                continue;
+            }
+            let Some(df) = self.running_dataflows.get(&uuid) else {
+                continue;
+            };
+            if !df.spawn_result.is_cached_ok() {
+                continue;
+            }
+            let previous = previous_daemon_ids_in_slot(
+                df.departed_daemons.keys().cloned().chain(
+                    df.persisted_placement
+                        .values()
+                        .filter_map(|daemon| DaemonId::from_display_str(daemon)),
+                ),
+                daemon_id,
+                &self.daemon_connections,
+            );
+            if previous.is_empty()
+                || !unnamed_restart_is_unambiguous(daemon_id, &previous, &self.daemon_connections)
+            {
+                continue;
+            }
+            let Some(df) = self.running_dataflows.get_mut(&uuid) else {
+                continue;
+            };
+            for previous_id in &previous {
+                rebind_daemon_id(df, previous_id, daemon_id);
+            }
+            // Keep whatever status the store already has. A live dataflow can
+            // be Stopping, and writing Running here would undo that.
+            df.persist_topology_change(&*self.store);
+        }
+    }
+
     pub(crate) async fn handle_state_catch_up_ack(
         &mut self,
         daemon_id: DaemonId,
@@ -1014,4 +1154,68 @@ impl Coordinator {
         }
         Ok(())
     }
+}
+
+fn previous_daemon_ids_in_slot(
+    daemon_ids: impl IntoIterator<Item = DaemonId>,
+    reporting: &DaemonId,
+    connections: &crate::state::DaemonConnections,
+) -> BTreeSet<DaemonId> {
+    daemon_ids
+        .into_iter()
+        .filter(|id| {
+            id != reporting
+                && crate::state::same_machine_slot(reporting, id)
+                && connections.get(id).is_none()
+        })
+        .collect()
+}
+
+/// Unnamed daemons have no machine id, so a restart is only safe to adopt
+/// when this dataflow has exactly one previous unnamed id and no other
+/// unnamed daemon is connected.
+fn unnamed_restart_is_unambiguous(
+    reporting: &DaemonId,
+    previous: &BTreeSet<DaemonId>,
+    connections: &crate::state::DaemonConnections,
+) -> bool {
+    if reporting.machine_id().is_some() {
+        return true;
+    }
+    previous.len() == 1 && connections.unnamed().all(|id| id == reporting)
+}
+
+fn rebind_daemon_id(
+    df: &mut crate::state::RunningDataflow,
+    previous: &DaemonId,
+    reporting: &DaemonId,
+) {
+    for daemon in df.node_to_daemon.values_mut() {
+        if daemon == previous {
+            *daemon = reporting.clone();
+        }
+    }
+    let previous_display = previous.to_string();
+    let reporting_display = reporting.to_string();
+    // A reclaim rebuild with no reported nodes leaves placement only in
+    // `persisted_placement`. Auto-recovery reads `node_to_daemon`, so those
+    // nodes have to move there under the reporting id.
+    let mut restored = Vec::new();
+    for (node, daemon) in &mut df.persisted_placement {
+        if daemon == &previous_display {
+            *daemon = reporting_display.clone();
+            restored.push(node.clone());
+        }
+    }
+    for node in restored {
+        df.node_to_daemon.insert(node, reporting.clone());
+    }
+    df.departed_daemons.remove(previous);
+    df.daemons.insert(reporting.clone());
+    // A restarted daemon is a new process and sends its status report only
+    // once per connection. Carrying the old backoff forward can skip the
+    // spawn with no later retry.
+    df.last_recovery_attempt.remove(previous);
+    df.daemon_ack_sequence.remove(previous);
+    df.daemon_ack_sequence.insert(reporting.clone(), 0);
 }

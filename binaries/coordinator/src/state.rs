@@ -74,6 +74,17 @@ impl LaunchContext {
 /// daemon's direct-TCP data listener address.
 pub(crate) type DaemonPeerAddrs = Arc<std::sync::RwLock<HashMap<String, SocketAddr>>>;
 
+/// A named daemon matches another with the same machine id. An unnamed
+/// daemon matches another unnamed daemon. A restarted daemon gets a new
+/// `DaemonId`, so this is how a reconnect is tied back to the machine slot
+/// the previous id occupied.
+pub(crate) fn same_machine_slot(left: &DaemonId, right: &DaemonId) -> bool {
+    match left.machine_id() {
+        Some(machine) => right.matches_machine_id(machine),
+        None => right.machine_id().is_none(),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DaemonConnections {
     daemons: BTreeMap<DaemonId, DaemonConnection>,
@@ -240,13 +251,9 @@ impl DaemonConnections {
     /// `StatusReport`, so before that a still-running producer would look
     /// exited.
     pub(crate) fn has_reported_daemon_on_machine_of(&self, daemon: &DaemonId) -> bool {
-        self.daemons.iter().any(|(id, conn)| {
-            conn.status_reported
-                && match daemon.machine_id() {
-                    Some(machine) => id.matches_machine_id(machine),
-                    None => id.machine_id().is_none(),
-                }
-        })
+        self.daemons
+            .iter()
+            .any(|(id, conn)| conn.status_reported && same_machine_slot(daemon, id))
     }
 
     /// Pick the daemon that should run a node added to a running dataflow

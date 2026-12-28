@@ -10866,3 +10866,395 @@ async fn auto_recovery_on_legacy_daemon_fails_dataflow_terminally() {
         "synthesized dataflow_results must report Failed"
     );
 }
+
+fn known_launch_context() -> crate::state::LaunchContext {
+    crate::state::LaunchContext {
+        build_id: Some(BuildId::generate()),
+        session_id: dora_message::SessionId::generate(),
+        local_working_dir: Some("/home/user/project".into()),
+        write_events_to: Some("/home/user/events".into()),
+    }
+}
+
+fn connect_daemon_id(
+    daemon_connections: &mut DaemonConnections,
+    daemon_id: DaemonId,
+) -> tokio::sync::mpsc::Receiver<String> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(8);
+    let connection = crate::state::DaemonConnection::new(
+        tx,
+        Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        BTreeMap::new(),
+    );
+    daemon_connections.add(daemon_id, connection);
+    rx
+}
+
+/// Drop `daemon_id` the same way `handle_daemon_exit` does.
+async fn simulate_daemon_exit(coordinator: &mut Coordinator, daemon_id: &DaemonId) {
+    coordinator.daemon_connections.remove(daemon_id);
+    let disconnected = BTreeSet::from([daemon_id.clone()]);
+    let actions = cleanup_disconnected_daemons_from_running_dataflows(
+        &mut coordinator.running_dataflows,
+        &disconnected,
+        &mut coordinator.pending_restarts,
+    );
+    apply_disconnect_actions(
+        actions,
+        &mut coordinator.running_dataflows,
+        &mut coordinator.reclaimed_launches,
+        &mut coordinator.daemon_connections,
+        &mut coordinator.archived_dataflows,
+        &mut coordinator.dataflow_results,
+        &mut coordinator.resent_finish_reports,
+        &mut coordinator.pending_restarts,
+        &coordinator.store,
+        &coordinator.clock,
+    )
+    .await
+    .expect("apply_disconnect_actions");
+}
+
+fn received_spawns(
+    rx: &mut tokio::sync::mpsc::Receiver<String>,
+) -> Vec<dora_message::coordinator_to_daemon::SpawnDataflowNodes> {
+    received_daemon_events(rx)
+        .into_iter()
+        .filter_map(|event| match event {
+            DaemonCoordinatorEvent::Spawn(spawn) => Some(spawn),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_spawn_matches_launch(
+    spawn: &dora_message::coordinator_to_daemon::SpawnDataflowNodes,
+    dataflow_id: DataflowId,
+    spawn_nodes: &BTreeSet<NodeId>,
+    launch: &crate::state::LaunchContext,
+) {
+    assert_eq!(spawn.dataflow_id, dataflow_id);
+    assert_eq!(&spawn.spawn_nodes, spawn_nodes);
+    assert_eq!(spawn.build_id, launch.build_id);
+    assert_eq!(spawn.session_id, launch.session_id);
+    assert_eq!(spawn.local_working_dir, launch.local_working_dir);
+    assert_eq!(spawn.write_events_to, launch.write_events_to);
+}
+
+/// Seed a spawned single daemon dataflow, drop that daemon, and return the
+/// coordinator with the dataflow reclaimed as Recovering.
+async fn reclaimed_single_daemon_coordinator(
+    daemon_id: DaemonId,
+    daemon_connections: DaemonConnections,
+    launch: crate::state::LaunchContext,
+) -> (
+    Coordinator,
+    Arc<dyn CoordinatorStore>,
+    DataflowId,
+    BTreeSet<NodeId>,
+) {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let node_id: NodeId = "sender".to_string().into();
+    let mut df = spawned_running_dataflow(test_running_dataflow(
+        dataflow_id,
+        daemon_id.clone(),
+        node_id,
+    ));
+    df.launch = launch;
+    let spawn_nodes: BTreeSet<NodeId> = df.nodes.keys().cloned().collect();
+    store
+        .put_dataflow(
+            &df.make_record(StoreDataflowStatus::Running)
+                .expect("make running record"),
+        )
+        .expect("seed running record");
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        daemon_connections,
+        store.clone(),
+    );
+    simulate_daemon_exit(&mut coordinator, &daemon_id).await;
+    assert!(
+        !coordinator.running_dataflows.contains_key(&dataflow_id),
+        "the reclaimed dataflow must leave running_dataflows"
+    );
+    let record = store
+        .get_dataflow(&dataflow_id)
+        .expect("store lookup")
+        .expect("record present");
+    assert!(
+        matches!(record.status, StoreDataflowStatus::Recovering),
+        "disconnect must mark the dataflow Recovering, got {:?}",
+        record.status
+    );
+    (coordinator, store, dataflow_id, spawn_nodes)
+}
+
+// #4805: a normal daemon restart closes the old connection first, so the
+// dataflow is reclaimed and the daemon comes back with a new id. Auto
+// recovery must still spawn the missing nodes.
+#[tokio::test]
+async fn restarted_named_daemon_respawns_reclaimed_dataflow() {
+    let launch = known_launch_context();
+    let mut daemon_connections = DaemonConnections::default();
+    let (old_id, _old_rx) = connected_test_daemon(&mut daemon_connections, "m1");
+    let (mut coordinator, store, dataflow_id, spawn_nodes) =
+        reclaimed_single_daemon_coordinator(old_id.clone(), daemon_connections, launch.clone())
+            .await;
+
+    let (new_id, mut new_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m1");
+    assert_ne!(new_id, old_id, "a restarted daemon gets a new id");
+    coordinator
+        .handle_daemon_status_report(new_id.clone(), vec![])
+        .await
+        .expect("status report should be handled");
+
+    let spawns = received_spawns(&mut new_rx);
+    let [spawn] = spawns.as_slice() else {
+        panic!("expected exactly one Spawn, got {}", spawns.len());
+    };
+    assert_spawn_matches_launch(spawn, dataflow_id, &spawn_nodes, &launch);
+
+    let df = coordinator
+        .running_dataflows
+        .get(&dataflow_id)
+        .expect("dataflow must be running again");
+    assert!(
+        df.daemons.contains(&new_id),
+        "the dataflow must be mapped to the new daemon id"
+    );
+    let record = store
+        .get_dataflow(&dataflow_id)
+        .expect("store lookup")
+        .expect("record present");
+    assert!(
+        matches!(record.status, StoreDataflowStatus::Running),
+        "the store record must be Running, got {:?}",
+        record.status
+    );
+    let new_daemon = new_id.to_string();
+    assert!(
+        !record.node_to_daemon.is_empty()
+            && record
+                .node_to_daemon
+                .values()
+                .all(|daemon| daemon == &new_daemon),
+        "store placement must name the new daemon id {new_daemon}, not {old_id}, got {:?}",
+        record.node_to_daemon
+    );
+}
+
+// Same restart as above, with unnamed daemons. This is the issue repro.
+#[tokio::test]
+async fn restarted_unnamed_daemon_respawns_reclaimed_dataflow() {
+    let launch = known_launch_context();
+    let old_id = DaemonId::new(None);
+    let mut daemon_connections = DaemonConnections::default();
+    let _old_rx = connect_daemon_id(&mut daemon_connections, old_id.clone());
+    let (mut coordinator, store, dataflow_id, spawn_nodes) =
+        reclaimed_single_daemon_coordinator(old_id.clone(), daemon_connections, launch.clone())
+            .await;
+
+    let new_id = DaemonId::new(None);
+    assert_ne!(new_id, old_id, "a restarted daemon gets a new id");
+    let mut new_rx = connect_daemon_id(&mut coordinator.daemon_connections, new_id.clone());
+    coordinator
+        .handle_daemon_status_report(new_id.clone(), vec![])
+        .await
+        .expect("status report should be handled");
+
+    let spawns = received_spawns(&mut new_rx);
+    let [spawn] = spawns.as_slice() else {
+        panic!("expected exactly one Spawn, got {}", spawns.len());
+    };
+    assert_spawn_matches_launch(spawn, dataflow_id, &spawn_nodes, &launch);
+
+    let df = coordinator
+        .running_dataflows
+        .get(&dataflow_id)
+        .expect("dataflow must be running again");
+    assert!(
+        df.daemons.contains(&new_id),
+        "the dataflow must be mapped to the new daemon id"
+    );
+    let record = store
+        .get_dataflow(&dataflow_id)
+        .expect("store lookup")
+        .expect("record present");
+    assert!(
+        matches!(record.status, StoreDataflowStatus::Running),
+        "the store record must be Running, got {:?}",
+        record.status
+    );
+}
+
+// One daemon of a two daemon dataflow restarts with a new id. Only that
+// daemon's nodes must be spawned, then released after ReadyOnDaemon.
+#[tokio::test]
+async fn restarted_daemon_respawns_its_nodes_on_two_daemon_dataflow() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let mut daemon_connections = DaemonConnections::default();
+    let (m1, mut m1_rx) = connected_test_daemon(&mut daemon_connections, "m1");
+    let (old_m2, _old_m2_rx) = connected_test_daemon(&mut daemon_connections, "m2");
+    let mut df = spawned_running_dataflow(released_two_daemon_dataflow(dataflow_id, &m1, &old_m2));
+    store
+        .put_dataflow(
+            &df.make_record(StoreDataflowStatus::Running)
+                .expect("make running record"),
+        )
+        .expect("seed running record");
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        daemon_connections,
+        store,
+    );
+    // A recent attempt on the old id must not block the new process. That
+    // daemon sends this status report only once.
+    coordinator
+        .running_dataflows
+        .get_mut(&dataflow_id)
+        .expect("seeded dataflow")
+        .last_recovery_attempt
+        .insert(old_m2.clone(), Instant::now());
+
+    simulate_daemon_exit(&mut coordinator, &old_m2).await;
+    assert!(
+        coordinator.running_dataflows.contains_key(&dataflow_id),
+        "m1 is still connected, so the dataflow stays running"
+    );
+
+    let (new_m2, mut new_m2_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m2");
+    assert_ne!(new_m2, old_m2, "a restarted daemon gets a new id");
+    coordinator
+        .handle_daemon_status_report(new_m2.clone(), vec![])
+        .await
+        .expect("status report should be handled");
+
+    let spawns = received_spawns(&mut new_m2_rx);
+    let [spawn] = spawns.as_slice() else {
+        panic!(
+            "expected exactly one Spawn to the new m2, got {}",
+            spawns.len()
+        );
+    };
+    assert_eq!(spawn.dataflow_id, dataflow_id);
+    assert_eq!(
+        spawn.spawn_nodes,
+        BTreeSet::from(["receiver".to_string().into()])
+    );
+    assert!(
+        received_spawns(&mut m1_rx).is_empty(),
+        "m1 must not receive a Spawn"
+    );
+
+    let df = &coordinator.running_dataflows[&dataflow_id];
+    assert!(
+        df.daemons.contains(&new_m2),
+        "the new m2 id must be in df.daemons"
+    );
+    assert_eq!(
+        df.node_to_daemon.get(&"receiver".to_string().into()),
+        Some(&new_m2),
+        "receiver must map to the new m2 id"
+    );
+
+    coordinator
+        .handle_dataflow_event(
+            dataflow_id,
+            DataflowEvent::ReadyOnDaemon {
+                daemon_id: new_m2,
+                exited_before_subscribe: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        received_all_nodes_ready(&mut new_m2_rx),
+        vec![Vec::<NodeId>::new()],
+        "the restarted daemon must receive exactly one AllNodesReady"
+    );
+    assert!(
+        received_all_nodes_ready(&mut m1_rx).is_empty(),
+        "m1 must not receive AllNodesReady"
+    );
+}
+
+// Guard: surviving nodes on the restarted daemon must be adopted, not spawned
+// again.
+#[tokio::test]
+async fn restarted_daemon_reporting_running_nodes_does_not_respawn() {
+    let launch = known_launch_context();
+    let mut daemon_connections = DaemonConnections::default();
+    let (old_id, _old_rx) = connected_test_daemon(&mut daemon_connections, "m1");
+    let (mut coordinator, store, dataflow_id, _spawn_nodes) =
+        reclaimed_single_daemon_coordinator(old_id.clone(), daemon_connections, launch).await;
+
+    let (new_id, mut new_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m1");
+    assert_ne!(new_id, old_id, "a restarted daemon gets a new id");
+    coordinator
+        .handle_daemon_status_report(
+            new_id.clone(),
+            vec![dora_message::daemon_to_coordinator::DataflowStatusEntry {
+                dataflow_id,
+                running_nodes: vec!["sender".to_string().into()],
+            }],
+        )
+        .await
+        .expect("status report should be handled");
+
+    assert!(
+        received_spawns(&mut new_rx).is_empty(),
+        "a daemon that still has the nodes must not get a Spawn"
+    );
+    let df = coordinator
+        .running_dataflows
+        .get(&dataflow_id)
+        .expect("the dataflow must be running again");
+    assert!(df.daemons.contains(&new_id));
+    let record = store
+        .get_dataflow(&dataflow_id)
+        .expect("store lookup")
+        .expect("record present");
+    assert!(
+        matches!(record.status, StoreDataflowStatus::Running),
+        "the store record must be Running, got {:?}",
+        record.status
+    );
+}
+
+// Guard: a daemon on another machine must not take over a reclaimed dataflow
+// whose nodes ran on m1.
+#[tokio::test]
+async fn other_machine_daemon_does_not_adopt_reclaimed_dataflow() {
+    let launch = known_launch_context();
+    let mut daemon_connections = DaemonConnections::default();
+    let (m1, _m1_rx) = connected_test_daemon(&mut daemon_connections, "m1");
+    let (mut coordinator, store, dataflow_id, _spawn_nodes) =
+        reclaimed_single_daemon_coordinator(m1, daemon_connections, launch).await;
+
+    let (m2, mut m2_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m2");
+    coordinator
+        .handle_daemon_status_report(m2.clone(), vec![])
+        .await
+        .expect("status report should be handled");
+
+    assert!(
+        received_spawns(&mut m2_rx).is_empty(),
+        "m2 must not receive a Spawn for a dataflow that ran on m1"
+    );
+    assert!(
+        !coordinator.running_dataflows.contains_key(&dataflow_id),
+        "m2 must not adopt the reclaimed dataflow"
+    );
+    let record = store
+        .get_dataflow(&dataflow_id)
+        .expect("store lookup")
+        .expect("record present");
+    assert!(
+        matches!(record.status, StoreDataflowStatus::Recovering),
+        "the store record must stay Recovering, got {:?}",
+        record.status
+    );
+}
