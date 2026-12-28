@@ -725,6 +725,14 @@ impl Coordinator {
             // Do not auto recover a dataflow whose launch is missing or that
             // is stopping. Check before any recovery state is changed.
             if df.launch.is_none() || df.stopping {
+                let why = if df.stopping {
+                    "a stop is in progress"
+                } else {
+                    "launch context is missing"
+                };
+                tracing::warn!(
+                    "skipping auto recovery of dataflow {uuid} on daemon {daemon_id}: {why}"
+                );
                 continue;
             }
             // Backoff: skip if we attempted recovery recently
@@ -927,12 +935,6 @@ impl Coordinator {
                     if reported_set.contains(&record.uuid)
                         || self.archived_dataflows.contains_key(&record.uuid)
                         || self.running_dataflows.contains_key(&record.uuid)
-                        // Adoption needs the kept launch context. A stopping
-                        // dataflow must not get its nodes back.
-                        || self
-                            .reclaimed_launches
-                            .get(&record.uuid)
-                            .is_none_or(|reclaimed| reclaimed.stopping)
                     {
                         continue;
                     }
@@ -957,6 +959,25 @@ impl Coordinator {
                         )
                     {
                         continue;
+                    }
+                    // Adoption needs the kept launch context. A stopping
+                    // dataflow must not get its nodes back.
+                    match self.reclaimed_launches.get(&record.uuid) {
+                        Some(reclaimed) if !reclaimed.stopping => {}
+                        Some(_) => {
+                            tracing::warn!(
+                                "skipping adoption of dataflow {} on daemon {daemon_id}: a stop is in progress",
+                                record.uuid
+                            );
+                            continue;
+                        }
+                        None => {
+                            tracing::warn!(
+                                "skipping adoption of dataflow {} on daemon {daemon_id}: launch context is missing",
+                                record.uuid
+                            );
+                            continue;
+                        }
                     }
                     tracing::info!(
                         "reconciling dataflow {}: Recovering -> Running \
@@ -1018,10 +1039,7 @@ impl Coordinator {
             let Some(df) = self.running_dataflows.get(&uuid) else {
                 continue;
             };
-            // Same launch context requirement as above. A stopping dataflow
-            // must not get its nodes back: the restarted daemon never got the
-            // stop.
-            if !df.spawn_result.is_cached_ok() || df.launch.is_none() || df.stopping {
+            if !df.spawn_result.is_cached_ok() {
                 continue;
             }
             let previous = previous_daemon_ids_in_slot(
@@ -1036,6 +1054,18 @@ impl Coordinator {
             if previous.is_empty()
                 || !unnamed_restart_is_unambiguous(daemon_id, &previous, &self.daemon_connections)
             {
+                continue;
+            }
+            // Same launch context requirement as above. A stopping dataflow
+            // must not get its nodes back: the restarted daemon never got the
+            // stop.
+            if df.launch.is_none() || df.stopping {
+                let why = if df.stopping {
+                    "a stop is in progress"
+                } else {
+                    "launch context is missing"
+                };
+                tracing::warn!("skipping adoption of dataflow {uuid} on daemon {daemon_id}: {why}");
                 continue;
             }
             let Some(df) = self.running_dataflows.get_mut(&uuid) else {

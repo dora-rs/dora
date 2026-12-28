@@ -11595,3 +11595,90 @@ async fn auto_recovery_does_not_respawn_while_stopping() {
         .expect("m1 empty status report");
     assert_no_spawn(&mut m1_rx, "the dataflow is stopping");
 }
+
+/// A connected daemon that replies to stop with success, so `stop_dataflow`
+/// does not wait for the 30 s reply timeout.
+fn connected_replying_daemon(
+    daemon_connections: &mut DaemonConnections,
+    machine: &str,
+) -> DaemonId {
+    let daemon_id = DaemonId::new(Some(machine.to_string()));
+    let pending: Arc<tokio::sync::Mutex<HashMap<Uuid, tokio::sync::oneshot::Sender<String>>>> =
+        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(8);
+    let connection = crate::state::DaemonConnection::new(tx, pending.clone(), BTreeMap::new());
+    daemon_connections.add(daemon_id.clone(), connection);
+
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            let value: serde_json::Value =
+                serde_json::from_str(&msg).expect("outgoing request is JSON");
+            let id: Uuid = value["id"]
+                .as_str()
+                .expect("request carries an id")
+                .parse()
+                .expect("id is a uuid");
+            let reply = serde_json::to_string(&DaemonCoordinatorReply::StopResult(Ok(())))
+                .expect("serialize reply");
+            if let Some(sender) = pending.lock().await.remove(&id) {
+                let _ = sender.send(reply);
+            }
+        }
+    });
+
+    daemon_id
+}
+
+// Stop is attempted while m2 is still listed but its connection is already
+// gone. The stop must fail, and a later restart of m2 must not get a Spawn.
+#[tokio::test]
+async fn failed_stop_does_not_respawn_restarted_daemon() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let mut daemon_connections = DaemonConnections::default();
+    let m1 = connected_replying_daemon(&mut daemon_connections, "m1");
+    let (old_m2, _old_m2_rx) = connected_test_daemon(&mut daemon_connections, "m2");
+    let mut df = spawned_running_dataflow(released_two_daemon_dataflow(dataflow_id, &m1, &old_m2));
+    df.launch = Some(known_launch_context());
+    store
+        .put_dataflow(
+            &df.make_record(StoreDataflowStatus::Running)
+                .expect("record"),
+        )
+        .expect("seed record");
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        daemon_connections,
+        store,
+    );
+
+    coordinator.daemon_connections.remove(&old_m2);
+    assert!(
+        coordinator.running_dataflows[&dataflow_id]
+            .daemons
+            .contains(&old_m2),
+        "m2 is still listed on the dataflow"
+    );
+
+    let stop_result = stop_dataflow(
+        &mut coordinator.running_dataflows,
+        dataflow_id,
+        &mut coordinator.daemon_connections,
+        coordinator.clock.new_timestamp(),
+        None,
+        false,
+    )
+    .await;
+    assert!(
+        stop_result.is_err(),
+        "stop must fail when m2 has no connection"
+    );
+
+    simulate_daemon_exit(&mut coordinator, &old_m2).await;
+    let (m2, mut m2_rx) = connected_test_daemon(&mut coordinator.daemon_connections, "m2");
+    coordinator
+        .handle_daemon_status_report(m2, vec![])
+        .await
+        .expect("m2 status report");
+    assert_no_spawn(&mut m2_rx, "the user already asked to stop");
+}

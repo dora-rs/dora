@@ -325,6 +325,10 @@ pub(crate) async fn stop_dataflow<'a>(
         }
     }
 
+    // The user asked to stop, so mark the dataflow even if a daemon failed.
+    // Otherwise a later daemon restart can respawn nodes the user stopped.
+    dataflow.stopping = true;
+
     if !errors.is_empty() {
         let daemon_list = errors
             .iter()
@@ -339,8 +343,6 @@ pub(crate) async fn stop_dataflow<'a>(
     }
 
     tracing::info!("successfully send stop dataflow `{dataflow_uuid}` to all daemons");
-
-    dataflow.stopping = true;
 
     Ok(dataflow)
 }
