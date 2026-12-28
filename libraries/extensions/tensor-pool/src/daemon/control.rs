@@ -872,4 +872,56 @@ mod cross_write_failover_tests {
         );
         let _ = std::fs::remove_file(&path);
     }
+
+    /// Only a segment carrying this registration's header is an
+    /// idempotent retry. A same-size segment with no DORADMA header, or
+    /// with a header for other metadata of the same JSON length, must be
+    /// replaced, not accepted as-is (#4798).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn create_cross_pool_shmem_replaces_same_size_segment_with_other_header() {
+        let df = DataflowId::new_v4();
+        let pool = "pool_sender_node_1".to_string();
+        let size = 4096usize;
+        let name = super::TensorPoolManager::cross_pool_shmem_name("M", &df.to_string(), &pool)
+            .expect("name");
+        let path = format!("/dev/shm/{name}");
+        let create = |shape: &[i64]| {
+            super::create_cross_pool_shmem(&df, "M", &pool, size, "int64", shape, "cpu", None)
+        };
+        let header_json = || {
+            let shmem = shared_memory_extended::ShmemConf::new()
+                .os_id(&name)
+                .open()
+                .expect("open mirror");
+            let ptr = shmem.as_ptr();
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(ptr, 8) },
+                super::DORADMA_MAGIC
+            );
+            let json_len = super::read_header_u64(unsafe { ptr.add(8) }) as usize;
+            let json = unsafe {
+                std::slice::from_raw_parts(ptr.add(super::DORADMA_HEADER_SIZE), json_len)
+            };
+            String::from_utf8(json.to_vec()).expect("utf-8 header")
+        };
+
+        // A pre-created, zero-filled segment of exactly the right size.
+        create(&[2, 3]).expect("first create");
+        let len = std::fs::metadata(&path).expect("segment exists").len() as usize;
+        std::fs::write(&path, vec![0u8; len]).expect("zero the segment");
+        create(&[2, 3]).expect("a headerless segment is replaced");
+        assert!(
+            header_json().contains("\"shape\":[2,3]"),
+            "the replaced mirror carries a valid header"
+        );
+
+        // Same size, same JSON length, different shape.
+        create(&[3, 2]).expect("a different registration is replaced");
+        assert!(
+            header_json().contains("\"shape\":[3,2]"),
+            "the mirror must carry the new registration's shape, not the old one"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 }
