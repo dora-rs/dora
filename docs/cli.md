@@ -11,7 +11,7 @@ Dora (AI-Dora, Dataflow-Oriented Robotic Architecture) is a 100% Rust framework 
 - [Command Reference](#command-reference)
   - [Lifecycle](#lifecycle-commands)
   - [Monitoring](#monitoring-commands)
-  - [Debugging](#debugging-commands)
+  - [Debugging](debugging.md)
   - [Setup](#setup-commands)
   - [Utility](#utility-commands)
   - [Self-Management](#self-management-commands)

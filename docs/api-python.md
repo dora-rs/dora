@@ -30,7 +30,7 @@ guarantee.
   - [Node class (builder)](#node-class-builder)
   - [Output class (builder)](#output-class-builder)
   - [Operator class (builder)](#operator-class-builder)
-- [CUDA Module](#cuda-module)
+- [CUDA Module](#cuda-module-opt-in-extension)
 - [Quick Start Example](#quick-start-example)
 - [DataflowBuilder Example](#dataflowbuilder-example)
 
