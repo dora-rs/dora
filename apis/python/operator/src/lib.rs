@@ -548,13 +548,13 @@ pub fn pydict_to_metadata(dict: Option<Bound<'_, PyDict>>) -> Result<MetadataPar
                 parameters.insert(key, Parameter::ListInt(list))
             } else if (value.is_instance_of::<PyTuple>() || value.is_instance_of::<PyList>())
                 && value.len()? > 0
-                && value.get_item(0)?.is_exact_instance_of::<PyFloat>()
+                && value.get_item(0)?.is_instance_of::<PyFloat>()
             {
                 let list: Vec<f64> = value.extract()?;
                 parameters.insert(key, Parameter::ListFloat(list))
             } else if (value.is_instance_of::<PyTuple>() || value.is_instance_of::<PyList>())
                 && value.len()? > 0
-                && value.get_item(0)?.is_exact_instance_of::<PyString>()
+                && value.get_item(0)?.is_instance_of::<PyString>()
             {
                 let list: Vec<String> = value.extract()?;
                 parameters.insert(key, Parameter::ListString(list))
@@ -772,6 +772,39 @@ mod tests {
         assert_roundtrip(&list_array).context("ListArray roundtrip failed")?;
 
         Ok(())
+    }
+
+    /// NumPy's `float64` and `str_` scalars subclass `float` and `str`, so a
+    /// list of them is a float or string list, as a single one is a float or
+    /// string. A bool is not an int here, although `bool` subclasses `int`.
+    #[test]
+    fn metadata_lists_accept_float_and_str_subclasses() {
+        use dora_node_api::Parameter;
+        use pyo3::Python;
+
+        Python::initialize();
+        Python::attach(|py| {
+            let dict = py
+                .eval(
+                    c"(lambda F, S: {
+                        'score': F(0.5), 'bbox': [F(0.5), F(2)], 'labels': (S('cat'),),
+                        'flags': [True, False],
+                    })(type('float64', (float,), {}), type('str_', (str,), {}))",
+                    None,
+                    None,
+                )
+                .unwrap()
+                .cast_into()
+                .unwrap();
+            let metadata = super::pydict_to_metadata(Some(dict)).unwrap();
+            assert_eq!(metadata["score"], Parameter::Float(0.5));
+            assert_eq!(metadata["bbox"], Parameter::ListFloat(vec![0.5, 2.0]));
+            assert_eq!(
+                metadata["labels"],
+                Parameter::ListString(vec!["cat".into()])
+            );
+            assert_eq!(metadata["flags"], Parameter::String("[True, False]".into()));
+        });
     }
 
     /// A `datetime` in the metadata comes back unchanged. Nodes that pass on
