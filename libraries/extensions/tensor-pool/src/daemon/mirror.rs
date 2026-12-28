@@ -326,7 +326,11 @@ pub(crate) fn create_cross_pool_shmem(
             if let Ok(meta) = std::fs::metadata(&shm_path)
                 && meta.len() == (size + data_offset) as u64
                 && let Ok(existing) = ShmemConf::new().os_id(&shmem_name).open()
-                && mirror_header_matches(existing.as_ptr(), existing.len(), &json, data_offset)
+                // SAFETY: pointer and length both come from `existing`,
+                // which stays mapped for the call.
+                && unsafe {
+                    mirror_header_matches(existing.as_ptr(), existing.len(), &json, data_offset)
+                }
             {
                 tracing::info!(
                     "memory pool: mirror {shmem_name} already exists with this registration's \
@@ -369,9 +373,13 @@ pub(crate) fn create_cross_pool_shmem(
 /// The seqlock generation and the data region are not compared: both
 /// change with every write to a live mirror.
 ///
+/// # Safety
+///
 /// `shmem_ptr` must point at a readable mapping of at least `shmem_len`
-/// bytes (the caller holds the live `Shmem`).
-pub(crate) fn mirror_header_matches(
+/// bytes that stays mapped for the duration of the call (in practice:
+/// `shmem.as_ptr()` and `shmem.len()` of a live `Shmem`). The length
+/// guard below is only meaningful if `shmem_len` describes `shmem_ptr`.
+pub(crate) unsafe fn mirror_header_matches(
     shmem_ptr: *const u8,
     shmem_len: usize,
     json: &str,
@@ -380,6 +388,10 @@ pub(crate) fn mirror_header_matches(
     if shmem_len < DORADMA_HEADER_SIZE + json.len() {
         return false;
     }
+    // SAFETY (all four reads): the caller guarantees `shmem_len` readable
+    // bytes at `shmem_ptr`, and `shmem_len >= DORADMA_HEADER_SIZE +
+    // json.len()` was checked above, which covers bytes 0..24 and the
+    // JSON range.
     let magic = unsafe { std::slice::from_raw_parts(shmem_ptr, 8) };
     let json_len = unsafe { read_header_u64(shmem_ptr.add(8)) };
     let stored_offset = unsafe { read_header_u64(shmem_ptr.add(16)) };
@@ -736,7 +748,15 @@ mod read_registered_size_tests {
 
 #[cfg(test)]
 mod mirror_header_matches_tests {
-    use super::{DORADMA_HEADER_SIZE, DORADMA_MAGIC, mirror_header_matches};
+    use super::{DORADMA_HEADER_SIZE, DORADMA_MAGIC};
+
+    /// Safe wrapper for the tests: the pointer comes from `buf`, and
+    /// `len` never exceeds `buf.len()`.
+    fn mirror_header_matches(buf: &[u8], len: usize, json: &str, data_offset: usize) -> bool {
+        assert!(len <= buf.len());
+        // SAFETY: `buf.as_ptr()` points at `buf.len() >= len` readable bytes.
+        unsafe { super::mirror_header_matches(buf.as_ptr(), len, json, data_offset) }
+    }
 
     const JSON: &str = r#"{"size":64,"dtype":"int64","shape":[2,3],"pinned_type":"cpu"}"#;
 
@@ -753,12 +773,7 @@ mod mirror_header_matches_tests {
     }
 
     fn matches(buf: &[u8], json: &str) -> bool {
-        mirror_header_matches(
-            buf.as_ptr(),
-            buf.len(),
-            json,
-            DORADMA_HEADER_SIZE + json.len(),
-        )
+        mirror_header_matches(buf, buf.len(), json, DORADMA_HEADER_SIZE + json.len())
     }
 
     #[test]
@@ -790,7 +805,7 @@ mod mirror_header_matches_tests {
     fn rejects_a_mapping_shorter_than_the_json() {
         let buf = mirror(JSON);
         assert!(!mirror_header_matches(
-            buf.as_ptr(),
+            &buf,
             DORADMA_HEADER_SIZE + 4,
             JSON,
             DORADMA_HEADER_SIZE + JSON.len(),
