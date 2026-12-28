@@ -216,6 +216,18 @@ def test_mock_node_config_getters():
     assert node.restart_count() == 2
 
 
+def test_mock_node_dataflow_descriptor_isolates_nested_values():
+    node = MockNode([], dataflow_descriptor={"nodes": [{"id": "camera"}]})
+    node.dataflow_descriptor()["nodes"].clear()
+    assert node.dataflow_descriptor()["nodes"] == [{"id": "camera"}]
+
+
+def test_mock_node_config_isolates_nested_values():
+    node = MockNode([], node_config={"inputs": {"image": "camera/image"}})
+    node.node_config()["inputs"].clear()
+    assert node.node_config()["inputs"] == {"image": "camera/image"}
+
+
 def test_mock_node_config_getters_defaults():
     node = MockNode([])
     assert node.dataflow_id() == ""

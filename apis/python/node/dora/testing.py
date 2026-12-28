@@ -277,7 +277,7 @@ class MockNode:
 
     def dataflow_descriptor(self) -> dict[str, Any]:
         """Return the descriptor passed at construction, or an empty dict."""
-        return dict(self._dataflow_descriptor)
+        return copy.deepcopy(self._dataflow_descriptor)
 
     def dataflow_id(self) -> str:
         """Return the dataflow id passed at construction, or an empty string."""
@@ -285,7 +285,7 @@ class MockNode:
 
     def node_config(self) -> dict[str, Any]:
         """Return the node configuration passed at construction."""
-        return dict(self._node_config)
+        return copy.deepcopy(self._node_config)
 
     def user_config(self) -> Any:
         """Return a copy of the user config passed at construction, or None."""
