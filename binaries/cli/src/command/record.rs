@@ -629,6 +629,14 @@ fn record_ctrlc_action(signalled: &mut bool) -> CtrlCAction {
     }
 }
 
+/// List the running dataflows that `record --proxy` can attach to, in the
+/// shape `select_dataflow` expects.
+fn list_active_dataflows(
+    session: &crate::ws_client::WsSession,
+) -> eyre::Result<Vec<DataflowIdAndName>> {
+    Ok(crate::common::query_running_dataflows(session)?.get_active())
+}
+
 fn run_record_proxy(args: Record) -> eyre::Result<()> {
     let yaml_bytes =
         std::fs::read(&args.file).wrap_err_with(|| format!("failed to read {}", args.file))?;
@@ -702,7 +710,7 @@ fn run_record_proxy(args: Record) -> eyre::Result<()> {
 
     // List running dataflows, find the one that matches our descriptor name
     // For proxy mode, the user should have already started the dataflow
-    let active_ids = crate::common::query_running_dataflows(&session)?.get_active();
+    let active_ids = list_active_dataflows(&session)?;
 
     if active_ids.is_empty() {
         bail!(
@@ -1502,5 +1510,56 @@ mod tests {
             !decoded.contains("hunter2-secret"),
             "compressed record descriptor env leaked node config: {decoded}"
         );
+    }
+
+    /// `record --proxy` used to parse the `List` reply by hand and report
+    /// only "unexpected reply to List" when the coordinator answered with an
+    /// error. `list_active_dataflows`, the step `run_record_proxy` uses, must
+    /// hand the coordinator's message to the caller instead (#4744).
+    #[test]
+    fn list_error_message_reaches_the_caller() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                use futures::{SinkExt, StreamExt};
+                use tokio_tungstenite::tungstenite::Message;
+                listener.set_nonblocking(true).unwrap();
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let Message::Text(text) = msg {
+                        let req: dora_message::ws_protocol::WsRequest =
+                            serde_json::from_str(&text).unwrap();
+                        let reply = if req.params.get("Hello").is_some() {
+                            serde_json::json!({
+                                "id": req.id,
+                                "result": { "HelloOk": { "dora_version": "1.2.0" } }
+                            })
+                        } else {
+                            serde_json::json!({
+                                "id": req.id,
+                                "result": { "Error": "coordinator is shutting down" }
+                            })
+                        };
+                        ws.send(Message::Text(reply.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+        });
+
+        let session =
+            crate::common::connect_to_coordinator(addr).expect("legacy HelloOk should connect");
+        let err = list_active_dataflows(&session)
+            .expect_err("a coordinator error reply must fail the request");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("coordinator is shutting down"), "{msg}");
     }
 }
