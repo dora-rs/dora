@@ -282,6 +282,53 @@ mod cross_pool_write_tests {
         assert_eq!(magic, DORADMA_MAGIC);
     }
 
+    /// A mirror whose header records a `data_offset` inside the header
+    /// must not receive the payload: the copy would overwrite the magic,
+    /// the JSON and the seqlock generation while the write is in progress
+    /// (#4799). The frame is dropped and the header stays intact.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn relay_write_rejects_data_offset_inside_header() {
+        let dataflow_id = Uuid::new_v4();
+        let pool_id = "pool_node_0";
+        const SIZE: usize = 4096;
+        let shmem_name =
+            TensorPoolManager::cross_pool_shmem_name("B", &dataflow_id.to_string(), pool_id)
+                .unwrap();
+        let _cleanup = ShmemCleanup(shmem_name.clone());
+        create_cross_pool_shmem(
+            &dataflow_id,
+            "B",
+            pool_id,
+            SIZE,
+            "int64",
+            &[512],
+            "cpu",
+            None,
+        )
+        .unwrap();
+        let shmem = ShmemConf::new().os_id(&shmem_name).open().unwrap();
+        let header_before = {
+            // Corrupt data_offset to 0: the segment is large enough for
+            // `0 + SIZE`, so only the lower bound can catch it.
+            write_header_u64(unsafe { shmem.as_ptr().add(16) }, 0);
+            unsafe { std::slice::from_raw_parts(shmem.as_ptr(), DORADMA_HEADER_SIZE) }.to_vec()
+        };
+
+        let payload = vec![0xAB; SIZE];
+        assert!(
+            !write_cross_pool_data(&dataflow_id, "B", pool_id, &payload, SIZE),
+            "a data_offset inside the header must drop the frame"
+        );
+        let header_after =
+            unsafe { std::slice::from_raw_parts(shmem.as_ptr(), DORADMA_HEADER_SIZE) };
+        assert_eq!(
+            header_after,
+            &header_before[..],
+            "the header (magic, JSON length, seqlock generation) must be untouched"
+        );
+    }
+
     #[test]
     #[cfg(target_os = "linux")] // /dev/shm 段名（mirror 创建/校验）仅 Linux 有效
     fn mirror_json_records_receiver_device() {

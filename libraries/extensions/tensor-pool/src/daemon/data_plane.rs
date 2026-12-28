@@ -715,31 +715,19 @@ pub(crate) async fn handle_cross_data_frame(
                 seq,
             ));
         }
-        let data_offset = unsafe { read_header_u64(shmem_ptr.add(16)) } as usize;
-        // Checked add: `size` is wire-controlled (u64 read straight off
-        // the socket), so `data_offset + size` can wrap to a small value
-        // and pass the bounds check — then a `size`-byte slice would be
-        // constructed past the mapping (UB; a remote-triggerable abort in
-        // debug builds). Reject the overflow explicitly.
-        let Some(end) = data_offset.checked_add(size) else {
-            return Err(CrossFrameError::with_ack(
-                format!("{shared_memory_id} data_offset {data_offset} + {size} overflows usize"),
+        // `size` is wire-controlled (u64 read straight off the socket),
+        // so the bounds check must not wrap: an overflowing
+        // `data_offset + size` would pass it and build a `size`-byte slice
+        // past the mapping (UB). The floor keeps the streamed payload off
+        // the header and its seqlock generation (#4799).
+        let data_offset = checked_data_offset(shmem_ptr, shmem.len(), size).map_err(|e| {
+            CrossFrameError::with_ack(
+                format!("{shared_memory_id} {e}"),
                 dataflow_id,
                 shared_memory_id.clone(),
                 seq,
-            ));
-        };
-        if end > shmem.len() {
-            return Err(CrossFrameError::with_ack(
-                format!(
-                    "{shared_memory_id} data_offset {data_offset} + {size} exceeds shmem size {}",
-                    shmem.len()
-                ),
-                dataflow_id,
-                shared_memory_id.clone(),
-                seq,
-            ));
-        }
+            )
+        })?;
         DirectMirrorWriter::new(shmem, data_offset, size)
     };
     let dst = writer.data_slice_mut();
