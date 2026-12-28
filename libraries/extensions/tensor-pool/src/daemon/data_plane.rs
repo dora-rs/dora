@@ -720,14 +720,17 @@ pub(crate) async fn handle_cross_data_frame(
         // `data_offset + size` would pass it and build a `size`-byte slice
         // past the mapping (UB). The floor keeps the streamed payload off
         // the header and its seqlock generation (#4799).
-        let data_offset = checked_data_offset(shmem_ptr, shmem.len(), size).map_err(|e| {
-            CrossFrameError::with_ack(
-                format!("{shared_memory_id} {e}"),
-                dataflow_id,
-                shared_memory_id.clone(),
-                seq,
-            )
-        })?;
+        // SAFETY: `shmem_ptr` and `shmem.len()` both come from `shmem`,
+        // which stays mapped until it moves into the writer below.
+        let data_offset =
+            unsafe { checked_data_offset(shmem_ptr, shmem.len(), size) }.map_err(|e| {
+                CrossFrameError::with_ack(
+                    format!("{shared_memory_id} {e}"),
+                    dataflow_id,
+                    shared_memory_id.clone(),
+                    seq,
+                )
+            })?;
         DirectMirrorWriter::new(shmem, data_offset, size)
     };
     let dst = writer.data_slice_mut();

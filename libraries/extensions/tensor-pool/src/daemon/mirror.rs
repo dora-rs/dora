@@ -107,9 +107,15 @@ pub(crate) fn read_registered_size(shmem_ptr: *const u8, shmem_len: usize) -> Op
 /// `data_offset` and (on the direct-TCP path) `len` are untrusted.
 ///
 /// The error describes the bad field; callers prefix it with the pool
-/// or segment name. `shmem_ptr` must point at a readable mapping of at
-/// least `shmem_len` bytes (the caller holds the live `Shmem`).
-pub(crate) fn checked_data_offset(
+/// or segment name.
+///
+/// # Safety
+///
+/// `shmem_ptr` must point at a readable mapping of at least `shmem_len`
+/// bytes that stays mapped for the duration of the call (in practice:
+/// `shmem.as_ptr()` and `shmem.len()` of a live `Shmem`). The length
+/// guards below are only meaningful if `shmem_len` describes `shmem_ptr`.
+pub(crate) unsafe fn checked_data_offset(
     shmem_ptr: *const u8,
     shmem_len: usize,
     len: usize,
@@ -119,7 +125,11 @@ pub(crate) fn checked_data_offset(
             "segment size {shmem_len} is smaller than the {DORADMA_HEADER_SIZE}-byte header"
         ));
     }
+    // SAFETY: the caller guarantees `shmem_len` readable bytes at
+    // `shmem_ptr`, and `shmem_len >= DORADMA_HEADER_SIZE` (256) was
+    // checked above, so bytes 8..24 are in bounds.
     let json_len = unsafe { read_header_u64(shmem_ptr.add(8)) };
+    // SAFETY: as above.
     let data_offset = unsafe { read_header_u64(shmem_ptr.add(16)) };
     let floor = (DORADMA_HEADER_SIZE as u64).checked_add(json_len);
     if floor.is_none_or(|floor| data_offset < floor) {
@@ -491,7 +501,9 @@ pub(crate) fn write_cross_pool_data(
         return false;
     }
     let copy_len = tensor_data.len().min(size);
-    let data_offset = match checked_data_offset(shmem_ptr, shmem.len(), copy_len) {
+    // SAFETY: `shmem_ptr` and `shmem.len()` both come from `shmem`, which
+    // stays mapped until the end of this function.
+    let data_offset = match unsafe { checked_data_offset(shmem_ptr, shmem.len(), copy_len) } {
         Ok(data_offset) => data_offset,
         Err(e) => {
             tracing::warn!("memory pool: {shared_memory_id} {e}, dropping frame");
@@ -525,7 +537,9 @@ pub(crate) fn read_pool_segment_data(shmem_name: &str, size: usize) -> Result<Ve
     if magic != DORADMA_MAGIC {
         return Err(format!("segment {shmem_name} header magic mismatch"));
     }
-    let data_offset = checked_data_offset(shmem_ptr, shmem.len(), size)
+    // SAFETY: `shmem_ptr` and `shmem.len()` both come from `shmem`, which
+    // stays mapped until the end of this function.
+    let data_offset = unsafe { checked_data_offset(shmem_ptr, shmem.len(), size) }
         .map_err(|e| format!("segment {shmem_name} {e}"))?;
     let mut data = vec![0u8; size];
     unsafe {
@@ -729,7 +743,14 @@ mod read_registered_size_tests {
 
 #[cfg(test)]
 mod checked_data_offset_tests {
-    use super::{DORADMA_HEADER_SIZE, checked_data_offset};
+    use super::DORADMA_HEADER_SIZE;
+
+    /// Safe wrapper for the tests: the pointer and length come from the
+    /// same slice, which is what `checked_data_offset` requires.
+    fn checked_data_offset(buf: &[u8], len: usize) -> Result<usize, String> {
+        // SAFETY: `buf.as_ptr()` points at `buf.len()` readable bytes.
+        unsafe { super::checked_data_offset(buf.as_ptr(), buf.len(), len) }
+    }
 
     /// A header-plus-data buffer with the given `json_len` and
     /// `data_offset` fields, `total` bytes long.
@@ -745,10 +766,7 @@ mod checked_data_offset_tests {
         let json_len = 40;
         let data_offset = DORADMA_HEADER_SIZE + json_len;
         let buf = segment(json_len as u64, data_offset as u64, data_offset + 64);
-        assert_eq!(
-            checked_data_offset(buf.as_ptr(), buf.len(), 64),
-            Ok(data_offset)
-        );
+        assert_eq!(checked_data_offset(&buf, 64), Ok(data_offset));
     }
 
     #[test]
@@ -760,7 +778,7 @@ mod checked_data_offset_tests {
         let floor = DORADMA_HEADER_SIZE as u64 + json_len;
         for data_offset in [0, 96, DORADMA_HEADER_SIZE as u64, floor - 1] {
             let buf = segment(json_len, data_offset, 4096);
-            let err = checked_data_offset(buf.as_ptr(), buf.len(), 64)
+            let err = checked_data_offset(&buf, 64)
                 .expect_err("an offset inside the header must be rejected");
             assert!(err.contains("overlaps the header"), "{err}");
         }
@@ -769,14 +787,14 @@ mod checked_data_offset_tests {
     #[test]
     fn rejects_a_json_len_that_overflows_the_floor() {
         let buf = segment(u64::MAX, 4096, 8192);
-        assert!(checked_data_offset(buf.as_ptr(), buf.len(), 64).is_err());
+        assert!(checked_data_offset(&buf, 64).is_err());
     }
 
     #[test]
     fn rejects_a_payload_past_the_mapping() {
         let data_offset = DORADMA_HEADER_SIZE + 8;
         let buf = segment(8, data_offset as u64, data_offset + 63);
-        let err = checked_data_offset(buf.as_ptr(), buf.len(), 64).unwrap_err();
+        let err = checked_data_offset(&buf, 64).unwrap_err();
         assert!(err.contains("exceeds shmem size"), "{err}");
     }
 
@@ -784,13 +802,13 @@ mod checked_data_offset_tests {
     fn rejects_a_length_that_wraps() {
         let data_offset = DORADMA_HEADER_SIZE + 8;
         let buf = segment(8, data_offset as u64, data_offset + 64);
-        let err = checked_data_offset(buf.as_ptr(), buf.len(), usize::MAX).unwrap_err();
+        let err = checked_data_offset(&buf, usize::MAX).unwrap_err();
         assert!(err.contains("overflows usize"), "{err}");
     }
 
     #[test]
     fn rejects_a_segment_smaller_than_the_header() {
         let buf = [0u8; 24];
-        assert!(checked_data_offset(buf.as_ptr(), buf.len(), 0).is_err());
+        assert!(checked_data_offset(&buf, 0).is_err());
     }
 }
