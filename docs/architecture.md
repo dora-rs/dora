@@ -49,7 +49,7 @@ a handful (e.g. `apis/rust/operator/types`, the
 `examples/error-propagation/*` samples) pin their own version
 independently.
 
-### Binaries (7)
+### Binaries (10)
 
 | Path | Crate | Role |
 |------|-------|------|
@@ -60,6 +60,7 @@ independently.
 | `binaries/runtime-shared-lib` | dora-runtime-shared-lib | Shared-library operator backend (C/C++/Rust via dlopen); shipped in the `dora` CLI |
 | `binaries/runtime-python` | dora-runtime-python | Python operator backend (PyO3); shipped in the Python wheel |
 | `binaries/ros2-bridge-node` | dora-ros2-bridge-node | ROS2 integration node |
+| `binaries/mavlink2-bridge-node` | dora-mavlink2-bridge-node | MAVLink 2 integration node (TCP/UDP/serial) |
 | `binaries/record-node` | dora-record-node | Records dataflow messages to `.drec` format |
 | `binaries/replay-node` | dora-replay-node | Replays recorded messages from `.drec` files |
 
