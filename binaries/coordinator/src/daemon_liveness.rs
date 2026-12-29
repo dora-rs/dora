@@ -307,6 +307,14 @@ pub(crate) fn reestablish_running_dataflow(
     if let Some(reclaimed) = reclaimed_launches.remove(&record.uuid) {
         dataflow.launch = Some(reclaimed.launch);
         dataflow.stopping = reclaimed.stopping;
+        dataflow.cleanly_exited_nodes = reclaimed
+            .cleanly_exited_nodes
+            .into_iter()
+            .filter(|node| !reported_nodes.contains(node))
+            .collect();
+        dataflow
+            .exited_nodes
+            .extend(dataflow.cleanly_exited_nodes.iter().cloned());
     }
     running_dataflows.insert(record.uuid, dataflow);
     tracing::info!(
@@ -427,6 +435,7 @@ pub(crate) async fn begin_orphaned_dataflow_reclaim(
             crate::state::ReclaimedLaunch {
                 launch,
                 stopping: df.stopping,
+                cleanly_exited_nodes: std::mem::take(&mut df.cleanly_exited_nodes),
             },
         );
     }

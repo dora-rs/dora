@@ -384,6 +384,35 @@ impl Daemon {
             }
         }
 
+        // Recovery leaves out nodes that already exited cleanly. Close the
+        // inputs they fed so consumers do not wait on them forever. Inputs
+        // from sources the descriptor never declared stay open.
+        let declared_nodes: BTreeSet<&NodeId> =
+            dataflow_descriptor.nodes.iter().map(|n| &n.id).collect();
+        let gone: Vec<_> = dataflow
+            .mappings
+            .iter()
+            .filter(|(output, _)| {
+                declared_nodes.contains(&output.0) && !nodes.contains_key(&output.0)
+            })
+            .flat_map(|(_, receivers)| receivers.iter().cloned())
+            .collect();
+        for (receiver, input) in gone {
+            crate::local_delivery::close_input(dataflow, &receiver, &input, &self.clock);
+        }
+
+        // A descriptor node this daemon does not spawn means the coordinator
+        // owns the ready barrier, even when recovery omitted that node.
+        // Reporting `ReadyOnDaemon` gets `AllNodesReady` and the persisted
+        // params back.
+        if dataflow_descriptor
+            .nodes
+            .iter()
+            .any(|n| !spawn_nodes.contains(&n.id))
+        {
+            dataflow.pending_nodes.set_external_nodes(true);
+        }
+
         // When debug inspection is enabled, the daemon subscribes to its own
         // local nodes' Zenoh output topics so `dora topic info/echo/hz` keep
         // working. Since #1787, node→node data flows directly over Zenoh and

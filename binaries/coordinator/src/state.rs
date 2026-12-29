@@ -50,14 +50,16 @@ pub(crate) struct LaunchContext {
 /// the entry that `reestablish_running_dataflow` rebuilds on reconnect would
 /// have no launch, and a later `dora restart` would relaunch with no build, a
 /// fresh session and no working directory. `stopping` is remembered so
-/// adoption still skips a dataflow that was already being stopped. Kept in
-/// memory only: a coordinator restart still loses both. Entries whose
-/// dataflow is no longer `Recovering` are dropped by the recovery timeout
-/// sweep.
+/// adoption still skips a dataflow that was already being stopped.
+/// `cleanly_exited_nodes` is remembered so recovery does not start those
+/// nodes again. Kept in memory only: a coordinator restart still loses all
+/// of this. Entries whose dataflow is no longer `Recovering` are dropped by
+/// the recovery timeout sweep.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReclaimedLaunch {
     pub launch: LaunchContext,
     pub stopping: bool,
+    pub cleanly_exited_nodes: BTreeSet<NodeId>,
 }
 
 pub(crate) type ReclaimedLaunches = HashMap<DataflowId, ReclaimedLaunch>;
@@ -654,6 +656,9 @@ pub(crate) struct RunningDataflow {
     /// placing a node, since it sends nothing more (#3672). Cleared when the
     /// node id is added, replaced or restarted again.
     pub(crate) exited_nodes: BTreeSet<NodeId>,
+    /// Nodes that exited cleanly and have not been started again. Auto
+    /// recovery must not start them again, and `node_stopped_at` expires.
+    pub(crate) cleanly_exited_nodes: BTreeSet<NodeId>,
     /// When each daemon that has left `daemons` (it disconnected, or the
     /// coordinator restarted without it) was last seen. `dora node add`
     /// waits for such a daemon only for a bounded time before treating the
@@ -1037,6 +1042,7 @@ impl RunningDataflow {
             node_metrics: BTreeMap::new(),
             node_finalized: BTreeSet::new(),
             exited_nodes: BTreeSet::new(),
+            cleanly_exited_nodes: BTreeSet::new(),
             // The daemons the store places unreported nodes on were last
             // seen before this restart or reclaim; start their bounded wait
             // now.

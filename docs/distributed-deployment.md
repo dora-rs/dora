@@ -688,7 +688,7 @@ This means a node that crashes immediately will only be re-spawned once every 30
 ### Limitations
 
 - Auto-recovery only applies to dataflows started via `dora start` (coordinator-managed). Local `dora run` dataflows are not tracked by the coordinator.
-- Recovery re-spawns all nodes assigned to the reconnecting daemon, not individual nodes. For per-node restart on crash, use [restart policies](fault-tolerance.md#restart-policies).
+- Recovery re-spawns the nodes assigned to the reconnecting daemon together, except nodes that already exited cleanly or were stopped with `dora node stop`. For per-node restart on crash, use [restart policies](fault-tolerance.md#restart-policies).
 - Respawning needs the launch context the coordinator keeps in memory, so it does not happen for dataflows recovered after a coordinator restart.
 
 ---

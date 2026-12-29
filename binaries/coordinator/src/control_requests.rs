@@ -195,6 +195,7 @@ impl Coordinator {
                             // Running again, so it constrains `dora node
                             // add` placement again.
                             dataflow.exited_nodes.remove(&node_id);
+                            dataflow.cleanly_exited_nodes.remove(&node_id);
                         }
                         let reply = result.map(|()| ControlRequestReply::NodeRestarted {
                             dataflow_id,

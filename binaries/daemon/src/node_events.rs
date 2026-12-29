@@ -1090,16 +1090,16 @@ impl Daemon {
         result
     }
 
-    /// `exit_clean` indicates the process exited successfully (Success
-    /// exit status). Combined with `restarts_disabled` (operator
-    /// requested stop via `dora node stop` → `disable_restart()` set,
-    /// even when the SIGTERM-induced exit code is non-zero) it produces
-    /// the `clean_stop` flag sent to the coordinator: clean_stop = true
-    /// → `NodeStatus::Stopped` (auto-expires from `dora node list` after
-    /// the 60s grace), clean_stop = false → `NodeStatus::Failed` (stays
-    /// visible so `dora doctor` keeps reporting it). A finish-straggler
-    /// escalation (dora-rs/dora#2152) forces clean_stop = false unless
-    /// the node still exited 0.
+    /// `exit_clean` indicates the process exited successfully. The
+    /// `clean_stop` flag sent to the coordinator is true when the node
+    /// exited cleanly or when the daemon deliberately stopped it, for
+    /// example through `dora node stop`, even if that stop left a nonzero
+    /// exit code. A clean stop is reported as `NodeStatus::Stopped` and
+    /// expires from `dora node list` after the 60s grace. Any other exit
+    /// is reported as `NodeStatus::Failed` and stays visible so
+    /// `dora doctor` keeps reporting it. A finish straggler escalation
+    /// (dora-rs/dora#2152) forces `clean_stop` to false unless the node
+    /// still exited cleanly.
     pub(crate) async fn handle_node_stop_inner(
         &mut self,
         dataflow_id: Uuid,
@@ -1178,37 +1178,25 @@ impl Daemon {
         self.handle_outputs_done(dataflow_id, node_id, might_restart)
             .await?;
 
-        // Capture `restarts_disabled` BEFORE the remove. Combined with
-        // `exit_clean` (passed from the caller, set when the exit_status
-        // was Success), produces the `clean_stop` flag:
-        //   - operator-requested stop: stop_single_node() set
-        //     disable_restart, SIGTERM-induced exit is non-zero
-        //     (exit_clean=false). restarts_disabled covers it.
-        //   - node finished its own work and exited 0: exit_clean=true.
-        //   - crash / panic / restart_policy=Never with non-zero exit:
-        //     neither bit is set → clean_stop=false → `Failed`, so the
-        //     row sticks around and `dora doctor` keeps reporting it.
-        //   - finish-straggler escalation (dora-rs/dora#2152): the
-        //     watchdog also goes through stop_single_node, so
-        //     restarts_disabled is set — but a force-killed straggler is
-        //     a node FAILURE and must not auto-expire from `dora node
-        //     list` as a clean stop. `finish_escalated` overrides
-        //     restarts_disabled (an escalated node that still exited 0
-        //     keeps exit_clean=true and stays clean).
+        // Inspect the node before removing it. Source and drained nodes also
+        // have restarts disabled, so that alone does not mean a stop was
+        // requested. `stop_single_node` and `stop_all` disable restarts and
+        // take the process handle, and dynamic nodes never have one. The
+        // finish straggler watchdog (dora-rs/dora#2152) also goes through
+        // `stop_single_node`, but a straggler that had to be killed is a
+        // failure.
         let (should_finish, clean_stop) = {
             let dataflow = self.running.get_mut(&dataflow_id).wrap_err_with(|| {
                 format!(
                     "failed to get downstream nodes: no running dataflow with ID `{dataflow_id}`"
                 )
             })?;
-            let restarts_disabled = dataflow
-                .running_nodes
-                .get(node_id)
-                .map(|n| n.restarts_disabled())
-                .unwrap_or(false);
+            let stop_requested = dataflow.running_nodes.get(node_id).is_some_and(|n| {
+                n.restarts_disabled() && n.process.is_none() && !n.node_config.dynamic
+            });
             let finish_escalated = dataflow.finish_escalated.remove(node_id);
             dataflow.all_inputs_closed_at.remove(node_id);
-            let clean_stop = exit_clean || (restarts_disabled && !finish_escalated);
+            let clean_stop = exit_clean || (stop_requested && !finish_escalated);
             dataflow.running_nodes.remove(node_id);
             // Check if all remaining nodes are dynamic (won't send SpawnedNodeResult)
             let should_finish = !dataflow.pending_nodes.local_nodes_pending()

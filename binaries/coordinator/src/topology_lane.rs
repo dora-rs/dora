@@ -851,6 +851,7 @@ impl Coordinator {
                 dataflow.node_stopped_at.remove(&node_id);
                 dataflow.node_finalized.remove(&node_id);
                 dataflow.exited_nodes.remove(&node_id);
+                dataflow.cleanly_exited_nodes.remove(&node_id);
                 dataflow.node_metrics.remove(&node_id);
                 dataflow.persist_topology_change(&*self.store);
                 Ok(ControlRequestReply::NodeAdded {
@@ -890,6 +891,7 @@ impl Coordinator {
                 dataflow.node_stopped_at.remove(&node_id);
                 dataflow.node_finalized.remove(&node_id);
                 dataflow.exited_nodes.remove(&node_id);
+                dataflow.cleanly_exited_nodes.remove(&node_id);
                 dataflow.node_metrics.remove(&node_id);
                 dataflow.persist_topology_change(&*self.store);
                 Ok(ControlRequestReply::NodeReplaced {

@@ -714,6 +714,7 @@ impl Coordinator {
         self.adopt_restarted_daemon_placement(&daemon_id, &reported_set);
         let now = Instant::now();
         let mut incompatible_recovery: Vec<(DataflowId, String, BTreeSet<DaemonId>)> = Vec::new();
+        let mut empty_recovery: Vec<DataflowId> = Vec::new();
         for (uuid, df) in &mut self.running_dataflows {
             if !df.daemons.contains(&daemon_id) {
                 continue;
@@ -757,14 +758,20 @@ impl Coordinator {
             if df.spawn_result.is_terminal_error() {
                 continue;
             }
-            // Collect nodes assigned to this daemon
+            // Collect nodes assigned to this daemon, except those that
+            // already exited cleanly.
             let spawn_nodes: BTreeSet<_> = df
                 .node_to_daemon
                 .iter()
                 .filter(|(_, did)| **did == daemon_id)
+                .filter(|(nid, _)| !df.cleanly_exited_nodes.contains(*nid))
                 .map(|(nid, _)| nid.clone())
                 .collect();
             if spawn_nodes.is_empty() {
+                // Nothing is left to run here, so finish this daemon's share.
+                if df.spawn_result.is_cached_ok() {
+                    empty_recovery.push(*uuid);
+                }
                 continue;
             }
             // Check daemon capability BEFORE mutating `last_recovery_attempt`
@@ -813,6 +820,8 @@ impl Coordinator {
                 spawn_nodes.len()
             );
             let mut nodes_for_daemon = df.nodes.clone();
+            // Leaving these out lets the daemon close the inputs they fed.
+            nodes_for_daemon.retain(|id, _| !df.cleanly_exited_nodes.contains(id));
             for (id, resolved) in &mut nodes_for_daemon {
                 if !spawn_nodes.contains(id) {
                     resolved.config = None;
@@ -866,6 +875,20 @@ impl Coordinator {
                 &self.clock,
             )
             .await;
+        }
+        for uuid in empty_recovery {
+            let _ = self
+                .handle_dataflow_event(
+                    uuid,
+                    crate::DataflowEvent::DataflowFinishedOnDaemon {
+                        daemon_id: daemon_id.clone(),
+                        result: DataflowDaemonResult {
+                            timestamp: self.clock.new_timestamp(),
+                            node_results: BTreeMap::new(),
+                        },
+                    },
+                )
+                .await;
         }
 
         // State catch-up: for dataflows the daemon reports as running,
@@ -974,7 +997,28 @@ impl Coordinator {
                     // Adoption needs the kept launch context. A stopping
                     // dataflow must not get its nodes back.
                     match self.reclaimed_launches.get(&record.uuid) {
-                        Some(reclaimed) if !reclaimed.stopping => {}
+                        Some(reclaimed) if !reclaimed.stopping => {
+                            if !reclaimed.cleanly_exited_nodes.is_empty()
+                                && record
+                                    .node_to_daemon
+                                    .iter()
+                                    .filter(|(_, daemon)| {
+                                        DaemonId::from_display_str(daemon)
+                                            .is_some_and(|id| previous.contains(&id))
+                                    })
+                                    .all(|(node, _)| {
+                                        node.parse::<NodeId>().is_ok_and(|id| {
+                                            reclaimed.cleanly_exited_nodes.contains(&id)
+                                        })
+                                    })
+                            {
+                                tracing::debug!(
+                                    "skipping adoption of dataflow {} on daemon {daemon_id}: its nodes already exited cleanly",
+                                    record.uuid
+                                );
+                                continue;
+                            }
+                        }
                         Some(_) => {
                             tracing::warn!(
                                 "skipping adoption of dataflow {} on daemon {daemon_id}: a stop is in progress",
@@ -1199,6 +1243,7 @@ impl Coordinator {
             // the 60s grace, hiding the failure this PR is meant
             // to surface.
             if clean_stop {
+                dataflow.cleanly_exited_nodes.insert(node_id.clone());
                 dataflow.node_stopped_at.insert(node_id, Instant::now());
             } else {
                 // Defensive: if the same node id was previously
@@ -1206,6 +1251,7 @@ impl Coordinator {
                 // clear the stale stopped_at so the Failed row
                 // isn't swept on the next tick.
                 dataflow.node_stopped_at.remove(&node_id);
+                dataflow.cleanly_exited_nodes.remove(&node_id);
             }
         }
         Ok(())

@@ -326,6 +326,7 @@ fn test_running_dataflow(
         node_metrics: BTreeMap::new(),
         node_finalized: BTreeSet::new(),
         exited_nodes: BTreeSet::new(),
+        cleanly_exited_nodes: BTreeSet::new(),
         departed_daemons: BTreeMap::new(),
         node_stopped_at: BTreeMap::new(),
         network_metrics: BTreeMap::new(),
@@ -11169,6 +11170,250 @@ async fn restarted_daemon_respawns_its_nodes_on_two_daemon_dataflow() {
         received_all_nodes_ready(&mut m1_rx).is_empty(),
         "m1 must not receive AllNodesReady"
     );
+}
+
+/// A two daemon dataflow with a known launch and an extra `loader` node on m2.
+fn two_daemon_coordinator_with_loader() -> (Coordinator, DataflowId, DaemonId) {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let mut daemon_connections = DaemonConnections::default();
+    let (m1, _m1_rx) = connected_test_daemon(&mut daemon_connections, "m1");
+    let (m2, _m2_rx) = connected_test_daemon(&mut daemon_connections, "m2");
+    let mut df = spawned_running_dataflow(released_two_daemon_dataflow(dataflow_id, &m1, &m2));
+    df.launch = Some(known_launch_context());
+
+    let loader: NodeId = "loader".to_string().into();
+    for id in ["receiver".to_string().into(), loader.clone()] {
+        let mut node = df.descriptor.nodes[0].clone();
+        node.id = id;
+        df.descriptor.nodes.push(node);
+    }
+    df.nodes = df
+        .descriptor
+        .resolve_aliases_and_set_defaults()
+        .expect("test descriptor should resolve");
+    df.node_to_daemon.insert(loader, m2.clone());
+
+    store
+        .put_dataflow(
+            &df.make_record(StoreDataflowStatus::Running)
+                .expect("make running record"),
+        )
+        .expect("seed running record");
+    let coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        daemon_connections,
+        store,
+    );
+    (coordinator, dataflow_id, m2)
+}
+
+fn assert_single_spawn(
+    rx: &mut tokio::sync::mpsc::Receiver<String>,
+    dataflow_id: DataflowId,
+    nodes: &[&str],
+) -> dora_message::coordinator_to_daemon::SpawnDataflowNodes {
+    let mut spawns = received_spawns(rx);
+    assert_eq!(spawns.len(), 1, "expected exactly one Spawn");
+    let spawn = spawns.remove(0);
+    assert_eq!(spawn.dataflow_id, dataflow_id);
+    let expected: BTreeSet<NodeId> = nodes.iter().map(|node| node.to_string().into()).collect();
+    assert_eq!(spawn.spawn_nodes, expected);
+    assert!(expected.iter().all(|node| spawn.nodes.contains_key(node)));
+    spawn
+}
+
+fn assert_loader_stays_exited(
+    coordinator: &Coordinator,
+    spawn: &dora_message::coordinator_to_daemon::SpawnDataflowNodes,
+) {
+    let loader: NodeId = "loader".to_string().into();
+    assert!(
+        !spawn.nodes.contains_key(&loader),
+        "loader must be left out of the Spawn nodes"
+    );
+    assert!(
+        spawn.nodes.contains_key(&"sender".to_string().into()),
+        "the live remote sender must stay in the Spawn nodes"
+    );
+    let df = &coordinator.running_dataflows[&spawn.dataflow_id];
+    assert!(
+        df.exited_nodes.contains(&loader),
+        "loader must stay in exited_nodes"
+    );
+    assert!(df.cleanly_exited_nodes.contains(&loader));
+}
+
+// A node that exited cleanly must stay stopped when its daemon restarts.
+#[tokio::test]
+async fn cleanly_exited_node_is_not_respawned_when_its_daemon_restarts() {
+    let (mut coordinator, dataflow_id, old_m2) = two_daemon_coordinator_with_loader();
+    let loader: NodeId = "loader".to_string().into();
+    coordinator
+        .handle_daemon_node_stopped(old_m2.clone(), dataflow_id, loader.clone(), true)
+        .await
+        .expect("node stop should be handled");
+
+    simulate_daemon_exit(&mut coordinator, &old_m2).await;
+    let (_new_m2, mut new_m2_rx) = return_daemon(&mut coordinator, "m2", vec![]).await;
+
+    let spawn = assert_single_spawn(&mut new_m2_rx, dataflow_id, &["receiver"]);
+    assert_loader_stays_exited(&coordinator, &spawn);
+}
+
+// A crashed node may be started again when its daemon restarts.
+#[tokio::test]
+async fn crashed_node_is_respawned_when_its_daemon_restarts() {
+    let (mut coordinator, dataflow_id, old_m2) = two_daemon_coordinator_with_loader();
+    coordinator
+        .handle_daemon_node_stopped(
+            old_m2.clone(),
+            dataflow_id,
+            "loader".to_string().into(),
+            false,
+        )
+        .await
+        .expect("node stop should be handled");
+
+    simulate_daemon_exit(&mut coordinator, &old_m2).await;
+    let (_new_m2, mut new_m2_rx) = return_daemon(&mut coordinator, "m2", vec![]).await;
+
+    assert_single_spawn(&mut new_m2_rx, dataflow_id, &["loader", "receiver"]);
+}
+
+// Same as the restart case, but m2 comes back under its old id before the
+// disconnect cleanup runs, so auto recovery spawns its nodes directly.
+#[tokio::test]
+async fn cleanly_exited_node_is_not_respawned_when_its_daemon_reconnects_with_same_id() {
+    let (mut coordinator, dataflow_id, m2) = two_daemon_coordinator_with_loader();
+    let loader: NodeId = "loader".to_string().into();
+    coordinator
+        .handle_daemon_node_stopped(m2.clone(), dataflow_id, loader.clone(), true)
+        .await
+        .expect("node stop should be handled");
+
+    coordinator.daemon_connections.remove(&m2);
+    let df = &coordinator.running_dataflows[&dataflow_id];
+    assert!(
+        df.daemons.contains(&m2),
+        "m2 is still listed on the dataflow"
+    );
+    assert!(!df.departed_daemons.contains_key(&m2));
+
+    let mut m2_rx = connect_daemon_id(&mut coordinator.daemon_connections, m2.clone());
+    coordinator
+        .handle_daemon_status_report(m2, vec![])
+        .await
+        .expect("status report should be handled");
+
+    let spawn = assert_single_spawn(&mut m2_rx, dataflow_id, &["receiver"]);
+    assert_loader_stays_exited(&coordinator, &spawn);
+}
+
+#[tokio::test]
+async fn restarted_daemon_with_no_nodes_left_is_retired() {
+    let (mut coordinator, dataflow_id, old_m2) = two_daemon_coordinator_with_loader();
+    for node in ["loader", "receiver"] {
+        coordinator
+            .handle_daemon_node_stopped(old_m2.clone(), dataflow_id, node.to_string().into(), true)
+            .await
+            .expect("node stop should be handled");
+    }
+
+    simulate_daemon_exit(&mut coordinator, &old_m2).await;
+    let (new_m2, mut new_m2_rx) = return_daemon(&mut coordinator, "m2", vec![]).await;
+
+    assert_no_spawn(&mut new_m2_rx, "every node on m2 exited cleanly");
+    assert!(
+        !coordinator.running_dataflows[&dataflow_id]
+            .daemons
+            .contains(&new_m2),
+        "m2 must be removed from the dataflow"
+    );
+    assert!(
+        coordinator.dataflow_results[&dataflow_id][&new_m2].is_ok(),
+        "m2's share must be recorded as finished"
+    );
+}
+
+#[tokio::test]
+async fn cleanly_exited_node_survives_orphan_reclaim() {
+    let (mut coordinator, dataflow_id, old_m2) = two_daemon_coordinator_with_loader();
+    let loader: NodeId = "loader".to_string().into();
+    let sender: NodeId = "sender".to_string().into();
+    let m1 = coordinator.running_dataflows[&dataflow_id].node_to_daemon[&sender].clone();
+    coordinator
+        .handle_daemon_node_stopped(old_m2.clone(), dataflow_id, loader.clone(), true)
+        .await
+        .expect("node stop should be handled");
+
+    simulate_daemon_exit(&mut coordinator, &old_m2).await;
+    simulate_daemon_exit(&mut coordinator, &m1).await;
+    assert_eq!(
+        store_status(&coordinator, dataflow_id),
+        StoreDataflowStatus::Recovering
+    );
+    assert!(
+        coordinator.reclaimed_launches[&dataflow_id]
+            .cleanly_exited_nodes
+            .contains(&loader)
+    );
+
+    let (_m1, _m1_rx) = return_daemon(
+        &mut coordinator,
+        "m1",
+        vec![status_entry(dataflow_id, "sender")],
+    )
+    .await;
+    assert_eq!(
+        store_status(&coordinator, dataflow_id),
+        StoreDataflowStatus::Running
+    );
+    let df = &coordinator.running_dataflows[&dataflow_id];
+    assert!(df.cleanly_exited_nodes.contains(&loader));
+    assert!(df.exited_nodes.contains(&loader));
+
+    let (_new_m2, mut new_m2_rx) = return_daemon(&mut coordinator, "m2", vec![]).await;
+    let spawn = assert_single_spawn(&mut new_m2_rx, dataflow_id, &["receiver"]);
+    assert_loader_stays_exited(&coordinator, &spawn);
+}
+
+#[tokio::test]
+async fn restarted_daemon_with_no_nodes_left_does_not_adopt_reclaimed_dataflow() {
+    let (mut coordinator, dataflow_id, old_m2) = two_daemon_coordinator_with_loader();
+    let sender: NodeId = "sender".to_string().into();
+    let m1 = coordinator.running_dataflows[&dataflow_id].node_to_daemon[&sender].clone();
+    for node in ["loader", "receiver"] {
+        coordinator
+            .handle_daemon_node_stopped(old_m2.clone(), dataflow_id, node.to_string().into(), true)
+            .await
+            .expect("node stop should be handled");
+    }
+
+    simulate_daemon_exit(&mut coordinator, &old_m2).await;
+    simulate_daemon_exit(&mut coordinator, &m1).await;
+    assert_eq!(
+        store_status(&coordinator, dataflow_id),
+        StoreDataflowStatus::Recovering
+    );
+    let exited = &coordinator.reclaimed_launches[&dataflow_id].cleanly_exited_nodes;
+    assert!(exited.contains(&"loader".to_string().into()));
+    assert!(exited.contains(&"receiver".to_string().into()));
+
+    let (_new_m2, mut new_m2_rx) = return_daemon(&mut coordinator, "m2", vec![]).await;
+    assert_no_spawn(&mut new_m2_rx, "every node on m2 exited cleanly");
+    assert!(
+        !coordinator.running_dataflows.contains_key(&dataflow_id),
+        "m2 must not adopt the reclaimed dataflow"
+    );
+    assert_eq!(
+        store_status(&coordinator, dataflow_id),
+        StoreDataflowStatus::Recovering
+    );
+
+    // The slot that still has a node to run can adopt it afterwards.
+    let (_new_m1, mut new_m1_rx) = return_daemon(&mut coordinator, "m1", vec![]).await;
+    assert_single_spawn(&mut new_m1_rx, dataflow_id, &["sender"]);
 }
 
 // Guard: surviving nodes on the restarted daemon must be adopted, not spawned
