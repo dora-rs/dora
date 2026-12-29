@@ -2,6 +2,7 @@ use super::*;
 use crate::state::ParamTarget;
 use crate::topic_debug::topic_outputs_by_daemon;
 use crate::{
+    daemon_events::RECOVERY_TIMEOUT_SECS,
     daemon_liveness::{
         DisconnectAction, HeartbeatSendOutcome, MAX_CONSECUTIVE_HEARTBEAT_SEND_TIMEOUTS,
         heartbeat_disconnect_decision,
@@ -11998,6 +11999,59 @@ async fn finished_daemon_returning_first_leaves_the_dataflow_recovering() {
         coordinator.running_dataflows[&dataflow_id]
             .daemons
             .contains(&m1)
+    );
+}
+
+#[tokio::test]
+async fn failed_rebuild_on_adoption_leaves_the_dataflow_recovering() {
+    let (mut coordinator, dataflow_id) = reclaimed_m1_coordinator().await;
+    assert!(
+        coordinator.reclaimed_launches.contains_key(&dataflow_id),
+        "reclaim must keep the launch so adoption can rebuild"
+    );
+
+    let mut record = coordinator
+        .store
+        .get_dataflow(&dataflow_id)
+        .expect("store lookup")
+        .expect("record present");
+    record.descriptor_json = "{not valid json".to_string();
+    coordinator
+        .store
+        .put_dataflow(&record)
+        .expect("corrupt descriptor");
+
+    let (_m1, _m1_rx) = return_daemon(&mut coordinator, "m1", vec![]).await;
+    assert_eq!(
+        store_status(&coordinator, dataflow_id),
+        StoreDataflowStatus::Recovering,
+        "a failed rebuild must leave the store record Recovering"
+    );
+    assert!(
+        !coordinator.running_dataflows.contains_key(&dataflow_id),
+        "a failed rebuild must not insert a running_dataflows entry"
+    );
+
+    let mut record = coordinator
+        .store
+        .get_dataflow(&dataflow_id)
+        .expect("store lookup")
+        .expect("record present");
+    record.updated_at =
+        crate::state::now_millis().saturating_sub((RECOVERY_TIMEOUT_SECS + 1) * 1000);
+    coordinator
+        .store
+        .put_dataflow(&record)
+        .expect("backdate recovering record");
+
+    coordinator
+        .handle_heartbeat_interval()
+        .await
+        .expect("heartbeat interval");
+    let status = store_status(&coordinator, dataflow_id);
+    assert!(
+        matches!(status, StoreDataflowStatus::Failed { terminal: true, .. }),
+        "a Recovering dataflow past the timeout must become terminal Failed, got {status:?}"
     );
 }
 

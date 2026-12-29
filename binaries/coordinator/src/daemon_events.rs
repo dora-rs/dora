@@ -31,7 +31,7 @@ use std::{
 use uuid::Uuid;
 
 // How long a Recovering dataflow waits for a daemon before it is failed.
-const RECOVERY_TIMEOUT_SECS: u64 = 60;
+pub(crate) const RECOVERY_TIMEOUT_SECS: u64 = 60;
 
 impl Coordinator {
     pub(crate) async fn handle_daemon_request(&mut self, event: DaemonRequest) -> eyre::Result<()> {
@@ -929,7 +929,7 @@ impl Coordinator {
         let now_ms = state::now_millis();
         match self.store.list_dataflows() {
             Ok(records) => {
-                for mut record in records {
+                for record in records {
                     if record.status != StoreDataflowStatus::Recovering {
                         continue;
                     }
@@ -990,17 +990,7 @@ impl Coordinator {
                             continue;
                         }
                     }
-                    tracing::info!(
-                        "reconciling dataflow {}: Recovering -> Running \
-                         (daemon {daemon_id} restarted into the previous machine slot)",
-                        record.uuid
-                    );
-                    record.status = StoreDataflowStatus::Running;
-                    record.generation += 1;
-                    record.updated_at = now_ms;
-                    if let Err(e) = self.store.put_dataflow(&record) {
-                        tracing::warn!("failed to reconcile dataflow {}: {e}", record.uuid);
-                    }
+                    // Rebuild first so a failed rebuild stays Recovering.
                     // Do not replay the ready barrier here. The nodes are not
                     // spawned yet; ReadyOnDaemon replays it after they start.
                     let _ = reestablish_running_dataflow(
@@ -1011,6 +1001,11 @@ impl Coordinator {
                         &[],
                     );
                     if self.running_dataflows.contains_key(&record.uuid) {
+                        tracing::info!(
+                            "reconciling dataflow {}: Recovering -> Running \
+                             (daemon {daemon_id} restarted into the previous machine slot)",
+                            record.uuid
+                        );
                         // Finish reports parked by the orphan reclaim must be
                         // folded back into dataflow_results once the dataflow
                         // is running again.
@@ -1020,15 +1015,15 @@ impl Coordinator {
                         for previous_id in &previous {
                             rebind_daemon_id(df, previous_id, daemon_id);
                         }
-                        // The record above was written before this rebind, so
-                        // its placement still names the dead daemon.
-                        // `make_record` advances `store_generation` with the write.
+                        // Persist Running only after the live entry exists and
+                        // placement names the restarted daemon. `make_record`
+                        // advances `store_generation` with the write.
                         if let Err(e) = df
                             .make_record(StoreDataflowStatus::Running)
                             .and_then(|r| self.store.put_dataflow(&r))
                         {
                             tracing::warn!(
-                                "failed to persist rebound placement for dataflow {}: {e}",
+                                "failed to persist adopted dataflow {} as Running: {e}",
                                 record.uuid
                             );
                         }
