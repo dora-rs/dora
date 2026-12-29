@@ -447,7 +447,7 @@ Terminates all daemons and the coordinator process.
 
 ### dora cluster install
 
-Install `dora-daemon` as a systemd service on each machine. SSH-es into each machine, writes a systemd unit file, and enables the service.
+Install `dora-daemon` as a systemd service on each machine. SSH-es into each machine, writes a systemd unit file, then enables and starts the service.
 
 ```
 dora cluster install <PATH>
@@ -477,6 +477,8 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 ```
+
+If the daemon doesn't keep running on a machine, for example because `dora` is missing there, the command prints the last log lines of the service, continues with the next machine, and exits with an error at the end.
 
 **Example:**
 
@@ -866,7 +868,7 @@ dora stop integration-test
 ### Initial Setup Checklist
 
 1. **SSH keys**: Distribute SSH keys so the CLI machine can reach all cluster machines without a password (`BatchMode=yes`).
-2. **Dora binary**: Install the `dora` binary on all machines (same version).
+2. **Dora binary**: Install the `dora` binary on all machines (same version), in a system directory such as `/usr/local/bin`. The `dora cluster` commands usually don't find it in `~/.dora/bin` (install script) or `~/.cargo/bin` (`cargo install`).
 3. **Network**: Ensure coordinator port (default 6013) is reachable from all machines. Ensure Zenoh ports are open between daemons for cross-machine node communication.
 4. **cluster.yml**: Create the cluster configuration with correct IPs, users, and labels.
 

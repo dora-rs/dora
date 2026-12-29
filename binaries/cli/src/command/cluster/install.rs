@@ -7,7 +7,7 @@ use crate::command::{Executable, default_tracing};
 use super::config::{ClusterConfig, MachineConfig};
 use super::{
     format_daemon_port_arg, format_labels_arg, format_zenoh_peer_arg, print_summary,
-    record_ssh_result, resolve_zenoh_mesh_args, run_ssh, ssh_target,
+    resolve_zenoh_mesh_args, run_ssh, ssh_failure, ssh_target,
 };
 
 /// Build the systemd unit file for one machine's daemon.
@@ -43,9 +43,41 @@ WantedBy=multi-user.target
     )
 }
 
+/// Write, enable and start the service on one machine, using `run` to run
+/// commands there. Returns what went wrong, if anything.
+fn install_service(
+    service_name: &str,
+    unit: &str,
+    run: impl Fn(&str) -> eyre::Result<bool>,
+) -> Option<String> {
+    // Escape single quotes for shell
+    let escaped_unit = unit.replace('\'', "'\\''");
+    let install = format!(
+        "echo '{escaped_unit}' | sudo tee /etc/systemd/system/{service_name}.service > /dev/null && sudo systemctl daemon-reload && sudo systemctl enable --now {service_name}"
+    );
+    if let Some(msg) = ssh_failure("installing the service", run(&install)) {
+        return Some(msg);
+    }
+
+    // systemd reports the service as started before it runs `dora`. If `dora`
+    // is missing or exits with an error, that only shows a moment later, while
+    // the service waits for its next start (`RestartSec=5`).
+    let check = format!("sleep 2; systemctl is-active --quiet {service_name}");
+    let msg = ssh_failure("starting the service", run(&check))?;
+    eprintln!("  --- last log lines from `{service_name}` ---");
+    let _ = run(&format!(
+        "sudo journalctl -u {service_name} -n 10 --no-pager -o cat >&2"
+    ));
+    Some(format!(
+        "{msg}, see its log above (systemd only finds `dora` in system directories such as /usr/local/bin)"
+    ))
+}
+
 /// Install dora-daemon as a systemd service on each machine.
 ///
-/// SSH-es into each machine, writes a systemd unit file, and enables the service.
+/// SSH-es into each machine, writes a systemd unit file, then enables and
+/// starts the service. Each machine needs `dora` in a system directory such as
+/// /usr/local/bin.
 ///
 /// Examples:
 ///
@@ -83,20 +115,16 @@ impl Executable for Install {
 
             let unit = daemon_unit_file(&config, machine, mesh_arg);
 
-            // Escape single quotes for shell
-            let escaped_unit = unit.replace('\'', "'\\''");
-            let cmd = format!(
-                "echo '{escaped_unit}' | sudo tee /etc/systemd/system/{service_name}.service > /dev/null && sudo systemctl daemon-reload && sudo systemctl enable --now {service_name}"
-            );
-
             println!("Installing {service_name} on {} ({target})", machine.id);
-            let result = run_ssh(&target, machine.port, &cmd);
-            record_ssh_result(
-                &mut failures,
-                &machine.id,
-                result,
-                &format!("{service_name} installed and started"),
-            );
+            match install_service(&service_name, &unit, |cmd| {
+                run_ssh(&target, machine.port, cmd)
+            }) {
+                None => println!("  OK: {service_name} installed and started"),
+                Some(msg) => {
+                    eprintln!("  FAILED: {msg}");
+                    failures.push((machine.id.clone(), msg));
+                }
+            }
         }
 
         print_summary(
@@ -127,6 +155,23 @@ mod tests {
         let mut f = NamedTempFile::new().unwrap();
         f.write_all(content.as_bytes()).unwrap();
         f
+    }
+
+    /// systemd reports a successful start even if `dora` is missing or exits
+    /// right away, so the service must also be running a moment later.
+    #[test]
+    fn install_reports_a_service_that_does_not_keep_running() {
+        let install = |fails: &str| {
+            install_service("dora-daemon-a", "[Unit]", |cmd| Ok(!cmd.contains(fails)))
+        };
+        assert_eq!(install("no such command"), None);
+
+        let msg = install("is-active").expect("the service is not running");
+        assert!(msg.contains("/usr/local/bin"), "{msg}");
+
+        // Without `sudo`, for example, there is no service to look at.
+        let msg = install("sudo tee").expect("the service is not installed");
+        assert_eq!(msg, "installing the service failed");
     }
 
     /// The systemd unit installed by `dora cluster install` must carry the same
