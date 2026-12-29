@@ -195,6 +195,7 @@ impl Coordinator {
                             // Running again, so it constrains `dora node
                             // add` placement again.
                             dataflow.exited_nodes.remove(&node_id);
+                            dataflow.cleanly_exited_nodes.remove(&node_id);
                         }
                         let reply = result.map(|()| ControlRequestReply::NodeRestarted {
                             dataflow_id,
@@ -743,16 +744,22 @@ impl Coordinator {
         // through to `stop_dataflow` so the daemons that are
         // still running actually get told to stop. Mirrors
         // the `Clean` handler's guard.
-        if !self.running_dataflows.contains_key(&dataflow_uuid)
-            && let Some(result) = self.dataflow_results.get(&dataflow_uuid)
-        {
-            let reply = ControlRequestReply::DataflowStopped {
-                uuid: dataflow_uuid,
-                result: dataflow_result(result, dataflow_uuid, &self.clock),
-            };
-            let _ = reply_sender.send(Ok(reply));
+        if !self.running_dataflows.contains_key(&dataflow_uuid) {
+            // Settle a Recovering dataflow first, so the fast path below
+            // answers with its final results.
+            if let Err(err) = self.stop_recovering_dataflow(dataflow_uuid) {
+                let _ = reply_sender.send(Err(err));
+                return Ok(());
+            }
+            if let Some(result) = self.dataflow_results.get(&dataflow_uuid) {
+                let reply = ControlRequestReply::DataflowStopped {
+                    uuid: dataflow_uuid,
+                    result: dataflow_result(result, dataflow_uuid, &self.clock),
+                };
+                let _ = reply_sender.send(Ok(reply));
 
-            return Ok(());
+                return Ok(());
+            }
         }
 
         let dataflow = stop_dataflow(
@@ -790,7 +797,7 @@ impl Coordinator {
         force: bool,
         reply_sender: ReplySender,
     ) -> eyre::Result<()> {
-        match resolve_name(name, &self.running_dataflows, &self.archived_dataflows) {
+        match self.resolve_stop_name(name) {
             Ok(dataflow_uuid) => {
                 self.handle_stop(dataflow_uuid, grace_duration, force, reply_sender)
                     .await
@@ -800,6 +807,44 @@ impl Coordinator {
                 Ok(())
             }
         }
+    }
+
+    /// Like [`resolve_name`], but a Recovering dataflow in the store wins over
+    /// an archived run with the same name.
+    fn resolve_stop_name(&self, name: String) -> eyre::Result<Uuid> {
+        let running = self
+            .running_dataflows
+            .values()
+            .any(|df| df.name.as_deref() == Some(name.as_str()));
+        if !running {
+            let records = self.store.list_dataflows().map_err(|e| {
+                eyre!("failed to look up recovering dataflows named `{name}`: {e:#}")
+            })?;
+            let recovering: Vec<Uuid> = records
+                .iter()
+                .filter(|record| {
+                    record.status == StoreDataflowStatus::Recovering
+                        && record.name.as_deref() == Some(name.as_str())
+                })
+                .map(|record| record.uuid)
+                .collect();
+            match recovering.as_slice() {
+                [] => {}
+                [uuid] => return Ok(*uuid),
+                uuids => {
+                    let uuids = uuids
+                        .iter()
+                        .map(Uuid::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    bail!(
+                        "multiple recovering dataflows found with name `{name}`: {uuids}. \
+                         Please provide the UUID instead."
+                    );
+                }
+            }
+        }
+        resolve_name(name, &self.running_dataflows, &self.archived_dataflows)
     }
 
     pub(crate) async fn handle_logs(

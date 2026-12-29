@@ -352,9 +352,9 @@ pub(crate) struct Coordinator {
     pub(crate) finished_builds: IndexMap<BuildId, CachedResult>,
     pub(crate) running_dataflows: HashMap<DataflowId, RunningDataflow>,
     pub(crate) pending_restarts: HashMap<DataflowId, PendingRestart>,
-    /// Launch contexts of dataflows removed from `running_dataflows` by an
-    /// orphan reclaim, restored when a daemon reconnects and re-reports them
-    /// (see [`state::ReclaimedLaunches`]).
+    /// Launch contexts and stopping flags of dataflows removed from
+    /// `running_dataflows` by an orphan reclaim, restored when a daemon
+    /// reconnects and re-reports them (see [`state::ReclaimedLaunches`]).
     pub(crate) reclaimed_launches: state::ReclaimedLaunches,
     pub(crate) dataflow_results: IndexMap<DataflowId, BTreeMap<DaemonId, DataflowDaemonResult>>,
     /// Finish reports for a dataflow the orphan reclaim left `Recovering`: the
@@ -672,7 +672,9 @@ async fn initiate_restart(
             df.descriptor.clone(),
             df.name.clone(),
             df.uv,
-            df.launch.clone(),
+            df.launch
+                .clone()
+                .unwrap_or_else(state::LaunchContext::unknown),
         )
     };
 

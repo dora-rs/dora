@@ -301,10 +301,20 @@ pub(crate) fn reestablish_running_dataflow(
     };
     let mut dataflow =
         RunningDataflow::recovered(record, descriptor, nodes, daemon_id.clone(), reported_nodes);
-    // Kept across an orphan reclaim, so `dora restart` still relaunches the
-    // dataflow the way it was started. Absent after a coordinator restart.
-    if let Some(launch) = reclaimed_launches.remove(&record.uuid) {
-        dataflow.launch = launch;
+    // Kept across an orphan reclaim, so a later restart still relaunches the
+    // dataflow the way it was started. Absent when the launch was not kept,
+    // for example after a coordinator restart.
+    if let Some(reclaimed) = reclaimed_launches.remove(&record.uuid) {
+        dataflow.launch = Some(reclaimed.launch);
+        dataflow.stopping = reclaimed.stopping;
+        dataflow.cleanly_exited_nodes = reclaimed
+            .cleanly_exited_nodes
+            .into_iter()
+            .filter(|node| !reported_nodes.contains(node))
+            .collect();
+        dataflow
+            .exited_nodes
+            .extend(dataflow.cleanly_exited_nodes.iter().cloned());
     }
     running_dataflows.insert(record.uuid, dataflow);
     tracing::info!(
@@ -417,7 +427,18 @@ pub(crate) async fn begin_orphaned_dataflow_reclaim(
     let Some(mut df) = running_dataflows.remove(&uuid) else {
         return;
     };
-    reclaimed_launches.insert(uuid, df.launch.clone());
+    // Keep a known launch so a later restart still relaunches the same way.
+    // Remember stopping separately so adoption does not spawn the nodes again.
+    if let Some(launch) = df.launch.take() {
+        reclaimed_launches.insert(
+            uuid,
+            crate::state::ReclaimedLaunch {
+                launch,
+                stopping: df.stopping,
+                cleanly_exited_nodes: std::mem::take(&mut df.cleanly_exited_nodes),
+            },
+        );
+    }
     // Nothing is parked for a dataflow that is still running: re-establishing
     // it drained `resent_finish_reports` (`merge_resent_finish_reports`).
     if let Some(finished) = dataflow_results.shift_remove(&uuid) {

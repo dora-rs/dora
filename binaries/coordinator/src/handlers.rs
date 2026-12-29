@@ -325,6 +325,10 @@ pub(crate) async fn stop_dataflow<'a>(
         }
     }
 
+    // The user asked to stop, so mark the dataflow even if a daemon failed.
+    // Otherwise a later daemon restart can respawn nodes the user stopped.
+    dataflow.stopping = true;
+
     if !errors.is_empty() {
         let daemon_list = errors
             .iter()
@@ -769,6 +773,7 @@ pub(crate) async fn start_dataflow(
         node_metrics: BTreeMap::new(),
         node_finalized: BTreeSet::new(),
         exited_nodes: BTreeSet::new(),
+        cleanly_exited_nodes: BTreeSet::new(),
         departed_daemons: BTreeMap::new(),
         node_stopped_at: BTreeMap::new(),
         network_metrics: BTreeMap::new(),
@@ -789,7 +794,8 @@ pub(crate) async fn start_dataflow(
         store_generation: 0,
         last_recovery_attempt: BTreeMap::new(),
         uv,
-        launch,
+        launch: Some(launch),
+        stopping: false,
         state_log_sequence: 0,
         state_log: Vec::new(),
     })
@@ -1183,6 +1189,7 @@ mod tests {
             node_metrics: BTreeMap::new(),
             node_finalized: BTreeSet::new(),
             exited_nodes: BTreeSet::new(),
+            cleanly_exited_nodes: BTreeSet::new(),
             departed_daemons: BTreeMap::new(),
             node_stopped_at: BTreeMap::new(),
             network_metrics: BTreeMap::new(),
@@ -1198,7 +1205,8 @@ mod tests {
             store_generation: 0,
             last_recovery_attempt: BTreeMap::new(),
             uv: false,
-            launch: state::LaunchContext::unknown(),
+            launch: Some(state::LaunchContext::unknown()),
+            stopping: false,
             state_log_sequence: 0,
             state_log: Vec::new(),
             daemon_ack_sequence: BTreeMap::new(),

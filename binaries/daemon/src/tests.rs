@@ -555,6 +555,48 @@ async fn node_stop_does_not_block_on_a_full_event_channel() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn clean_stop_requires_a_requested_stop_on_a_failed_exit() {
+    let (coordinator_sender, mut coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let clock = Arc::new(HLC::default());
+    let mut daemon = daemon_reporting_to(coordinator_sender, clock.clone()).await;
+
+    let dataflow_id = Uuid::new_v4();
+    let mut dataflow = test_dataflow();
+    let crashed = NodeId::from("crashed".to_string());
+    let stopped = NodeId::from("stopped".to_string());
+    let (process_tx, _process_rx) = flume::bounded(4);
+    for id in [&crashed, &stopped] {
+        let mut node = test_running_node();
+        node.process = Some(ProcessHandle::new(process_tx.clone()));
+        dataflow.running_nodes.insert(id.clone(), node);
+    }
+    dataflow
+        .running_nodes
+        .insert(NodeId::from("survivor".to_string()), test_running_node());
+
+    // Subscribing disables restarts for a source node.
+    let (events_tx, _events_rx) = mpsc::channel(NODE_EVENT_CHANNEL_CAPACITY);
+    Daemon::subscribe(&mut dataflow, crashed.clone(), events_tx, &clock).await;
+    assert!(dataflow.running_nodes[&crashed].restarts_disabled());
+    dataflow.stop_single_node(&stopped, &clock, None).unwrap();
+    daemon.running.insert(dataflow_id, dataflow);
+
+    for (node_id, expected) in [(&crashed, false), (&stopped, true)] {
+        daemon
+            .handle_node_stop_inner(dataflow_id, node_id, false, false)
+            .await
+            .unwrap();
+        let sent: serde_json::Value =
+            serde_json::from_str(&coordinator_rx.try_recv().expect("NodeStopped")).unwrap();
+        assert_eq!(
+            sent["params"]["inner"]["Event"]["event"]["NodeStopped"]["clean_stop"],
+            serde_json::Value::Bool(expected),
+            "{node_id}: {sent}"
+        );
+    }
+}
+
 /// A `dora/logs` subscriber whose channel closed (its node crashed) must keep
 /// its subscription: once the restarted node re-subscribes it has to receive
 /// log inputs again. The broadcast used to prune the subscriber entry along
@@ -945,6 +987,64 @@ async fn spawn_records_the_log_dir_of_a_node_with_its_own_working_dir() {
         Some(&base.path().join("sub"))
     );
     assert!(!dirs.contains_key(&NodeId::from("in-base".to_string())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn spawn_closes_inputs_whose_source_is_missing() {
+    let (coordinator_sender, _coordinator_rx) = coordinator::CoordinatorSender::for_test();
+    let clock = Arc::new(HLC::default());
+    let mut daemon = daemon_reporting_to(coordinator_sender, clock.clone()).await;
+    let (remote_tx, _remote_rx) = flume::bounded(1);
+    daemon.remote_daemon_events_tx = Some(remote_tx);
+
+    let descriptor: Descriptor = serde_json::from_value(serde_json::json!({
+        "nodes": [
+            { "id": "gone", "path": "/nonexistent/node", "outputs": ["out"] },
+            { "id": "live", "path": "/nonexistent/node", "outputs": ["out"] },
+            { "id": "remote", "path": "/nonexistent/node", "outputs": ["out"] },
+            {
+                "id": "consumer",
+                "path": "/nonexistent/node",
+                "inputs": {
+                    "from_gone": "gone/out",
+                    "from_live": "live/out",
+                    "from_remote": "remote/out",
+                    "from_undeclared": "undeclared/out"
+                }
+            },
+        ]
+    }))
+    .unwrap();
+    let mut nodes = descriptor.resolve_aliases_and_set_defaults().unwrap();
+    nodes.remove(&NodeId::from("gone".to_string()));
+    let mut spawn_nodes: BTreeSet<NodeId> = nodes.keys().cloned().collect();
+    spawn_nodes.remove(&NodeId::from("remote".to_string()));
+    let dataflow_id = Uuid::new_v4();
+    let _spawn = daemon
+        .spawn_dataflow(
+            None,
+            dataflow_id,
+            std::env::temp_dir(),
+            nodes,
+            descriptor,
+            spawn_nodes,
+            false,
+            None,
+        )
+        .await
+        .expect("spawn_dataflow");
+
+    let dataflow = daemon.running.get_mut(&dataflow_id).unwrap();
+    let (tx, mut rx) = mpsc::channel(NODE_EVENT_CHANNEL_CAPACITY);
+    Daemon::subscribe(dataflow, NodeId::from("consumer".to_string()), tx, &clock).await;
+    assert_eq!(seen(&drain_events(&mut rx)), ["InputClosed(from_gone)"]);
+    let open = &dataflow.open_inputs[&NodeId::from("consumer".to_string())];
+    for input in ["from_live", "from_remote", "from_undeclared"] {
+        assert!(
+            open.contains(&DataId::from(input.to_string())),
+            "{input} must stay open"
+        );
+    }
 }
 
 /// The coordinator stops a dataflow's daemons one after another, so the

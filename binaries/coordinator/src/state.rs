@@ -43,16 +43,26 @@ pub(crate) struct LaunchContext {
     pub write_events_to: Option<PathBuf>,
 }
 
-/// The [`LaunchContext`] of each dataflow that lost every daemon and was
-/// removed from `running_dataflows` by an orphan reclaim.
+/// What an orphan reclaim keeps for a dataflow that lost every daemon and
+/// was removed from `running_dataflows`.
 ///
-/// The persisted record does not carry it, so without this the entry that
-/// `reestablish_running_dataflow` rebuilds on reconnect would get
-/// [`LaunchContext::unknown`], and a later `dora restart` would relaunch with
-/// no build, a fresh session and no working directory. Kept in memory only:
-/// a coordinator restart still loses it. Entries whose dataflow is no longer
-/// `Recovering` are dropped by the recovery-timeout sweep.
-pub(crate) type ReclaimedLaunches = HashMap<DataflowId, LaunchContext>;
+/// The persisted record does not carry the launch context, so without this
+/// the entry that `reestablish_running_dataflow` rebuilds on reconnect would
+/// have no launch, and a later `dora restart` would relaunch with no build, a
+/// fresh session and no working directory. `stopping` is remembered so
+/// adoption still skips a dataflow that was already being stopped.
+/// `cleanly_exited_nodes` is remembered so recovery does not start those
+/// nodes again. Kept in memory only: a coordinator restart still loses all
+/// of this. Entries whose dataflow is no longer `Recovering` are dropped by
+/// the recovery timeout sweep.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReclaimedLaunch {
+    pub launch: LaunchContext,
+    pub stopping: bool,
+    pub cleanly_exited_nodes: BTreeSet<NodeId>,
+}
+
+pub(crate) type ReclaimedLaunches = HashMap<DataflowId, ReclaimedLaunch>;
 
 impl LaunchContext {
     /// For a dataflow whose launch context was not kept (one recovered from
@@ -73,6 +83,17 @@ impl LaunchContext {
 /// Shared with the WS server, so a `ResolveMachine` reply can carry the target
 /// daemon's direct-TCP data listener address.
 pub(crate) type DaemonPeerAddrs = Arc<std::sync::RwLock<HashMap<String, SocketAddr>>>;
+
+/// A named daemon matches another with the same machine id. An unnamed
+/// daemon matches another unnamed daemon. A restarted daemon gets a new
+/// `DaemonId`, so this is how a reconnect is tied back to the machine slot
+/// the previous id occupied.
+pub(crate) fn same_machine_slot(left: &DaemonId, right: &DaemonId) -> bool {
+    match left.machine_id() {
+        Some(machine) => right.matches_machine_id(machine),
+        None => right.machine_id().is_none(),
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct DaemonConnections {
@@ -240,13 +261,9 @@ impl DaemonConnections {
     /// `StatusReport`, so before that a still-running producer would look
     /// exited.
     pub(crate) fn has_reported_daemon_on_machine_of(&self, daemon: &DaemonId) -> bool {
-        self.daemons.iter().any(|(id, conn)| {
-            conn.status_reported
-                && match daemon.machine_id() {
-                    Some(machine) => id.matches_machine_id(machine),
-                    None => id.machine_id().is_none(),
-                }
-        })
+        self.daemons
+            .iter()
+            .any(|(id, conn)| conn.status_reported && same_machine_slot(daemon, id))
     }
 
     /// Pick the daemon that should run a node added to a running dataflow
@@ -639,6 +656,9 @@ pub(crate) struct RunningDataflow {
     /// placing a node, since it sends nothing more (#3672). Cleared when the
     /// node id is added, replaced or restarted again.
     pub(crate) exited_nodes: BTreeSet<NodeId>,
+    /// Nodes that exited cleanly and have not been started again. Auto
+    /// recovery must not start them again, and `node_stopped_at` expires.
+    pub(crate) cleanly_exited_nodes: BTreeSet<NodeId>,
     /// When each daemon that has left `daemons` (it disconnected, or the
     /// coordinator restarted without it) was last seen. `dora node add`
     /// waits for such a daemon only for a bounded time before treating the
@@ -684,8 +704,12 @@ pub(crate) struct RunningDataflow {
 
     /// Whether UV was used for this dataflow (needed for restart).
     pub(crate) uv: bool,
-    /// How the dataflow was launched (needed for restart).
-    pub(crate) launch: LaunchContext,
+    /// How the dataflow was launched (needed for restart). `None` if it was
+    /// not kept, for example after a coordinator restart.
+    pub(crate) launch: Option<LaunchContext>,
+    /// Whether a stop was already sent to this dataflow's daemons. Set by
+    /// `stop_dataflow` and restored across an orphan reclaim.
+    pub(crate) stopping: bool,
 
     // --- State catch-up replication log ---
     /// Monotonically increasing sequence counter for state mutations.
@@ -1018,6 +1042,7 @@ impl RunningDataflow {
             node_metrics: BTreeMap::new(),
             node_finalized: BTreeSet::new(),
             exited_nodes: BTreeSet::new(),
+            cleanly_exited_nodes: BTreeSet::new(),
             // The daemons the store places unreported nodes on were last
             // seen before this restart or reclaim; start their bounded wait
             // now.
@@ -1045,7 +1070,8 @@ impl RunningDataflow {
             store_generation: record.generation,
             last_recovery_attempt: BTreeMap::new(),
             uv: record.uv,
-            launch: LaunchContext::unknown(),
+            launch: None,
+            stopping: false,
             state_log_sequence: 0,
             state_log: Vec::new(),
             daemon_ack_sequence: daemons.iter().map(|d| (d.clone(), 0)).collect(),

@@ -412,14 +412,14 @@ pub enum DaemonEvent {
     NodeStopped {
         dataflow_id: DataflowId,
         node_id: NodeId,
-        /// `true` if the daemon called `disable_restart()` before the
-        /// exit (i.e. the `stop_single_node` / `restart_single_node`
-        /// path triggered by `dora node stop`/`restart`). `false` for
-        /// a final-failure exit under `restart_policy: Never` or a
-        /// `max_restarts` exhaustion. The coordinator uses this to
-        /// pick `NodeStatus::Stopped` vs `NodeStatus::Failed`, so a
-        /// crash is not silently reported as a clean teardown (which
-        /// would hide it from `dora doctor`).
+        /// `true` if the node exited cleanly or was deliberately stopped
+        /// by the daemon, for example through `dora node stop`. `false`
+        /// for a crash or other failed exit, including a crashed source
+        /// or drained node, and for a finish straggler that had to be
+        /// killed. The coordinator uses this to pick
+        /// `NodeStatus::Stopped` or `NodeStatus::Failed`, so a crash is
+        /// not silently reported as a clean teardown (which would hide
+        /// it from `dora doctor`).
         #[serde(default)]
         clean_stop: bool,
     },

@@ -17,7 +17,8 @@ use dora_message::{
     common::DaemonId,
     coordinator_to_daemon::{DaemonCoordinatorEvent, RegisterResult, Timestamped},
     daemon_to_coordinator::{
-        DataflowStatusEntry, FaultToleranceSnapshot, NetworkMetrics, NodeMetrics,
+        DataflowDaemonResult, DataflowStatusEntry, FaultToleranceSnapshot, NetworkMetrics,
+        NodeMetrics,
     },
     id::NodeId,
 };
@@ -28,6 +29,9 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+// How long a Recovering dataflow waits for a daemon before it is failed.
+pub(crate) const RECOVERY_TIMEOUT_SECS: u64 = 60;
 
 impl Coordinator {
     pub(crate) async fn handle_daemon_request(&mut self, event: DaemonRequest) -> eyre::Result<()> {
@@ -227,7 +231,6 @@ impl Coordinator {
         // Recovery timeout: transition stale Recovering dataflows to Failed.
         // Dataflows are marked Recovering on coordinator startup and should
         // be reclaimed by reconnecting daemons within 60 seconds.
-        const RECOVERY_TIMEOUT_SECS: u64 = 60;
         let now_ms = state::now_millis();
         match self.store.list_dataflows() {
             Ok(records) => {
@@ -705,8 +708,13 @@ impl Coordinator {
             &self.clock,
         )
         .await;
+        // A restarted daemon registers under a new id, so the placement left
+        // by the disconnect still names the previous id. Rebind that slot
+        // before auto-recovery looks up nodes by the reporting id.
+        self.adopt_restarted_daemon_placement(&daemon_id, &reported_set);
         let now = Instant::now();
         let mut incompatible_recovery: Vec<(DataflowId, String, BTreeSet<DaemonId>)> = Vec::new();
+        let mut empty_recovery: Vec<DataflowId> = Vec::new();
         for (uuid, df) in &mut self.running_dataflows {
             if !df.daemons.contains(&daemon_id) {
                 continue;
@@ -714,6 +722,19 @@ impl Coordinator {
             if reported_set.contains(uuid) {
                 // Dataflow is running — clear any previous recovery timestamp
                 df.last_recovery_attempt.remove(&daemon_id);
+                continue;
+            }
+            // Do not auto recover a dataflow whose launch is missing or that
+            // is stopping. Check before any recovery state is changed.
+            if df.launch.is_none() || df.stopping {
+                let why = if df.stopping {
+                    "a stop is in progress"
+                } else {
+                    "launch context is missing"
+                };
+                tracing::warn!(
+                    "skipping auto recovery of dataflow {uuid} on daemon {daemon_id}: {why}"
+                );
                 continue;
             }
             // Backoff: skip if we attempted recovery recently
@@ -737,14 +758,20 @@ impl Coordinator {
             if df.spawn_result.is_terminal_error() {
                 continue;
             }
-            // Collect nodes assigned to this daemon
+            // Collect nodes assigned to this daemon, except those that
+            // already exited cleanly.
             let spawn_nodes: BTreeSet<_> = df
                 .node_to_daemon
                 .iter()
                 .filter(|(_, did)| **did == daemon_id)
+                .filter(|(nid, _)| !df.cleanly_exited_nodes.contains(*nid))
                 .map(|(nid, _)| nid.clone())
                 .collect();
             if spawn_nodes.is_empty() {
+                // Nothing is left to run here, so finish this daemon's share.
+                if df.spawn_result.is_cached_ok() {
+                    empty_recovery.push(*uuid);
+                }
                 continue;
             }
             // Check daemon capability BEFORE mutating `last_recovery_attempt`
@@ -793,6 +820,8 @@ impl Coordinator {
                 spawn_nodes.len()
             );
             let mut nodes_for_daemon = df.nodes.clone();
+            // Leaving these out lets the daemon close the inputs they fed.
+            nodes_for_daemon.retain(|id, _| !df.cleanly_exited_nodes.contains(id));
             for (id, resolved) in &mut nodes_for_daemon {
                 if !spawn_nodes.contains(id) {
                     resolved.config = None;
@@ -800,16 +829,20 @@ impl Coordinator {
             }
             // Same launch context as the original spawn, so the daemon runs
             // the nodes in the same working dir with the same build.
+            let launch = df
+                .launch
+                .clone()
+                .unwrap_or_else(state::LaunchContext::unknown);
             let spawn_command = dora_message::coordinator_to_daemon::SpawnDataflowNodes {
-                build_id: df.launch.build_id,
-                session_id: df.launch.session_id,
+                build_id: launch.build_id,
+                session_id: launch.session_id,
                 dataflow_id: *uuid,
-                local_working_dir: df.launch.local_working_dir.clone(),
+                local_working_dir: launch.local_working_dir,
                 nodes: nodes_for_daemon,
                 dataflow_descriptor: df.descriptor.clone(),
                 spawn_nodes,
                 uv: df.uv,
-                write_events_to: df.launch.write_events_to.clone(),
+                write_events_to: launch.write_events_to,
                 artifact_base_url: None,
             };
             let message = match serde_json::to_vec(&Timestamped {
@@ -842,6 +875,20 @@ impl Coordinator {
                 &self.clock,
             )
             .await;
+        }
+        for uuid in empty_recovery {
+            let _ = self
+                .handle_dataflow_event(
+                    uuid,
+                    crate::DataflowEvent::DataflowFinishedOnDaemon {
+                        daemon_id: daemon_id.clone(),
+                        result: DataflowDaemonResult {
+                            timestamp: self.clock.new_timestamp(),
+                            node_results: BTreeMap::new(),
+                        },
+                    },
+                )
+                .await;
         }
 
         // State catch-up: for dataflows the daemon reports as running,
@@ -893,6 +940,199 @@ impl Coordinator {
             }
         }
         Ok(())
+    }
+
+    /// Reattach a restarted daemon to dataflows whose previous daemon id
+    /// occupied the same machine slot and is no longer connected.
+    fn adopt_restarted_daemon_placement(
+        &mut self,
+        daemon_id: &DaemonId,
+        reported_set: &BTreeSet<DataflowId>,
+    ) {
+        let now_ms = state::now_millis();
+        match self.store.list_dataflows() {
+            Ok(records) => {
+                for record in records {
+                    if record.status != StoreDataflowStatus::Recovering {
+                        continue;
+                    }
+                    if reported_set.contains(&record.uuid)
+                        || self.archived_dataflows.contains_key(&record.uuid)
+                        || self.running_dataflows.contains_key(&record.uuid)
+                    {
+                        continue;
+                    }
+                    // The heartbeat sweep fails a stale Recovering record, but
+                    // a status report can arrive before that tick.
+                    if now_ms.saturating_sub(record.updated_at) > RECOVERY_TIMEOUT_SECS * 1000 {
+                        continue;
+                    }
+                    let previous = previous_daemon_ids_in_slot(
+                        record
+                            .node_to_daemon
+                            .values()
+                            .filter_map(|daemon| DaemonId::from_display_str(daemon)),
+                        daemon_id,
+                        &self.daemon_connections,
+                    );
+                    if previous.is_empty()
+                        || !unnamed_restart_is_unambiguous(
+                            daemon_id,
+                            &previous,
+                            &self.daemon_connections,
+                        )
+                    {
+                        continue;
+                    }
+                    if slot_already_finished(
+                        self.resent_finish_reports.get(&record.uuid),
+                        daemon_id,
+                    ) {
+                        tracing::debug!(
+                            "skipping adoption of dataflow {} on daemon {daemon_id}: its nodes already finished",
+                            record.uuid
+                        );
+                        continue;
+                    }
+                    // Adoption needs the kept launch context. A stopping
+                    // dataflow must not get its nodes back.
+                    match self.reclaimed_launches.get(&record.uuid) {
+                        Some(reclaimed) if !reclaimed.stopping => {
+                            if !reclaimed.cleanly_exited_nodes.is_empty()
+                                && record
+                                    .node_to_daemon
+                                    .iter()
+                                    .filter(|(_, daemon)| {
+                                        DaemonId::from_display_str(daemon)
+                                            .is_some_and(|id| previous.contains(&id))
+                                    })
+                                    .all(|(node, _)| {
+                                        node.parse::<NodeId>().is_ok_and(|id| {
+                                            reclaimed.cleanly_exited_nodes.contains(&id)
+                                        })
+                                    })
+                            {
+                                tracing::debug!(
+                                    "skipping adoption of dataflow {} on daemon {daemon_id}: its nodes already exited cleanly",
+                                    record.uuid
+                                );
+                                continue;
+                            }
+                        }
+                        Some(_) => {
+                            tracing::warn!(
+                                "skipping adoption of dataflow {} on daemon {daemon_id}: a stop is in progress",
+                                record.uuid
+                            );
+                            continue;
+                        }
+                        None => {
+                            tracing::warn!(
+                                "skipping adoption of dataflow {} on daemon {daemon_id}: launch context is missing",
+                                record.uuid
+                            );
+                            continue;
+                        }
+                    }
+                    // Rebuild first so a failed rebuild stays Recovering.
+                    // Do not replay the ready barrier here. The nodes are not
+                    // spawned yet; ReadyOnDaemon replays it after they start.
+                    let _ = reestablish_running_dataflow(
+                        &mut self.running_dataflows,
+                        &mut self.reclaimed_launches,
+                        &record,
+                        daemon_id,
+                        &[],
+                    );
+                    if self.running_dataflows.contains_key(&record.uuid) {
+                        tracing::info!(
+                            "reconciling dataflow {}: Recovering -> Running \
+                             (daemon {daemon_id} restarted into the previous machine slot)",
+                            record.uuid
+                        );
+                        // Finish reports parked by the orphan reclaim must be
+                        // folded back into dataflow_results once the dataflow
+                        // is running again.
+                        self.merge_resent_finish_reports(record.uuid);
+                    }
+                    if let Some(df) = self.running_dataflows.get_mut(&record.uuid) {
+                        for previous_id in &previous {
+                            rebind_daemon_id(df, previous_id, daemon_id);
+                        }
+                        // Persist Running only after the live entry exists and
+                        // placement names the restarted daemon. `make_record`
+                        // advances `store_generation` with the write.
+                        if let Err(e) = df
+                            .make_record(StoreDataflowStatus::Running)
+                            .and_then(|r| self.store.put_dataflow(&r))
+                        {
+                            tracing::warn!(
+                                "failed to persist adopted dataflow {} as Running: {e}",
+                                record.uuid
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("failed to list dataflows for daemon restart recovery: {e}");
+            }
+        }
+
+        // Handles a dataflow that stayed running because another daemon was
+        // still connected (one of several daemons restarted).
+        let live_ids: Vec<DataflowId> = self.running_dataflows.keys().copied().collect();
+        for uuid in live_ids {
+            if reported_set.contains(&uuid) {
+                continue;
+            }
+            let Some(df) = self.running_dataflows.get(&uuid) else {
+                continue;
+            };
+            if !df.spawn_result.is_cached_ok() {
+                continue;
+            }
+            let previous = previous_daemon_ids_in_slot(
+                df.departed_daemons.keys().cloned().chain(
+                    df.persisted_placement
+                        .values()
+                        .filter_map(|daemon| DaemonId::from_display_str(daemon)),
+                ),
+                daemon_id,
+                &self.daemon_connections,
+            );
+            if previous.is_empty()
+                || !unnamed_restart_is_unambiguous(daemon_id, &previous, &self.daemon_connections)
+            {
+                continue;
+            }
+            if slot_already_finished(self.dataflow_results.get(&uuid), daemon_id) {
+                tracing::debug!(
+                    "skipping adoption of dataflow {uuid} on daemon {daemon_id}: its nodes already finished"
+                );
+                continue;
+            }
+            // Same launch context requirement as above. A stopping dataflow
+            // must not get its nodes back: the restarted daemon never got the
+            // stop.
+            if df.launch.is_none() || df.stopping {
+                let why = if df.stopping {
+                    "a stop is in progress"
+                } else {
+                    "launch context is missing"
+                };
+                tracing::warn!("skipping adoption of dataflow {uuid} on daemon {daemon_id}: {why}");
+                continue;
+            }
+            let Some(df) = self.running_dataflows.get_mut(&uuid) else {
+                continue;
+            };
+            for previous_id in &previous {
+                rebind_daemon_id(df, previous_id, daemon_id);
+            }
+            // Keep whatever status the store already has.
+            df.persist_topology_change(&*self.store);
+        }
     }
 
     pub(crate) async fn handle_state_catch_up_ack(
@@ -1003,6 +1243,7 @@ impl Coordinator {
             // the 60s grace, hiding the failure this PR is meant
             // to surface.
             if clean_stop {
+                dataflow.cleanly_exited_nodes.insert(node_id.clone());
                 dataflow.node_stopped_at.insert(node_id, Instant::now());
             } else {
                 // Defensive: if the same node id was previously
@@ -1010,8 +1251,83 @@ impl Coordinator {
                 // clear the stale stopped_at so the Failed row
                 // isn't swept on the next tick.
                 dataflow.node_stopped_at.remove(&node_id);
+                dataflow.cleanly_exited_nodes.remove(&node_id);
             }
         }
         Ok(())
     }
+}
+
+fn previous_daemon_ids_in_slot(
+    daemon_ids: impl IntoIterator<Item = DaemonId>,
+    reporting: &DaemonId,
+    connections: &crate::state::DaemonConnections,
+) -> BTreeSet<DaemonId> {
+    daemon_ids
+        .into_iter()
+        .filter(|id| {
+            id != reporting
+                && crate::state::same_machine_slot(reporting, id)
+                && connections.get(id).is_none()
+        })
+        .collect()
+}
+
+/// Whether a daemon in this machine slot already reported its share of the
+/// dataflow finished. Matched by slot because a resent finish report arrives
+/// under the new daemon id.
+fn slot_already_finished(
+    results: Option<&BTreeMap<DaemonId, DataflowDaemonResult>>,
+    reporting: &DaemonId,
+) -> bool {
+    results.is_some_and(|r| r.keys().any(|id| state::same_machine_slot(reporting, id)))
+}
+
+/// Unnamed daemons have no machine id, so a restart is only safe to adopt
+/// when this dataflow has exactly one previous unnamed id and no other
+/// unnamed daemon is connected.
+fn unnamed_restart_is_unambiguous(
+    reporting: &DaemonId,
+    previous: &BTreeSet<DaemonId>,
+    connections: &crate::state::DaemonConnections,
+) -> bool {
+    if reporting.machine_id().is_some() {
+        return true;
+    }
+    previous.len() == 1 && connections.unnamed().all(|id| id == reporting)
+}
+
+fn rebind_daemon_id(
+    df: &mut crate::state::RunningDataflow,
+    previous: &DaemonId,
+    reporting: &DaemonId,
+) {
+    for daemon in df.node_to_daemon.values_mut() {
+        if daemon == previous {
+            *daemon = reporting.clone();
+        }
+    }
+    let previous_display = previous.to_string();
+    let reporting_display = reporting.to_string();
+    // A reclaim rebuild with no reported nodes leaves placement only in
+    // `persisted_placement`. Auto-recovery reads `node_to_daemon`, so those
+    // nodes have to move there under the reporting id.
+    let mut restored = Vec::new();
+    for (node, daemon) in &mut df.persisted_placement {
+        if daemon == &previous_display {
+            *daemon = reporting_display.clone();
+            restored.push(node.clone());
+        }
+    }
+    for node in restored {
+        df.node_to_daemon.insert(node, reporting.clone());
+    }
+    df.departed_daemons.remove(previous);
+    df.daemons.insert(reporting.clone());
+    // A restarted daemon is a new process and sends its status report only
+    // once per connection. Carrying the old backoff forward can skip the
+    // spawn with no later retry.
+    df.last_recovery_attempt.remove(previous);
+    df.daemon_ack_sequence.remove(previous);
+    df.daemon_ack_sequence.insert(reporting.clone(), 0);
 }
