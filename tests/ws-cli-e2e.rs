@@ -1043,6 +1043,20 @@ mod param_cli {
             "stderr should mention invalid JSON, got:\n{stderr}"
         );
     }
+
+    #[test]
+    fn cli_node_list_rejects_unknown_dataflow_name() {
+        ensure_cli_built();
+        let dora = dora_bin();
+        let port = start_coordinator_background_with_store(Arc::new(InMemoryStore::new()));
+
+        let (status, stdout, stderr) = run_dora(&dora, port, &["node", "list", "-d", "nope"]);
+        assert!(!status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(
+            stderr.contains("no dataflow with name `nope` is running"),
+            "stderr:\n{stderr}"
+        );
+    }
 }
 
 /// Full-stack E2E tests using coordinator + daemon + real nodes.
