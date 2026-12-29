@@ -3,11 +3,13 @@ use std::io::Write;
 use clap::Args;
 use serde::Serialize;
 use tabwriter::TabWriter;
-use uuid::Uuid;
 
 use crate::{
     command::{Executable, default_tracing},
-    common::{CoordinatorOptions, expect_reply, send_control_request},
+    common::{
+        CoordinatorOptions, expect_reply, resolve_dataflow_identifier_interactive,
+        send_control_request,
+    },
     formatting::OutputFormat,
     ws_client::WsSession,
 };
@@ -75,25 +77,19 @@ fn list(
     format: OutputFormat,
     quiet: bool,
 ) -> eyre::Result<()> {
+    let dataflow_filter = dataflow_filter
+        .map(|filter| resolve_dataflow_identifier_interactive(session, Some(&filter)))
+        .transpose()?;
+
     // Request node information from coordinator
     let reply = send_control_request(session, &ControlRequest::GetNodeInfo)?;
     let node_infos = expect_reply!(reply, NodeInfoList(infos))?;
 
     // Filter by dataflow if specified
-    let filtered_nodes: Vec<NodeInfo> = if let Some(ref filter) = dataflow_filter {
-        // Try to parse as UUID first
-        let filter_uuid = Uuid::parse_str(filter).ok();
-
+    let filtered_nodes: Vec<NodeInfo> = if let Some(uuid) = dataflow_filter {
         node_infos
             .into_iter()
-            .filter(|node| {
-                // Match by UUID or name
-                if let Some(uuid) = filter_uuid {
-                    node.dataflow_id == uuid
-                } else {
-                    node.dataflow_name.as_deref() == Some(filter)
-                }
-            })
+            .filter(|node| node.dataflow_id == uuid)
             .collect()
     } else {
         node_infos
