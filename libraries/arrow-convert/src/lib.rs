@@ -198,8 +198,28 @@ impl DoraArray {
     }
 
     /// Build a payload from any Arrow 59 array.
+    ///
+    /// An [`ArrayRef`](arrow::array::ArrayRef) is kept as it is; any other
+    /// array is moved into a fresh one, without cloning its `ArrayData`.
+    ///
+    /// ```
+    /// use arrow::array::{ArrayRef, Int32Array};
+    /// use dora_arrow_convert::DoraArray;
+    /// use std::sync::Arc;
+    ///
+    /// let array: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    /// let payload = DoraArray::from_array(array.clone());
+    /// assert!(Arc::ptr_eq(payload.as_array(), &array));
+    /// ```
     pub fn from_array(array: impl arrow::array::Array + 'static) -> Self {
-        Self(arrow::array::make_array(array.to_data()))
+        // The operator runtimes pass an `ArrayRef` straight from
+        // `make_array`. Rebuilding that would clone its `ArrayData` and run
+        // `make_array` a second time on every output.
+        if let Some(array) = (&array as &dyn std::any::Any).downcast_ref::<arrow::array::ArrayRef>()
+        {
+            return Self(array.clone());
+        }
+        Self(arrow::array::make_array(array.into_data()))
     }
 }
 
