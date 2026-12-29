@@ -539,6 +539,17 @@
           ],
           "format": "double"
         },
+        "retained_outputs": {
+          "description": "Outputs whose last message is kept for nodes that subscribe later.\n\nThe daemon keeps the most recent message of each listed output and\ndelivers it to a consumer that is restarted after the message was sent.\nUse it for values that are sent once or rarely, such as a calibration,\na map or a model configuration. Every entry must also be listed in\n`outputs`.\n\nRetained outputs are always sent through the daemon, so do not list\nhigh-rate or very large outputs here.\n\n## Example\n\n```yaml\nnodes:\n  - id: camera-node\n    outputs:\n      - image\n      - calibration\n    retained_outputs:\n      - calibration\n```",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/DataId"
+          },
+          "uniqueItems": true
+        },
         "rev": {
           "description": "Git revision (e.g. commit hash) to checkout after cloning.\n\nThe `rev` field is only allowed in combination with the [`git`](#git) field.\nIt specifies the git revision (e.g. a commit hash) that should be checked out after cloning.\nOnly one of `branch`, `tag`, or `rev` can be specified.\n\n## Example\n\n```yaml\nnodes:\n  - id: rust-node\n    git: https://github.com/dora-rs/dora.git\n    rev: 64ab0d7c\n```",
           "type": [

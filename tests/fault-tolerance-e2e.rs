@@ -1350,3 +1350,65 @@ async fn backpressure_edge_delivers_held_tail_while_producer_is_idle() {
          exit at stop_after instead of for the receiver to make room"
     );
 }
+
+/// A restarted node gets the last message of a `retained_outputs` output again.
+///
+/// This is the hard case: the source sends `value` once and exits, so nothing
+/// but the daemon still has the value when the consumer comes back. The
+/// consumer crashes in its first incarnation only after its input was closed,
+/// which proves that the source was gone. Each incarnation must see the value
+/// once, before or after the close: the event stream may yield `InputClosed`
+/// ahead of an input that is still queued.
+#[tokio::test(flavor = "multi_thread")]
+async fn retained_output_is_delivered_to_a_restarted_node() {
+    let status = std::process::Command::new("cargo")
+        .args([
+            "build",
+            "-p",
+            "emit-then-exit-source-node",
+            "-p",
+            "crash-after-input-closed-node",
+        ])
+        .status()
+        .expect("failed to build retained-output test crates");
+    assert!(status.success(), "retained-output test crates build failed");
+
+    let marker = Path::new("/tmp/dora-retained-output-restart.log");
+    let _ = std::fs::remove_file(marker);
+
+    let dataflow_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dataflows/retained-output-restart.yml");
+
+    let result = Daemon::run_dataflow(
+        &dataflow_path,
+        None,
+        None,
+        SessionId::generate(),
+        false,
+        LogDestination::Tracing,
+        None,
+        // The run ends on its own in about a second; this is only a safety net.
+        Some(Duration::from_secs(20)),
+        false,
+        None,
+        None,
+    )
+    .await;
+    result.expect("dataflow should complete");
+
+    let contents = std::fs::read_to_string(marker).expect("the consumer writes a marker file");
+    let _ = std::fs::remove_file(marker);
+    let lines: Vec<_> = contents.lines().collect();
+    let [first, second] = lines
+        .split(|line| line.starts_with("start:"))
+        .skip(1)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("expected two incarnations:\n{contents}");
+    };
+    for incarnation in [first, second] {
+        let mut events = incarnation.to_vec();
+        events.sort_unstable();
+        assert_eq!(events, ["closed", "value:42"], "marker:\n{contents}");
+    }
+}

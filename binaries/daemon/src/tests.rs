@@ -4976,3 +4976,193 @@ async fn dynamic_node_handshake_delivers_per_node_user_config_yaml() {
         NodeUserConfig::from_yaml_text(node_config.user_config.as_deref().unwrap()).unwrap();
     assert_eq!(parsed, rich);
 }
+
+// -- retained outputs --
+
+/// A `source/value -> consumer/input` edge whose output is retained.
+struct RetainedEdge {
+    df: RunningDataflow,
+    clock: HLC,
+    output: OutputId,
+    consumer: NodeId,
+    input: DataId,
+}
+
+impl RetainedEdge {
+    fn new() -> Self {
+        let mut df = test_dataflow();
+        let source: NodeId = "source".to_string().into();
+        let value: DataId = "value".to_string().into();
+        let consumer: NodeId = "consumer".to_string().into();
+        let input: DataId = "input".to_string().into();
+        let output = OutputId(source.clone(), value.clone());
+        df.register_retained_outputs(&source, [value]);
+        df.mappings
+            .entry(output.clone())
+            .or_default()
+            .insert((consumer.clone(), input.clone()));
+        for inputs in [&mut df.open_inputs, &mut df.data_inputs] {
+            inputs
+                .entry(consumer.clone())
+                .or_default()
+                .insert(input.clone());
+        }
+        Self {
+            df,
+            clock: test_clock(),
+            output,
+            consumer,
+            input,
+        }
+    }
+
+    /// Send `payload` and return the timestamp the message carries.
+    async fn send(&mut self, payload: Option<&[u8]>) -> dora_core::uhlc::Timestamp {
+        let timestamp = self.clock.new_timestamp();
+        send_output_to_local_receivers(
+            &self.output,
+            &mut self.df,
+            &metadata::Metadata::new(timestamp),
+            payload.map(|bytes| DataMessage::Vec(AVec::from_slice(128, bytes))),
+            &self.clock,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        timestamp
+    }
+
+    /// (Re-)subscribe the consumer, with a fresh channel like a new process.
+    async fn subscribe(&mut self) -> mpsc::Receiver<Timestamped<NodeEvent>> {
+        let (tx, rx) = mpsc::channel(NODE_EVENT_CHANNEL_CAPACITY);
+        Daemon::subscribe(&mut self.df, self.consumer.clone(), tx, &self.clock).await;
+        rx
+    }
+
+    fn crash_consumer(&mut self) {
+        self.df.subscribe_channels.remove(&self.consumer);
+    }
+}
+
+#[tokio::test]
+async fn retained_output_is_delivered_again_after_a_restart() {
+    let mut edge = RetainedEdge::new();
+    let pending = Arc::new(AtomicU64::new(0));
+    edge.df
+        .pending_messages
+        .insert(edge.consumer.clone(), pending.clone());
+
+    // Nothing was sent yet, so there is nothing to replay.
+    let mut rx = edge.subscribe().await;
+    assert!(drain_events(&mut rx).is_empty());
+
+    let sent_at = edge.send(Some(&[42])).await;
+    assert_eq!(drain_events(&mut rx).len(), 1);
+    edge.crash_consumer();
+    pending.store(0, atomic::Ordering::Relaxed);
+
+    let mut rx = edge.subscribe().await;
+    let event = rx.try_recv().expect("the retained message is replayed");
+    assert_eq!(event.timestamp, sent_at);
+    let NodeEvent::Input { id, metadata, data } = event.inner else {
+        panic!("expected an input, got {:?}", event.inner);
+    };
+    assert_eq!(id, edge.input);
+    assert_eq!(metadata.timestamp(), sent_at);
+    assert_eq!(payload_bytes(data.as_deref()), Some(&[42][..]));
+    assert!(rx.try_recv().is_err(), "the message is replayed once");
+    assert_eq!(pending.load(atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn retained_output_keeps_the_last_message_sent_while_the_consumer_was_down() {
+    let mut edge = RetainedEdge::new();
+    edge.send(Some(&[1])).await;
+    edge.send(Some(&[2])).await;
+
+    let events = drain_events(&mut edge.subscribe().await);
+    let [NodeEvent::Input { data, .. }] = events.as_slice() else {
+        panic!("expected one input, got {events:?}");
+    };
+    assert_eq!(payload_bytes(data.as_deref()), Some(&[2][..]));
+}
+
+#[tokio::test]
+async fn retained_metadata_only_message_is_replayed() {
+    let mut edge = RetainedEdge::new();
+    edge.send(None).await;
+
+    let events = drain_events(&mut edge.subscribe().await);
+    assert!(
+        matches!(events.as_slice(), [NodeEvent::Input { data: None, .. }]),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn output_that_is_not_retained_is_not_replayed() {
+    let mut edge = RetainedEdge::new();
+    edge.df.retained_outputs.clear();
+    edge.send(Some(&[42])).await;
+
+    assert!(drain_events(&mut edge.subscribe().await).is_empty());
+    assert!(edge.df.retained_outputs.is_empty());
+}
+
+/// A one-shot source has usually exited by the time its consumer restarts. The
+/// value must arrive before the events that tell the consumer to finish.
+#[tokio::test]
+async fn retained_output_is_replayed_before_its_input_is_reported_closed() {
+    let mut edge = RetainedEdge::new();
+    edge.send(Some(&[42])).await;
+    close_input(&mut edge.df, &edge.consumer, &edge.input, &edge.clock);
+
+    let events = drain_events(&mut edge.subscribe().await);
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert!(matches_event(&events[0], "Input"), "{events:?}");
+    assert!(matches_event(&events[1], "InputClosed"), "{events:?}");
+    assert!(matches_event(&events[2], "AllInputsClosed"), "{events:?}");
+}
+
+/// An old message says nothing about whether the producer is alive now.
+#[tokio::test]
+async fn retained_replay_does_not_count_as_a_live_producer() {
+    let mut edge = RetainedEdge::new();
+    edge.send(Some(&[42])).await;
+    let key = (edge.consumer.clone(), edge.input.clone());
+    let timeout = Duration::from_secs(1);
+    edge.df.input_deadlines.insert(
+        key.clone(),
+        InputDeadline {
+            timeout,
+            last_received: None,
+        },
+    );
+    assert_eq!(drain_events(&mut edge.subscribe().await).len(), 1);
+    assert!(edge.df.input_deadlines[&key].last_received.is_none());
+
+    // A circuit-broken input stays broken.
+    edge.df.input_deadlines.clear();
+    edge.df.broken_inputs.insert(key.clone(), timeout);
+    edge.df.open_inputs.clear();
+    let events = drain_events(&mut edge.subscribe().await);
+    assert!(edge.df.broken_inputs.contains_key(&key));
+    assert!(matches_event(&events[0], "Input"), "{events:?}");
+    assert!(matches_event(&events[1], "InputClosed"), "{events:?}");
+}
+
+#[tokio::test]
+async fn removing_the_producer_drops_only_its_retained_messages() {
+    let mut edge = RetainedEdge::new();
+    edge.send(Some(&[42])).await;
+    let other: NodeId = "other".to_string().into();
+    edge.df
+        .register_retained_outputs(&other, ["value".to_string().into()]);
+
+    edge.df.forget_node_bookkeeping(&edge.output.0);
+
+    let left: Vec<_> = edge.df.retained_outputs.keys().collect();
+    assert_eq!(left, [&OutputId(other, "value".to_string().into())]);
+}

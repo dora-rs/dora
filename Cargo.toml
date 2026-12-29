@@ -79,6 +79,7 @@ members = [
     "tests/fault_tolerance/always_crash_node",
     "tests/fault_tolerance/burst_source_node",
     "tests/fault_tolerance/clean_exit_node",
+    "tests/fault_tolerance/crash_after_input_closed_node",
     "tests/fault_tolerance/delayed_crash_node",
     "tests/fault_tolerance/drain_recording_node",
     "tests/fault_tolerance/emit_then_exit_source_node",

@@ -1,0 +1,24 @@
+nodes:
+  # Sends `value` once, then exits.
+  - id: source
+    build: cargo build -p emit-then-exit-source-node
+    path: ../../target/debug/emit-then-exit-source-node
+    inputs:
+      tick: dora/timer/millis/50
+    outputs:
+      - value
+    retained_outputs:
+      - value
+
+  # Crashes once, after `value` was closed. The timer keeps an input open, so
+  # that the daemon still restarts the node at that point.
+  - id: consumer
+    build: cargo build -p crash-after-input-closed-node
+    path: ../../target/debug/crash-after-input-closed-node
+    restart_policy: on-failure
+    max_restarts: 1
+    env:
+      DORA_TEST_MARKER_FILE: /tmp/dora-retained-output-restart.log
+    inputs:
+      value: source/value
+      tick: dora/timer/millis/50

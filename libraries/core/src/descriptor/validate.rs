@@ -327,6 +327,25 @@ pub fn check_runtime_operator_count(node: &ResolvedNode) -> eyre::Result<()> {
     Ok(())
 }
 
+/// Reject a `retained_outputs` entry that the node does not declare in
+/// `outputs`.
+///
+/// Such an entry could never retain anything, so it is a typo that would
+/// otherwise only show up as a missing value after a restart.
+pub fn check_retained_outputs(node: &ResolvedNode) -> eyre::Result<()> {
+    let descriptor::CoreNodeKind::Custom(custom) = &node.kind else {
+        return Ok(());
+    };
+    let outputs = &custom.run_config.outputs;
+    if let Some(output) = node.retained_outputs.difference(outputs).next() {
+        bail!(
+            "node `{}` lists `{output}` in `retained_outputs`, but not in `outputs`",
+            node.id
+        );
+    }
+    Ok(())
+}
+
 /// The panic-guard half of [`check_node_timing`]: reject only the values the
 /// daemon would panic on in `Duration::from_secs_f64`, with no
 /// descriptor-policy rules on top.
@@ -2832,6 +2851,20 @@ nodes:
         let reg = TypeRegistry::new();
         let warnings = check_type_annotations_full(&dataflow, &reg, false).warnings;
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn retained_outputs_must_be_declared_outputs() {
+        let resolve = |retained: &str| {
+            parse_dataflow(&format!(
+                "nodes:\n  - id: camera\n    path: ./camera\n    outputs: [image]\n    \
+                 retained_outputs: {retained}\n"
+            ))
+            .resolve_aliases_and_set_defaults()
+        };
+        resolve("[image]").expect("a declared output can be retained");
+        let error = resolve("[imgae]").unwrap_err().to_string();
+        assert!(error.contains("`camera` lists `imgae`"), "{error}");
     }
 
     #[test]

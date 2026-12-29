@@ -408,6 +408,28 @@ Example with exponential backoff:
   health_check_timeout: 30.0
 ```
 
+### Retained Outputs
+
+A restarted node normally receives only messages that are sent after it is back. List an output in `retained_outputs` to have the daemon keep its last message and deliver it to a consumer that subscribes again:
+
+```yaml
+- id: camera
+  path: ./camera
+  outputs:
+    - image
+    - calibration
+  retained_outputs:
+    - calibration
+```
+
+Use it for values that are sent once or rarely, such as a calibration, a map or a model configuration.
+
+- One message is kept per output, until the dataflow ends or the producer is removed or replaced. It is kept when the producer exits or restarts.
+- The message keeps its original timestamp and does not reset `input_timeout`.
+- It is delivered even if the producer has already exited. In that case the node also gets an `InputClosed` for the input, which can arrive before the message, so do not exit on `InputClosed` alone.
+- Retained outputs are always sent through the daemon, so do not list high-rate or very large outputs.
+- `retained_outputs` is not available for operator nodes, and an edge added with `dora node connect` does not receive the retained message.
+
 ### Arrow IPC Framing
 
 Every output is encoded as Arrow IPC, and dora nodes always decode it with its schema. There is nothing to enable. (Small messages on the node-to-node zenoh path may carry only the record batch, with the schema published once on a separate `@schema` subtopic, so a raw zenoh subscriber cannot assume each payload is a self-contained IPC stream.)

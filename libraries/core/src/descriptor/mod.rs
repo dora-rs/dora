@@ -326,6 +326,7 @@ pub fn resolve_aliases_and_set_defaults_in_topology(
         validate::check_operator_ids(&resolved_node)?;
         validate::check_runtime_operator_count(&resolved_node)?;
         validate::check_node_user_config_size(&resolved_node)?;
+        validate::check_retained_outputs(&resolved_node)?;
         // Merge the dataflow-level `env` into the per-node `env`. Per-node keys
         // win on conflict so a node can override a shared default (e.g. global
         // `RUST_LOG=info` with one verbose node setting `RUST_LOG=debug`).
@@ -2081,10 +2082,21 @@ nodes:
     cpu_affinity: [0, 1]
     deploy:
       machine: gpu-box
+    outputs: [calibration, image]
+    retained_outputs: [calibration]
 "#;
         let desc: Descriptor = serde_yaml::from_str(yaml).expect("parse");
         let resolved = desc.resolve_aliases_and_set_defaults().expect("resolve");
         let node = resolved.values().next().expect("one node");
+
+        assert_eq!(
+            node.retained_outputs,
+            ["calibration".to_owned().into()].into()
+        );
+        // The coordinator sends resolved nodes to its daemons as JSON.
+        let json = serde_json::to_string(node).expect("serialize");
+        let received: ResolvedNode = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(received.retained_outputs, node.retained_outputs);
 
         assert_eq!(node.id.to_string(), "full");
         assert_eq!(node.name.as_deref(), Some("Full Node"));

@@ -7,7 +7,7 @@ use crate::{
     ZENOH_PUBLISH_CHANNEL_CAPACITY, ZenohOutbound, close_input, drop_extension_and_notify,
     extension_table::ExtensionKey, local_delivery::DeferredDelivery,
     note_output_sent_to_local_receivers, running_dataflow::ControlPublisher,
-    send_output_to_local_receivers, send_with_timestamp,
+    send_output_to_local_receivers, send_timestamped, send_with_timestamp,
 };
 use dora_core::{
     config::{DataId, NodeId, OperatorId},
@@ -922,6 +922,35 @@ impl Daemon {
         Ok(())
     }
 
+    /// Deliver the last message of every retained output that feeds `node_id`.
+    ///
+    /// The messages keep their original timestamp. They neither arm
+    /// `input_timeout` nor reset the circuit breaker, since an old message says
+    /// nothing about whether the producer is alive.
+    fn replay_retained_outputs(
+        dataflow: &RunningDataflow,
+        node_id: &NodeId,
+        event_sender: &mpsc::Sender<Timestamped<NodeEvent>>,
+    ) {
+        for (output_id, message) in &dataflow.retained_outputs {
+            let Some(message) = message else { continue };
+            let receivers = dataflow.mappings.get(output_id).into_iter().flatten();
+            for (_, input_id) in receivers.filter(|(receiver, _)| receiver == node_id) {
+                let event = Timestamped {
+                    inner: NodeEvent::Input {
+                        id: input_id.clone(),
+                        metadata: message.metadata.clone(),
+                        data: message.data.clone(),
+                    },
+                    timestamp: message.metadata.timestamp(),
+                };
+                if send_timestamped(event_sender, event).ok() == Some(true) {
+                    dataflow.inc_pending(node_id);
+                }
+            }
+        }
+    }
+
     pub(crate) async fn subscribe(
         dataflow: &mut RunningDataflow,
         node_id: NodeId,
@@ -931,6 +960,10 @@ impl Daemon {
         // record that this node has connected — it stays a finish-straggler
         // candidate even if it later drops its event stream (dora#2270).
         dataflow.connected_nodes.insert(node_id.clone());
+
+        // Before the close and stop events below: a one-shot producer has
+        // usually exited by the time its consumer restarts.
+        Self::replay_retained_outputs(dataflow, &node_id, &event_sender);
 
         // some inputs might have been closed already -> report those events
         let closed_inputs = dataflow

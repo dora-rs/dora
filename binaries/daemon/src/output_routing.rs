@@ -22,6 +22,9 @@
 //!   held, so that drop is counted and logged instead. The pin applies to
 //!   every fan-out consumer of the output, and the daemon path carries the
 //!   daemon message size limit.
+//! - an output in the producer's `retained_outputs` is pinned to the daemon
+//!   path whatever its consumers are, even with none: the daemon can only
+//!   retain a message it sees.
 //! - a **static** consumer becomes a required acker, wherever it runs: the
 //!   producer keeps the output on the lossless daemon path until this
 //!   consumer's startup ack proves the direct zenoh route end-to-end. The
@@ -146,13 +149,14 @@ pub fn compute_output_routing(
         .iter()
         .filter_map(|id| nodes.get(id))
         .map(|producer| {
-            let outputs = producer
+            let mut outputs = producer
                 .kind
                 .run_config()
                 .outputs
                 .into_iter()
                 .map(|output_id| (output_id, OutputRouting::default()))
                 .collect();
+            pin_retained_outputs(&producer.retained_outputs, &mut outputs);
             (producer.id.clone(), outputs)
         })
         .collect();
@@ -276,6 +280,19 @@ pub fn added_node_output_routing(
         .collect()
 }
 
+/// Pins a producer's retained outputs to the daemon path, so that the daemon
+/// sees every message it has to retain.
+pub fn pin_retained_outputs(
+    retained: &BTreeSet<DataId>,
+    routing: &mut BTreeMap<DataId, OutputRouting>,
+) {
+    for output in retained {
+        if let Some(entry) = routing.get_mut(output) {
+            entry.daemon_only = true;
+        }
+    }
+}
+
 /// Pins the outputs a node feeds back into itself through a backpressure
 /// input. [`added_node_output_routing`] works from the live mappings, and a
 /// node entering the dataflow has none of its own yet — they are installed
@@ -333,6 +350,30 @@ mod tests {
             .map(|id| NodeId::from(id.to_string()))
             .collect();
         compute_output_routing(&nodes, &local_nodes, &routable_producers)
+    }
+
+    /// A retained output stays on the daemon path with no consumer at all, and
+    /// next to an ordinary one that would otherwise get the direct path.
+    #[test]
+    fn retained_outputs_are_pinned_whatever_their_consumers_are() {
+        let yaml = r#"
+nodes:
+  - id: source
+    path: ./source
+    outputs: [calibration, unconsumed, image]
+    retained_outputs: [calibration, unconsumed]
+  - id: sink
+    path: ./sink
+    inputs:
+      calibration: source/calibration
+      image: source/image
+"#;
+        let routing = routing_for(yaml, &["source", "sink"]);
+        let outputs = &routing[&NodeId::from("source".to_string())];
+        let daemon_only = |id: &str| outputs[&DataId::from(id.to_string())].daemon_only;
+        assert!(daemon_only("calibration"));
+        assert!(daemon_only("unconsumed"));
+        assert!(!daemon_only("image"));
     }
 
     /// `backpressured_outputs` names exactly the outputs with a backpressure

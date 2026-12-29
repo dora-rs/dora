@@ -321,6 +321,10 @@ impl Daemon {
         for node in nodes.values() {
             let local = spawn_nodes.contains(&node.id);
 
+            // For every node of the dataflow: a consumer that runs here may
+            // read a retained output of a producer on another daemon.
+            dataflow.register_retained_outputs(&node.id, node.retained_outputs.iter().cloned());
+
             let inputs = node_inputs(node);
             for (input_id, input) in inputs {
                 if local {
