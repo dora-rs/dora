@@ -495,20 +495,22 @@ fn node_input_maps(node: &Node) -> Vec<&BTreeMap<DataId, Input>> {
     maps
 }
 
-/// Mutable counterpart of [`node_input_maps`], used by the Phase 1 rewrite
-/// pass in [`expand_module_node`].
-fn node_input_maps_mut(node: &mut Node) -> Vec<&mut BTreeMap<DataId, Input>> {
-    let mut maps = vec![&mut node.inputs];
+type InputMapsMut<'a> = (
+    &'a mut BTreeMap<DataId, Input>,
+    &'a mut BTreeMap<DataId, String>,
+);
+
+/// Mutable counterpart of [`node_input_maps`], pairing each set of inputs
+/// with its type annotations for the rewrite in [`expand_module_node`].
+fn node_input_maps_mut(node: &mut Node) -> Vec<InputMapsMut<'_>> {
+    let mut maps = vec![(&mut node.inputs, &mut node.input_types)];
     if let Some(ref mut operators) = node.operators {
-        maps.extend(
-            operators
-                .operators
-                .iter_mut()
-                .map(|op| &mut op.config.inputs),
-        );
+        for op in &mut operators.operators {
+            maps.push((&mut op.config.inputs, &mut op.config.input_types));
+        }
     }
-    if let Some(ref mut operator) = node.operator {
-        maps.push(&mut operator.config.inputs);
+    if let Some(ref mut op) = node.operator {
+        maps.push((&mut op.config.inputs, &mut op.config.input_types));
     }
     maps
 }
@@ -743,9 +745,10 @@ fn expand_module_node(
         // them the same way — otherwise `_mod/` references and sibling
         // cross-references wouldn't resolve for operator/custom inner nodes
         // (see #2441).
-        for inputs in node_input_maps_mut(&mut inner_node) {
+        for (inputs, input_types) in node_input_maps_mut(&mut inner_node) {
             *inputs = rewrite_module_inputs_map(
                 inputs,
+                input_types,
                 &module_id,
                 &node.inputs,
                 &inner_node_ids,
@@ -1353,6 +1356,7 @@ fn rewrite_module_input(
 /// `run_config.inputs` maps in Phase 1 of [`expand_module_node`].
 fn rewrite_module_inputs_map(
     inputs: &BTreeMap<DataId, Input>,
+    input_types: &mut BTreeMap<DataId, String>,
     module_id: &str,
     module_inputs: &BTreeMap<DataId, Input>,
     inner_node_ids: &BTreeSet<String>,
@@ -1370,6 +1374,10 @@ fn rewrite_module_inputs_map(
             optional_inputs,
         )? {
             new_inputs.insert(input_id.clone(), new_input);
+        } else {
+            // Drop only the omitted optional input's annotation. Unrelated
+            // unknown keys must still reach type validation.
+            input_types.remove(input_id);
         }
     }
     Ok(new_inputs)
@@ -1479,6 +1487,7 @@ fn load_module_file(path: &Path, dir: &str) -> eyre::Result<ModuleFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{descriptor::validate::check_type_annotations_full, types::TypeRegistry};
     use std::io::Write;
     use tempfile::TempDir;
 
@@ -2231,6 +2240,18 @@ nodes:
 
     // ---- Feature 3: optional inputs ----
 
+    fn assert_strict_types_ok(desc: &Descriptor) {
+        let result = check_type_annotations_full(desc, &TypeRegistry::new(), true);
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+
+    fn expand_without_optional_input(module_yaml: &str) -> Descriptor {
+        let tmp = TempDir::new().unwrap();
+        write_file(tmp.path(), "worker.yml", module_yaml);
+        let desc = parse_descriptor("nodes: [{id: m, module: worker.yml}]");
+        expand_modules(&desc, tmp.path()).unwrap()
+    }
+
     #[test]
     fn expand_optional_input_provided() {
         let tmp = TempDir::new().unwrap();
@@ -2252,6 +2273,7 @@ nodes:
     inputs:
       data: _mod/required
       cfg: _mod/config
+    input_types: {cfg: std/core/v1/String}
     outputs:
       - out
 "#,
@@ -2264,6 +2286,7 @@ nodes:
   - id: src
     path: src.py
     outputs: [data, cfg]
+    output_types: {cfg: std/core/v1/String}
   - id: m
     module: opt_module.yml
     inputs:
@@ -2280,6 +2303,8 @@ nodes:
             .unwrap();
         // Both inputs should be present
         assert_eq!(worker.inputs.len(), 2);
+        assert_eq!(worker.input_types["cfg"], "std/core/v1/String");
+        assert_strict_types_ok(&expanded);
     }
 
     #[test]
@@ -2335,6 +2360,116 @@ nodes:
                 .inputs
                 .contains_key(&DataId::from("data".to_string()))
         );
+    }
+
+    #[test]
+    fn expand_omitted_optional_input_drops_its_type_annotation() {
+        let expanded = expand_without_optional_input(
+            r#"
+module: {name: worker, inputs_optional: [config]}
+nodes:
+  - id: processor
+    path: processor.py
+    inputs: {tick: dora/timer/millis/100, cfg: _mod/config}
+    input_types: {tick: std/core/v1/UInt64, cfg: std/core/v1/String}
+"#,
+        );
+
+        assert_strict_types_ok(&expanded);
+        let types = &expanded.nodes[0].input_types;
+        assert_eq!(types.len(), 1);
+        assert_eq!(types["tick"], "std/core/v1/UInt64");
+    }
+
+    #[test]
+    fn expand_omitted_optional_input_drops_operator_annotations() {
+        let expanded = expand_without_optional_input(
+            r#"
+module: {name: worker, inputs_optional: [config]}
+nodes:
+  - id: processor
+    operator:
+      python: processor.py
+      inputs: {cfg: _mod/config}
+      input_types: {cfg: std/core/v1/String}
+  - id: pipeline
+    operators:
+      - id: filter
+        python: filter.py
+        inputs: {settings: _mod/config}
+        input_types: {settings: std/core/v1/String}
+"#,
+        );
+
+        crate::descriptor::validate::check_wiring(&expanded).unwrap();
+        let single = expanded.nodes[0].operator.as_ref().unwrap();
+        let runtime = expanded.nodes[1].operators.as_ref().unwrap();
+        for config in [&single.config, &runtime.operators[0].config] {
+            assert!(config.inputs.is_empty());
+            assert!(config.input_types.is_empty());
+        }
+        assert_strict_types_ok(&expanded);
+    }
+
+    #[test]
+    fn expand_omitted_optional_input_keeps_unrelated_type_warning() {
+        let expanded = expand_without_optional_input(
+            r#"
+module: {name: worker, inputs_optional: [config]}
+nodes:
+  - id: processor
+    path: processor.py
+    inputs: {cfg: _mod/config}
+    input_types:
+      cfg: std/core/v1/String
+      typo: std/core/v1/String
+"#,
+        );
+
+        let result = check_type_annotations_full(&expanded, &TypeRegistry::new(), true);
+        assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+        let warning = &result.warnings[0];
+        assert_eq!(warning.node_id, "m.processor");
+        assert_eq!(
+            warning.message,
+            r#"input_types key "typo" not found in inputs list"#
+        );
+    }
+
+    #[test]
+    fn expand_omitted_optional_input_drops_nested_annotation() {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "outer.yml",
+            r#"
+module: {name: outer, inputs_optional: [settings]}
+nodes:
+  - id: inner
+    module: inner.yml
+    inputs: {config: _mod/settings}
+"#,
+        );
+        write_file(
+            tmp.path(),
+            "inner.yml",
+            r#"
+module: {name: inner, inputs_optional: [config]}
+nodes:
+  - id: worker
+    path: worker.py
+    inputs: {cfg: _mod/config}
+    input_types: {cfg: std/core/v1/String}
+"#,
+        );
+        let desc = parse_descriptor("nodes: [{id: m, module: outer.yml}]");
+        let expanded = expand_modules(&desc, tmp.path()).unwrap();
+
+        let worker = &expanded.nodes[0];
+        assert_eq!(worker.id.to_string(), "m.inner.worker");
+        assert!(worker.inputs.is_empty());
+        assert!(worker.input_types.is_empty());
+        assert_strict_types_ok(&expanded);
     }
 
     #[test]
