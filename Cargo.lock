@@ -1478,6 +1478,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "crash-after-input-closed-node"
+version = "1.2.0"
+dependencies = [
+ "dora-node-api",
+ "eyre",
+]
+
+[[package]]
 name = "crc-any"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

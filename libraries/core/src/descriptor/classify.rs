@@ -160,6 +160,10 @@ const ALL_CHECKABLE_FIELDS: &[CheckableField] = &[
         is_set: |node| !node.outputs.is_empty(),
     },
     CheckableField {
+        name: "retained_outputs",
+        is_set: |node| !node.retained_outputs.is_empty(),
+    },
+    CheckableField {
         name: "output_types",
         is_set: |node| !node.output_types.is_empty(),
     },
@@ -298,7 +302,7 @@ fn validate_against_whitelist(node: &Node, allowed: &[&str], kind_name: &str) ->
 
 /// Standard node whitelist:
 /// path, git, branch, tag, rev, hub, build, path_sha256, path_fallback, args,
-/// inputs, outputs, output_types, input_types, output_framing,
+/// inputs, outputs, retained_outputs, output_types, input_types, output_framing,
 /// shared_memory_pool_size, restart_policy, max_restarts,
 /// restart_delay, max_restart_delay, restart_window,
 /// health_check_timeout, startup_timeout, finish_grace_secs,
@@ -317,6 +321,7 @@ const STANDARD_ALLOWED: &[&str] = &[
     "args",
     "inputs",
     "outputs",
+    "retained_outputs",
     "output_types",
     "input_types",
     "output_framing",
@@ -398,7 +403,7 @@ fn check_operator(node: &Node) -> Result<()> {
 }
 
 /// ROS2 bridge node whitelist:
-/// ros2, args, inputs, outputs, output_types, input_types,
+/// ros2, args, inputs, outputs, retained_outputs, output_types, input_types,
 /// output_framing, shared_memory_pool_size,
 /// restart_policy, max_restarts, restart_delay, max_restart_delay,
 /// restart_window, health_check_timeout, startup_timeout, finish_grace_secs,
@@ -409,6 +414,7 @@ const ROS2_ALLOWED: &[&str] = &[
     "args",
     "inputs",
     "outputs",
+    "retained_outputs",
     "output_types",
     "input_types",
     "output_framing",
@@ -540,6 +546,10 @@ hub: dora-yolo@^0.5
                 "id: x\npath: ./node\ngit: https://github.com/example/node.git\nrev: abc123\n",
             ),
             ("outputs", "id: x\npath: ./node\noutputs: [out]\n"),
+            (
+                "retained_outputs",
+                "id: x\npath: ./node\noutputs: [out]\nretained_outputs: [out]\n",
+            ),
             (
                 "output_types",
                 "id: x\npath: ./node\noutput_types:\n  out: string\n",

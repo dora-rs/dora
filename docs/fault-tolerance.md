@@ -10,6 +10,7 @@ Dora provides built-in fault tolerance for robotic and AI dataflows. Nodes can a
 | Health monitoring | Per-node | `health_check_timeout`, `startup_timeout`, `health_check_interval` (dataflow-level) |
 | Input timeouts | Per-input | `input_timeout` |
 | Circuit breaker | Automatic | Triggered by `input_timeout`, auto-recovers |
+| Retained outputs | Per-output | `retained_outputs` |
 | NodeRestarted event | Downstream nodes | Automatic when upstream restarts |
 | InputTracker API | Rust nodes | `dora_node_api::InputTracker` |
 | Observability | Daemon-wide | Atomic counters logged periodically |
@@ -88,6 +89,28 @@ Example: `max_restarts: 5`, `restart_window: 300.0` means "at most 5 restarts pe
 ### Restart Disable During Shutdown
 
 When the daemon stops a dataflow (via `stop_all`), it calls `disable_restart()` on every node **before** sending Stop events. This prevents the restart mechanism from fighting the shutdown process. The `disable_restart` flag is an `Arc<AtomicBool>` shared between the daemon event loop and the node's spawn lifecycle task.
+
+### Retained Outputs
+
+A restarted node normally receives only messages that are sent after it is back. List an output in `retained_outputs` to have the daemon keep its last message and deliver it to a consumer that subscribes again:
+
+```yaml
+- id: camera
+  path: ./camera
+  outputs:
+    - image
+    - calibration
+  retained_outputs:
+    - calibration
+```
+
+Use it for values that are sent once or rarely, such as a calibration, a map or a model configuration.
+
+- One message is kept per output, until the dataflow ends or the producer is removed or replaced. It is kept when the producer exits or restarts.
+- The message keeps its original timestamp and does not reset `input_timeout`.
+- It is delivered even if the producer has already exited. In that case the node also gets an `InputClosed` for the input, which can arrive before the message, so do not exit on `InputClosed` alone.
+- Retained outputs are always sent through the daemon, so do not list high-rate or very large outputs.
+- `retained_outputs` is not available for operator nodes, and an edge added with `dora node connect` does not receive the retained message.
 
 ### NodeRestarted Event
 

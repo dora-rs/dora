@@ -12,6 +12,7 @@ use dora_core::{
     uhlc::HLC,
 };
 use dora_message::{
+    common::DataMessage,
     daemon_to_node::NodeEvent,
     descriptor::RestartPolicy,
     metadata::{self},
@@ -51,6 +52,15 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::Event;
 use process_wrap::tokio::ChildWrapper;
+
+/// The last message of a retained output (`retained_outputs` in the dataflow
+/// YAML). Shares the payload with the deliveries it was stored alongside.
+#[derive(Debug, Clone)]
+pub(crate) struct RetainedMessage {
+    pub metadata: Arc<metadata::Metadata>,
+    /// `None` for a message that carries only metadata.
+    pub data: Option<Arc<DataMessage>>,
+}
 
 pub(crate) struct InputDeadline {
     pub timeout: Duration,
@@ -362,6 +372,14 @@ pub struct RunningDataflow {
     /// message (`FaultToleranceStats::lost_backpressure_messages`).
     pub(crate) remote_backpressured_outputs: BTreeSet<OutputId>,
     pub(crate) mappings: HashMap<OutputId, BTreeSet<(NodeId, DataId)>>,
+    /// The last message of every output declared in `retained_outputs`, for
+    /// consumers that subscribe after it was sent. `None` until the first send.
+    /// Only declared outputs have a key, so this is also the allow-list.
+    ///
+    /// Kept when the producer exits or restarts: clearing it then would leave
+    /// a consumer that restarts meanwhile without the value until the producer
+    /// sends again, which a one-shot producer may never do.
+    pub(crate) retained_outputs: HashMap<OutputId, Option<RetainedMessage>>,
     /// Edges seen routed with the receiver missing from `subscribe_channels` —
     /// i.e. the receiver's daemon event stream was gone (dropped or closed)
     /// while its entry in `mappings` survived. Guards the diagnostic warning so
@@ -537,6 +555,7 @@ impl RunningDataflow {
             drain_signals: HashMap::new(),
             remote_backpressured_outputs: BTreeSet::new(),
             mappings: HashMap::new(),
+            retained_outputs: HashMap::new(),
             missing_channel_warned: BTreeSet::new(),
             dropped_event_streams: BTreeSet::new(),
             timers: BTreeMap::new(),
@@ -625,7 +644,12 @@ impl RunningDataflow {
     /// incarnation, not the id. Left behind, a later static re-add under the
     /// same id was still treated as dynamic — `dora node replace` refused it,
     /// and producers added afterwards skipped it as a required startup acker.
+    ///
+    /// Retained messages of the node's outputs go as well: they belong to the
+    /// removed definition, and the id's next one declares its own.
     pub(crate) fn forget_node_bookkeeping(&mut self, node_id: &NodeId) {
+        self.retained_outputs
+            .retain(|output, _| output.0 != *node_id);
         self.dynamic_nodes.remove(node_id);
         self.input_deadlines.retain(|(n, _), _| n != node_id);
         self.broken_inputs.retain(|(n, _), _| n != node_id);
@@ -634,6 +658,20 @@ impl RunningDataflow {
         retain_other_nodes(&mut self.publishers, node_id);
         self.missing_channel_warned.retain(|(n, _)| n != node_id);
         self.dropped_event_streams.remove(node_id);
+    }
+
+    /// Start retaining the outputs that `node_id` declares in
+    /// `retained_outputs`.
+    pub(crate) fn register_retained_outputs(
+        &mut self,
+        node_id: &NodeId,
+        outputs: impl IntoIterator<Item = DataId>,
+    ) {
+        for output in outputs {
+            self.retained_outputs
+                .entry(OutputId(node_id.clone(), output))
+                .or_default();
+        }
     }
 
     /// Record that a node deliberately dropped its daemon event stream on

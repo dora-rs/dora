@@ -1,0 +1,20 @@
+[package]
+name = "crash-after-input-closed-node"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+description.workspace = true
+documentation.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "crash-after-input-closed-node"
+path = "src/main.rs"
+
+[dependencies]
+dora-node-api = { workspace = true, default-features = false }
+eyre = { workspace = true }
+
+[lints]
+workspace = true

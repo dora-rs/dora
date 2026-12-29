@@ -644,6 +644,10 @@ impl Daemon {
                         &inputs,
                         &mut output_routing,
                     );
+                    output_routing::pin_retained_outputs(
+                        &node.retained_outputs,
+                        &mut output_routing,
+                    );
 
                     // Prepare stderr buffer (harmless — just an empty
                     // ArrayQueue, no routing implications).
@@ -715,6 +719,9 @@ impl Daemon {
                     // an earlier incarnation that exited without `RemoveNode`
                     // (they are kept across a crash for its restart).
                     dataflow.unsubscribe_node_from_logs(&node_id);
+
+                    dataflow
+                        .register_retained_outputs(&node_id, node.retained_outputs.iter().cloned());
 
                     // Register inputs (open_inputs, mappings, timers, deadlines)
                     for (input_id, input) in &inputs {
@@ -1174,6 +1181,10 @@ impl Daemon {
                         &new_inputs,
                         &mut output_routing,
                     );
+                    output_routing::pin_retained_outputs(
+                        &node.retained_outputs,
+                        &mut output_routing,
+                    );
                     // Fresh stderr buffer for the new incarnation; installed
                     // into the map only after the spawn succeeds.
                     let node_stderr = Arc::new(ArrayQueue::new(STDERR_LOG_LINES_MAX));
@@ -1299,6 +1310,8 @@ impl Daemon {
                     // is left intact on every path. See the method's doc
                     // comment for the full rationale.
                     dataflow.forget_node_bookkeeping(&node_id);
+                    dataflow
+                        .register_retained_outputs(&node_id, node.retained_outputs.iter().cloned());
                     dataflow
                         .node_stderr_most_recent
                         .insert(node_id.clone(), node_stderr);

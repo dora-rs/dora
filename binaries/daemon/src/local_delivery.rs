@@ -503,9 +503,19 @@ pub(crate) async fn send_output_to_local_receivers(
     mut deferred: Option<&mut Vec<DeferredDelivery>>,
 ) -> Result<Option<Arc<DataMessage>>, eyre::ErrReport> {
     let timestamp = metadata.timestamp();
+    let data = data.map(Arc::new);
+    // Before looking at the receivers: the one this is kept for may be
+    // restarting right now. The payload is shared with the deliveries below.
+    if !dataflow.retained_outputs.is_empty()
+        && let Some(slot) = dataflow.retained_outputs.get_mut(output_id)
+    {
+        *slot = Some(crate::running_dataflow::RetainedMessage {
+            metadata: Arc::new(metadata.clone()),
+            data: data.clone(),
+        });
+    }
     let empty_set = BTreeSet::new();
     let local_receivers = dataflow.mappings.get(output_id).unwrap_or(&empty_set);
-    let data = data.map(Arc::new);
     let mut closed = Vec::new();
     // Clone the metadata into an `Arc` lazily, on the first actual delivery.
     // Fan-out clones are then O(1) atomic ref bumps instead of O(payload_size)

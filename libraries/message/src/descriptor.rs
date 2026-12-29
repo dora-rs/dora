@@ -1104,6 +1104,34 @@ pub struct Node {
     /// deserialize it into a strongly typed struct via `DoraNode::user_config_as::<T>()`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<NodeUserConfig>,
+
+    /// Outputs whose last message is kept for nodes that subscribe later.
+    ///
+    /// The daemon keeps the most recent message of each listed output and
+    /// delivers it to a consumer that is restarted after the message was sent.
+    /// Use it for values that are sent once or rarely, such as a calibration,
+    /// a map or a model configuration. Every entry must also be listed in
+    /// `outputs`.
+    ///
+    /// Retained outputs are always sent through the daemon, so do not list
+    /// high-rate or very large outputs here.
+    ///
+    /// ## Example
+    ///
+    /// ```yaml
+    /// nodes:
+    ///   - id: camera-node
+    ///     outputs:
+    ///       - image
+    ///       - calibration
+    ///     retained_outputs:
+    ///       - calibration
+    /// ```
+    // Appended last so existing fields keep their wire-format order.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    // An empty key is YAML `null`, which deserializes to an empty set.
+    #[schemars(with = "Option<BTreeSet<DataId>>")]
+    pub retained_outputs: BTreeSet<DataId>,
 }
 
 /// Arbitrary node-specific configuration declared under a node's `config:` key.
@@ -1514,6 +1542,7 @@ impl Node {
             operator: None,
             ros2: None,
             outputs: Default::default(),
+            retained_outputs: Default::default(),
             output_types: Default::default(),
             output_framing: Default::default(),
             inputs: Default::default(),
@@ -1585,6 +1614,14 @@ pub struct ResolvedNode {
         with = "option_node_user_config_yaml"
     )]
     pub config: Option<NodeUserConfig>,
+
+    /// Outputs whose last message the daemon keeps for consumers that subscribe
+    /// again, carried through from [`Node::retained_outputs`].
+    // Appended last so existing fields keep their wire-format order. It is here
+    // and not in `NodeRunConfig` because only the daemon needs it, and
+    // `NodeRunConfig` also travels to nodes in the positional postcard format.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retained_outputs: BTreeSet<DataId>,
 }
 
 #[allow(missing_docs)]
@@ -1605,13 +1642,15 @@ impl ResolvedNode {
             deploy: None,
             kind,
             config: None,
+            retained_outputs: BTreeSet::new(),
         }
     }
 
     /// The resolved node for `node`'s node-level keys — `id`, `name`,
-    /// `description`, `env`, `cpu_affinity`, `deploy`, `config` — around an
-    /// already resolved `kind`. `env` is carried as declared; merging the
-    /// dataflow-level `env` into it is the caller's job.
+    /// `description`, `env`, `cpu_affinity`, `deploy`, `config`,
+    /// `retained_outputs` — around an already resolved `kind`. `env` is carried
+    /// as declared; merging the dataflow-level `env` into it is the caller's
+    /// job.
     ///
     /// The kind-level keys are dropped: for a custom node
     /// [`CustomNode::from_node`] has already moved them out, and a runtime
@@ -1633,6 +1672,7 @@ impl ResolvedNode {
             deploy: node.deploy,
             kind,
             config: node.config,
+            retained_outputs: node.retained_outputs,
         }
     }
 
