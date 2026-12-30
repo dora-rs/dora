@@ -618,6 +618,26 @@ class SchemaTest(unittest.TestCase):
         }
         self.assertEqual(self.diff(new), [])
 
+    def test_tighter_numeric_bounds_break_nullable_integers(self):
+        field = {"type": ["integer", "null"], "minimum": 0, "maximum": 100}
+        old = flatten_schema(field)
+        new = flatten_schema({**field, "minimum": 1, "maximum": 99})
+        findings = diff_schema(old, new)
+        self.assertTrue(find(findings, "minimum"))
+        self.assertTrue(find(findings, "maximum"))
+        self.assertEqual(diff_schema(new, old), [])
+
+    def test_adding_a_bound_to_an_unbounded_number(self):
+        old = flatten_schema({"type": "number"})
+        new = flatten_schema({"type": "number", "maximum": 0})
+        self.assertTrue(find(diff_schema(old, new), "maximum"))
+        self.assertEqual(diff_schema(new, old), [])
+
+    def test_adding_a_bounded_type_is_compatible(self):
+        old = flatten_schema({"type": "string"})
+        new = flatten_schema({"type": ["string", "integer"], "minimum": 0})
+        self.assertEqual(diff_schema(old, new), [])
+
     def test_closing_additional_properties(self):
         new = {"$defs": {**self.BASE["$defs"]}}
         new["$defs"]["Node"] = {
