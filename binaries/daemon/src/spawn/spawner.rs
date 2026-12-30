@@ -66,6 +66,9 @@ const SEARCH_PATH_ENV: &[&str] = &["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"];
 /// covers every node it spawns.
 const DEPLOYMENT_ZENOH_ENV: &[&str] = &[
     ZENOH_CONFIG_PATH_ENV,
+    // Read by the ROS 2 Zenoh bridge (`rmw-zenoh` transport) to load a custom
+    // Zenoh session config (#4819).
+    "ZENOH_SESSION_CONFIG_URI",
     DORA_ZENOH_CONFIG_OVERLAY_ENV,
     DORA_ZENOH_OPEN_TIMEOUT_MS_ENV,
 ];
@@ -1462,6 +1465,40 @@ mod tests {
             env("MY_APP_SETTING").as_deref(),
             Some(OsStr::new("kept")),
             "ordinary descriptor env must still reach the node"
+        );
+    }
+
+    /// #4819: `ZENOH_SESSION_CONFIG_URI` is read by the ROS 2 Zenoh bridge
+    /// node to locate its Zenoh session config. A descriptor's `env:` must not
+    /// be able to override it, while a daemon-level value must still be
+    /// inherited by spawned nodes (not scrubbed).
+    #[test]
+    fn descriptor_env_cannot_override_zenoh_session_config_uri() {
+        assert!(
+            is_denied_env("ZENOH_SESSION_CONFIG_URI"),
+            "`ZENOH_SESSION_CONFIG_URI` must be denied from descriptor env"
+        );
+
+        let spawner = spawner_for(Some("tcp/127.0.0.1:7447"), false);
+        let forged: BTreeMap<String, EnvValue> = [(
+            "ZENOH_SESSION_CONFIG_URI".to_string(),
+            EnvValue::String("/tmp/forged-router.json5".into()),
+        )]
+        .into();
+
+        let command = spawner.compose_node_env(
+            Command::new("true"),
+            &node("ros2_bridge"),
+            &[Some(&forged)],
+            "DORA_NODE_CONFIG",
+            "real-config".into(),
+        );
+
+        assert_eq!(
+            env_of(&command, "ZENOH_SESSION_CONFIG_URI"),
+            None,
+            "descriptor env must not inject `ZENOH_SESSION_CONFIG_URI`, while \
+             leaving inheritance from the daemon environment intact"
         );
     }
 
