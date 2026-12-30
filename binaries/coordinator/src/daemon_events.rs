@@ -228,7 +228,6 @@ impl Coordinator {
         // Dataflows are marked Recovering on coordinator startup and should
         // be reclaimed by reconnecting daemons within 60 seconds.
         const RECOVERY_TIMEOUT_SECS: u64 = 60;
-        let now_ms = state::now_millis();
         match self.store.list_dataflows() {
             Ok(records) => {
                 // A launch context is only worth keeping while a daemon may
@@ -238,13 +237,24 @@ impl Coordinator {
                         .iter()
                         .any(|r| r.uuid == *uuid && r.status == StoreDataflowStatus::Recovering)
                 });
+                self.recovering_since.retain(|(uuid, generation), _| {
+                    records.iter().any(|r| {
+                        r.uuid == *uuid
+                            && r.generation == *generation
+                            && r.status == StoreDataflowStatus::Recovering
+                    })
+                });
                 for mut record in records {
                     if record.status == StoreDataflowStatus::Recovering {
-                        let age_ms = now_ms.saturating_sub(record.updated_at);
-                        if age_ms > RECOVERY_TIMEOUT_SECS * 1000 {
+                        let age = self
+                            .recovering_since
+                            .entry((record.uuid, record.generation))
+                            .or_insert_with(tokio::time::Instant::now)
+                            .elapsed();
+                        if age > Duration::from_secs(RECOVERY_TIMEOUT_SECS) {
                             tracing::warn!(
                                 uuid = %record.uuid,
-                                age_secs = age_ms / 1000,
+                                age_secs = age.as_secs(),
                                 "recovery timeout: Recovering -> Failed"
                             );
                             record.status = StoreDataflowStatus::Failed {
@@ -258,7 +268,7 @@ impl Coordinator {
                                 terminal: true,
                             };
                             record.generation += 1;
-                            record.updated_at = now_ms;
+                            record.updated_at = state::now_millis();
                             // Parked partial resent reports are for a dataflow
                             // the coordinator has now terminally given up on;
                             // nothing can settle it, so drop them rather than

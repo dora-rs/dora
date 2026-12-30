@@ -2251,6 +2251,7 @@ async fn applied_param_changes_are_acked_and_pruned_from_the_state_log() {
         running_dataflows: HashMap::from([(dataflow_id, df)]),
         pending_restarts: HashMap::new(),
         reclaimed_launches: HashMap::new(),
+        recovering_since: HashMap::new(),
         dataflow_results: IndexMap::new(),
         archived_dataflows: IndexMap::new(),
         daemon_connections,
@@ -2325,6 +2326,7 @@ async fn wait_for_spawn_after_a_failed_spawn_reports_the_failure() {
         running_dataflows: HashMap::from([(dataflow_id, df)]),
         pending_restarts: HashMap::new(),
         reclaimed_launches: HashMap::new(),
+        recovering_since: HashMap::new(),
         dataflow_results: IndexMap::new(),
         archived_dataflows: IndexMap::new(),
         daemon_connections: DaemonConnections::default(),
@@ -2388,6 +2390,7 @@ async fn wait_for_spawn_after_an_early_node_exit(
         running_dataflows: HashMap::from([(dataflow_id, df)]),
         pending_restarts: HashMap::new(),
         reclaimed_launches: HashMap::new(),
+        recovering_since: HashMap::new(),
         dataflow_results: IndexMap::new(),
         archived_dataflows: IndexMap::new(),
         daemon_connections: DaemonConnections::default(),
@@ -3348,6 +3351,7 @@ fn test_coordinator(
         running_dataflows,
         pending_restarts: HashMap::new(),
         reclaimed_launches: HashMap::new(),
+        recovering_since: HashMap::new(),
         dataflow_results: IndexMap::new(),
         archived_dataflows: IndexMap::new(),
         daemon_connections,
@@ -7289,6 +7293,7 @@ async fn auto_recovery_respawns_with_the_original_launch_context() {
         running_dataflows,
         pending_restarts: HashMap::new(),
         reclaimed_launches: HashMap::new(),
+        recovering_since: HashMap::new(),
         dataflow_results: IndexMap::new(),
         resent_finish_reports: HashMap::new(),
         archived_dataflows: IndexMap::new(),
@@ -7591,6 +7596,7 @@ async fn node_topology_changes_are_persisted() {
         running_dataflows,
         pending_restarts: HashMap::new(),
         reclaimed_launches: HashMap::new(),
+        recovering_since: HashMap::new(),
         dataflow_results: IndexMap::new(),
         resent_finish_reports: HashMap::new(),
         archived_dataflows: IndexMap::new(),
@@ -8595,6 +8601,120 @@ async fn finish_report_for_a_settled_dataflow_is_still_dropped() {
             "a settled dataflow must not gain a fresh result entry"
         );
     }
+}
+
+/// The recovery timeout measures elapsed time, not the distance between two
+/// wall-clock readings. A board without an RTC can step its clock forward by
+/// hours on the first NTP sync. A record stamped before the step then looks
+/// hours old, but its daemon must still get the full window to reconnect.
+#[tokio::test]
+async fn wall_clock_step_does_not_expire_a_recovering_dataflow() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let node_id: NodeId = "sender".to_string().into();
+    let mut coordinator = coordinator_with_store(store.clone());
+    let (daemon_id, _rx) = connected_test_daemon(&mut coordinator.daemon_connections, "machine");
+    let mut record = recovering_record(
+        dataflow_id,
+        BTreeMap::from([(node_id.clone(), daemon_id.clone())]),
+    );
+    // Stamped just before the clock stepped forward by an hour.
+    record.updated_at -= 3_600_000;
+    store.put_dataflow(&record).expect("seed recovering record");
+
+    coordinator.handle_heartbeat_interval().await.unwrap();
+    coordinator
+        .handle_daemon_status_report(
+            daemon_id,
+            vec![dora_message::daemon_to_coordinator::DataflowStatusEntry {
+                dataflow_id,
+                running_nodes: vec![node_id],
+            }],
+        )
+        .await
+        .expect("handle the status report");
+
+    assert_eq!(
+        store.get_dataflow(&dataflow_id).unwrap().unwrap().status,
+        StoreDataflowStatus::Running,
+        "the reconnected daemon must be able to reclaim its dataflow"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovering_dataflow_fails_once_the_recovery_timeout_has_elapsed() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    store
+        .put_dataflow(&recovering_record(dataflow_id, BTreeMap::new()))
+        .expect("seed recovering record");
+    let mut coordinator = coordinator_with_store(store.clone());
+
+    coordinator.handle_heartbeat_interval().await.unwrap();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    coordinator.handle_heartbeat_interval().await.unwrap();
+    assert_eq!(
+        store.get_dataflow(&dataflow_id).unwrap().unwrap().status,
+        StoreDataflowStatus::Recovering,
+        "the window is still open"
+    );
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    coordinator.handle_heartbeat_interval().await.unwrap();
+    let status = store.get_dataflow(&dataflow_id).unwrap().unwrap().status;
+    assert!(
+        matches!(status, StoreDataflowStatus::Failed { terminal: true, .. }),
+        "no daemon reconnected in time, got {status:?}"
+    );
+}
+
+/// A daemon can reconnect and drop again between two heartbeat ticks, so no
+/// tick ever sees the dataflow `Running`. The second outage must still get its
+/// own window instead of the rest of the first one.
+#[tokio::test(start_paused = true)]
+async fn second_outage_between_heartbeat_ticks_gets_a_full_recovery_window() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let node_id: NodeId = "sender".to_string().into();
+    let mut coordinator = coordinator_with_store(store.clone());
+    let (daemon_id, _rx) = connected_test_daemon(&mut coordinator.daemon_connections, "machine");
+    store
+        .put_dataflow(&recovering_record(
+            dataflow_id,
+            BTreeMap::from([(node_id.clone(), daemon_id.clone())]),
+        ))
+        .expect("seed recovering record");
+
+    coordinator.handle_heartbeat_interval().await.unwrap();
+    tokio::time::advance(Duration::from_secs(40)).await;
+    coordinator
+        .handle_daemon_status_report(
+            daemon_id.clone(),
+            vec![dora_message::daemon_to_coordinator::DataflowStatusEntry {
+                dataflow_id,
+                running_nodes: vec![node_id],
+            }],
+        )
+        .await
+        .expect("handle the status report");
+    assert!(coordinator.running_dataflows.contains_key(&dataflow_id));
+    let connection_id = coordinator
+        .daemon_connections
+        .connection_id_of(&daemon_id)
+        .expect("daemon is connected");
+    coordinator
+        .handle_daemon_exit(daemon_id, connection_id)
+        .await
+        .expect("handle the daemon exit");
+
+    coordinator.handle_heartbeat_interval().await.unwrap();
+    tokio::time::advance(Duration::from_secs(40)).await;
+    coordinator.handle_heartbeat_interval().await.unwrap();
+    assert_eq!(
+        store.get_dataflow(&dataflow_id).unwrap().unwrap().status,
+        StoreDataflowStatus::Recovering,
+        "only 40 s of the second outage have passed"
+    );
 }
 
 /// The first report for a dataflow the coordinator still holds as running goes

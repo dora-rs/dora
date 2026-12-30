@@ -356,6 +356,11 @@ pub(crate) struct Coordinator {
     /// orphan reclaim, restored when a daemon reconnects and re-reports them
     /// (see [`state::ReclaimedLaunches`]).
     pub(crate) reclaimed_launches: state::ReclaimedLaunches,
+    /// When the heartbeat tick first saw each `Recovering` record, for the
+    /// recovery timeout. The record's own `updated_at` is wall-clock time, so a
+    /// clock step (NTP sync) would change its age. Keyed by record generation
+    /// as well, so a dataflow that starts recovering again gets a new timer.
+    pub(crate) recovering_since: HashMap<(DataflowId, u64), tokio::time::Instant>,
     pub(crate) dataflow_results: IndexMap<DataflowId, BTreeMap<DaemonId, DataflowDaemonResult>>,
     /// Finish reports for a dataflow the orphan reclaim left `Recovering`: the
     /// results of daemons that finished before the reclaim (moved here by
@@ -485,6 +490,7 @@ async fn start_inner(
         running_dataflows: HashMap::new(),
         pending_restarts: HashMap::new(),
         reclaimed_launches: HashMap::new(),
+        recovering_since: HashMap::new(),
         dataflow_results: IndexMap::new(),
         resent_finish_reports: HashMap::new(),
         archived_dataflows: IndexMap::new(),
