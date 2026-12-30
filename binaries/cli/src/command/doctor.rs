@@ -377,18 +377,59 @@ fn format_limit_value(value: LimitValue) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn has_cap_ipc_lock(proc_status: &str) -> bool {
-    const CAP_IPC_LOCK_BIT: u32 = 14;
+fn has_cap_bit(proc_status: &str, prefix: &str, bit: u32) -> bool {
     for line in proc_status.lines() {
-        let Some(hex) = line.strip_prefix("CapEff:") else {
+        let Some(hex) = line.strip_prefix(prefix) else {
             continue;
         };
         let Ok(mask) = u64::from_str_radix(hex.trim(), 16) else {
             return false;
         };
-        return (mask & (1u64 << CAP_IPC_LOCK_BIT)) != 0;
+        return (mask & (1u64 << bit)) != 0;
     }
     false
+}
+
+#[cfg(target_os = "linux")]
+fn is_euid_root(proc_status: &str) -> bool {
+    for line in proc_status.lines() {
+        let Some(rest) = line.strip_prefix("Uid:") else {
+            continue;
+        };
+        // Uid: <real> <effective> <saved> <fs>
+        return rest.split_whitespace().nth(1) == Some("0");
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn is_initial_user_namespace(uid_map: &str) -> bool {
+    let mut lines = uid_map.lines().filter(|line| !line.trim().is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if lines.next().is_some() {
+        return false;
+    }
+    let parts: Vec<&str> = first.split_whitespace().collect();
+    parts == ["0", "0", "4294967295"]
+}
+
+/// Whether `CAP_IPC_LOCK` will actually bypass `RLIMIT_MEMLOCK` for child
+/// processes spawned from this shell (`dora run`).
+///
+/// The kernel checks `capable(CAP_IPC_LOCK)` against the initial user
+/// namespace, and file capabilities on `dora` (`CapEff` alone) are not
+/// inherited across `execve` by child nodes unless `CAP_IPC_LOCK` is in
+/// `CapAmb` or the process runs as root (`euid == 0` with `CapEff`).
+#[cfg(target_os = "linux")]
+fn child_nodes_inherit_cap_ipc_lock(proc_status: &str, uid_map: &str) -> bool {
+    const CAP_IPC_LOCK_BIT: u32 = 14;
+    if !is_initial_user_namespace(uid_map) {
+        return false;
+    }
+    has_cap_bit(proc_status, "CapAmb:", CAP_IPC_LOCK_BIT)
+        || (is_euid_root(proc_status) && has_cap_bit(proc_status, "CapEff:", CAP_IPC_LOCK_BIT))
 }
 
 #[cfg(target_os = "linux")]
@@ -426,12 +467,14 @@ fn evaluate_memlock_limits(limits: MemlockLimits) -> MemlockReport {
 /// effective in `/proc/self/status`, the kernel ignores `RLIMIT_MEMLOCK`.
 #[cfg(target_os = "linux")]
 fn check_memlock_limit(stdout: &mut termcolor::StandardStream) -> eyre::Result<()> {
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
-        && has_cap_ipc_lock(&status)
+    if let (Ok(status), Ok(uid_map)) = (
+        std::fs::read_to_string("/proc/self/status"),
+        std::fs::read_to_string("/proc/self/uid_map"),
+    ) && child_nodes_inherit_cap_ipc_lock(&status, &uid_map)
     {
         pass(
             stdout,
-            "Locked memory limit (this shell): CAP_IPC_LOCK is set (RLIMIT_MEMLOCK ignored)",
+            "Locked memory limit (this shell): CAP_IPC_LOCK is inherited (RLIMIT_MEMLOCK ignored)",
         )?;
         return Ok(());
     }
@@ -651,8 +694,8 @@ mod shm_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod memlock_tests {
     use super::{
-        LimitValue, MemlockLimits, MemlockReport, evaluate_memlock_limits, has_cap_ipc_lock,
-        parse_memlock_limits,
+        LimitValue, MemlockLimits, MemlockReport, child_nodes_inherit_cap_ipc_lock,
+        evaluate_memlock_limits, parse_memlock_limits,
     };
 
     const SAMPLE_LIMITS_FINITE: &str = "\
@@ -744,14 +787,25 @@ Max locked memory         unlimited            unlimited            bytes
     }
 
     #[test]
-    fn detects_cap_ipc_lock_in_proc_status() {
-        assert!(has_cap_ipc_lock("Name:\tdora\nCapEff:\t0000000000004000\n"));
-        assert!(!has_cap_ipc_lock(
-            "Name:\tdora\nCapEff:\t0000000000000000\n"
-        ));
-        assert!(!has_cap_ipc_lock(
-            "Name:\tdora\nCapEff:\t0000000000800000\n"
-        ));
+    fn cap_ipc_lock_requires_initial_user_ns_and_inheritance() {
+        let init_ns = "         0          0 4294967295\n";
+        let user_ns = "         0       1000          1\n";
+
+        // File capability on `dora` (non-root, no CapAmb) is not inherited by child nodes.
+        let file_cap_only =
+            "Uid:\t1000\t1000\t1000\t1000\nCapEff:\t0000000000004000\nCapAmb:\t0000000000000000\n";
+        assert!(!child_nodes_inherit_cap_ipc_lock(file_cap_only, init_ns));
+
+        // Ambient capability in initial user namespace is inherited.
+        let ambient =
+            "Uid:\t1000\t1000\t1000\t1000\nCapEff:\t0000000000004000\nCapAmb:\t0000000000004000\n";
+        assert!(child_nodes_inherit_cap_ipc_lock(ambient, init_ns));
+        assert!(!child_nodes_inherit_cap_ipc_lock(ambient, user_ns));
+
+        // Root with CapEff in initial user namespace is inherited; user-ns root is not.
+        let root_cap = "Uid:\t0\t0\t0\t0\nCapEff:\t0000000000004000\nCapAmb:\t0000000000000000\n";
+        assert!(child_nodes_inherit_cap_ipc_lock(root_cap, init_ns));
+        assert!(!child_nodes_inherit_cap_ipc_lock(root_cap, user_ns));
     }
 }
 
