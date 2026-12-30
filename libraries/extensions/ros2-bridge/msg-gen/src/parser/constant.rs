@@ -4,7 +4,7 @@ use nom::{
     bytes::complete::is_not,
     character::complete::{char, space0, space1},
     combinator::{eof, recognize},
-    multi::separated_list1,
+    multi::separated_list0,
 };
 
 use super::{error::RclMsgError, ident, literal, types};
@@ -55,7 +55,9 @@ pub fn constant_def(line: &str) -> Result<Constant> {
         space0,
         char('='),
         space0,
-        recognize(separated_list1(space1, is_not(" \t"))),
+        // A string constant can have no value, as in `string FOO=`. The other
+        // types reject the empty value in `validate_value`.
+        recognize(separated_list0(space1, is_not(" \t"))),
         space0,
         eof,
     )
@@ -118,6 +120,19 @@ mod test {
         assert_eq!(c.value, vec![" ".to_string()]);
         let c = constant_def(r#"string[2] XS=[" a", "b "]"#).unwrap();
         assert_eq!(c.value, vec![" a".to_string(), "b ".to_string()]);
+    }
+
+    #[test]
+    fn constant_without_value() {
+        for line in ["string FOO=", "string FOO = ", "wstring FOO="] {
+            let c = constant_def(line).unwrap();
+            assert_eq!(c.name, "FOO", "{line:?}");
+            assert_eq!(c.value, vec![String::new()], "{line:?}");
+        }
+        // Only a string can be empty.
+        for line in ["int32 FOO=", "float32 FOO=", "bool FOO=", "string[1] FOO="] {
+            assert!(constant_def(line).is_err(), "{line:?}");
+        }
     }
 
     #[test]
