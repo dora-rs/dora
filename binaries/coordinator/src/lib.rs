@@ -352,10 +352,14 @@ pub(crate) struct Coordinator {
     pub(crate) finished_builds: IndexMap<BuildId, CachedResult>,
     pub(crate) running_dataflows: HashMap<DataflowId, RunningDataflow>,
     pub(crate) pending_restarts: HashMap<DataflowId, PendingRestart>,
-    /// Launch contexts of dataflows removed from `running_dataflows` by an
-    /// orphan reclaim, restored when a daemon reconnects and re-reports them
-    /// (see [`state::ReclaimedLaunches`]).
+    /// Dataflows that may be `Recovering`, with the launch contexts of those
+    /// removed from `running_dataflows` by an orphan reclaim, restored when a
+    /// daemon reconnects and re-reports them (see [`state::ReclaimedLaunches`]).
     pub(crate) reclaimed_launches: state::ReclaimedLaunches,
+    /// Set when the startup recovery could not list the store, so dataflows an
+    /// earlier run left `Recovering` are missing from `reclaimed_launches`. The
+    /// recovery-timeout sweep then lists the store until one listing succeeds.
+    pub(crate) reclaimed_launches_incomplete: bool,
     pub(crate) dataflow_results: IndexMap<DataflowId, BTreeMap<DaemonId, DataflowDaemonResult>>,
     /// Finish reports for a dataflow the orphan reclaim left `Recovering`: the
     /// results of daemons that finished before the reclaim (moved here by
@@ -445,6 +449,8 @@ async fn start_inner(
 
     // Recover persisted state: mark any previously-running dataflows as failed
     // (full reconciliation with daemons is Phase 2 work).
+    let mut reclaimed_launches = HashMap::new();
+    let mut reclaimed_launches_incomplete = false;
     match store.list_dataflows() {
         Ok(records) => {
             for mut record in records {
@@ -469,6 +475,7 @@ async fn start_inner(
                         if let Err(e) = store.put_dataflow(&record) {
                             tracing::warn!("failed to update stale dataflow record: {e}");
                         }
+                        reclaimed_launches.insert(record.uuid, None);
                     }
                     StoreDataflowStatus::Succeeded | StoreDataflowStatus::Failed { .. } => {}
                 }
@@ -476,6 +483,7 @@ async fn start_inner(
         }
         Err(e) => {
             tracing::warn!("failed to read persisted dataflows on startup: {e}");
+            reclaimed_launches_incomplete = true;
         }
     }
 
@@ -484,7 +492,8 @@ async fn start_inner(
         finished_builds: IndexMap::new(),
         running_dataflows: HashMap::new(),
         pending_restarts: HashMap::new(),
-        reclaimed_launches: HashMap::new(),
+        reclaimed_launches,
+        reclaimed_launches_incomplete,
         dataflow_results: IndexMap::new(),
         resent_finish_reports: HashMap::new(),
         archived_dataflows: IndexMap::new(),

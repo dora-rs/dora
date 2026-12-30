@@ -350,9 +350,12 @@ fn test_running_dataflow(
 /// read error), delegating every other method to a backing
 /// [`InMemoryStore`]. Used to prove the ready-barrier release is still
 /// persisted when the status read fails (#3115). With `fail_param_list`
-/// set, `list_node_params` fails as well.
+/// set, `list_node_params` fails as well. [`FailingReadStore::listing_fails`]
+/// builds the opposite: `get_dataflow` works and `list_dataflows` fails.
 struct FailingReadStore {
     inner: InMemoryStore,
+    fail_get_dataflow: bool,
+    fail_list_dataflows: bool,
     fail_param_list: bool,
 }
 
@@ -360,7 +363,17 @@ impl FailingReadStore {
     fn new() -> Self {
         Self {
             inner: InMemoryStore::new(),
+            fail_get_dataflow: true,
+            fail_list_dataflows: false,
             fail_param_list: false,
+        }
+    }
+
+    fn listing_fails() -> Self {
+        Self {
+            fail_get_dataflow: false,
+            fail_list_dataflows: true,
+            ..Self::new()
         }
     }
 
@@ -373,8 +386,11 @@ impl FailingReadStore {
 }
 
 impl CoordinatorStore for FailingReadStore {
-    fn get_dataflow(&self, _uuid: &Uuid) -> Result<Option<dora_coordinator_store::DataflowRecord>> {
-        Err(eyre!("simulated transient store read error"))
+    fn get_dataflow(&self, uuid: &Uuid) -> Result<Option<dora_coordinator_store::DataflowRecord>> {
+        if self.fail_get_dataflow {
+            return Err(eyre!("simulated transient store read error"));
+        }
+        self.inner.get_dataflow(uuid)
     }
 
     fn register_daemon(&self, info: dora_coordinator_store::DaemonInfo) -> Result<()> {
@@ -396,6 +412,9 @@ impl CoordinatorStore for FailingReadStore {
         self.inner.put_dataflow(record)
     }
     fn list_dataflows(&self) -> Result<Vec<dora_coordinator_store::DataflowRecord>> {
+        if self.fail_list_dataflows {
+            return Err(eyre!("simulated store listing error"));
+        }
         self.inner.list_dataflows()
     }
     fn delete_dataflow(&self, uuid: &Uuid) -> Result<()> {
@@ -2251,6 +2270,7 @@ async fn applied_param_changes_are_acked_and_pruned_from_the_state_log() {
         running_dataflows: HashMap::from([(dataflow_id, df)]),
         pending_restarts: HashMap::new(),
         reclaimed_launches: HashMap::new(),
+        reclaimed_launches_incomplete: false,
         dataflow_results: IndexMap::new(),
         archived_dataflows: IndexMap::new(),
         daemon_connections,
@@ -2325,6 +2345,7 @@ async fn wait_for_spawn_after_a_failed_spawn_reports_the_failure() {
         running_dataflows: HashMap::from([(dataflow_id, df)]),
         pending_restarts: HashMap::new(),
         reclaimed_launches: HashMap::new(),
+        reclaimed_launches_incomplete: false,
         dataflow_results: IndexMap::new(),
         archived_dataflows: IndexMap::new(),
         daemon_connections: DaemonConnections::default(),
@@ -2388,6 +2409,7 @@ async fn wait_for_spawn_after_an_early_node_exit(
         running_dataflows: HashMap::from([(dataflow_id, df)]),
         pending_restarts: HashMap::new(),
         reclaimed_launches: HashMap::new(),
+        reclaimed_launches_incomplete: false,
         dataflow_results: IndexMap::new(),
         archived_dataflows: IndexMap::new(),
         daemon_connections: DaemonConnections::default(),
@@ -3348,6 +3370,7 @@ fn test_coordinator(
         running_dataflows,
         pending_restarts: HashMap::new(),
         reclaimed_launches: HashMap::new(),
+        reclaimed_launches_incomplete: false,
         dataflow_results: IndexMap::new(),
         archived_dataflows: IndexMap::new(),
         daemon_connections,
@@ -7289,6 +7312,7 @@ async fn auto_recovery_respawns_with_the_original_launch_context() {
         running_dataflows,
         pending_restarts: HashMap::new(),
         reclaimed_launches: HashMap::new(),
+        reclaimed_launches_incomplete: false,
         dataflow_results: IndexMap::new(),
         resent_finish_reports: HashMap::new(),
         archived_dataflows: IndexMap::new(),
@@ -7591,6 +7615,7 @@ async fn node_topology_changes_are_persisted() {
         running_dataflows,
         pending_restarts: HashMap::new(),
         reclaimed_launches: HashMap::new(),
+        reclaimed_launches_incomplete: false,
         dataflow_results: IndexMap::new(),
         resent_finish_reports: HashMap::new(),
         archived_dataflows: IndexMap::new(),
@@ -7886,6 +7911,80 @@ fn recovering_record_with_nodes(
         created_at: 0,
         updated_at: crate::state::now_millis(),
     }
+}
+
+/// The recovery-timeout sweep runs on every heartbeat tick, so it must not
+/// list the store: records stay until `dora clean`, and listing decoded every
+/// dataflow ever run. It reads only the dataflows that can be `Recovering`,
+/// and still fails a stale one terminally, here with a store whose listing
+/// fails outright.
+#[tokio::test]
+async fn recovery_sweep_reads_only_recovering_dataflows() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(FailingReadStore::listing_fails());
+    let stale = Uuid::new_v4();
+    let fresh = Uuid::new_v4();
+    let reconciled = Uuid::new_v4();
+    let mut record = recovering_record(stale, BTreeMap::new());
+    record.updated_at = crate::state::now_millis() - 61_000;
+    store.put_dataflow(&record).unwrap();
+    store
+        .put_dataflow(&recovering_record(fresh, BTreeMap::new()))
+        .unwrap();
+    let mut record = recovering_record(reconciled, BTreeMap::new());
+    record.status = StoreDataflowStatus::Running;
+    store.put_dataflow(&record).unwrap();
+
+    let mut coordinator = coordinator_with_store(store.clone());
+    coordinator.reclaimed_launches = HashMap::from([
+        (stale, None),
+        (fresh, Some(crate::state::LaunchContext::unknown())),
+        (reconciled, Some(crate::state::LaunchContext::unknown())),
+    ]);
+
+    coordinator.handle_heartbeat_interval().await.unwrap();
+
+    assert!(
+        matches!(
+            store.get_dataflow(&stale).unwrap().unwrap().status,
+            StoreDataflowStatus::Failed { terminal: true, .. }
+        ),
+        "a dataflow Recovering for over 60s must be failed terminally"
+    );
+    assert!(matches!(
+        store.get_dataflow(&fresh).unwrap().unwrap().status,
+        StoreDataflowStatus::Recovering
+    ));
+    assert_eq!(
+        coordinator
+            .reclaimed_launches
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![fresh],
+        "only the dataflow still Recovering stays watched"
+    );
+}
+
+/// If the startup recovery could not list the store, the sweep lists it until
+/// it can, so a dataflow an earlier run left `Recovering` still times out.
+#[tokio::test]
+async fn recovery_sweep_lists_the_store_once_after_a_failed_startup_listing() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let stale = Uuid::new_v4();
+    let mut record = recovering_record(stale, BTreeMap::new());
+    record.updated_at = crate::state::now_millis() - 61_000;
+    store.put_dataflow(&record).unwrap();
+
+    let mut coordinator = coordinator_with_store(store.clone());
+    coordinator.reclaimed_launches_incomplete = true;
+    coordinator.handle_heartbeat_interval().await.unwrap();
+
+    assert!(matches!(
+        store.get_dataflow(&stale).unwrap().unwrap().status,
+        StoreDataflowStatus::Failed { terminal: true, .. }
+    ));
+    assert!(!coordinator.reclaimed_launches_incomplete);
+    assert!(coordinator.reclaimed_launches.is_empty());
 }
 
 fn finish_result(

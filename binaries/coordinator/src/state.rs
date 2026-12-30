@@ -43,16 +43,21 @@ pub(crate) struct LaunchContext {
     pub write_events_to: Option<PathBuf>,
 }
 
-/// The [`LaunchContext`] of each dataflow that lost every daemon and was
-/// removed from `running_dataflows` by an orphan reclaim.
+/// Every dataflow that may be `Recovering` in the store, with the
+/// [`LaunchContext`] of those an orphan reclaim removed from
+/// `running_dataflows` (`None` for those the coordinator's startup recovery
+/// marked `Recovering`: a restart has lost their launch context).
 ///
-/// The persisted record does not carry it, so without this the entry that
-/// `reestablish_running_dataflow` rebuilds on reconnect would get
+/// The recovery-timeout sweep reads only these records, rather than listing
+/// every dataflow the store holds (records stay until `dora clean`) on every
+/// heartbeat tick, and drops each entry once its record is no longer
+/// `Recovering`.
+///
+/// The persisted record does not carry the launch context, so without this the
+/// entry that `reestablish_running_dataflow` rebuilds on reconnect would get
 /// [`LaunchContext::unknown`], and a later `dora restart` would relaunch with
-/// no build, a fresh session and no working directory. Kept in memory only:
-/// a coordinator restart still loses it. Entries whose dataflow is no longer
-/// `Recovering` are dropped by the recovery-timeout sweep.
-pub(crate) type ReclaimedLaunches = HashMap<DataflowId, LaunchContext>;
+/// no build, a fresh session and no working directory.
+pub(crate) type ReclaimedLaunches = HashMap<DataflowId, Option<LaunchContext>>;
 
 impl LaunchContext {
     /// For a dataflow whose launch context was not kept (one recovered from

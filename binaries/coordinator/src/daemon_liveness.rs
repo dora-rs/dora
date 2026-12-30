@@ -303,7 +303,7 @@ pub(crate) fn reestablish_running_dataflow(
         RunningDataflow::recovered(record, descriptor, nodes, daemon_id.clone(), reported_nodes);
     // Kept across an orphan reclaim, so `dora restart` still relaunches the
     // dataflow the way it was started. Absent after a coordinator restart.
-    if let Some(launch) = reclaimed_launches.remove(&record.uuid) {
+    if let Some(Some(launch)) = reclaimed_launches.remove(&record.uuid) {
         dataflow.launch = launch;
     }
     running_dataflows.insert(record.uuid, dataflow);
@@ -417,7 +417,7 @@ pub(crate) async fn begin_orphaned_dataflow_reclaim(
     let Some(mut df) = running_dataflows.remove(&uuid) else {
         return;
     };
-    reclaimed_launches.insert(uuid, df.launch.clone());
+    reclaimed_launches.insert(uuid, Some(df.launch.clone()));
     // Nothing is parked for a dataflow that is still running: re-establishing
     // it drained `resent_finish_reports` (`merge_resent_finish_reports`).
     if let Some(finished) = dataflow_results.shift_remove(&uuid) {
