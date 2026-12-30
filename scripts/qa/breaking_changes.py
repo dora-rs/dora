@@ -649,6 +649,8 @@ def flatten_schema(node, path: str = "#", out: dict | None = None) -> dict:
         if "type" in node:
             t = node["type"]
             entry["type"] = sorted(t) if isinstance(t, list) else [t]
+            if "integer" in entry["type"] or "number" in entry["type"]:
+                entry["bounds"] = (node.get("minimum"), node.get("maximum"))
         if isinstance(node.get("additionalProperties"), bool):
             entry["additionalProperties"] = node["additionalProperties"]
         unions = {}
@@ -711,6 +713,13 @@ def diff_schema(old: dict, new: dict) -> list[Finding]:
         for t in old_entry.get("type", []):
             if t not in new_entry.get("type", []):
                 findings.append(Finding(BREAK, f"{path}: no longer accepts type `{t}`"))
+        if "bounds" in old_entry and "bounds" in new_entry:
+            old_min, old_max = old_entry["bounds"]
+            new_min, new_max = new_entry["bounds"]
+            if new_min is not None and (old_min is None or new_min > old_min):
+                findings.append(Finding(BREAK, f"{path}: minimum is now {new_min}"))
+            if new_max is not None and (old_max is None or new_max < old_max):
+                findings.append(Finding(BREAK, f"{path}: maximum is now {new_max}"))
         for key, members in old_entry.get("unions", {}).items():
             now = new_entry.get("unions", {}).get(key, [])
             for member in members:
