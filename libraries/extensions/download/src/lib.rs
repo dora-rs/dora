@@ -197,7 +197,8 @@ fn filename_from_url(url: &reqwest::Url) -> Option<String> {
     )
 }
 
-/// Sanitize a candidate filename: strip path components to prevent traversal,
+/// Sanitize a candidate filename: strip path components (split on both `/`
+/// and `\`, on every platform) to prevent traversal,
 /// reject null bytes and overly long names, replace the characters Windows
 /// forbids in a file name with `_`, trim trailing dots/spaces, and
 /// reject Windows reserved device names. Returns `None` when nothing usable
@@ -215,7 +216,11 @@ fn filename_from_url(url: &reqwest::Url) -> Option<String> {
 /// named `NUL`/`CON`/… is acceptable: such names are exceedingly rare as real
 /// artifact filenames.
 fn sanitize_filename(name: &str) -> Option<String> {
-    let sanitized = Path::new(name)
+    // `Path` splits on `\` only on Windows, so a header carrying a Windows path
+    // (`C:\Users\file.bin`, which the header parser keeps verbatim) would keep
+    // its directories on Unix. Treat `\` as a separator everywhere, so every
+    // platform takes the same last component.
+    let sanitized = Path::new(&name.replace('\\', "/"))
         .file_name()
         .and_then(|n| n.to_str())
         .map(|s| s.to_string())?;
@@ -779,6 +784,25 @@ mod tests {
         assert_eq!(sanitize_filename("a\0b"), None);
         assert_eq!(sanitize_filename(&"a".repeat(256)), None);
         assert_eq!(sanitize_filename(&"a".repeat(255)), Some("a".repeat(255)));
+    }
+
+    #[test]
+    fn sanitize_strips_backslash_path_components_on_every_platform() {
+        // Servers that send an unescaped Windows path in `Content-Disposition`
+        // (kept verbatim by the header parser) must yield the same last
+        // component on every platform. `Path` treats `\` as a separator only
+        // on Windows, so on Unix this used to give `C_\Users\file.bin`.
+        assert_eq!(
+            sanitize_filename("C:\\Users\\file.bin"),
+            Some("file.bin".to_string())
+        );
+        assert_eq!(
+            sanitize_filename("dir\\sub/file.bin"),
+            Some("file.bin".to_string())
+        );
+        // The dotfile and `..` checks still see the real last component.
+        assert_eq!(sanitize_filename("..\\..\\.bashrc"), None);
+        assert_eq!(sanitize_filename("dir\\.."), None);
     }
 
     #[test]
