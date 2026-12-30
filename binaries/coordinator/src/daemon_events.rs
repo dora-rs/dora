@@ -227,52 +227,73 @@ impl Coordinator {
         // Recovery timeout: transition stale Recovering dataflows to Failed.
         // Dataflows are marked Recovering on coordinator startup and should
         // be reclaimed by reconnecting daemons within 60 seconds.
+        //
+        // Only the dataflows in `reclaimed_launches` can be `Recovering`, so
+        // read just their records: listing the whole store here decoded every
+        // dataflow ever run (records stay until `dora clean`) on every tick.
         const RECOVERY_TIMEOUT_SECS: u64 = 60;
         let now_ms = state::now_millis();
-        match self.store.list_dataflows() {
-            Ok(records) => {
-                // A launch context is only worth keeping while a daemon may
-                // still reclaim its dataflow.
-                self.reclaimed_launches.retain(|uuid, _| {
-                    records
-                        .iter()
-                        .any(|r| r.uuid == *uuid && r.status == StoreDataflowStatus::Recovering)
-                });
-                for mut record in records {
-                    if record.status == StoreDataflowStatus::Recovering {
-                        let age_ms = now_ms.saturating_sub(record.updated_at);
-                        if age_ms > RECOVERY_TIMEOUT_SECS * 1000 {
-                            tracing::warn!(
-                                uuid = %record.uuid,
-                                age_secs = age_ms / 1000,
-                                "recovery timeout: Recovering -> Failed"
-                            );
-                            record.status = StoreDataflowStatus::Failed {
-                                error: format!(
-                                    "recovery timeout ({RECOVERY_TIMEOUT_SECS}s): \
-                                             no daemon reconnected"
-                                ),
-                                // Coordinator gave up waiting for daemon reconnect;
-                                // mark terminal so a daemon that eventually returns
-                                // doesn't promote this back to Running via reconcile.
-                                terminal: true,
-                            };
-                            record.generation += 1;
-                            record.updated_at = now_ms;
-                            // Parked partial resent reports are for a dataflow
-                            // the coordinator has now terminally given up on;
-                            // nothing can settle it, so drop them rather than
-                            // let them accumulate.
-                            self.resent_finish_reports.remove(&record.uuid);
-                            if let Err(e) = self.store.put_dataflow(&record) {
-                                tracing::warn!("failed to mark dataflow as Failed: {e}");
-                            }
+        let store = self.store.as_ref();
+        if self.reclaimed_launches_incomplete {
+            match store.list_dataflows() {
+                Ok(records) => {
+                    for record in records {
+                        if record.status == StoreDataflowStatus::Recovering {
+                            self.reclaimed_launches.entry(record.uuid).or_insert(None);
                         }
                     }
+                    self.reclaimed_launches_incomplete = false;
+                }
+                Err(e) => tracing::warn!("failed to list dataflows for recovery check: {e}"),
+            }
+        }
+        let resent_finish_reports = &mut self.resent_finish_reports;
+        // An entry is kept only while a daemon may still reclaim its dataflow.
+        self.reclaimed_launches.retain(|uuid, _| {
+            let mut record = match store.get_dataflow(uuid) {
+                Ok(Some(record)) if record.status == StoreDataflowStatus::Recovering => record,
+                // Reconciled by a reconnecting daemon, settled, or cleaned.
+                Ok(_) => return false,
+                Err(e) => {
+                    tracing::warn!(%uuid, "failed to read dataflow for recovery check: {e}");
+                    return true;
+                }
+            };
+            let age_ms = now_ms.saturating_sub(record.updated_at);
+            if age_ms <= RECOVERY_TIMEOUT_SECS * 1000 {
+                return true;
+            }
+            tracing::warn!(
+                uuid = %record.uuid,
+                age_secs = age_ms / 1000,
+                "recovery timeout: Recovering -> Failed"
+            );
+            record.status = StoreDataflowStatus::Failed {
+                error: format!(
+                    "recovery timeout ({RECOVERY_TIMEOUT_SECS}s): \
+                             no daemon reconnected"
+                ),
+                // Coordinator gave up waiting for daemon reconnect;
+                // mark terminal so a daemon that eventually returns
+                // doesn't promote this back to Running via reconcile.
+                terminal: true,
+            };
+            record.generation += 1;
+            record.updated_at = now_ms;
+            // Parked partial resent reports are for a dataflow
+            // the coordinator has now terminally given up on;
+            // nothing can settle it, so drop them rather than
+            // let them accumulate.
+            resent_finish_reports.remove(&record.uuid);
+            match store.put_dataflow(&record) {
+                Ok(()) => false,
+                Err(e) => {
+                    // Still `Recovering` in the store: retry on the next tick.
+                    tracing::warn!("failed to mark dataflow as Failed: {e}");
+                    true
                 }
             }
-            Err(e) => tracing::warn!("failed to list dataflows for recovery check: {e}"),
-        }
+        });
         Ok(())
     }
 
