@@ -27,11 +27,24 @@ echo "Installing dora $tag ($target) to $DEST"
 # dir). `dora record`/`dora replay` look for `dora-record-node` and
 # `dora-replay-node` next to the `dora` executable first.
 mkdir -p "$DEST"
-curl -fsSL "$archive" | tar -xz -C "$DEST" --strip-components 1 \
+tmp=$(mktemp -d "$DEST/.install-XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+curl -fsSL "$archive" | tar -xz -C "$tmp" --strip-components 1 \
   "dora-cli-$target/dora" \
   "dora-cli-$target/dora-record-node" \
   "dora-cli-$target/dora-replay-node"
-chmod 755 "$DEST/dora" "$DEST/dora-record-node" "$DEST/dora-replay-node"
+chmod 755 "$tmp/dora" "$tmp/dora-record-node" "$tmp/dora-replay-node"
+
+# Check that the new binary runs here before it replaces an installed one. The
+# glibc version comes from the `ubuntu-22.04` runners that release.yml builds on.
+if ! "$tmp/dora" --version >/dev/null; then
+  echo "dora $tag can't run on this system (see the error above), so it was not installed." >&2
+  echo "On Linux, it needs glibc 2.34 or newer, as in Ubuntu 22.04 or Debian 12." >&2
+  echo "The Python package also runs on older systems: uv tool install dora-rs-cli" >&2
+  exit 1
+fi
+mv -f "$tmp/dora" "$tmp/dora-record-node" "$tmp/dora-replay-node" "$DEST"
 
 # Add to PATH if not already there
 add_to_rc() {

@@ -31,6 +31,10 @@ curl --proto '=https' --tlsv1.2 -LsSf \
   https://github.com/dora-rs/dora/releases/latest/download/dora-cli-installer.sh | sh
 ```
 
+The Linux binaries need glibc 2.34 or newer, as in Ubuntu 22.04 or Debian 12. On
+older systems and on Alpine, install the CLI from PyPI instead, for example with
+`uv tool install dora-rs-cli`.
+
 **Windows:**
 
 ```powershell
