@@ -40,6 +40,9 @@ pub fn parse_message_string(
     let mut members = vec![];
     let mut constants = vec![];
 
+    // `rosidl_adapter` does this too, so tabs separate tokens like spaces do.
+    let message_string = message_string.replace('\t', " ");
+
     for line in message_string.lines() {
         let line = strip_comment(line);
         let line = line.trim();
@@ -60,9 +63,8 @@ pub fn parse_message_string(
         // is a constant iff the first character after that name (skipping
         // spaces) is `=`.
         //
-        // rest is None when the line has no space (e.g. tab-separated or
-        // single-token); that is never a constant, so it falls through to
-        // `member_def` rather than panicking.
+        // rest is None for a single-token line; that is never a constant, so it
+        // falls through to `member_def` rather than panicking.
         let is_constant = rest.is_some_and(|r| {
             r.trim_start()
                 .trim_start_matches(|c: char| !c.is_whitespace() && c != '=')
@@ -193,6 +195,32 @@ mod test {
         let msg = parse_message_string("pkg", "Msg", "int8\tfoo")?;
         assert_eq!(msg.members.len(), 1);
         assert_eq!(msg.members[0].name, "foo");
+        Ok(())
+    }
+
+    #[test]
+    fn tab_separated_constants() -> Result<()> {
+        for line in [
+            "string\tFOO=a b",
+            "string\tFOO = a b",
+            "string\t\tFOO\t=\ta b\t# comment",
+            "string FOO=a\tb",
+        ] {
+            let msg = parse_message_string("pkg", "Msg", line)?;
+            assert!(msg.members.is_empty(), "{line:?}");
+            assert_eq!(msg.constants.len(), 1, "{line:?}");
+            assert_eq!(msg.constants[0].name, "FOO", "{line:?}");
+            assert_eq!(msg.constants[0].value, vec!["a b"], "{line:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tab_separated_default_containing_eq_is_a_member() -> Result<()> {
+        let msg = parse_message_string("pkg", "Msg", "string\turl\t\"a=b\"")?;
+        assert!(msg.constants.is_empty());
+        assert_eq!(msg.members[0].name, "url");
+        assert_eq!(msg.members[0].default, Some(vec!["a=b".to_string()]));
         Ok(())
     }
 
