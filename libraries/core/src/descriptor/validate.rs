@@ -3381,6 +3381,38 @@ nodes:
         assert!(guide.contains("https://www.ros.org/reps/rep-2016.html"));
     }
 
+    /// The docs showed a `FROM_HOST: {__dora_env: HOST_VAR}` form that the
+    /// parser rejects.
+    #[test]
+    fn documented_host_env_examples_parse() {
+        for relative in [
+            "docs/yaml-spec.md",
+            "docs/cli.md",
+            "guide/src/concepts/dataflow-yaml.md",
+            "guide/src/operations/cli.md",
+        ] {
+            let Some(doc) = repo_fixture(relative) else {
+                continue; // packaged crate: the docs are not shipped
+            };
+            let doc = doc.replace("\r\n", "\n");
+            let example = doc
+                .split("```yaml\n")
+                .skip(1)
+                .filter_map(|rest| rest.split("```").next())
+                .find(|yaml| yaml.contains("HOST_VAR"))
+                .unwrap_or_else(|| panic!("{relative} has no host env example"));
+            // An `env:`-only snippet is a valid dataflow once it has `nodes`.
+            let yaml = if example.starts_with("env:") {
+                format!("nodes: []\n{example}")
+            } else {
+                example.to_owned()
+            };
+            if let Err(err) = serde_yaml::from_str::<Descriptor>(&yaml) {
+                panic!("{relative}: documented env example does not parse: {err}");
+            }
+        }
+    }
+
     #[test]
     fn wiring_rejects_nonexistent_source_node() {
         let yaml = r#"

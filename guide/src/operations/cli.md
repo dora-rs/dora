@@ -165,8 +165,7 @@ nodes:
     # --- Environment ---
     env:
       MY_VAR: "value"
-      FROM_ENV:
-        __dora_env: HOST_VAR     # read from host environment
+      FROM_ENV: "${HOST_VAR:-default}"   # read from the environment of the `dora` CLI
     args: "--verbose"             # command-line arguments
 
     # --- Fault tolerance ---

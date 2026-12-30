@@ -232,8 +232,7 @@ env:
   DEBUG: true               # boolean
   PORT: 8080                # integer
   RATE: 1.5                 # float
-  FROM_HOST:
-    __dora_env: HOST_VAR   # read from host environment at runtime
+  FROM_HOST: "${HOST_VAR:-default}"   # read from the environment of the `dora` CLI
 ```
 
 Environment variables apply to both `build` commands and node execution. Values support `$VAR` expansion syntax.
