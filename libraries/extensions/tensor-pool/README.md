@@ -23,6 +23,21 @@ wire protocol — carries the normal 1.0 stability promise. This does not.
 Use it if the throughput matters more to you than the stability, and pin your
 dora version if you do.
 
+## Platform support
+
+GPU pools require the NVIDIA CUDA runtime (`libcudart`) and CUDA IPC. The Python
+helpers in `python/dora_tensor_pool/cuda.py` load `libcudart.so`,
+`libcudart.dylib` or `cudart64_12.dll` and call `cudaIpcGetMemHandle` /
+`cudaIpcOpenMemHandle`, and the embedded helper module in
+`python/src/transport.rs` links `libcudart.so`. The GPU paths have no automated
+coverage (see above).
+
+AMD ROCm/HIP is not supported. Those same lookups find no CUDA runtime on a
+ROCm/HIP-only host, so GPU pools fail when the library is loaded. CPU pools use
+the plain shared-memory path and do not need CUDA, so they are the portable
+fallback on such hosts. Supporting HIP IPC would need its own implementation
+and a ROCm CI runner.
+
 ## Building with it
 
 Off by default, so a standard build neither compiles nor exposes it.
