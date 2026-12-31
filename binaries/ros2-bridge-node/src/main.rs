@@ -1531,20 +1531,29 @@ fn publish_zenoh_status(
     server: &ZenohActionServer,
     goals: &GoalSlots<String, ZenohServerGoal>,
 ) -> eyre::Result<()> {
-    let status = ros2_client::action_msgs::GoalStatusArray {
+    let status = zenoh_status_array(goals);
+    futures::executor::block_on(server.status.publish(&serialize_cdr(&status)?))?;
+    Ok(())
+}
+
+/// The `GoalStatusArray` to publish on `_action/status` for `goals`.
+///
+/// Each entry carries the goal's acceptance stamp, the same one the
+/// `SendGoal` response and cancel replies report, so a client reading the
+/// status topic (or building a cancel-by-time request from it) sees when the
+/// goal was really accepted.
+fn zenoh_status_array(
+    goals: &GoalSlots<String, ZenohServerGoal>,
+) -> ros2_client::action_msgs::GoalStatusArray {
+    ros2_client::action_msgs::GoalStatusArray {
         status_list: goals
             .iter()
             .map(|(_, goal)| ros2_client::action_msgs::GoalStatus {
-                goal_info: ros2_client::action::GoalInfo {
-                    goal_id: goal.id,
-                    stamp: ros2_client::builtin_interfaces::Time::ZERO,
-                },
+                goal_info: goal.goal_info(),
                 status: goal.status,
             })
             .collect(),
-    };
-    futures::executor::block_on(server.status.publish(&serialize_cdr(&status)?))?;
-    Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3494,6 +3503,7 @@ mod zenoh_accept_goal_tests {
     use super::ros2_client::action::{GoalId, GoalStatusEnum};
     use super::{
         GoalSlots, MAX_CONCURRENT_GOALS, PendingGoals, ZenohServerGoal, zenoh_accept_goal,
+        zenoh_status_array,
     };
     use std::time::Instant;
 
@@ -3517,6 +3527,27 @@ mod zenoh_accept_goal_tests {
             )
             .unwrap();
         key
+    }
+
+    /// The status topic must report each goal's acceptance stamp, as the
+    /// `SendGoal` response and cancel replies do, not the Unix epoch.
+    #[test]
+    fn the_status_array_carries_each_goals_acceptance_stamp() {
+        use super::ros2_client::builtin_interfaces::Time;
+        let mut goals = GoalSlots::new(MAX_CONCURRENT_GOALS);
+        let id = GoalId::new_random();
+        let stamp = Time::from_nanos(1_700_000_000_123_456_789);
+        goals
+            .insert(id.uuid.to_string(), ZenohServerGoal::executing(id, stamp))
+            .unwrap();
+
+        let status = zenoh_status_array(&goals);
+
+        assert_eq!(status.status_list.len(), 1);
+        let entry = &status.status_list[0];
+        assert_eq!(entry.goal_info.goal_id, id);
+        assert_eq!(entry.goal_info.stamp, stamp);
+        assert!(matches!(entry.status, GoalStatusEnum::Executing));
     }
 
     #[test]
