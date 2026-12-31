@@ -139,6 +139,10 @@ ExecStart=/usr/local/bin/dora daemon --rt
 User=dora
 Group=dora
 
+# Working directory, created by systemd. The daemon writes its logs to `out/` there
+StateDirectory=dora
+WorkingDirectory=/var/lib/dora
+
 # CPU affinity: pin to cores 2-3
 CPUAffinity=2 3
 
@@ -160,6 +164,11 @@ RestartSec=1
 WantedBy=multi-user.target
 ```
 
+To start a dataflow on the same machine, run `dora start` as the `dora` user too,
+in a folder that this user can write to. The CLI and the daemon both write to
+`out/` next to the dataflow file. If they run as different users, the nodes fail
+with `could not create dataflow_dir`.
+
 ## Container Deployment (Docker / Kubernetes)
 
 ### Docker
@@ -169,9 +178,18 @@ docker run \
   --cap-add SYS_NICE \
   --cap-add IPC_LOCK \
   --ulimit memlock=-1:-1 \
+  --ulimit rtprio=99 \
+  --shm-size=1g \
   --cpuset-cpus="2,3" \
   dora-image dora daemon --rt
 ```
+
+- `--shm-size`: each node needs about 10 MB in `/dev/shm`. Docker's default of
+  64 MB fits seven nodes. With more, nodes can fail with
+  `Unable to create POSIX shm segment`.
+- `--ulimit rtprio=99`: needed if dora does not run as root in the container,
+  because added capabilities only apply to root. That user also needs a working
+  directory it can write to.
 
 ### Kubernetes
 
@@ -187,12 +205,27 @@ spec:
           cpu: "2"
           memory: "4Gi"
         requests:
-          cpu: "2"     # Guaranteed QoS (no CPU throttling)
+          cpu: "2"     # Same as the limits: Guaranteed QoS
           memory: "4Gi"
       securityContext:
         capabilities:
           add: ["SYS_NICE", "IPC_LOCK"]
+      volumeMounts:
+        - name: shm
+          mountPath: /dev/shm
+  volumes:
+    - name: shm        # Counts towards the memory limit
+      emptyDir:
+        medium: Memory
+        sizeLimit: 1Gi
 ```
+
+- Run the container as root, because added capabilities only apply to root.
+- Without the `shm` volume, `/dev/shm` usually has only 64 MB here too.
+- By default, Kubernetes enforces the CPU limit by throttling, even with
+  Guaranteed QoS. To get two cores of its own without throttling, the pod needs
+  a node whose kubelet uses the `static`
+  [CPU manager policy](https://kubernetes.io/docs/tasks/administer-cluster/cpu-management-policies/).
 
 ## Tokio Runtime Tuning
 
