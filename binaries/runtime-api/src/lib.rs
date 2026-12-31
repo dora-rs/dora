@@ -18,7 +18,7 @@ use dora_message::node_config::{
     NodeConfigV2 as NodeConfig, RuntimeConfigV2 as RuntimeConfig,
     RuntimeConfigV2Parts as RuntimeConfigParts,
 };
-use dora_node_api::{DoraNode, Event, StopCause};
+use dora_node_api::{DoraArray, DoraNode, Event, Metadata, StopCause};
 use eyre::{Context, Result, bail};
 use futures::{Stream, StreamExt};
 use futures_concurrency::stream::Merge;
@@ -336,6 +336,7 @@ async fn run(
                         &mut send,
                         &mut events,
                         &mut pending,
+                        &mut operator_inputs,
                         &mut operator_channels,
                     )
                     .await
@@ -343,63 +344,21 @@ async fn run(
                     result.wrap_err("failed to send node output")?;
                 }
             },
-            RuntimeEvent::Event(Event::Stop(cause)) => {
-                forward_stop(&mut operator_channels, &cause).await;
-            }
-            RuntimeEvent::Event(Event::Reload {
-                operator_id: Some(operator_id),
-            }) => {
-                let Some(operator_channel) = operator_channels.get(&operator_id) else {
-                    tracing::warn!("received Reload event for unknown operator `{operator_id}`");
-                    continue;
-                };
-                let _ = operator_channel
-                    .send_async(Event::Reload {
-                        operator_id: Some(operator_id),
-                    })
-                    .await;
-            }
-            RuntimeEvent::Event(Event::Reload { operator_id: None }) => {
-                tracing::warn!("Reloading runtime nodes is not supported");
-            }
-            RuntimeEvent::Event(Event::Input { id, metadata, data }) => {
-                let Some((operator_id, input_id)) = split_operator_input(&id) else {
-                    tracing::warn!("received non-operator input {id}");
-                    continue;
-                };
-                let Some(operator_channel) = operator_channels.get(&operator_id) else {
-                    tracing::warn!("received input {id} for unknown operator");
-                    continue;
-                };
-
-                if let Err(err) = operator_channel
-                    .send_async(Event::Input {
-                        id: input_id,
-                        metadata,
-                        data,
-                    })
-                    .await
-                    .wrap_err_with(|| {
-                        // `id` is the full `operator/input` DataId; use it (and the
-                        // still-owned `operator_id`) here so `input_id` can be moved
-                        // into the event above without a per-message clone.
-                        format!("failed to send input `{id}` to operator `{operator_id}`")
-                    })
+            RuntimeEvent::Event(event) => {
+                match forward_to_operator(event, &mut operator_inputs, &mut operator_channels).await
                 {
-                    tracing::warn!("{err}");
+                    None => {}
+                    Some(Event::Stop(cause)) => {
+                        forward_stop(&mut operator_channels, &cause).await;
+                    }
+                    Some(Event::Reload { operator_id: None }) => {
+                        tracing::warn!("Reloading runtime nodes is not supported");
+                    }
+                    Some(Event::Error(err)) => eyre::bail!("received error event: {err}"),
+                    Some(other) => {
+                        tracing::warn!("received unknown event `{other:?}`");
+                    }
                 }
-            }
-            RuntimeEvent::Event(Event::InputClosed { id }) => {
-                forward_input_state_change(id, false, &mut operator_inputs, &mut operator_channels)
-                    .await;
-            }
-            RuntimeEvent::Event(Event::InputRecovered { id }) => {
-                forward_input_state_change(id, true, &mut operator_inputs, &mut operator_channels)
-                    .await;
-            }
-            RuntimeEvent::Event(Event::Error(err)) => eyre::bail!("received error event: {err}"),
-            RuntimeEvent::Event(other) => {
-                tracing::warn!("received unknown event `{other:?}`");
             }
         }
     }
@@ -407,6 +366,79 @@ async fn run(
     mem::drop(events);
 
     Ok(())
+}
+
+/// Forward a daemon event that is addressed to one operator (an input, an
+/// input closing or recovering, or a reload of that operator) to it.
+///
+/// Returns any other event, for the caller to handle. Both the main loop and
+/// [`forward_pending_operator_events`] route through this, so an event reaches
+/// its operator the same way whether or not a send was in flight.
+async fn forward_to_operator(
+    event: Event,
+    operator_inputs: &mut HashMap<OperatorId, OperatorInputs>,
+    operator_channels: &mut HashMap<OperatorId, flume::Sender<Event>>,
+) -> Option<Event> {
+    match event {
+        Event::Input { id, metadata, data } => {
+            forward_input(operator_channels, id, metadata, data).await;
+        }
+        Event::InputClosed { id } => {
+            forward_input_state_change(id, false, operator_inputs, operator_channels).await;
+        }
+        Event::InputRecovered { id } => {
+            forward_input_state_change(id, true, operator_inputs, operator_channels).await;
+        }
+        Event::Reload {
+            operator_id: Some(operator_id),
+        } => {
+            let Some(operator_channel) = operator_channels.get(&operator_id) else {
+                tracing::warn!("received Reload event for unknown operator `{operator_id}`");
+                return None;
+            };
+            let _ = operator_channel
+                .send_async(Event::Reload {
+                    operator_id: Some(operator_id),
+                })
+                .await;
+        }
+        other => return Some(other),
+    }
+    None
+}
+
+/// Forward the daemon input `id` (an `operator/input` id) to its operator.
+async fn forward_input(
+    operator_channels: &HashMap<OperatorId, flume::Sender<Event>>,
+    id: DataId,
+    metadata: Metadata,
+    data: DoraArray,
+) {
+    let Some((operator_id, input_id)) = split_operator_input(&id) else {
+        tracing::warn!("received non-operator input {id}");
+        return;
+    };
+    let Some(operator_channel) = operator_channels.get(&operator_id) else {
+        tracing::warn!("received input {id} for unknown operator");
+        return;
+    };
+
+    if let Err(err) = operator_channel
+        .send_async(Event::Input {
+            id: input_id,
+            metadata,
+            data,
+        })
+        .await
+        .wrap_err_with(|| {
+            // `id` is the full `operator/input` DataId; use it (and the
+            // still-owned `operator_id`) here so `input_id` can be moved
+            // into the event above without a per-message clone.
+            format!("failed to send input `{id}` to operator `{operator_id}`")
+        })
+    {
+        tracing::warn!("{err}");
+    }
 }
 
 /// An operator's declared inputs, each mapped to whether it is open.
@@ -501,7 +533,9 @@ async fn forward_stop(
 /// and could not let its operators start winding down — until the send
 /// returned. This keeps consuming the stream: `Stop` is forwarded to the
 /// operators immediately, everything else is buffered for the caller to handle,
-/// in order, once the send completes.
+/// in order, once the send completes. Inputs buffered before the `Stop` are
+/// forwarded just ahead of it, since forwarding `Stop` closes the channels
+/// they would otherwise be handed to.
 ///
 /// This does **not** rescue a send that never returns: the node still owes the
 /// daemon an exit and will be force-killed at the grace period. Bailing out of a
@@ -513,6 +547,7 @@ async fn await_send_watching_for_stop<S, T>(
     send: &mut tokio::task::JoinHandle<T>,
     events: &mut S,
     pending: &mut VecDeque<RuntimeEvent>,
+    operator_inputs: &mut HashMap<OperatorId, OperatorInputs>,
     operator_channels: &mut HashMap<OperatorId, flume::Sender<Event>>,
 ) -> Result<T, tokio::task::JoinError>
 where
@@ -536,6 +571,19 @@ where
             event = events.next(), if watching => {
                 match event {
                     Some(RuntimeEvent::Event(Event::Stop(cause))) => {
+                        // Operator events buffered above arrived before this
+                        // `Stop`. Forwarding it closes the operator channels,
+                        // after which the caller would find no channel for
+                        // them and drop them, so hand them over first. Without
+                        // a send in flight, the same stream delivers them
+                        // before `Stop`.
+                        //
+                        // This can only hold `Stop` up as long as the
+                        // `send_async` of `Stop` itself could: both go to the
+                        // same operator channels, which each operator's
+                        // `InputBuffer` drains whatever the operator is doing.
+                        forward_pending_operator_events(pending, operator_inputs, operator_channels)
+                            .await;
                         forward_stop(operator_channels, &cause).await;
                         stop_seen = true;
                     }
@@ -545,6 +593,27 @@ where
                 }
             }
         }
+    }
+}
+
+/// Forward the daemon events in `pending` that are addressed to an operator
+/// (see [`forward_to_operator`]), in order, as the main loop would, and keep
+/// every other event in `pending` for the main loop.
+async fn forward_pending_operator_events(
+    pending: &mut VecDeque<RuntimeEvent>,
+    operator_inputs: &mut HashMap<OperatorId, OperatorInputs>,
+    operator_channels: &mut HashMap<OperatorId, flume::Sender<Event>>,
+) {
+    for event in mem::take(pending) {
+        let rest = match event {
+            RuntimeEvent::Event(event) => {
+                forward_to_operator(event, operator_inputs, operator_channels)
+                    .await
+                    .map(RuntimeEvent::Event)
+            }
+            operator_event => Some(operator_event),
+        };
+        pending.extend(rest);
     }
 }
 
@@ -702,10 +771,15 @@ mod stop_responsiveness_tests {
         let mut pending = VecDeque::new();
         let (mut channels, _rx) = operator_channel();
 
-        let joined =
-            await_send_watching_for_stop(&mut send, &mut events, &mut pending, &mut channels)
-                .await
-                .expect("joined");
+        let joined = await_send_watching_for_stop(
+            &mut send,
+            &mut events,
+            &mut pending,
+            &mut HashMap::new(),
+            &mut channels,
+        )
+        .await
+        .expect("joined");
 
         assert_eq!(joined, 42);
         assert!(pending.is_empty());
@@ -740,7 +814,13 @@ mod stop_responsiveness_tests {
 
         let joined = tokio::time::timeout(
             Duration::from_secs(5),
-            await_send_watching_for_stop(&mut send, &mut events, &mut pending, &mut channels),
+            await_send_watching_for_stop(
+                &mut send,
+                &mut events,
+                &mut pending,
+                &mut HashMap::new(),
+                &mut channels,
+            ),
         )
         .await
         .expect("must not hang")
@@ -755,6 +835,99 @@ mod stop_responsiveness_tests {
         assert!(
             channels.is_empty(),
             "forwarding Stop closes the operator channels"
+        );
+    }
+
+    fn input_event(id: &str) -> RuntimeEvent {
+        RuntimeEvent::Event(Event::Input {
+            id: DataId::from(id.to_owned()),
+            metadata: Metadata::new(dora_core::uhlc::HLC::default().new_timestamp()),
+            data: DoraArray::from(arrow::array::new_empty_array(
+                &arrow::datatypes::DataType::Null,
+            )),
+        })
+    }
+
+    /// Events for an operator (an input, an input state change, a reload) that
+    /// arrive before `Stop` while a send is in flight still reach it, in order
+    /// and ahead of the `Stop`. Forwarding `Stop` closes the operator
+    /// channels, so an event left buffered for the main loop found no channel
+    /// there and was dropped. (Events for the main loop itself stay buffered;
+    /// see `stop_reaches_the_operator_while_a_send_is_in_flight`.)
+    #[tokio::test]
+    async fn an_input_buffered_before_stop_reaches_the_operator_first() {
+        let (unblock_tx, unblock_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut send = tokio::spawn(async move {
+            let _ = unblock_rx.await;
+        });
+        let mut events = stream::iter(vec![
+            input_event("op/x"),
+            RuntimeEvent::Event(Event::Reload {
+                operator_id: Some(OperatorId::from("op".to_owned())),
+            }),
+            RuntimeEvent::Event(Event::InputClosed {
+                id: DataId::from("op/y".to_owned()),
+            }),
+            RuntimeEvent::Event(Event::Stop(StopCause::Manual)),
+        ]);
+        let mut pending = VecDeque::new();
+        let (mut channels, rx) = operator_channel();
+        let mut inputs = HashMap::from([(
+            OperatorId::from("op".to_owned()),
+            OperatorInputs::from([
+                (DataId::from("x".to_owned()), true),
+                (DataId::from("y".to_owned()), true),
+            ]),
+        )]);
+
+        // Release the send once `Stop` has been forwarded.
+        let watcher = tokio::spawn(async move {
+            let mut received = Vec::new();
+            while let Ok(event) = rx.recv_async().await {
+                let stop = matches!(event, Event::Stop(_));
+                received.push(event);
+                if stop {
+                    break;
+                }
+            }
+            let _ = unblock_tx.send(());
+            received
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            await_send_watching_for_stop(
+                &mut send,
+                &mut events,
+                &mut pending,
+                &mut inputs,
+                &mut channels,
+            ),
+        )
+        .await
+        .expect("must not hang")
+        .expect("joined");
+
+        let received = watcher.await.expect("watcher");
+        assert!(
+            matches!(
+                received.as_slice(),
+                [
+                    Event::Input { id: x, .. },
+                    Event::Reload { operator_id: Some(_) },
+                    Event::InputClosed { id: y },
+                    Event::Stop(_),
+                ] if x.as_str() == "x" && y.as_str() == "y"
+            ),
+            "expected the input events in order before Stop, got {received:?}"
+        );
+        assert!(
+            !inputs[&OperatorId::from("op".to_owned())][&DataId::from("y".to_owned())],
+            "the closed input is tracked as closed"
+        );
+        assert!(
+            pending.is_empty(),
+            "every buffered event was for the operator"
         );
     }
 
@@ -779,9 +952,15 @@ mod stop_responsiveness_tests {
             let _ = unblock_tx.send(());
         });
 
-        await_send_watching_for_stop(&mut send, &mut events, &mut pending, &mut channels)
-            .await
-            .expect("joined");
+        await_send_watching_for_stop(
+            &mut send,
+            &mut events,
+            &mut pending,
+            &mut HashMap::new(),
+            &mut channels,
+        )
+        .await
+        .expect("joined");
 
         assert!(
             pending.len() <= 4,
