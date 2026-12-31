@@ -197,7 +197,8 @@ fn filename_from_url(url: &reqwest::Url) -> Option<String> {
     )
 }
 
-/// Sanitize a candidate filename: strip path components to prevent traversal,
+/// Sanitize a candidate filename: strip path components (split on both `/`
+/// and `\`, on every platform) to prevent traversal,
 /// reject null bytes and overly long names, replace the characters Windows
 /// forbids in a file name with `_`, trim trailing dots/spaces, and
 /// reject Windows reserved device names. Returns `None` when nothing usable
@@ -215,11 +216,20 @@ fn filename_from_url(url: &reqwest::Url) -> Option<String> {
 /// named `NUL`/`CON`/… is acceptable: such names are exceedingly rare as real
 /// artifact filenames.
 fn sanitize_filename(name: &str) -> Option<String> {
-    let sanitized = Path::new(name)
+    // `Path` splits on `\` only on Windows, so a header carrying a Windows path
+    // (`C:\Users\file.bin`, which the header parser keeps verbatim) would keep
+    // its directories on Unix. Treat `\` as a separator everywhere, so every
+    // platform takes the same last component. This also matters on Windows:
+    // `Path` splits a verbatim path (`\\?\...`) on `\` only, so its last
+    // component could carry `/`-separated `..` segments that the final
+    // `target_dir.join` would resolve outside the target directory.
+    let sanitized = Path::new(&name.replace('\\', "/"))
         .file_name()
         .and_then(|n| n.to_str())
         .map(|s| s.to_string())?;
-    if sanitized.contains('\0') || sanitized.len() > 255 {
+    // The name is joined onto the target directory, so it must be a single
+    // component whatever `Path`'s prefix parsing did: refuse any separator.
+    if sanitized.contains(['/', '\\', '\0']) || sanitized.len() > 255 {
         return None;
     }
     // Windows refuses `< > : " | ? *` and control characters in a file name
@@ -779,6 +789,33 @@ mod tests {
         assert_eq!(sanitize_filename("a\0b"), None);
         assert_eq!(sanitize_filename(&"a".repeat(256)), None);
         assert_eq!(sanitize_filename(&"a".repeat(255)), Some("a".repeat(255)));
+    }
+
+    #[test]
+    fn sanitize_strips_backslash_path_components_on_every_platform() {
+        // Servers that send an unescaped Windows path in `Content-Disposition`
+        // (kept verbatim by the header parser) must yield the same last
+        // component on every platform. `Path` treats `\` as a separator only
+        // on Windows, so on Unix this used to give `C_\Users\file.bin`.
+        assert_eq!(
+            sanitize_filename("C:\\Users\\file.bin"),
+            Some("file.bin".to_string())
+        );
+        assert_eq!(
+            sanitize_filename("dir\\sub/file.bin"),
+            Some("file.bin".to_string())
+        );
+        // The dotfile and `..` checks still see the real last component.
+        assert_eq!(sanitize_filename("..\\..\\.bashrc"), None);
+        assert_eq!(sanitize_filename("dir\\.."), None);
+        // A Windows verbatim path splits on `\` only, so before the `\` -> `/`
+        // replacement its last component on Windows was `a/../../evil.dll`.
+        // Only the Windows test jobs exercise that parse; on every platform
+        // the name must come out as the single component `evil.dll`.
+        assert_eq!(
+            sanitize_filename("\\\\?\\C:\\x\\a/../../evil.dll"),
+            Some("evil.dll".to_string())
+        );
     }
 
     #[test]
