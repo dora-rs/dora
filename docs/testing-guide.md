@@ -246,7 +246,7 @@ Two workflows split by cadence (#1716), plus one gated on a path:
 |-----|--------|-----------|
 | **smoke-suite** | ubuntu-latest | Full `tests/example-smoke.rs` (52 tests, all Python examples) |
 | **test-cross-platform** | macOS + Windows | Same steps as PR `test`, on the non-Linux matrix |
-| **examples** | ubuntu/macOS/windows | Rust, Rust Git, Multiple Daemons, C, C++, C++ Arrow, CMake |
+| **examples** | ubuntu/macOS/windows | Rust, Rust Git, Multiple Daemons, C, C++, C++ Arrow, CMake; also `example-tests` and `cpp-operator-cxx-bridge`, which use what the examples built |
 | **cli-tests** | ubuntu/macOS/windows | `dora new` template projects, Python dynamic node, queue latency, error-event |
 | **bench-example** | ubuntu/macOS/windows | `cargo run --example benchmark --release` |
 | **cross-check** | matrix (8 targets) | compile-only across x86_64/aarch64 linux-gnu + musl + pc-windows-gnu + apple-darwin |

@@ -223,26 +223,17 @@ Topics covered: health check, list/stop/destroy requests, invalid JSON/params, c
 
 ## CI Pipeline
 
-CI runs on push/PR to `main`. See `.github/workflows/ci.yml`.
-
-```
-fmt  ──────────────┐
-clippy ────────────┤ (all run in parallel)
-test ──────────────┤
-typos ─────────────┘
-                   │
-              e2e (depends on test)
-```
+CI runs on push/PR to `main`. See `.github/workflows/ci.yml`. All jobs run in parallel. `test` and `e2e` skip PRs and run in the merge queue instead.
 
 | Job | Runner | What runs |
 |-----|--------|-----------|
 | **fmt** | ubuntu-latest | `cargo fmt --all -- --check` |
 | **clippy** | ubuntu-latest | `cargo clippy --all ... -- -D warnings` |
 | **test** | ubuntu-latest | `cargo test --all ...` (excl. Python + dora-examples) |
-| **e2e** | ubuntu-latest | example-tests, fault-tolerance, smoke tests, WS E2E |
+| **e2e** | ubuntu-latest | WS E2E, fault tolerance, node lifecycle and other multi-process tests |
 | **typos** | ubuntu-latest | `crate-ci/typos@master` |
 
-The `e2e` job only runs after `test` passes. All other jobs run in parallel.
+The daily `.github/workflows/nightly.yml` adds the examples, the full smoke suite and the integration tests in `tests/example-tests.rs`. It doesn't block PRs.
 
 ## Writing New Tests
 

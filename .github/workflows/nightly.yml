@@ -1602,6 +1602,12 @@ jobs:
       - name: Rust Dataflow example
         timeout-minutes: 30
         run: cargo run --example rust-dataflow
+      # The next step and the C++ operator bridge test below live in
+      # `dora-examples`, which every bulk `cargo test --all` excludes, so they
+      # need an explicit invocation. This one runs the nodes built above.
+      - name: Node I/O tests
+        timeout-minutes: 15
+        run: cargo test -p dora-examples --test example-tests
       - name: Rust Git Dataflow example
         timeout-minutes: 30
         run: cargo run --example rust-dataflow-git
@@ -1623,6 +1629,10 @@ jobs:
       - name: C++ Dataflow example
         timeout-minutes: 15
         run: cargo run --example cxx-dataflow
+      # Loads the operator library that the C++ Dataflow example just built.
+      - name: C++ operator bridge test
+        timeout-minutes: 15
+        run: cargo test -p dora-examples --test cpp-operator-cxx-bridge -- --ignored
       # Service/Action parity for the C++ binding (#2686). Placed before the
       # Arrow install because it uses byte payloads and needs no Arrow C++.
       - name: C++ Service and Action example

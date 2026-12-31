@@ -1704,6 +1704,7 @@ job_examples() {
   # (scoped to $CLI_ROOT/bin/dora via pgrep) can't see -> leaked procs.
 
   timeout -k 30s 600s cargo run --example rust-dataflow
+  timeout -k 30s 600s cargo test -p dora-examples --test example-tests || return 1
   timeout -k 30s 600s cargo run --example rust-dataflow-git
   timeout -k 30s 600s cargo run --example multiple-daemons
 
@@ -1716,6 +1717,7 @@ job_examples() {
       # C / C++ examples need a working C/C++ toolchain reachable by cargo.
       timeout -k 30s 600s cargo run --example c-dataflow
       timeout -k 30s 600s cargo run --example cxx-dataflow
+      timeout -k 30s 600s cargo test -p dora-examples --test cpp-operator-cxx-bridge -- --ignored || return 1
 
       # Arrow C++ library: detect via pkg-config or brew. Skip if neither.
       if command -v pkg-config > /dev/null 2>&1 && pkg-config --exists arrow 2>/dev/null; then
