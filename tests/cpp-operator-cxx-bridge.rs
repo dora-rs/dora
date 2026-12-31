@@ -4,10 +4,14 @@
 //! calls `dora_on_event` with a malformed Arrow FFI array, and verifies the
 //! C++ callback was invoked and returned cleanly.
 //!
-//! The test is **skipped** (not failed) when the shared library is absent so
-//! it does not break CI configurations that omit the C++ toolchain.  It is
-//! intended to run as part of the nightly / full build after
-//! `cargo run --example cxx-dataflow` has produced the artifacts.
+//! The library is built by the `cxx-dataflow` example, which needs a C++
+//! toolchain, so the test is `#[ignore]`d by default. The nightly `examples`
+//! job runs it right after that example. To run it by hand:
+//!
+//! ```text
+//! cargo run --example cxx-dataflow
+//! cargo test --test cpp-operator-cxx-bridge -- --ignored
+//! ```
 //!
 //! What is verified
 //! ----------------
@@ -48,12 +52,9 @@ fn noop_send_output() -> SendOutput {
 }
 
 #[test]
+#[ignore = "needs the library built by `cargo run --example cxx-dataflow`"]
 fn cxx_bridge_dispatches_input_parse_error() {
     let lib_path = shared_lib_path();
-    if !lib_path.exists() {
-        eprintln!("SKIP: {lib_path:?} not found — run `cargo run --example cxx-dataflow` first");
-        return;
-    }
 
     // SAFETY: trusted shared library produced by the cxx-dataflow example build.
     let lib = unsafe { libloading::Library::new(&lib_path) }
