@@ -527,7 +527,8 @@ impl ControlRequest {
             Some(metadata) => Some(serde_json::from_value(metadata)?),
             None => None,
         };
-        let mut request: Self = serde_json::from_value(value)?;
+        let mut request: Self =
+            crate::descriptor::without_env_expansion(|| serde_json::from_value(value))?;
         match &mut request {
             Self::Build { dataflow, .. } | Self::Start { dataflow, .. } => {
                 for (id, fallback) in fallbacks {
@@ -726,6 +727,71 @@ mod path_fallback_tests {
                 assert_eq!(d.nodes[0].env.as_ref().unwrap()["Y"], expanded);
             }
         }
+    }
+
+    /// A `$VAR` that a client puts on the wire itself is not resolved against
+    /// the coordinator's environment, nor against the daemon's on the next hop,
+    /// and `$$` is still a literal `$` (#4824). `PATH` is set in every process.
+    #[test]
+    fn env_references_on_the_wire_are_not_expanded() {
+        let wire_env = serde_json::json!({
+            "SET": "${PATH}",
+            "BARE": "$PATH",
+            "UNSET": "${DORA_TEST_WIRE_SURELY_UNSET}",
+            "DEFAULT": "${DORA_TEST_WIRE_SURELY_UNSET:-x}",
+            "ESCAPED": "p$$ss",
+            "PORT": "8080",
+        });
+        let decoded_env = BTreeMap::from(
+            [
+                ("SET", EnvValue::String("${PATH}".into())),
+                ("BARE", EnvValue::String("$PATH".into())),
+                (
+                    "UNSET",
+                    EnvValue::String("${DORA_TEST_WIRE_SURELY_UNSET}".into()),
+                ),
+                (
+                    "DEFAULT",
+                    EnvValue::String("${DORA_TEST_WIRE_SURELY_UNSET:-x}".into()),
+                ),
+                ("ESCAPED", EnvValue::String("p$ss".into())),
+                ("PORT", EnvValue::Integer(8080)),
+            ]
+            .map(|(key, value)| (key.to_owned(), value)),
+        );
+        for request in requests() {
+            let mut wire = request.to_wire_value().unwrap();
+            let payload = wire.as_object_mut().unwrap().values_mut().next().unwrap();
+            payload["dataflow"]["env"] = wire_env.clone();
+            payload["dataflow"]["nodes"][0]["env"] = wire_env.clone();
+            let (ControlRequest::Build { dataflow, .. } | ControlRequest::Start { dataflow, .. }) =
+                ControlRequest::from_wire_value(wire).unwrap()
+            else {
+                unreachable!()
+            };
+            let forwarded: Descriptor =
+                serde_json::from_str(&serde_json::to_string(&dataflow).unwrap()).unwrap();
+            for d in [&dataflow, &forwarded] {
+                assert_eq!(d.env.as_ref().unwrap(), &decoded_env);
+                assert_eq!(d.nodes[0].env.as_ref().unwrap(), &decoded_env);
+            }
+        }
+        // `dora node add` and `dora node replace` send a single node.
+        for kind in ["AddNode", "ReplaceNode"] {
+            let wire = serde_json::json!({kind: {
+                "dataflow_id": Uuid::nil(),
+                "node": {"id": "worker", "path": "worker", "env": wire_env.clone()},
+            }});
+            let (ControlRequest::AddNode { node, .. } | ControlRequest::ReplaceNode { node, .. }) =
+                ControlRequest::from_wire_value(wire).unwrap()
+            else {
+                unreachable!()
+            };
+            assert_eq!(node.env.as_ref().unwrap(), &decoded_env);
+        }
+        // Only the control request decode is affected, not later ones.
+        let expanded: EnvValue = serde_json::from_str("\"${PATH}\"").unwrap();
+        assert_eq!(expanded.to_string(), std::env::var("PATH").unwrap());
     }
 
     #[test]

@@ -9247,6 +9247,50 @@ async fn dataflow_info_leaves_out_path_fallback() {
     );
 }
 
+/// `Info` must not hand the coordinator's environment to a client that put a
+/// `${VAR}` reference on the wire (#4824). `PATH` is set in every process.
+#[tokio::test]
+async fn dataflow_info_does_not_expand_env_references() {
+    let start = dora_message::cli_to_coordinator::ControlRequest::from_wire_value(
+        serde_json::json!({"Start": {
+            "session_id": Uuid::nil(),
+            "dataflow": {"nodes": [{
+                "id": "sender",
+                "path": "./sender",
+                "env": {"LEAK": "${PATH}"},
+            }]},
+            "uv": false,
+        }}),
+    )
+    .expect("valid start request");
+    let dora_message::cli_to_coordinator::ControlRequest::Start { dataflow, .. } = start else {
+        panic!("expected a Start request");
+    };
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let daemon_id = DaemonId::new(Some("m1".to_string()));
+    let mut df = test_running_dataflow(dataflow_id, daemon_id, "sender".to_string().into());
+    df.descriptor = dataflow;
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        DaemonConnections::default(),
+        Arc::new(InMemoryStore::new()),
+    );
+
+    let (reply_sender, reply) = tokio::sync::oneshot::channel();
+    coordinator
+        .handle_control_event(ControlEvent::IncomingRequest {
+            request: Box::new(dora_message::cli_to_coordinator::ControlRequest::Info {
+                dataflow_uuid: dataflow_id,
+            }),
+            reply_sender,
+        })
+        .await
+        .unwrap();
+    let reply = serde_json::to_string(&reply.await.unwrap().unwrap()).unwrap();
+    // The reply is decoded by the CLI, which undoes the `$$` escape.
+    assert!(reply.contains(r#""LEAK":"$${PATH}""#), "{reply}");
+}
+
 #[tokio::test]
 async fn dataflow_info_leaves_out_user_config() {
     let dataflow_id = DataflowId::from(Uuid::new_v4());

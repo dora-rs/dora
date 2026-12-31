@@ -4,6 +4,7 @@
 
 ### Upgrade notes
 
+- **The coordinator no longer expands `$VAR` in the `env:` values of a control request** ([#4824](https://github.com/dora-rs/dora/issues/4824)). A client that sent `${VAR}` straight to `/api/control` got the coordinator's own value for it, and could read it back with an `Info` request. The reference now reaches the node as literal text, and `$$` is still a literal `$`. Dataflows started with the `dora` CLI are unchanged, since the CLI expands `env:` before it sends them. Another client has to expand its own references.
 - **ROS 2 `.msg`/`.srv`/`.action` files are read the way rosidl reads them: a `#` always starts a comment** ([#4431](https://github.com/dora-rs/dora/issues/4431), [#4432](https://github.com/dora-rs/dora/issues/4432)). In 1.2.0, a `#` inside a quoted `string`/`wstring` default or constant was kept. rosidl cuts every line at the first `#`, so rclcpp and rclpy got a different default from the same file. A string default or constant is also unquoted the way rosidl does it: outer quotes are removed only when the value both starts and ends with one. A file that relied on a quoted `#` now gets the truncated default rclcpp/rclpy see (`string greeting "a#b"` defaults to `"a`), or a parse error for a string array, the same as with colcon.
 
 ## v1.2.0 (2026-12-03)
