@@ -2090,7 +2090,8 @@ pub enum GitRepoRev {
 // and `"1e3"` stay strings instead of reaching the node as `1.1`, `7` and
 // `1000`.
 //
-// The expansion happens on every decode, and the descriptor is decoded
+// The expansion happens on every decode except the coordinator's decode of a
+// control request (`without_env_expansion`), and the descriptor is decoded
 // once per hop (CLI -> coordinator -> daemon -> node, the coordinator's
 // persisted store, the CLI's hub session file, and any future one). So a
 // string is serialized with each `$` written as `$$`, which the next decode
@@ -2185,6 +2186,22 @@ fn unescape_json_env_map(env: &mut serde_json::Value) {
 
 thread_local! {
     static MODULE_DIR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static EXPAND_ENV: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Run `decode` with `env:` strings only unescaped (`$$` to `$`), never
+/// expanded: the coordinator must not resolve a client's `$VAR` against its
+/// own environment (#4824). Not even `$MODULE_DIR`, which the CLI resolves
+/// when it expands modules.
+pub(crate) fn without_env_expansion<T>(decode: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXPAND_ENV.set(self.0);
+        }
+    }
+    let _restore = Restore(EXPAND_ENV.replace(false));
+    decode()
 }
 
 /// Decode a module from the original YAML, resolving `$MODULE_DIR` in its
@@ -2208,6 +2225,9 @@ pub fn deserialize_module_yaml<'de, T: Deserialize<'de>>(
 
 fn expand_env_value<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
     let raw = String::deserialize(de)?;
+    if !EXPAND_ENV.get() {
+        return Ok(raw.replace("$$", "$"));
+    }
     MODULE_DIR.with_borrow(|dir| {
         shellexpand::env_with_context(&raw, |name| {
             if name == "MODULE_DIR"
