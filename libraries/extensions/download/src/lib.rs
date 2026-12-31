@@ -219,12 +219,17 @@ fn sanitize_filename(name: &str) -> Option<String> {
     // `Path` splits on `\` only on Windows, so a header carrying a Windows path
     // (`C:\Users\file.bin`, which the header parser keeps verbatim) would keep
     // its directories on Unix. Treat `\` as a separator everywhere, so every
-    // platform takes the same last component.
+    // platform takes the same last component. This also matters on Windows:
+    // `Path` splits a verbatim path (`\\?\...`) on `\` only, so its last
+    // component could carry `/`-separated `..` segments that the final
+    // `target_dir.join` would resolve outside the target directory.
     let sanitized = Path::new(&name.replace('\\', "/"))
         .file_name()
         .and_then(|n| n.to_str())
         .map(|s| s.to_string())?;
-    if sanitized.contains('\0') || sanitized.len() > 255 {
+    // The name is joined onto the target directory, so it must be a single
+    // component whatever `Path`'s prefix parsing did: refuse any separator.
+    if sanitized.contains(['/', '\\', '\0']) || sanitized.len() > 255 {
         return None;
     }
     // Windows refuses `< > : " | ? *` and control characters in a file name
@@ -803,6 +808,14 @@ mod tests {
         // The dotfile and `..` checks still see the real last component.
         assert_eq!(sanitize_filename("..\\..\\.bashrc"), None);
         assert_eq!(sanitize_filename("dir\\.."), None);
+        // A Windows verbatim path splits on `\` only, so before the `\` -> `/`
+        // replacement its last component on Windows was `a/../../evil.dll`.
+        // Only the Windows test jobs exercise that parse; on every platform
+        // the name must come out as the single component `evil.dll`.
+        assert_eq!(
+            sanitize_filename("\\\\?\\C:\\x\\a/../../evil.dll"),
+            Some("evil.dll".to_string())
+        );
     }
 
     #[test]
