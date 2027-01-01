@@ -35,18 +35,14 @@ dora-message = { workspace = true }
 dora-operator-api-python = { workspace = true }
 dora-runtime-python = { workspace = true }
 dora-cli = { workspace = true, features = ["python"] }
-chrono = { version = "0.4", features = ["serde"] }
 pyo3.workspace = true
 eyre = { workspace = true }
-serde_json = { workspace = true }
 serde_yaml = { workspace = true }
-flume = { workspace = true }
 arrow = { workspace = true, features = ["pyarrow"] }
 pythonize = { workspace = true }
 futures = { workspace = true }
 futures-timer = "3.0.4"
 dora-ros2-bridge-python = { workspace = true }
-dora-download = { workspace = true }
 dora-tensor-pool-python = { workspace = true, optional = true }
 shared_memory_extended = "0.13.0"
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"] }
