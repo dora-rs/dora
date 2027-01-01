@@ -129,6 +129,202 @@ async fn send_heartbeat_with_timeout_tolerates_a_full_channel() {
     );
 }
 
+// Enqueue guard (#4825): a command routed to a daemon whose bounded command
+// channel is full (the daemon stopped draining its WebSocket) must fail within
+// a bounded time instead of blocking the single-threaded coordinator event
+// loop, which would stop the heartbeat watchdog from ever disconnecting it.
+type PendingReplies = Arc<tokio::sync::Mutex<HashMap<Uuid, tokio::sync::oneshot::Sender<String>>>>;
+
+fn wedged_daemon_connection() -> (
+    crate::state::DaemonConnection,
+    PendingReplies,
+    tokio::sync::mpsc::Receiver<String>,
+) {
+    let (tx, rx_never_drained) = tokio::sync::mpsc::channel::<String>(1);
+    tx.try_send("prefill".to_string()).unwrap();
+    let pending_replies = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let connection =
+        crate::state::DaemonConnection::new(tx, pending_replies.clone(), BTreeMap::new());
+    (connection, pending_replies, rx_never_drained)
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn send_and_receive_to_a_full_channel_fails_without_leaking_a_pending_reply() {
+    let (connection, pending_replies, _rx_never_drained) = wedged_daemon_connection();
+
+    let result = timeout(
+        TokioDuration::from_secs(600),
+        connection.send_and_receive(b"{}"),
+    )
+    .await
+    .expect("enqueue to a wedged daemon must be bounded");
+
+    assert!(result.is_err(), "enqueue to a full channel must fail");
+    assert!(
+        pending_replies.lock().await.is_empty(),
+        "pending reply leaked after the enqueue timed out"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn send_request_to_a_full_channel_fails_without_leaking_a_pending_reply() {
+    let (connection, pending_replies, _rx_never_drained) = wedged_daemon_connection();
+
+    let result = timeout(
+        TokioDuration::from_secs(600),
+        connection.send_request(b"{}"),
+    )
+    .await
+    .expect("enqueue to a wedged daemon must be bounded");
+
+    assert!(result.is_err(), "enqueue to a full channel must fail");
+    assert!(
+        pending_replies.lock().await.is_empty(),
+        "pending reply leaked after the enqueue timed out"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn send_to_a_full_channel_fails() {
+    let (connection, _pending_replies, _rx_never_drained) = wedged_daemon_connection();
+
+    let result = timeout(TokioDuration::from_secs(600), connection.send(b"{}"))
+        .await
+        .expect("enqueue to a wedged daemon must be bounded");
+
+    assert!(result.is_err(), "enqueue to a full channel must fail");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn send_request_dropped_while_waiting_on_a_full_channel_leaks_no_pending_reply() {
+    let (connection, pending_replies, _rx_never_drained) = wedged_daemon_connection();
+
+    // Give up (drop the future) long before the enqueue deadline.
+    let result = timeout(
+        TokioDuration::from_millis(100),
+        connection.send_request(b"{}"),
+    )
+    .await;
+
+    assert!(result.is_err(), "precondition: still waiting for a slot");
+    assert!(
+        pending_replies.lock().await.is_empty(),
+        "pending reply leaked after the request was cancelled mid-enqueue"
+    );
+}
+
+// A command that timed out on a full channel is lost while the daemon still
+// looks connected. Even if the channel drains right after, the next heartbeat
+// tick must disconnect the daemon so the reconnect replays what it missed.
+// The timeout happens on a clone, like a spawned param replay's.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_timed_out_command_disconnects_the_daemon_even_after_the_channel_drains() {
+    let (mut connection, _pending_replies, mut rx) = wedged_daemon_connection();
+
+    let clone = connection.clone();
+    assert!(
+        clone.send(b"{}").await.is_err(),
+        "precondition: enqueue timed out"
+    );
+    rx.recv().await.expect("the channel drains");
+
+    let (_id, disconnect) = send_heartbeat_with_timeout(
+        DaemonId::new(Some("recovered".to_string())),
+        &mut connection,
+        HLC::default().new_timestamp(),
+    )
+    .await;
+    assert!(
+        disconnect,
+        "a lost command must disconnect the daemon on the next heartbeat tick"
+    );
+}
+
+// Once a command timed out, the daemon is disconnected on the next heartbeat
+// tick anyway, so further commands to it must not each hold the event loop for
+// another full enqueue wait.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn commands_after_a_timed_out_one_fail_without_waiting() {
+    let (connection, pending_replies, _rx_never_drained) = wedged_daemon_connection();
+
+    assert!(
+        connection.send(b"{}").await.is_err(),
+        "precondition: enqueue timed out"
+    );
+
+    let started = tokio::time::Instant::now();
+    assert!(connection.send(b"{}").await.is_err());
+    assert!(connection.send_request(b"{}").await.is_err());
+    assert_eq!(
+        started.elapsed(),
+        TokioDuration::ZERO,
+        "a flagged daemon's full channel must fail at once"
+    );
+    assert!(pending_replies.lock().await.is_empty());
+}
+
+// Event-loop view of #4825: a command routed to a wedged daemon fails instead
+// of blocking the coordinator, so a healthy daemon is still served and the
+// heartbeat watchdog still disconnects the wedged one.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_command_to_a_wedged_daemon_leaves_the_watchdog_and_other_daemons_running() {
+    let store: Arc<dyn CoordinatorStore> = Arc::new(InMemoryStore::new());
+    let mut coordinator = coordinator_with_store(store.clone());
+
+    // `wedged` stops draining its command channel right after registering.
+    let (wedged_tx, _wedged_rx_never_drained) = tokio::sync::mpsc::channel::<String>(64);
+    let wedged_conn = crate::state::DaemonConnection::new(
+        wedged_tx.clone(),
+        Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        BTreeMap::new(),
+    );
+    let wedged = register_daemon(&mut coordinator, "wedged", wedged_conn).await;
+    while wedged_tx.try_send("prefill".to_string()).is_ok() {}
+    let (healthy_conn, _seen) = param_acking_daemon_connection();
+    let healthy = register_daemon(&mut coordinator, "healthy", healthy_conn).await;
+
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let mut df =
+        spawned_running_dataflow(released_two_daemon_dataflow(dataflow_id, &wedged, &healthy));
+    store
+        .put_dataflow(&df.make_record(StoreDataflowStatus::Running).unwrap())
+        .unwrap();
+    coordinator.running_dataflows.insert(dataflow_id, df);
+
+    let sender: NodeId = "sender".to_string().into();
+    let receiver: NodeId = "receiver".to_string().into();
+    let result = timeout(
+        TokioDuration::from_secs(600),
+        set_param(&mut coordinator, dataflow_id, &sender, "gain"),
+    )
+    .await
+    .expect("a command to a wedged daemon must not block the event loop");
+    assert!(result.is_err(), "the wedged daemon cannot take the command");
+
+    set_param(&mut coordinator, dataflow_id, &receiver, "rate")
+        .await
+        .expect("the healthy daemon is still served");
+
+    for _ in 0..MAX_CONSECUTIVE_HEARTBEAT_SEND_TIMEOUTS {
+        timeout(
+            TokioDuration::from_secs(600),
+            coordinator.handle_heartbeat_interval(),
+        )
+        .await
+        .expect("heartbeat ticks keep running")
+        .unwrap();
+    }
+    assert!(
+        coordinator.daemon_connections.get(&wedged).is_none(),
+        "the watchdog disconnects the wedged daemon"
+    );
+    let healthy_conn = coordinator
+        .daemon_connections
+        .get(&healthy)
+        .expect("the healthy daemon stays connected");
+    assert_eq!(healthy_conn.consecutive_heartbeat_send_timeouts, 0);
+}
+
 /// The single input mapping of a resolved custom node.
 fn only_input_mapping(resolved: &ResolvedNode, input: &str) -> dora_message::config::InputMapping {
     let inputs = match &resolved.kind {

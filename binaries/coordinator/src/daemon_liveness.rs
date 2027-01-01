@@ -37,15 +37,16 @@ use std::{
 /// inbound heartbeats; disconnecting on one timeout tears down all of its
 /// dataflows over momentary congestion.
 ///
-/// This backstop bounds only the **no-traffic** wedge: a daemon whose command
-/// channel stays full while *no* command is routed to it is disconnected after
-/// this many consecutive heartbeat ticks (~30 s at the 3 s interval, matching
-/// the 30 s inbound-heartbeat liveness horizon). It does **not** bound the case
-/// where a command *is* routed to a wedged daemon first: `send_and_receive`
-/// awaits the same channel with no timeout, so that send blocks the
-/// single-threaded coordinator event loop before any further heartbeat tick can
-/// advance this counter. Bounding that enqueue is a separate change (it alters
-/// command-dispatch failure semantics); see the PR discussion.
+/// A daemon whose command channel stays full is disconnected after this many
+/// consecutive heartbeat ticks (~30 s at the 3 s interval, matching the 30 s
+/// inbound-heartbeat liveness horizon). Commands routed to such a daemon in the
+/// meantime (`DaemonConnection::send_request`, `send_and_receive` and `send`)
+/// give up queueing after a bounded wait (5 s) and return an error instead of
+/// blocking the single-threaded coordinator event loop. Only the first such
+/// command holds the event loop for that wait; later ones fail at once while
+/// the channel stays full. Since the command is lost, the next heartbeat tick
+/// then disconnects the daemon without waiting for this streak, so the
+/// reconnect replays it.
 pub(crate) const MAX_CONSECUTIVE_HEARTBEAT_SEND_TIMEOUTS: u32 = 10;
 
 /// Classification of one heartbeat-send attempt.
@@ -99,6 +100,20 @@ pub(crate) async fn send_heartbeat_with_timeout(
     connection: &mut crate::state::DaemonConnection,
     timestamp: dora_core::uhlc::Timestamp,
 ) -> (DaemonId, bool) {
+    // A command already gave up on this daemon's full channel and was lost
+    // (`DaemonConnection::reserve`). Waiting out the timeout streak could let
+    // the channel drain and keep the daemon connected without that command, so
+    // disconnect now and let the reconnect replay it.
+    if connection
+        .enqueue_timed_out
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        tracing::error!(
+            "a command to daemon at `{machine_id}` timed out waiting for its full command \
+             channel; disconnecting so the reconnect replays it"
+        );
+        return (machine_id, true);
+    }
     let outcome = match tokio::time::timeout(
         Duration::from_millis(500),
         send_heartbeat_message(connection, timestamp),
