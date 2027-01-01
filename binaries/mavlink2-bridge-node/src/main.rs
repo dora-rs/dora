@@ -566,8 +566,24 @@ fn attempt_data_stream_request(
 /// A malformed endpoint (unsupported scheme, missing host, bad `?proto=` or
 /// `?baud=`) fails at once: retrying cannot fix it, and waiting out the
 /// whole budget would only delay the error.
+///
+/// mavlink dials TCP with no timeout, so a peer that drops SYNs would hold a
+/// single attempt for the OS connect timeout (~2 min on Linux), long past
+/// the budget and before the node can receive `Stop`. The retry loop
+/// therefore runs on its own thread, and this waits for it only as long as
+/// the budget.
 fn connect_with_retry(url: &Url) -> Result<Box<dyn MavConnection<MavMessage> + Send + Sync>> {
     transport::validate(url).map_err(|e| eyre!("invalid MAVLink endpoint: {e}"))?;
+    let thread_url = url.clone();
+    run_bounded(CONNECT_RETRY_BUDGET + CONNECT_RETRY_INTERVAL, move || {
+        retry_connect(&thread_url)
+    })
+    .wrap_err_with(|| format!("failed to open MAVLink transport at {url}"))?
+}
+
+/// Retry [`transport::connect`] until it succeeds or [`CONNECT_RETRY_BUDGET`]
+/// has passed; only [`connect_with_retry`] bounds a single blocked attempt.
+fn retry_connect(url: &Url) -> Result<Box<dyn MavConnection<MavMessage> + Send + Sync>> {
     let deadline = std::time::Instant::now() + CONNECT_RETRY_BUDGET;
     let mut last_err: Option<eyre::Report> = None;
     loop {
@@ -589,6 +605,27 @@ fn connect_with_retry(url: &Url) -> Result<Box<dyn MavConnection<MavMessage> + S
             }
         }
     }
+}
+
+/// Run `f` on its own thread and wait at most `timeout` for its result.
+///
+/// If `f` is still running at the timeout, its thread is left to finish (or
+/// die with the process) on its own, and its result is dropped.
+fn run_bounded<T: Send + 'static>(
+    timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("mavlink-connect".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .context("spawning mavlink connect thread")?;
+    rx.recv_timeout(timeout).map_err(|e| match e {
+        std::sync::mpsc::RecvTimeoutError::Timeout => eyre!("still pending after {timeout:?}"),
+        std::sync::mpsc::RecvTimeoutError::Disconnected => eyre!("connect thread panicked"),
+    })
 }
 
 fn main() -> Result<()> {
@@ -835,6 +872,22 @@ mod tests {
                 "{endpoint}: unexpected error: {err}"
             );
         }
+    }
+
+    /// A blocking step that outlives its bound returns `None` at the bound
+    /// instead of holding the caller, as a TCP connect to a blackholed peer
+    /// would for minutes.
+    #[test]
+    fn run_bounded_gives_up_at_the_timeout() {
+        let started = std::time::Instant::now();
+        let slow = run_bounded(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        assert!(slow.unwrap_err().to_string().contains("still pending"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(run_bounded(Duration::from_secs(5), || 7).unwrap(), 7);
+        let panicked = run_bounded(Duration::from_secs(5), || panic!("boom"));
+        assert!(panicked.unwrap_err().to_string().contains("panicked"));
     }
 
     /// Frames the reader queues while a pass is forwarding must wait for the

@@ -48,6 +48,7 @@ use mavlink::{
     Connectable, ConnectionAddress, MavConnection, MavlinkVersion, SerialConfig, TcpConfig,
     TcpMode, UdpConfig, UdpMode, dialects::common::MavMessage,
 };
+use std::net::{SocketAddr, ToSocketAddrs};
 use url::Url;
 
 /// Default MAVLink TCP port used when the URL omits one.
@@ -63,8 +64,44 @@ pub const DEFAULT_SERIAL_BAUD: u32 = 115_200;
 /// query selects V1 (see the module docs). It is `Send + Sync`, so
 /// reader and writer threads may share an `Arc<_>` without an extra mutex.
 pub fn connect(url: &Url) -> BridgeResult<Box<dyn MavConnection<MavMessage> + Send + Sync>> {
-    let (address, version) = resolve(url)?;
-    open_mavlink_versioned(&address, version)
+    match resolve(url)? {
+        (Endpoint::Tcp(host_port), version) => {
+            let addrs = host_port.to_socket_addrs().map_err(|e| {
+                BridgeError::Config(format!("failed to resolve TCP endpoint '{host_port}': {e}"))
+            })?;
+            connect_tcp_any(&host_port, addrs, version)
+        }
+        (Endpoint::Other(address), version) => open_mavlink_versioned(&address, version),
+    }
+}
+
+/// Dial each of `addrs` in turn and return the first connection that opens.
+///
+/// mavlink's `tcpout` dials only the *first* address a host name resolves to,
+/// so `tcp://localhost:5760` against a peer listening on IPv4 only (SITL's
+/// default) failed every attempt whenever `localhost` resolved to `::1`
+/// first, as it does on most Linux hosts. Handing mavlink one IP literal at
+/// a time gives every resolved address its turn, as `TcpStream::connect`
+/// itself would.
+///
+/// mavlink dials with no timeout, so an address that drops SYNs (rather
+/// than refusing) still holds its turn for the OS connect timeout; a caller
+/// that needs a deadline bounds the whole call, as the bridge node does.
+fn connect_tcp_any(
+    host_port: &str,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    version: MavlinkVersion,
+) -> BridgeResult<Box<dyn MavConnection<MavMessage> + Send + Sync>> {
+    let mut last_err = None;
+    for addr in addrs {
+        match open_mavlink_versioned(&TcpConfig::new(addr.to_string(), TcpMode::TcpOut), version) {
+            Ok(conn) => return Ok(conn),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        BridgeError::Config(format!("TCP endpoint '{host_port}' resolved to no address"))
+    }))
 }
 
 /// Check that `url` names a well-formed endpoint without opening it.
@@ -90,21 +127,32 @@ pub fn validate(url: &Url) -> BridgeResult<()> {
     resolve(url).map(drop)
 }
 
+/// What [`connect`] opens. A TCP endpoint stays a `host:port` string so
+/// [`connect`] can dial each address it resolves to (see [`connect_tcp_any`]).
+enum Endpoint {
+    Tcp(String),
+    Other(ConnectionAddress),
+}
+
 /// Parse `url` into the transport to open and its protocol version, doing
 /// no I/O. Shared by [`connect`] and [`validate`] so the two can never
 /// disagree on what a well-formed endpoint is.
-fn resolve(url: &Url) -> BridgeResult<(ConnectionAddress, MavlinkVersion)> {
-    let address = match url.scheme() {
-        "tcp" => TcpConfig::new(host_port(url, DEFAULT_TCP_PORT)?, TcpMode::TcpOut).into(),
-        "udp" => UdpConfig::new(host_port(url, DEFAULT_UDP_PORT)?, UdpMode::Udpin).into(),
-        "serial" => SerialConfig::new(serial_device(url)?, parse_baud(url)?).into(),
+fn resolve(url: &Url) -> BridgeResult<(Endpoint, MavlinkVersion)> {
+    let endpoint = match url.scheme() {
+        "tcp" => Endpoint::Tcp(host_port(url, DEFAULT_TCP_PORT)?),
+        "udp" => Endpoint::Other(
+            UdpConfig::new(host_port(url, DEFAULT_UDP_PORT)?, UdpMode::Udpin).into(),
+        ),
+        "serial" => {
+            Endpoint::Other(SerialConfig::new(serial_device(url)?, parse_baud(url)?).into())
+        }
         scheme => {
             return Err(BridgeError::Config(format!(
                 "unsupported transport scheme '{scheme}' (supported: tcp, udp, serial)"
             )));
         }
     };
-    Ok((address, parse_proto_query(url)?))
+    Ok((endpoint, parse_proto_query(url)?))
 }
 
 /// The `host:port` of a network endpoint, with `default_port` if omitted.
@@ -214,6 +262,34 @@ fn parse_proto_query(url: &Url) -> BridgeResult<MavlinkVersion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A resolved address that refuses the connection must not end the
+    /// attempt: the next address is tried, as for `localhost` resolving to
+    /// `::1` ahead of the `127.0.0.1` the peer listens on.
+    #[test]
+    fn tcp_connect_falls_through_to_a_later_resolved_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap();
+        // Bind then drop, so nothing listens on this port any more.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        assert!(
+            connect_tcp_any("test", [closed], MavlinkVersion::V2).is_err(),
+            "nothing listens on {closed}"
+        );
+        assert!(
+            connect_tcp_any("test", [closed, open], MavlinkVersion::V2).is_ok(),
+            "the listening {open} must be tried after {closed} refuses"
+        );
+    }
+
+    #[test]
+    fn tcp_connect_reports_a_host_with_no_address() {
+        let err = connect_tcp_any("nowhere:1", [], MavlinkVersion::V2).err();
+        assert!(matches!(err, Some(BridgeError::Config(m)) if m.contains("nowhere:1")));
+    }
 
     #[test]
     fn parses_baud_query() {
