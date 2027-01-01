@@ -42,10 +42,11 @@ use std::{
 /// inbound-heartbeat liveness horizon). Commands routed to such a daemon in the
 /// meantime (`DaemonConnection::send_request`, `send_and_receive` and `send`)
 /// give up queueing after a bounded wait (5 s) and return an error instead of
-/// blocking the single-threaded coordinator event loop. Each such command still
-/// holds the event loop for that wait, so the stall is bounded, not removed.
-/// Since the command is lost, the next heartbeat tick then disconnects the
-/// daemon without waiting for this streak, so the reconnect replays it.
+/// blocking the single-threaded coordinator event loop. Only the first such
+/// command holds the event loop for that wait; later ones fail at once while
+/// the channel stays full. Since the command is lost, the next heartbeat tick
+/// then disconnects the daemon without waiting for this streak, so the
+/// reconnect replays it.
 pub(crate) const MAX_CONSECUTIVE_HEARTBEAT_SEND_TIMEOUTS: u32 = 10;
 
 /// Classification of one heartbeat-send attempt.

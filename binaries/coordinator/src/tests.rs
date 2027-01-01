@@ -240,6 +240,29 @@ async fn a_timed_out_command_disconnects_the_daemon_even_after_the_channel_drain
     );
 }
 
+// Once a command timed out, the daemon is disconnected on the next heartbeat
+// tick anyway, so further commands to it must not each hold the event loop for
+// another full enqueue wait.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn commands_after_a_timed_out_one_fail_without_waiting() {
+    let (connection, pending_replies, _rx_never_drained) = wedged_daemon_connection();
+
+    assert!(
+        connection.send(b"{}").await.is_err(),
+        "precondition: enqueue timed out"
+    );
+
+    let started = tokio::time::Instant::now();
+    assert!(connection.send(b"{}").await.is_err());
+    assert!(connection.send_request(b"{}").await.is_err());
+    assert_eq!(
+        started.elapsed(),
+        TokioDuration::ZERO,
+        "a flagged daemon's full channel must fail at once"
+    );
+    assert!(pending_replies.lock().await.is_empty());
+}
+
 // Event-loop view of #4825: a command routed to a wedged daemon fails instead
 // of blocking the coordinator, so a healthy daemon is still served and the
 // heartbeat watchdog still disconnects the wedged one.

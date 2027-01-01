@@ -585,6 +585,21 @@ impl DaemonConnection {
     /// disconnect to the watchdog, which does it on its next tick once
     /// [`Self::enqueue_timed_out`] is set.
     async fn reserve(&self) -> eyre::Result<mpsc::Permit<'_, String>> {
+        // Already flagged: the next heartbeat tick disconnects this daemon and
+        // the reconnect replays what it missed, so don't hold the event loop
+        // for another full wait.
+        if self
+            .enqueue_timed_out
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return self.sender.try_reserve().map_err(|e| match e {
+                mpsc::error::TrySendError::Full(()) => eyre!(
+                    "WS daemon send channel full and an earlier command already timed out, \
+                     daemon is not draining commands"
+                ),
+                mpsc::error::TrySendError::Closed(()) => eyre!("WS daemon send channel closed"),
+            });
+        }
         match tokio::time::timeout(Self::ENQUEUE_TIMEOUT, self.sender.reserve()).await {
             Ok(Ok(permit)) => Ok(permit),
             Ok(Err(_)) => Err(eyre!("WS daemon send channel closed")),
