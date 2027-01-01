@@ -1,36 +1,40 @@
 use arrow::{
     array::{
-        Array, ArrayData, BooleanBuilder, ListArray, ListBuilder, PrimitiveBuilder, StringBuilder,
+        ArrayBuilder, BooleanBuilder, ListBuilder, PrimitiveBuilder, StringBuilder, StructBuilder,
+        UInt8Builder,
     },
-    buffer::OffsetBuffer,
-    datatypes::{self, ArrowPrimitiveType, Field},
+    datatypes::{self, ArrowPrimitiveType},
 };
 use core::fmt;
 use dora_ros2_bridge_msg_gen::types::primitives::{self, BasicType, NestableType};
 use serde::Deserialize;
-use std::{borrow::Cow, ops::Deref, sync::Arc};
+use std::borrow::Cow;
 
 use crate::TypeInfo;
 
-use super::{StructDeserializer, error};
+use super::{RowDeserializer, downcast, error};
 
 /// Maximum number of elements allowed in a deserialized sequence.
 /// This prevents unbounded allocations from malformed CDR packets.
-/// 16 million elements is ~128 MB for f64 or ~16 MB for u8.
+/// 16 million elements is ~128 MB for f64 or ~16 MB for u8. Struct
+/// sequences store one such column per field.
 pub(super) const MAX_SEQUENCE_ELEMENTS: usize = 16_000_000;
 
 pub struct SequenceDeserializer<'a> {
     pub item_type: &'a NestableType,
     pub type_info: &'a TypeInfo<'a>,
+    pub builder: &'a mut dyn ArrayBuilder,
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for SequenceDeserializer<'_> {
-    type Value = ArrayData;
+    type Value = ();
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
+        let list: &mut ListBuilder<Box<dyn ArrayBuilder>> = downcast(self.builder)?;
+        let out = list.values().as_mut();
         if let NestableType::BasicType(BasicType::U8 | BasicType::Char | BasicType::Byte) =
             self.item_type
         {
@@ -41,19 +45,23 @@ impl<'de> serde::de::DeserializeSeed<'de> for SequenceDeserializer<'_> {
             // relies on cdr-encoding >= 0.11, whose `serialize_bytes` /
             // `deserialize_bytes` carry the u32 length prefix (0.10 did not);
             // `byte_sequences_keep_the_cdr_wire_layout` pins the layout.
-            return deserializer.deserialize_bytes(ByteSequenceVisitor);
+            deserializer.deserialize_bytes(ByteSequenceVisitor(out))?;
+        } else {
+            deserializer.deserialize_seq(SequenceVisitor {
+                item_type: self.item_type,
+                type_info: self.type_info,
+                out,
+            })?;
         }
-        deserializer.deserialize_seq(SequenceVisitor {
-            item_type: self.item_type,
-            type_info: self.type_info,
-        })
+        list.append(true);
+        Ok(())
     }
 }
 
-struct ByteSequenceVisitor;
+struct ByteSequenceVisitor<'a>(&'a mut dyn ArrayBuilder);
 
-impl<'de> serde::de::Visitor<'de> for ByteSequenceVisitor {
-    type Value = ArrayData;
+impl<'de> serde::de::Visitor<'de> for ByteSequenceVisitor<'_> {
+    type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         write!(formatter, "a byte sequence")
@@ -68,15 +76,8 @@ impl<'de> serde::de::Visitor<'de> for ByteSequenceVisitor {
                 "sequence exceeds maximum of {MAX_SEQUENCE_ELEMENTS} elements"
             )));
         }
-        let values = arrow::array::UInt8Array::from(bytes.to_vec());
-        // wrap array into list of length 1
-        let list = ListArray::new(
-            Arc::new(Field::new_list_field(values.data_type().clone(), true)),
-            OffsetBuffer::from_lengths([values.len()]),
-            Arc::new(values),
-            None,
-        );
-        Ok(list.to_data())
+        downcast::<UInt8Builder, _>(self.0)?.append_slice(bytes);
+        Ok(())
     }
 
     // Formats that encode bytes as a plain sequence of `u8`.
@@ -84,17 +85,18 @@ impl<'de> serde::de::Visitor<'de> for ByteSequenceVisitor {
     where
         A: serde::de::SeqAccess<'de>,
     {
-        deserialize_primitive_seq::<_, datatypes::UInt8Type>(seq)
+        deserialize_primitive_seq::<_, datatypes::UInt8Type>(seq, self.0)
     }
 }
 
 pub struct SequenceVisitor<'a> {
     pub item_type: &'a NestableType,
     pub type_info: &'a TypeInfo<'a>,
+    pub out: &'a mut dyn ArrayBuilder,
 }
 
 impl<'de> serde::de::Visitor<'de> for SequenceVisitor<'_> {
-    type Value = ArrayData;
+    type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         write!(formatter, "a sequence")
@@ -104,22 +106,23 @@ impl<'de> serde::de::Visitor<'de> for SequenceVisitor<'_> {
     where
         A: serde::de::SeqAccess<'de>,
     {
+        let out = self.out;
         match &self.item_type {
             NestableType::BasicType(t) => match t {
-                BasicType::I8 => deserialize_primitive_seq::<_, datatypes::Int8Type>(seq),
-                BasicType::I16 => deserialize_primitive_seq::<_, datatypes::Int16Type>(seq),
-                BasicType::I32 => deserialize_primitive_seq::<_, datatypes::Int32Type>(seq),
-                BasicType::I64 => deserialize_primitive_seq::<_, datatypes::Int64Type>(seq),
+                BasicType::I8 => deserialize_primitive_seq::<_, datatypes::Int8Type>(seq, out),
+                BasicType::I16 => deserialize_primitive_seq::<_, datatypes::Int16Type>(seq, out),
+                BasicType::I32 => deserialize_primitive_seq::<_, datatypes::Int32Type>(seq, out),
+                BasicType::I64 => deserialize_primitive_seq::<_, datatypes::Int64Type>(seq, out),
                 BasicType::U8 | BasicType::Char | BasicType::Byte => {
-                    deserialize_primitive_seq::<_, datatypes::UInt8Type>(seq)
+                    deserialize_primitive_seq::<_, datatypes::UInt8Type>(seq, out)
                 }
-                BasicType::U16 => deserialize_primitive_seq::<_, datatypes::UInt16Type>(seq),
-                BasicType::U32 => deserialize_primitive_seq::<_, datatypes::UInt32Type>(seq),
-                BasicType::U64 => deserialize_primitive_seq::<_, datatypes::UInt64Type>(seq),
-                BasicType::F32 => deserialize_primitive_seq::<_, datatypes::Float32Type>(seq),
-                BasicType::F64 => deserialize_primitive_seq::<_, datatypes::Float64Type>(seq),
+                BasicType::U16 => deserialize_primitive_seq::<_, datatypes::UInt16Type>(seq, out),
+                BasicType::U32 => deserialize_primitive_seq::<_, datatypes::UInt32Type>(seq, out),
+                BasicType::U64 => deserialize_primitive_seq::<_, datatypes::UInt64Type>(seq, out),
+                BasicType::F32 => deserialize_primitive_seq::<_, datatypes::Float32Type>(seq, out),
+                BasicType::F64 => deserialize_primitive_seq::<_, datatypes::Float64Type>(seq, out),
                 BasicType::Bool => {
-                    let mut array = BooleanBuilder::new();
+                    let array: &mut BooleanBuilder = downcast(out)?;
                     let mut count = 0usize;
                     while let Some(value) = seq.next_element()? {
                         count += 1;
@@ -130,39 +133,28 @@ impl<'de> serde::de::Visitor<'de> for SequenceVisitor<'_> {
                         }
                         array.append_value(value);
                     }
-                    let mut list = ListBuilder::new(array);
-                    list.append(true);
-                    Ok(list.finish().into())
+                    Ok(())
                 }
             },
             NestableType::NamedType(name) => {
-                let deserializer = StructDeserializer {
-                    type_info: Cow::Owned(TypeInfo {
-                        package_name: Cow::Borrowed(&self.type_info.package_name),
-                        message_name: Cow::Borrowed(&name.0),
-                        messages: self.type_info.messages.clone(),
-                    }),
+                let type_info = TypeInfo {
+                    package_name: Cow::Borrowed(&self.type_info.package_name),
+                    message_name: Cow::Borrowed(&name.0),
+                    messages: self.type_info.messages.clone(),
                 };
-                deserialize_struct_seq(&mut seq, deserializer)
+                deserialize_struct_seq(seq, &type_info, out)
             }
             NestableType::NamespacedType(reference) => {
-                if reference.namespace != "msg" {
-                    return Err(error(format!(
-                        "sequence item references non-message type {reference:?}",
-                    )));
-                }
-                let deserializer = StructDeserializer {
-                    type_info: Cow::Owned(TypeInfo {
-                        package_name: Cow::Borrowed(&reference.package),
-                        message_name: Cow::Borrowed(&reference.name),
-                        messages: self.type_info.messages.clone(),
-                    }),
+                let type_info = TypeInfo {
+                    package_name: Cow::Borrowed(&reference.package),
+                    message_name: Cow::Borrowed(&reference.name),
+                    messages: self.type_info.messages.clone(),
                 };
-                deserialize_struct_seq(&mut seq, deserializer)
+                deserialize_struct_seq(seq, &type_info, out)
             }
             NestableType::GenericString(t) => match t {
                 primitives::GenericString::String | primitives::GenericString::BoundedString(_) => {
-                    let mut array = StringBuilder::new();
+                    let array: &mut StringBuilder = downcast(out)?;
                     let mut count = 0usize;
                     while let Some(value) = seq.next_element::<String>()? {
                         count += 1;
@@ -173,13 +165,11 @@ impl<'de> serde::de::Visitor<'de> for SequenceVisitor<'_> {
                         }
                         array.append_value(value);
                     }
-                    let mut list = ListBuilder::new(array);
-                    list.append(true);
-                    Ok(list.finish().into())
+                    Ok(())
                 }
                 primitives::GenericString::WString
                 | primitives::GenericString::BoundedWString(_) => {
-                    let mut array = StringBuilder::new();
+                    let array: &mut StringBuilder = downcast(out)?;
                     let mut count = 0usize;
                     while let Some(u16_vec) = seq.next_element::<Vec<u16>>()? {
                         count += 1;
@@ -192,9 +182,7 @@ impl<'de> serde::de::Visitor<'de> for SequenceVisitor<'_> {
                             String::from_utf16(&u16_vec).map_err(serde::de::Error::custom)?;
                         array.append_value(utf8);
                     }
-                    let mut list = ListBuilder::new(array);
-                    list.append(true);
-                    Ok(list.finish().into())
+                    Ok(())
                 }
             },
         }
@@ -202,54 +190,37 @@ impl<'de> serde::de::Visitor<'de> for SequenceVisitor<'_> {
 }
 
 fn deserialize_struct_seq<'de, A>(
-    seq: &mut A,
-    deserializer: StructDeserializer<'_>,
-) -> Result<ArrayData, <A as serde::de::SeqAccess<'de>>::Error>
+    mut seq: A,
+    type_info: &TypeInfo<'_>,
+    out: &mut dyn ArrayBuilder,
+) -> Result<(), <A as serde::de::SeqAccess<'de>>::Error>
 where
     A: serde::de::SeqAccess<'de>,
 {
-    let mut values = Vec::new();
-    while let Some(value) = seq.next_element_seed(deserializer.clone())? {
-        if values.len() >= MAX_SEQUENCE_ELEMENTS {
+    let builder: &mut StructBuilder = downcast(out)?;
+    let mut count = 0usize;
+    while let Some(()) = seq.next_element_seed(RowDeserializer { type_info, builder })? {
+        count += 1;
+        if count > MAX_SEQUENCE_ELEMENTS {
             return Err(error(format!(
                 "struct sequence exceeds maximum of {MAX_SEQUENCE_ELEMENTS} elements"
             )));
         }
-        values.push(arrow::array::make_array(value));
     }
-
-    // `arrow::compute::concat` errors on an empty slice, so an empty
-    // `sequence<struct>` (e.g. `MarkerArray.markers`, `Path.poses`,
-    // `DiagnosticArray.status`) would otherwise fail the whole message
-    // deserialize. Build a length-0 array of the correct child type instead.
-    let concatenated = if values.is_empty() {
-        let child_type = deserializer.struct_data_type().map_err(error)?;
-        arrow::array::new_empty_array(&child_type)
-    } else {
-        let refs: Vec<_> = values.iter().map(|a| a.deref()).collect();
-        arrow::compute::concat(&refs).map_err(super::error)?
-    };
-
-    let list = ListArray::try_new(
-        Arc::new(Field::new("item", concatenated.data_type().clone(), true)),
-        OffsetBuffer::from_lengths([concatenated.len()]),
-        concatenated,
-        None,
-    )
-    .map_err(error)?;
-
-    Ok(list.to_data())
+    Ok(())
 }
 
 fn deserialize_primitive_seq<'de, S, T>(
     mut seq: S,
-) -> Result<ArrayData, <S as serde::de::SeqAccess<'de>>::Error>
+    out: &mut dyn ArrayBuilder,
+) -> Result<(), <S as serde::de::SeqAccess<'de>>::Error>
 where
     S: serde::de::SeqAccess<'de>,
     T: ArrowPrimitiveType,
     T::Native: Deserialize<'de>,
 {
-    let mut array = PrimitiveBuilder::<T>::new();
+    // Appending the whole slice at once is faster than one value at a time.
+    let mut values = Vec::new();
     let mut count = 0usize;
     while let Some(value) = seq.next_element::<T::Native>()? {
         count += 1;
@@ -258,10 +229,8 @@ where
                 "sequence exceeds maximum of {MAX_SEQUENCE_ELEMENTS} elements"
             )));
         }
-        array.append_value(value);
+        values.push(value);
     }
-    // wrap array into list of length 1
-    let mut list = ListBuilder::new(array);
-    list.append(true);
-    Ok(list.finish().into())
+    downcast::<PrimitiveBuilder<T>, _>(out)?.append_slice(&values);
+    Ok(())
 }
