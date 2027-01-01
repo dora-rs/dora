@@ -2443,9 +2443,7 @@ name = "dora-node-api-python"
 version = "1.2.0"
 dependencies = [
  "arrow 59.3.3",
- "chrono",
  "dora-cli",
- "dora-download",
  "dora-message",
  "dora-node-api",
  "dora-operator-api-python",
@@ -2453,13 +2451,11 @@ dependencies = [
  "dora-runtime-python",
  "dora-tensor-pool-python",
  "eyre",
- "flume 0.12.0",
  "futures",
  "futures-timer",
  "pyo3",
  "pyo3-build-config",
  "pythonize",
- "serde_json",
  "serde_yaml",
  "shared_memory_extended",
  "tokio",
