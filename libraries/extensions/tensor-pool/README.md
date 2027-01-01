@@ -25,18 +25,28 @@ dora version if you do.
 
 ## Platform support
 
-GPU pools require the NVIDIA CUDA runtime (`libcudart`) and CUDA IPC. The Python
-helpers in `python/dora_tensor_pool/cuda.py` load `libcudart.so`,
-`libcudart.dylib` or `cudart64_12.dll` and call `cudaIpcGetMemHandle` /
-`cudaIpcOpenMemHandle`, and the embedded helper module in
-`python/src/transport.rs` links `libcudart.so`. The GPU paths have no automated
-coverage (see above).
+GPU pools work only on Linux. The transport's GPU path loads `libcudart.so` at
+run time through `ctypes` inside the embedded helper module in
+`libraries/extensions/tensor-pool/python/src/transport.rs`; it is not loaded
+for CPU-only pools. macOS and Windows are not supported by this path. The
+Python package helpers in
+`libraries/extensions/tensor-pool/python/dora_tensor_pool/cuda.py` also list
+`libcudart.dylib` and `cudart64_12.dll`, but the transport does not use those
+names.
 
-AMD ROCm/HIP is not supported. Those same lookups find no CUDA runtime on a
-ROCm/HIP-only host, so GPU pools fail when the library is loaded. CPU pools use
-the plain shared-memory path and do not need CUDA, so they are the portable
+The `libcudart` load happens lazily and its error is not passed back to the
+caller. On a host without `libcudart`, CUDA receiver setup is skipped and
+`register_tensor_pool` stops with `failed to set up GPU pool buffer / IPC
+handle for CUDA receiver ...`; a CUDA source with a CPU receiver fails with
+`DtoH copy failed`. Neither message mentions `libcudart`.
+
+AMD ROCm/HIP is not supported. PyTorch's ROCm builds name their devices
+`cuda:N`, so they take the same CUDA paths and hit the errors above. CPU pools
+use the plain shared-memory path and do not need CUDA, so they are the portable
 fallback on such hosts. Supporting HIP IPC would need its own implementation
 and a ROCm CI runner.
+
+The GPU paths have no automated coverage (see above).
 
 ## Building with it
 
