@@ -178,6 +178,7 @@ fn main() -> eyre::Result<()> {
         .unwrap_or(false);
 
     let (mut node, mut events) = DoraNode::init_from_env()?;
+    let sample_allocator = node.sample_allocator();
 
     // Start of the current pass's pacing schedule; see `pacing_gap`.
     let mut pass_start = Instant::now();
@@ -196,13 +197,6 @@ fn main() -> eyre::Result<()> {
             if entry.node_id != replay_node {
                 continue;
             }
-            // Wait out the pacing gap, watching for `Stop` while we do.
-            let gap = pacing_gap(pass_start.elapsed(), entry.timestamp_offset_nanos, speed);
-            if wait_out_gap(&mut events, gap) == Replay::Stop {
-                stopped = true;
-                break;
-            }
-
             let timestamped: Timestamped<InterDaemonEvent> =
                 match Timestamped::deserialize_inter_daemon_event(entry.event_bytes) {
                     Ok(event) => event,
@@ -225,8 +219,15 @@ fn main() -> eyre::Result<()> {
                 } => {
                     // The recorded payload is a self-describing Arrow IPC
                     // stream (or absent for metadata-only messages). Decode it
-                    // back to an array and re-send; `send_output` re-encodes it
-                    // into a fresh IPC stream on the wire.
+                    // back to an array and re-encode it into a fresh sample
+                    // for the wire.
+                    //
+                    // All of that happens *before* waiting out the pacing gap,
+                    // so only the publish is left after it. Deserializing the
+                    // event copies the whole payload, and so does the
+                    // re-encode; doing either after the wait made every large
+                    // frame late by that copy, skewing it against
+                    // small-payload nodes on the same schedule.
                     let array = match decode_recorded_payload(data) {
                         Ok(array) => array,
                         Err(e) => {
@@ -243,8 +244,21 @@ fn main() -> eyre::Result<()> {
                             continue;
                         }
                     };
-                    node.send_output(output_id, replay_parameters(metadata.parameters), array)
-                        .wrap_err("failed to send replay output")?;
+                    let encoded = sample_allocator
+                        .encode_arrow_for_output(&output_id, &array)
+                        .wrap_err("failed to encode replay output")?;
+                    // Wait out the pacing gap, watching for `Stop` while we do.
+                    let gap = pacing_gap(pass_start.elapsed(), entry.timestamp_offset_nanos, speed);
+                    if wait_out_gap(&mut events, gap) == Replay::Stop {
+                        stopped = true;
+                        break;
+                    }
+                    node.send_output_encoded(
+                        output_id,
+                        replay_parameters(metadata.parameters),
+                        encoded,
+                    )
+                    .wrap_err("failed to send replay output")?;
                     replayed += 1;
                 }
                 InterDaemonEvent::OutputClosed { .. } => {
