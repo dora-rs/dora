@@ -196,13 +196,6 @@ fn main() -> eyre::Result<()> {
             if entry.node_id != replay_node {
                 continue;
             }
-            // Wait out the pacing gap, watching for `Stop` while we do.
-            let gap = pacing_gap(pass_start.elapsed(), entry.timestamp_offset_nanos, speed);
-            if wait_out_gap(&mut events, gap) == Replay::Stop {
-                stopped = true;
-                break;
-            }
-
             let timestamped: Timestamped<InterDaemonEvent> =
                 match Timestamped::deserialize_inter_daemon_event(entry.event_bytes) {
                     Ok(event) => event,
@@ -227,6 +220,11 @@ fn main() -> eyre::Result<()> {
                     // stream (or absent for metadata-only messages). Decode it
                     // back to an array and re-send; `send_output` re-encodes it
                     // into a fresh IPC stream on the wire.
+                    //
+                    // Decode *before* waiting out the pacing gap: the decode
+                    // copies the whole payload, so doing it after the wait
+                    // made every large frame late by that copy, skewing it
+                    // against small-payload nodes on the same schedule.
                     let array = match decode_recorded_payload(data) {
                         Ok(array) => array,
                         Err(e) => {
@@ -243,6 +241,12 @@ fn main() -> eyre::Result<()> {
                             continue;
                         }
                     };
+                    // Wait out the pacing gap, watching for `Stop` while we do.
+                    let gap = pacing_gap(pass_start.elapsed(), entry.timestamp_offset_nanos, speed);
+                    if wait_out_gap(&mut events, gap) == Replay::Stop {
+                        stopped = true;
+                        break;
+                    }
                     node.send_output(output_id, replay_parameters(metadata.parameters), array)
                         .wrap_err("failed to send replay output")?;
                     replayed += 1;
