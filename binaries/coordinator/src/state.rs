@@ -373,6 +373,12 @@ pub(crate) struct DaemonConnection {
     /// backpressure; a persistent one escalates to a disconnect (see
     /// `MAX_CONSECUTIVE_HEARTBEAT_SEND_TIMEOUTS`).
     pub(crate) consecutive_heartbeat_send_timeouts: u32,
+    /// Set once a command gave up waiting for a slot in the full command
+    /// channel (see [`Self::reserve`]). That command is lost while the daemon
+    /// still looks connected, so the next heartbeat tick disconnects the
+    /// daemon and the reconnect replays what it missed. Shared by every clone
+    /// of this connection, so a timeout in a spawned task counts too.
+    pub(crate) enqueue_timed_out: Arc<std::sync::atomic::AtomicBool>,
     /// Orders param writes queued to this daemon (#3683). `dora param
     /// set`/`delete` holds it from persisting the change to queuing its
     /// forward, and a persisted-param replay holds it from reading one param
@@ -492,6 +498,7 @@ impl DaemonConnection {
             connection_id: Uuid::new_v4(),
             zenoh_listen_endpoint: None,
             consecutive_heartbeat_send_timeouts: 0,
+            enqueue_timed_out: Default::default(),
             param_write_lock: Default::default(),
         }
     }
@@ -575,15 +582,20 @@ impl DaemonConnection {
     /// An unbounded wait would block the single-threaded coordinator event
     /// loop, so heartbeat ticks could no longer run and the heartbeat watchdog
     /// would never disconnect the wedged daemon. Failing here leaves that
-    /// disconnect to the watchdog.
+    /// disconnect to the watchdog, which does it on its next tick once
+    /// [`Self::enqueue_timed_out`] is set.
     async fn reserve(&self) -> eyre::Result<mpsc::Permit<'_, String>> {
         match tokio::time::timeout(Self::ENQUEUE_TIMEOUT, self.sender.reserve()).await {
             Ok(Ok(permit)) => Ok(permit),
             Ok(Err(_)) => Err(eyre!("WS daemon send channel closed")),
-            Err(_) => Err(eyre!(
-                "WS daemon send channel still full after {:?}, daemon is not draining commands",
-                Self::ENQUEUE_TIMEOUT
-            )),
+            Err(_) => Err({
+                self.enqueue_timed_out
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                eyre!(
+                    "WS daemon send channel still full after {:?}, daemon is not draining commands",
+                    Self::ENQUEUE_TIMEOUT
+                )
+            }),
         }
     }
 }

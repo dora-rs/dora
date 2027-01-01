@@ -42,9 +42,10 @@ use std::{
 /// inbound-heartbeat liveness horizon). Commands routed to such a daemon in the
 /// meantime (`DaemonConnection::send_request`, `send_and_receive` and `send`)
 /// give up queueing after a bounded wait (5 s) and return an error instead of
-/// blocking the single-threaded coordinator event loop, so heartbeat ticks keep
-/// advancing this counter. Each such command still holds the event loop for
-/// that wait, so the stall is bounded, not removed.
+/// blocking the single-threaded coordinator event loop. Each such command still
+/// holds the event loop for that wait, so the stall is bounded, not removed.
+/// Since the command is lost, the next heartbeat tick then disconnects the
+/// daemon without waiting for this streak, so the reconnect replays it.
 pub(crate) const MAX_CONSECUTIVE_HEARTBEAT_SEND_TIMEOUTS: u32 = 10;
 
 /// Classification of one heartbeat-send attempt.
@@ -98,6 +99,20 @@ pub(crate) async fn send_heartbeat_with_timeout(
     connection: &mut crate::state::DaemonConnection,
     timestamp: dora_core::uhlc::Timestamp,
 ) -> (DaemonId, bool) {
+    // A command already gave up on this daemon's full channel and was lost
+    // (`DaemonConnection::reserve`). Waiting out the timeout streak could let
+    // the channel drain and keep the daemon connected without that command, so
+    // disconnect now and let the reconnect replay it.
+    if connection
+        .enqueue_timed_out
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        tracing::error!(
+            "a command to daemon at `{machine_id}` timed out waiting for its full command \
+             channel; disconnecting so the reconnect replays it"
+        );
+        return (machine_id, true);
+    }
     let outcome = match tokio::time::timeout(
         Duration::from_millis(500),
         send_heartbeat_message(connection, timestamp),

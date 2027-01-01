@@ -170,7 +170,8 @@ pub(crate) async fn broadcast_all_nodes_ready(
     // notify all machines that run parts of the dataflow.
     //
     // This is best-effort per daemon: a broken (but not yet dropped)
-    // connection makes `send` fail, but that must not tear down coordination
+    // connection, or one whose command channel stayed full past the enqueue
+    // timeout (the heartbeat watchdog then disconnects it), makes `send` fail, but that must not tear down coordination
     // for every other dataflow and daemon. `ready_barrier_released` was
     // already set and persisted above, so a daemon that misses this frame is
     // replayed on reconnect (#2998) -- a dropped send is recoverable. Log and

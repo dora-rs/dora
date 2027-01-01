@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- **A command to a daemon that stopped reading its command channel fails after 5 s instead of hanging the coordinator** ([#4825](https://github.com/dora-rs/dora/issues/4825)). The coordinator waited for a free slot in that daemon's full channel with no limit, which froze its event loop: heartbeats stopped, so the wedged daemon was never disconnected, and every other daemon and CLI request stalled. The command now returns an error, and the heartbeat watchdog disconnects the daemon as it does when no command is sent.
+- **A command to a daemon that stopped reading its command channel fails after 5 s instead of hanging the coordinator** ([#4825](https://github.com/dora-rs/dora/issues/4825)). The coordinator waited for a free slot in that daemon's full channel with no limit, which froze its event loop: heartbeats stopped, so the wedged daemon was never disconnected, and every other daemon and CLI request stalled. The command now returns an error, and the next heartbeat tick disconnects the daemon, so its reconnect replays whatever it missed (ready barrier, re-spawn, persisted params).
 
 ## v1.2.0 (2026-12-03)
 

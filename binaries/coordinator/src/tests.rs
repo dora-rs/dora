@@ -213,6 +213,33 @@ async fn send_request_dropped_while_waiting_on_a_full_channel_leaks_no_pending_r
     );
 }
 
+// A command that timed out on a full channel is lost while the daemon still
+// looks connected. Even if the channel drains right after, the next heartbeat
+// tick must disconnect the daemon so the reconnect replays what it missed.
+// The timeout happens on a clone, like a spawned param replay's.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_timed_out_command_disconnects_the_daemon_even_after_the_channel_drains() {
+    let (mut connection, _pending_replies, mut rx) = wedged_daemon_connection();
+
+    let clone = connection.clone();
+    assert!(
+        clone.send(b"{}").await.is_err(),
+        "precondition: enqueue timed out"
+    );
+    rx.recv().await.expect("the channel drains");
+
+    let (_id, disconnect) = send_heartbeat_with_timeout(
+        DaemonId::new(Some("recovered".to_string())),
+        &mut connection,
+        HLC::default().new_timestamp(),
+    )
+    .await;
+    assert!(
+        disconnect,
+        "a lost command must disconnect the daemon on the next heartbeat tick"
+    );
+}
+
 // Event-loop view of #4825: a command routed to a wedged daemon fails instead
 // of blocking the coordinator, so a healthy daemon is still served and the
 // heartbeat watchdog still disconnects the wedged one.
