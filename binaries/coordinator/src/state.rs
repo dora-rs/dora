@@ -503,6 +503,15 @@ impl DaemonConnection {
     /// clones of one connection rather than independently per clone.
     const MAX_PENDING_REPLIES: usize = 256;
 
+    /// How long [`Self::send_request`] and [`Self::send`] wait for a free slot
+    /// in the daemon's bounded command channel before failing.
+    ///
+    /// Longer than one heartbeat interval so transient backpressure (a large
+    /// spawn, a burst of control commands) does not fail a command, but well
+    /// below the heartbeat watchdog's ~30 s horizon
+    /// ([`crate::daemon_liveness::MAX_CONSECUTIVE_HEARTBEAT_SEND_TIMEOUTS`]).
+    const ENQUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
     /// Send a message to the daemon and wait for a reply.
     ///
     /// `message` is already-serialized JSON, so it is embedded into the envelope
@@ -520,6 +529,12 @@ impl DaemonConnection {
             std::str::from_utf8(message).map_err(|e| eyre!("outgoing message not UTF-8: {e}"))?;
         let json = format!(r#"{{"id":"{id}","method":"daemon_command","params":{params_str}}}"#);
 
+        // Reserve the channel slot before registering `id`: if the wait for a
+        // slot times out, fails, or this future is dropped, nothing has been
+        // inserted into `pending_replies`, so no `MAX_PENDING_REPLIES` slot can
+        // leak. Once registered, the message is queued without another await,
+        // so the entry always exists before the daemon can reply.
+        let permit = self.reserve().await?;
         let (reply_tx, reply_rx) = oneshot::channel();
         {
             let mut pending = self.pending_replies.lock().await;
@@ -531,16 +546,7 @@ impl DaemonConnection {
             }
             pending.insert(id, reply_tx);
         }
-
-        if self.sender.send(json).await.is_err() {
-            // The send failed, so no reply will ever arrive for `id`. Remove the
-            // pending entry we just inserted; otherwise it lingers in the map
-            // until the connection is dropped, needlessly consuming one of the
-            // `MAX_PENDING_REPLIES` slots. Mirrors the cleanup on timeout in
-            // `PendingDaemonReply::wait`.
-            self.pending_replies.lock().await.remove(&id);
-            return Err(eyre!("WS daemon send channel closed"));
-        }
+        permit.send(json);
 
         Ok(PendingDaemonReply {
             id,
@@ -558,10 +564,27 @@ impl DaemonConnection {
             std::str::from_utf8(message).map_err(|e| eyre!("outgoing message not UTF-8: {e}"))?;
         let id = Uuid::new_v4();
         let json = format!(r#"{{"id":"{id}","method":"daemon_event","params":{params_str}}}"#);
-        self.sender
-            .send(json)
-            .await
-            .map_err(|_| eyre!("WS daemon send channel closed"))
+        self.reserve().await?.send(json);
+        Ok(())
+    }
+
+    /// Reserve a slot in the daemon's bounded command channel, waiting at most
+    /// [`Self::ENQUEUE_TIMEOUT`] for one.
+    ///
+    /// The channel stays full when the daemon stops draining its WebSocket.
+    /// An unbounded wait would block the single-threaded coordinator event
+    /// loop, so heartbeat ticks could no longer run and the heartbeat watchdog
+    /// would never disconnect the wedged daemon. Failing here leaves that
+    /// disconnect to the watchdog.
+    async fn reserve(&self) -> eyre::Result<mpsc::Permit<'_, String>> {
+        match tokio::time::timeout(Self::ENQUEUE_TIMEOUT, self.sender.reserve()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(eyre!("WS daemon send channel closed")),
+            Err(_) => Err(eyre!(
+                "WS daemon send channel still full after {:?}, daemon is not draining commands",
+                Self::ENQUEUE_TIMEOUT
+            )),
+        }
     }
 }
 
