@@ -204,7 +204,7 @@ The deeper QA gates — `make qa-full`, `make qa-deep`, `make qa-nightly`, `make
 - Cargo.lock freshness (`make qa-lockfile`, a step in the `Check` job, before `cargo check --all` because that command rewrites a stale lock in place and then passes): the committed lock must already satisfy every workspace manifest, and the gate names the drifting packages rather than reprinting cargo's message. It lives in a required status, not only `qa-fast`, because a new `[[package]]` block merges cleanly into a tree whose workspace version has since moved — so the invalid lock exists only in the merged result, which `push: trunk-merge/**` is what makes visible (#3512)
 - Nightly reporting wiring (`make qa-ci-reporting`, its own checkout-only job): asserts every `nightly.yml` job is actually watched by `file-issue-on-failure` and `close-issue-on-success`, and that none of them is silently advisory, so a regression cannot go unreported (#2987)
 - License check (`cargo-lichking`)
-- Rust toolchain pinned to 1.97.1 (see `.github/workflows/ci.yml`)
+- Rust toolchain pinned to 1.101.0 (see `.github/workflows/ci.yml`)
 
 **Nightly CI (`.github/workflows/nightly.yml`, ~3-4h, daily 06:40 UTC):** Broader coverage, does NOT block PRs. Auto-files an issue on failure (`nightly-regression` label).
 - Test on macOS + Windows
