@@ -1384,11 +1384,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: nightly-2026-12-02
+          toolchain: nightly-2027-01-01
           components: miri
       - name: Run Miri on the unsafe hotspots
         env:
-          MIRI_TOOLCHAIN: nightly-2026-12-02
+          MIRI_TOOLCHAIN: nightly-2027-01-01
         run: scripts/qa/miri.sh
 
   # ===== Moved from ci.yml (#1716) =====
