@@ -260,7 +260,8 @@ impl ClusterConfig {
             .iter()
             .filter_map(|(id, addr, _)| addr.is_loopback().then_some(*id))
             .collect();
-        if !loopback_ids.is_empty() && loopback_ids.len() != endpoints.len() {
+        let all_loopback = loopback_ids.len() == endpoints.len();
+        if !loopback_ids.is_empty() && (!all_loopback || !self.coordinator.addr.is_loopback()) {
             let loopback_ids = loopback_ids
                 .iter()
                 .map(|id| format!("`{id}`"))
@@ -268,9 +269,14 @@ impl ClusterConfig {
                 .join(", ");
             return ZenohMesh::Unavailable(format!(
                 "machines {loopback_ids} use loopback zenoh addresses in a mesh with \
-                 non-loopback addresses. Loopback addresses are only reachable from \
-                 that machine; set `zenoh_addr` on the loopback machines to a \
-                 non-loopback address peers can dial"
+                 {scope}. Loopback addresses are only reachable from that machine; \
+                 set `zenoh_addr` on the loopback machines to a non-loopback address \
+                 peers can dial",
+                scope = if all_loopback {
+                    "a remote coordinator"
+                } else {
+                    "non-loopback addresses"
+                }
             ));
         }
 
@@ -961,7 +967,7 @@ mod tests {
     #[test]
     fn all_loopback_hosts_with_distinct_ports_derive_the_mesh() {
         let f = write_yaml(
-            "coordinator:\n  addr: 100.64.0.1\nmachines:\n  \
+            "coordinator:\n  addr: 127.0.0.1\nmachines:\n  \
              - id: a\n    host: 127.0.0.1\n    zenoh_port: 5456\n  \
              - id: b\n    host: \"::1\"\n    zenoh_port: 5457\n",
         );
@@ -969,6 +975,27 @@ mod tests {
         assert!(
             matches!(config.zenoh_mesh_args(), ZenohMesh::Derived(_)),
             "all-loopback machines with distinct ports should derive"
+        );
+    }
+
+    #[test]
+    fn all_loopback_hosts_with_remote_coordinator_block_the_mesh() {
+        let f = write_yaml(
+            "coordinator:\n  addr: 100.64.0.1\nmachines:\n  \
+             - id: a\n    host: 127.0.0.1\n    zenoh_port: 5456\n  \
+             - id: b\n    host: \"::1\"\n    zenoh_port: 5457\n",
+        );
+        let config = ClusterConfig::load(f.path()).unwrap();
+        let ZenohMesh::Unavailable(reason) = config.zenoh_mesh_args() else {
+            panic!("all-loopback hosts with a remote coordinator must block the mesh");
+        };
+        assert!(
+            reason.contains("`a`") && reason.contains("`b`"),
+            "reason must name the loopback machine ids: {reason}"
+        );
+        assert!(
+            reason.contains("zenoh_addr"),
+            "reason must suggest zenoh_addr: {reason}"
         );
     }
 
