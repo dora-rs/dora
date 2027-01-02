@@ -403,6 +403,343 @@ pub fn from_qos_profile(profile: &ros2_client::QosProfile) -> Ros2Qos {
     }
 }
 
+/// Error returned by [`PendingDdsRequests::try_push`] when the pending table is
+/// already at capacity. Refusing the new request avoids silently evicting an
+/// in-flight call whose caller is still waiting for its reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PendingDdsRequestsFull {
+    /// Maximum number of concurrent pending requests allowed.
+    pub max_pending: usize,
+}
+
+impl std::fmt::Display for PendingDdsRequestsFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "pending DDS request table is full (max {})",
+            self.max_pending
+        )
+    }
+}
+
+impl std::error::Error for PendingDdsRequestsFull {}
+
+/// Bounded tracker of in-flight DDS requests paired with their send timestamps.
+///
+/// Used by generated DDS service and action clients whose response pump
+/// demultiplexes replies by `RmwRequestId`. Unlike an unbounded `Vec`, this
+/// refuses new requests once `max_pending` are in flight (matching Zenoh's
+/// backpressure instead of silently evicting live callers) and lets the
+/// response pump drain expired entries so callers receive explicit timeout
+/// errors rather than hanging forever.
+pub struct PendingDdsRequests<T> {
+    entries: std::collections::VecDeque<(T, std::time::Instant)>,
+    max_pending: usize,
+    timeout: Option<Duration>,
+}
+
+impl<T> PendingDdsRequests<T> {
+    /// Create a tracker holding at most `max_pending` items, optionally
+    /// expiring entries whose age reaches `timeout` when drained.
+    pub fn new(max_pending: usize, timeout: Option<Duration>) -> Self {
+        Self {
+            entries: std::collections::VecDeque::new(),
+            max_pending,
+            timeout,
+        }
+    }
+
+    /// Number of currently tracked pending requests.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether there are no currently tracked pending requests.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether the tracker has reached its `max_pending` limit.
+    pub fn is_full(&self) -> bool {
+        self.entries.len() >= self.max_pending
+    }
+
+    /// Record a new pending request at the current instant. Returns
+    /// `Err(PendingDdsRequestsFull)` without evicting any in-flight request
+    /// if the table is already full.
+    pub fn try_push(&mut self, item: T) -> Result<(), PendingDdsRequestsFull> {
+        self.try_push_at(item, std::time::Instant::now())
+    }
+
+    /// Record a new pending request stamped with `now`. Returns
+    /// `Err(PendingDdsRequestsFull)` without evicting any in-flight request
+    /// if the table is already full.
+    pub fn try_push_at(
+        &mut self,
+        item: T,
+        now: std::time::Instant,
+    ) -> Result<(), PendingDdsRequestsFull> {
+        if self.is_full() {
+            return Err(PendingDdsRequestsFull {
+                max_pending: self.max_pending,
+            });
+        }
+        self.entries.push_back((item, now));
+        Ok(())
+    }
+
+    /// Remove and return the first tracked entry matching `predicate`.
+    ///
+    /// Does not silently prune expired entries; callers should drain expired
+    /// entries via [`Self::drain_expired`] so every expired request is reported
+    /// back to the caller as a timeout error.
+    pub fn take_matching<F>(&mut self, mut predicate: F) -> Option<T>
+    where
+        F: FnMut(&T) -> bool,
+    {
+        let pos = self.entries.iter().position(|(item, _)| predicate(item))?;
+        self.entries.remove(pos).map(|(item, _)| item)
+    }
+
+    /// Remove and return all entries whose age at the current instant has
+    /// reached `timeout`.
+    pub fn drain_expired(&mut self) -> Vec<T> {
+        self.drain_expired_at(std::time::Instant::now())
+    }
+
+    /// Remove and return all entries whose age at `now` has reached `timeout`.
+    pub fn drain_expired_at(&mut self, now: std::time::Instant) -> Vec<T> {
+        let Some(timeout) = self.timeout else {
+            return Vec::new();
+        };
+        let mut expired = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if now.saturating_duration_since(self.entries[i].1) >= timeout {
+                if let Some((item, _)) = self.entries.remove(i) {
+                    expired.push(item);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        expired
+    }
+}
+
+/// Outcome of one iteration of [`pump_dds_service_response_step`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DdsServicePumpStep {
+    /// Delivered a response or timeout error (caller can poll again immediately).
+    Progress,
+    /// No response was available and no entry expired (caller should sleep briefly).
+    Idle,
+    /// The caller dropped the response receiver; the pump thread should exit.
+    Disconnected,
+}
+
+/// Run one poll pass of a generated DDS service client response pump.
+///
+/// Matches incoming responses against `pending` first so a reply already ready
+/// at the timeout boundary is delivered, then drains expired entries at `now`
+/// and sends an explicit timeout error on `response_tx` for each expired
+/// request so the caller never hangs waiting for a dropped server reply.
+pub fn pump_dds_service_response_step<Id, Res, E>(
+    pending: &std::sync::Mutex<PendingDdsRequests<Id>>,
+    response_tx: &flume::Sender<eyre::Result<Res>>,
+    service_name: &str,
+    timeout: Duration,
+    now: std::time::Instant,
+    recv: Result<Option<(Id, Res)>, E>,
+) -> DdsServicePumpStep
+where
+    Id: PartialEq,
+    E: std::fmt::Debug,
+{
+    if response_tx.is_disconnected() {
+        return DdsServicePumpStep::Disconnected;
+    }
+    let mut step = DdsServicePumpStep::Idle;
+    match recv {
+        Ok(Some((req_id, response))) => {
+            let is_ours = match pending.lock() {
+                Ok(mut guard) => guard.take_matching(|pid| *pid == req_id).is_some(),
+                Err(_) => false,
+            };
+            if is_ours {
+                if response_tx.send(Ok(response)).is_err() {
+                    return DdsServicePumpStep::Disconnected;
+                }
+                step = DdsServicePumpStep::Progress;
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            if response_tx
+                .send(Err(eyre::eyre!(
+                    "failed to receive service response: {e:?}"
+                )))
+                .is_err()
+            {
+                return DdsServicePumpStep::Disconnected;
+            }
+        }
+    }
+
+    let expired = match pending.lock() {
+        Ok(mut guard) => guard.drain_expired_at(now).len(),
+        Err(_) => 0,
+    };
+    for _ in 0..expired {
+        if response_tx
+            .send(Err(eyre::eyre!(
+                "{service_name} service request timed out after {timeout:?}"
+            )))
+            .is_err()
+        {
+            return DdsServicePumpStep::Disconnected;
+        }
+        step = DdsServicePumpStep::Progress;
+    }
+    step
+}
+
+#[cfg(test)]
+mod pending_requests_tests {
+    use super::{
+        DdsServicePumpStep, PendingDdsRequests, PendingDdsRequestsFull,
+        pump_dds_service_response_step,
+    };
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn refuses_new_request_when_full_without_evicting_live_callers() {
+        let mut pending = PendingDdsRequests::new(2, None);
+        let t0 = Instant::now();
+        assert_eq!(pending.try_push_at((1u64, "goal-1"), t0), Ok(()));
+        assert_eq!(pending.try_push_at((2u64, "goal-2"), t0), Ok(()));
+        assert!(pending.is_full());
+
+        // The 3rd concurrent goal is refused instead of silently evicting goal-1.
+        assert_eq!(
+            pending.try_push_at((3u64, "goal-3"), t0),
+            Err(PendingDdsRequestsFull { max_pending: 2 })
+        );
+        assert_eq!(pending.len(), 2);
+
+        // Without a timeout, long-running goals never expire.
+        assert!(
+            pending
+                .drain_expired_at(t0 + Duration::from_secs(3600))
+                .is_empty()
+        );
+        assert_eq!(
+            pending.take_matching(|(id, _)| *id == 1),
+            Some((1, "goal-1"))
+        );
+        assert!(!pending.is_full());
+
+        // Once a slot frees up, a new request is accepted.
+        assert_eq!(pending.try_push_at((3u64, "goal-3"), t0), Ok(()));
+        assert_eq!(
+            pending.take_matching(|(id, _)| *id == 2),
+            Some((2, "goal-2"))
+        );
+        assert_eq!(
+            pending.take_matching(|(id, _)| *id == 3),
+            Some((3, "goal-3"))
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn service_pump_notifies_caller_on_timeout_and_drops_late_reply() {
+        let timeout = Duration::from_secs(30);
+        let pending = Mutex::new(PendingDdsRequests::new(4, Some(timeout)));
+        let (tx, rx) = flume::bounded::<eyre::Result<i64>>(4);
+        let t0 = Instant::now();
+
+        pending.lock().unwrap().try_push_at(10u64, t0).unwrap();
+        pending
+            .lock()
+            .unwrap()
+            .try_push_at(20u64, t0 + Duration::from_secs(20))
+            .unwrap();
+
+        // At t0 + 31s, request 10 has timed out while request 20 (11s old) is still live.
+        let t1 = t0 + Duration::from_secs(31);
+        let step = pump_dds_service_response_step::<u64, i64, &str>(
+            &pending,
+            &tx,
+            "AddTwoInts",
+            timeout,
+            t1,
+            Ok(None),
+        );
+        assert_eq!(step, DdsServicePumpStep::Progress);
+        let err = rx
+            .try_recv()
+            .expect("caller must receive timeout event")
+            .expect_err("timeout event must be Err");
+        assert!(
+            err.to_string()
+                .contains("AddTwoInts service request timed out"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(pending.lock().unwrap().len(), 1);
+
+        // A late reply for expired request 10 is ignored; request 20's reply is delivered.
+        let late = pump_dds_service_response_step::<u64, i64, &str>(
+            &pending,
+            &tx,
+            "AddTwoInts",
+            timeout,
+            t1 + Duration::from_secs(1),
+            Ok(Some((10u64, 999))),
+        );
+        assert_eq!(late, DdsServicePumpStep::Idle);
+        assert!(rx.try_recv().is_err());
+
+        let live = pump_dds_service_response_step::<u64, i64, &str>(
+            &pending,
+            &tx,
+            "AddTwoInts",
+            timeout,
+            t1 + Duration::from_secs(1),
+            Ok(Some((20u64, 42))),
+        );
+        assert_eq!(live, DdsServicePumpStep::Progress);
+        assert_eq!(rx.try_recv().unwrap().unwrap(), 42);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn service_pump_delivers_ready_reply_before_expiring_at_boundary() {
+        let timeout = Duration::from_secs(30);
+        let pending = Mutex::new(PendingDdsRequests::new(4, Some(timeout)));
+        let (tx, rx) = flume::bounded::<eyre::Result<i64>>(4);
+        let t0 = Instant::now();
+
+        pending.lock().unwrap().try_push_at(1u64, t0).unwrap();
+
+        let step = pump_dds_service_response_step::<u64, i64, &str>(
+            &pending,
+            &tx,
+            "AddTwoInts",
+            timeout,
+            t0 + timeout,
+            Ok(Some((1u64, 7))),
+        );
+        assert_eq!(step, DdsServicePumpStep::Progress);
+        assert_eq!(rx.try_recv().unwrap().unwrap(), 7);
+        assert!(rx.try_recv().is_err());
+        assert!(pending.lock().unwrap().is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
