@@ -42,6 +42,7 @@ use dora_ros2_bridge_arrow::{
 use dora_ros2_bridge_msg_gen::types::Message;
 use eyre::{Context, ContextCompat, eyre};
 use futures::{StreamExt, task::SpawnExt};
+use tracing_subscriber::EnvFilter;
 
 mod service_client;
 
@@ -136,8 +137,24 @@ use dora_message::metadata::{
     REQUEST_ID,
 };
 
+/// What the bridge logs when `RUST_LOG` is unset or empty: its own warnings,
+/// such as a service call or goal that was given up, and only the errors of its
+/// dependencies.
+const DEFAULT_LOG_FILTER: &str = "error,dora_ros2_bridge=warn";
+
+/// The log filter of the bridge: `RUST_LOG`, or [`DEFAULT_LOG_FILTER`].
+fn log_filter(rust_log: Option<&str>) -> EnvFilter {
+    let directives = rust_log
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_LOG_FILTER);
+    EnvFilter::builder().parse_lossy(directives)
+}
+
 fn main() -> eyre::Result<()> {
-    tracing_subscriber::fmt::init();
+    let rust_log = std::env::var("RUST_LOG").ok();
+    tracing_subscriber::fmt()
+        .with_env_filter(log_filter(rust_log.as_deref()))
+        .init();
 
     let config_json = std::env::var("DORA_ROS2_BRIDGE_CONFIG")
         .context("missing DORA_ROS2_BRIDGE_CONFIG env var")?;
@@ -4147,5 +4164,66 @@ mod domain_and_qos_tests {
 
         assert_eq!(qos.history, History::KeepLast { depth: 3 });
         assert_eq!(qos.durability, Durability::TransientLocal);
+    }
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::log_filter;
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+    };
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What the bridge prints for a few events with `RUST_LOG` set to `rust_log`.
+    fn logged(rust_log: Option<&str>) -> String {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(log_filter(rust_log))
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!("bridge-error");
+            tracing::warn!("bridge-warn");
+            tracing::info!("bridge-info");
+            tracing::warn!(target: "rustdds::dds", "dependency-warn");
+        });
+        let bytes = captured.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn the_bridge_warnings_are_printed_without_rust_log() {
+        for unset in [None, Some("")] {
+            let output = logged(unset);
+            assert!(output.contains("bridge-error"), "{output}");
+            assert!(output.contains("bridge-warn"), "{output}");
+            assert!(!output.contains("bridge-info"), "{output}");
+            assert!(!output.contains("dependency-warn"), "{output}");
+        }
+    }
+
+    #[test]
+    fn rust_log_replaces_the_default() {
+        let output = logged(Some("error"));
+        assert!(!output.contains("bridge-warn"), "{output}");
+        let output = logged(Some("info"));
+        assert!(output.contains("bridge-info"), "{output}");
+        assert!(output.contains("dependency-warn"), "{output}");
     }
 }
