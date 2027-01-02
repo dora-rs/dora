@@ -676,6 +676,8 @@ op = Operator("detector", python="object_detection.py")
 node.add_operator(op)
 ```
 
+A node with an operator runs exactly that one operator. Declare the operator's inputs and outputs with `Operator.add_input()` and `Operator.add_output()`; the node itself takes no inputs or outputs.
+
 #### `add_output(output_id) -> Output`
 
 Declare an output on this node and return an `Output` reference for use as an input source.
@@ -749,6 +751,23 @@ op = Operator(
 - `python` (str, optional) -- Path to the Python operator file.
 - `shared_library` (str, optional) -- Path to a shared library operator.
 - `send_stdout_as` (str, optional) -- Route the operator's stdout as an output with this ID.
+
+#### `add_input(input_id, source, queue_size=None, queue_policy=None) -> Operator`
+
+Subscribe this operator to an output from another node. Takes the same arguments as `Node.add_input()`.
+
+```python
+op.add_input("image", camera_output, queue_size=2)
+```
+
+#### `add_output(output_id) -> Output`
+
+Declare an output on this operator and return an `Output` reference. Other nodes read it as `node_id/operator_id/output_id`, so add the operator to a node before passing the `Output` to `add_input()`.
+
+```python
+bbox = op.add_output("bbox")
+plot.add_input("boxes", bbox)  # "runtime-node/detector/bbox"
+```
 
 #### `to_dict() -> dict`
 
@@ -910,11 +929,16 @@ timed_node = flow.add_node("periodic")
 timed_node.path("periodic.py")
 timed_node.add_input("tick", "dora/timer/millis/100")
 
-# Add a node with an operator
+# Add a camera and a node with an operator that reads its images
+camera = flow.add_node("camera")
+camera.path("camera.py")
+camera.add_input("tick", "dora/timer/millis/50")
+image_output = camera.add_output("image")
+
 runtime_node = flow.add_node("runtime-node")
 op = Operator("detector", python="object_detection.py")
 runtime_node.add_operator(op)
-runtime_node.add_input("image", "camera/image")
+op.add_input("image", image_output)
 
 # Write or print the YAML
 flow.to_yaml("dataflow.yml")
