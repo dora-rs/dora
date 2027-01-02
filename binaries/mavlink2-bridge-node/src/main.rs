@@ -72,7 +72,7 @@ use serde::Deserialize;
 use std::{
     pin::pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -580,13 +580,48 @@ fn attempt_data_stream_request(
 fn connect_with_retry(url: &Url) -> Result<Box<dyn MavConnection<MavMessage> + Send + Sync>> {
     transport::validate(url).map_err(|e| eyre!("invalid MAVLink endpoint: {e}"))?;
     let thread_url = url.clone();
-    run_bounded(CONNECT_RETRY_BUDGET + CONNECT_ATTEMPT_GRACE, move || {
-        retry_until(CONNECT_RETRY_BUDGET, CONNECT_RETRY_INTERVAL, || {
-            transport::connect(&thread_url).map_err(|e| eyre!("{e}"))
+    bounded_retry(
+        CONNECT_RETRY_BUDGET,
+        CONNECT_ATTEMPT_GRACE,
+        CONNECT_RETRY_INTERVAL,
+        move || transport::connect(&thread_url).map_err(|e| eyre!("{e}")),
+    )
+    .map_err(|e| eyre!("failed to open MAVLink transport at {url}: {e}"))
+}
+
+/// [`retry_until`] on its own thread, waited for at most `budget + grace`.
+///
+/// If an attempt is still running at that bound, the error names the latest
+/// attempt that did complete: one attempt can outlast the grace (Windows
+/// retries a refused connect for ~2 s per address), and a bare timeout would
+/// then hide why the earlier attempts failed.
+fn bounded_retry<T: Send + 'static>(
+    budget: Duration,
+    grace: Duration,
+    interval: Duration,
+    mut attempt: impl FnMut() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let last_failure = Arc::new(Mutex::new(None::<String>));
+    let thread_failure = Arc::clone(&last_failure);
+    let outcome = run_bounded(budget + grace, move || {
+        retry_until(budget, interval, || {
+            attempt().inspect_err(|e| {
+                *thread_failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
+            })
         })
-        .map_err(|e| eyre!("failed to open MAVLink transport at {thread_url}: {e}"))
+    });
+    outcome.unwrap_or_else(|timeout| {
+        let last = last_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        Err(match last {
+            Some(last) => eyre!("{timeout} (last completed attempt: {last})"),
+            None => {
+                eyre!("{timeout}: no attempt completed (is the peer dropping connection attempts?)")
+            }
+        })
     })
-    .map_err(|e| eyre!("failed to open MAVLink transport at {url}: {e}"))?
 }
 
 /// Call `attempt` until it succeeds or `budget` has passed, sleeping
@@ -634,10 +669,7 @@ fn run_bounded<T: Send + 'static>(
         })
         .context("spawning mavlink connect thread")?;
     rx.recv_timeout(timeout).map_err(|e| match e {
-        std::sync::mpsc::RecvTimeoutError::Timeout => eyre!(
-            "still pending after {timeout:?}: an attempt never completed \
-             (is the peer dropping connection attempts?)"
-        ),
+        std::sync::mpsc::RecvTimeoutError::Timeout => eyre!("still pending after {timeout:?}"),
         std::sync::mpsc::RecvTimeoutError::Disconnected => eyre!("connect thread panicked"),
     })
 }
@@ -902,6 +934,42 @@ mod tests {
         assert_eq!(run_bounded(Duration::from_secs(5), || 7).unwrap(), 7);
         let panicked = run_bounded(Duration::from_secs(5), || panic!("boom"));
         assert!(panicked.unwrap_err().to_string().contains("panicked"));
+    }
+
+    /// When an attempt is still running at the bound, the error must carry
+    /// the latest completed attempt's failure rather than a bare timeout.
+    #[test]
+    fn bounded_retry_reports_the_last_completed_attempt_on_timeout() {
+        let mut attempts = 0;
+        let err = bounded_retry(
+            Duration::from_millis(300),
+            Duration::from_millis(100),
+            Duration::from_millis(50),
+            move || {
+                attempts += 1;
+                if attempts > 1 {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                Err::<(), _>(eyre!("refused #{attempts}"))
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("still pending"), "{err}");
+        assert!(err.contains("last completed attempt: refused #1"), "{err}");
+
+        let err = bounded_retry(
+            Duration::from_millis(100),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            || {
+                std::thread::sleep(Duration::from_secs(3));
+                Err::<(), _>(eyre!("unreachable"))
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no attempt completed"), "{err}");
     }
 
     /// A retry loop must give up with the last attempt's own error, never by

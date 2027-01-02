@@ -3,12 +3,16 @@
 //! Supported URL schemes (this PR's scope, **not** a fully general
 //! "open MAVLink transport from URL" surface):
 //!
-//! | URL form                              | mavlink address              | Mode      |
-//! |---------------------------------------|------------------------------|-----------|
-//! | `tcp://host:port`                     | `tcpout:host:port`           | client    |
-//! | `udp://host:port`                     | `udpin:host:port`            | server    |
-//! | `serial:///dev/path?baud=N` (Unix)    | `serial:/dev/path:N`         | n/a       |
-//! | `serial://COM1?baud=N` (Windows)      | `serial:COM1:N`              | n/a       |
+//! | URL form                           | mavlink address                 | Mode   |
+//! |------------------------------------|---------------------------------|--------|
+//! | `tcp://host:port`                  | `tcpout:<ip>:port`, per address | client |
+//! | `udp://host:port`                  | `udpin:host:port`               | server |
+//! | `serial:///dev/path?baud=N` (Unix) | `serial:/dev/path:N`            | n/a    |
+//! | `serial://COM1?baud=N` (Windows)   | `serial:COM1:N`                 | n/a    |
+//!
+//! A `tcp://` host name is resolved here, and each address it resolves to
+//! is dialled in turn until one connects: mavlink itself would dial only the
+//! first.
 //!
 //! An optional `?proto=` query selects the MAVLink protocol version and is
 //! honored uniformly across every scheme: absent defaults to
