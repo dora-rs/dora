@@ -94,3 +94,16 @@ fn serial_empty_device_path_rejects() {
 fn default_serial_baud_constant_is_115200() {
     assert_eq!(transport::DEFAULT_SERIAL_BAUD, 115_200);
 }
+
+/// A host name is resolved and every address it resolves to is dialled:
+/// `localhost` must reach a peer listening on `127.0.0.1` even where the
+/// name resolves to `::1` first.
+#[test]
+fn tcp_connect_reaches_an_ipv4_peer_through_localhost() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = Url::parse(&format!("tcp://localhost:{port}")).unwrap();
+    if let Err(e) = transport::connect(&url) {
+        panic!("tcp://localhost:{port} did not reach 127.0.0.1:{port}: {e}");
+    }
+}
