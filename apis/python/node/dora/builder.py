@@ -34,17 +34,40 @@ class DataflowBuilder:
 
 
 class Output:
-    """Represents an output from a node."""
+    """Represents an output from a node or from an operator."""
 
-    def __init__(self, node: Node, output_id: str):
+    def __init__(self, node: Node | Operator, output_id: str):
         self.node = node
         self.output_id = output_id
 
     def __str__(self) -> str:
+        if isinstance(self.node, Operator):
+            return f"{self.node._node_id()}/{self.node.id}/{self.output_id}"
         return f"{self.node.id}/{self.output_id}"
 
 
 _VALID_QUEUE_POLICIES = frozenset({"drop_oldest", "backpressure"})
+
+
+def _input_spec(
+    source: str | Output, queue_size: int = None, queue_policy: str = None
+) -> str | dict:
+    if queue_policy is not None and queue_policy not in _VALID_QUEUE_POLICIES:
+        raise ValueError(
+            f"queue_policy must be one of {_VALID_QUEUE_POLICIES}, got {queue_policy!r}"
+        )
+    if queue_size is not None and queue_size < 1:
+        raise ValueError(f"queue_size must be >= 1, got {queue_size}")
+
+    source_str = str(source) if isinstance(source, Output) else source
+    if queue_size is None and queue_policy is None:
+        return source_str
+    opts = {"source": source_str}
+    if queue_size is not None:
+        opts["queue_size"] = queue_size
+    if queue_policy is not None:
+        opts["queue_policy"] = queue_policy
+    return opts
 
 
 class Node:
@@ -92,6 +115,7 @@ class Node:
     def add_operator(self, operator: Operator) -> Node:
         """Adds an operator to this node."""
         self.operators.append(operator)
+        operator._node = self
         return self
 
     def add_output(self, output_id: str) -> Output:
@@ -117,27 +141,8 @@ class Node:
             queue_size: Input buffer size. When full, behavior depends on queue_policy.
             queue_policy: "drop_oldest" (default) or "backpressure" (buffers 10x queue_size).
         """
-        if queue_policy is not None and queue_policy not in _VALID_QUEUE_POLICIES:
-            raise ValueError(
-                f"queue_policy must be one of {_VALID_QUEUE_POLICIES}, got {queue_policy!r}"
-            )
-        if queue_size is not None and queue_size < 1:
-            raise ValueError(f"queue_size must be >= 1, got {queue_size}")
-
-        if "inputs" not in self.config:
-            self.config["inputs"] = {}
-
-        source_str = str(source) if isinstance(source, Output) else source
-        has_options = queue_size is not None or queue_policy is not None
-        if has_options:
-            opts = {"source": source_str}
-            if queue_size is not None:
-                opts["queue_size"] = queue_size
-            if queue_policy is not None:
-                opts["queue_policy"] = queue_policy
-            self.config["inputs"][input_id] = opts
-        else:
-            self.config["inputs"][input_id] = source_str
+        spec = _input_spec(source, queue_size, queue_policy)
+        self.config.setdefault("inputs", {})[input_id] = spec
         return self
 
     def to_dict(self) -> dict:
@@ -163,6 +168,7 @@ class Operator:
     ):
         self.id = id
         self.config = {"id": id}
+        self._node = None
         if name:
             self.config["name"] = name
         if description:
@@ -175,6 +181,42 @@ class Operator:
             self.config["shared-library"] = shared_library
         if send_stdout_as:
             self.config["send_stdout_as"] = send_stdout_as
+
+    def add_output(self, output_id: str) -> Output:
+        """Adds an output to the operator and returns an Output object.
+
+        Other nodes refer to it as "node_id/operator_id/output_id", so the
+        operator must be added to a node before the Output is used as a source.
+        """
+        if "outputs" not in self.config:
+            self.config["outputs"] = []
+        if output_id not in self.config["outputs"]:
+            self.config["outputs"].append(output_id)
+        return Output(self, output_id)
+
+    def add_input(
+        self,
+        input_id: str,
+        source: str | Output,
+        queue_size: int = None,
+        queue_policy: str = None,
+    ) -> Operator:
+        """Adds an input to the operator. Takes the same arguments as Node.add_input.
+
+        A runtime node has no inputs of its own, so inputs of an operator must
+        be added here instead of on the node.
+        """
+        spec = _input_spec(source, queue_size, queue_policy)
+        self.config.setdefault("inputs", {})[input_id] = spec
+        return self
+
+    def _node_id(self) -> str:
+        if self._node is None:
+            raise ValueError(
+                f"operator {self.id!r} is not part of a node yet, "
+                "add it with Node.add_operator() first"
+            )
+        return self._node.id
 
     def to_dict(self) -> dict:
         """Returns the dictionary representation of the operator."""

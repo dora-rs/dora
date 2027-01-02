@@ -106,6 +106,44 @@ def test_operator():
     assert ops[0]["send_stdout_as"] == "logs"
 
 
+def test_operator_inputs_and_outputs():
+    """A runtime node takes no inputs itself, so they must go on its operator."""
+    builder = DataflowBuilder()
+    image = builder.add_node("camera").path("camera.py").add_output("image")
+    op = Operator("detect", python="detect_op.py")
+    builder.add_node("runtime").add_operator(op)
+    op.add_input("image", image, queue_size=2)
+    op.add_input("tick", "dora/timer/millis/100")
+    bbox = op.add_output("bbox")
+    builder.add_node("plot").path("plot.py").add_input("boxes", bbox)
+
+    output = yaml.safe_load(builder.to_yaml())
+    runtime = output["nodes"][1]
+    assert "inputs" not in runtime
+    assert runtime["operators"][0]["inputs"] == {
+        "image": {"source": "camera/image", "queue_size": 2},
+        "tick": "dora/timer/millis/100",
+    }
+    assert runtime["operators"][0]["outputs"] == ["bbox"]
+    assert str(bbox) == "runtime/detect/bbox"
+    assert output["nodes"][2]["inputs"]["boxes"] == "runtime/detect/bbox"
+
+
+def test_operator_output_needs_a_node():
+    op = Operator("detect", python="detect_op.py")
+    bbox = op.add_output("bbox")
+    with pytest.raises(ValueError, match="add_operator"):
+        str(bbox)
+    Node("runtime").add_operator(op)
+    assert str(bbox) == "runtime/detect/bbox"
+
+
+def test_operator_invalid_queue_policy():
+    op = Operator("detect", python="detect_op.py")
+    with pytest.raises(ValueError, match="queue_policy"):
+        op.add_input("x", "a/b", queue_policy="invalid")
+
+
 def test_duplicate_output_not_added_twice():
     node = Node("n")
     node.add_output("out")
