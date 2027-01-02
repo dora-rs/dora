@@ -129,12 +129,24 @@ impl Service {
                             qos.into(),
                         ).map_err(|e| eyre::eyre!("{e:?}"))?;
                         let client = std::sync::Arc::new(client);
-                        // Request ids this client has sent and not yet matched to a
-                        // response. `receive_response` can hand back responses for *other*
-                        // clients sharing the service topic (see its rustdoc), so the pump
-                        // forwards only responses whose id is in this set.
-                        let pending: std::sync::Arc<std::sync::Mutex<Vec<crate::ros2_client::service::RmwRequestId>>> =
-                            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                        // Bounded tracker of request ids this client has sent and not yet
+                        // matched to a response. `receive_response` can hand back responses
+                        // for *other* clients sharing the service topic (see its rustdoc), so
+                        // the pump forwards only responses whose id is in this set and reports
+                        // an explicit timeout error on `response_tx` once an unanswered
+                        // request exceeds `SERVICE_RESPONSE_TIMEOUT`.
+                        let pending: std::sync::Arc<
+                            std::sync::Mutex<
+                                dora_ros2_bridge::transport::dds::PendingDdsRequests<
+                                    crate::ros2_client::service::RmwRequestId,
+                                >,
+                            >,
+                        > = std::sync::Arc::new(std::sync::Mutex::new(
+                            dora_ros2_bridge::transport::dds::PendingDdsRequests::new(
+                                MAX_PENDING_REQUESTS,
+                                Some(SERVICE_RESPONSE_TIMEOUT),
+                            ),
+                        ));
 
                         // Single response pump per client. ros2-client's
                         // `async_receive_response(id)` discards samples whose id does not
@@ -148,35 +160,21 @@ impl Service {
                             let pending = pending.clone();
                             std::thread::spawn(move || {
                                 loop {
-                                    if response_tx.is_disconnected() {
-                                        break;
-                                    }
-                                    match client.receive_response() {
-                                        Ok(Some((req_id, response))) => {
-                                            // Drop responses we have no matching request for:
-                                            // they belong to another client and are delivered
-                                            // to that client's own pump too.
-                                            let is_ours = match pending.lock() {
-                                                Ok(mut pending) => match pending.iter().position(|pid| *pid == req_id) {
-                                                    Some(pos) => {
-                                                        pending.remove(pos);
-                                                        true
-                                                    }
-                                                    None => false,
-                                                },
-                                                Err(_) => false,
-                                            };
-                                            if is_ours && response_tx.send(Ok(response)).is_err() {
-                                                break;
-                                            }
-                                        }
-                                        Ok(None) => {
+                                    let recv = client.receive_response();
+                                    match dora_ros2_bridge::transport::dds::pump_dds_service_response_step(
+                                        &pending,
+                                        &response_tx,
+                                        #self_name_str,
+                                        SERVICE_RESPONSE_TIMEOUT,
+                                        std::time::Instant::now(),
+                                        recv,
+                                    ) {
+                                        dora_ros2_bridge::transport::dds::DdsServicePumpStep::Progress => {}
+                                        dora_ros2_bridge::transport::dds::DdsServicePumpStep::Idle => {
                                             std::thread::sleep(std::time::Duration::from_millis(2));
                                         }
-                                        Err(e) => {
-                                            let _ = response_tx
-                                                .send(Err(eyre::eyre!("failed to receive service response: {e:?}")));
-                                            std::thread::sleep(std::time::Duration::from_millis(2));
+                                        dora_ros2_bridge::transport::dds::DdsServicePumpStep::Disconnected => {
+                                            break;
                                         }
                                     }
                                 }
@@ -272,7 +270,13 @@ impl Service {
             enum #client_backend {
                 Dds {
                     client: std::sync::Arc<crate::ros2_client::service::Client< ffi::#req_type_raw, ffi::#res_type_raw >>,
-                    pending: std::sync::Arc<std::sync::Mutex<Vec<crate::ros2_client::service::RmwRequestId>>>,
+                    pending: std::sync::Arc<
+                        std::sync::Mutex<
+                            dora_ros2_bridge::transport::dds::PendingDdsRequests<
+                                crate::ros2_client::service::RmwRequestId,
+                            >,
+                        >,
+                    >,
                 },
                 #[cfg(feature = "rmw-zenoh")]
                 Zenoh {
@@ -343,10 +347,19 @@ impl Service {
                             let mut pending = pending
                                 .lock()
                                 .map_err(|_| eyre::eyre!("service client response state poisoned"))?;
+                            if pending.is_full() {
+                                return Err(eyre::eyre!(
+                                    "{} service client already has {MAX_PENDING_REQUESTS} requests waiting",
+                                    #self_name_str
+                                ));
+                            }
                             let req_id = futures::executor::block_on(client.async_send_request(request.clone()))
                                 .context("failed to send request")
                                 .map_err(|e| eyre::eyre!("{e:?}"))?;
-                            pending.push(req_id);
+                            pending.try_push(req_id).map_err(|_| eyre::eyre!(
+                                "{} service client already has {MAX_PENDING_REQUESTS} requests waiting",
+                                #self_name_str
+                            ))?;
                             Ok(())
                         }
                         #[cfg(feature = "rmw-zenoh")]
@@ -732,6 +745,28 @@ mod codegen_tests {
         assert!(
             server.contains("NodeServiceServer::declare"),
             "server create fn"
+        );
+    }
+
+    #[test]
+    fn dds_service_client_bounds_pending_requests_and_reports_timeouts() {
+        let svc = add_two_ints();
+        let (_decl, imp) = svc.cxx_service_creation_functions("test_pkg");
+        let client = format_valid_rust(imp);
+        let compact: String = client.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains(
+                "PendingDdsRequests::new(MAX_PENDING_REQUESTS,Some(SERVICE_RESPONSE_TIMEOUT)"
+            ),
+            "DDS service client must bound pending requests with SERVICE_RESPONSE_TIMEOUT"
+        );
+        assert!(
+            client.contains("pump_dds_service_response_step"),
+            "DDS service client pump must drain timeouts through pump_dds_service_response_step"
+        );
+        assert!(
+            compact.contains("pending.is_full()") && compact.contains("pending.try_push(req_id)"),
+            "DDS service client must refuse new requests when full rather than evicting live ones"
         );
     }
 }

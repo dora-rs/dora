@@ -304,10 +304,24 @@ impl Action {
                             qos.into(),
                         ).map_err(|e| eyre::eyre!("{e:?}"))?;
                         let client = Arc::new(client);
-                        // GetResult request ids this client has sent and not yet matched to a
-                        // response, each paired with the goal it belongs to.
-                        let pending: Arc<std::sync::Mutex<Vec<(crate::ros2_client::service::RmwRequestId, ffi::ActionGoalId)>>> =
-                            Arc::new(std::sync::Mutex::new(Vec::new()));
+                        // Bounded tracker of GetResult request ids this client has sent and
+                        // not yet matched to a response, each paired with the goal it belongs
+                        // to. Capped at `MAX_PENDING_REQUESTS` with no short timeout so
+                        // long-running goals still deliver their results, matching Zenoh's
+                        // `ConcurrentGoalLimit` backpressure.
+                        let pending: Arc<
+                            std::sync::Mutex<
+                                dora_ros2_bridge::transport::dds::PendingDdsRequests<(
+                                    crate::ros2_client::service::RmwRequestId,
+                                    ffi::ActionGoalId,
+                                )>,
+                            >,
+                        > = Arc::new(std::sync::Mutex::new(
+                            dora_ros2_bridge::transport::dds::PendingDdsRequests::new(
+                                MAX_PENDING_REQUESTS,
+                                None,
+                            ),
+                        ));
 
                         // dora #1972 (same class as #1970): one GetResult response pump that
                         // demuxes by request id. ros2-client's `async_request_result` discards
@@ -334,9 +348,8 @@ impl Action {
                                             // client sharing the topic).
                                             let goal_id = match pending.lock() {
                                                 Ok(mut guard) => guard
-                                                    .iter()
-                                                    .position(|(pid, _)| *pid == req_id)
-                                                    .map(|pos| guard.remove(pos).1),
+                                                    .take_matching(|(pid, _)| *pid == req_id)
+                                                    .map(|(_, gid)| gid),
                                                 Err(_) => None,
                                             };
                                             if let Some(goal_id) = goal_id {
@@ -496,7 +509,14 @@ impl Action {
             enum #client_backend {
                 Dds {
                     client: std::sync::Arc<crate::ros2_client::action::ActionClient< #action_generics >>,
-                    pending: std::sync::Arc<std::sync::Mutex<Vec<(crate::ros2_client::service::RmwRequestId, ffi::ActionGoalId)>>>,
+                    pending: std::sync::Arc<
+                        std::sync::Mutex<
+                            dora_ros2_bridge::transport::dds::PendingDdsRequests<(
+                                crate::ros2_client::service::RmwRequestId,
+                                ffi::ActionGoalId,
+                            )>,
+                        >,
+                    >,
                 },
                 #[cfg(feature = "rmw-zenoh")]
                 Zenoh {
@@ -761,10 +781,17 @@ impl Action {
                     let mut pending = pending
                         .lock()
                         .map_err(|_| eyre::eyre!("action client result state poisoned"))?;
+                    if pending.is_full() {
+                        return Err(eyre::eyre!(
+                            "{MAX_PENDING_REQUESTS} action result requests are still waiting for their goal or for their answer to be read"
+                        ));
+                    }
                     let req_id = client
                         .request_result(goal_id.id)
                         .map_err(|e| eyre::eyre!("Failed to request result: {:?}", e))?;
-                    pending.push((req_id, goal_id));
+                    pending.try_push((req_id, goal_id)).map_err(|_| eyre::eyre!(
+                        "{MAX_PENDING_REQUESTS} action result requests are still waiting for their goal or for their answer to be read"
+                    ))?;
                     Ok(())
                 }
 
@@ -1474,5 +1501,28 @@ mod codegen_tests {
         let server = format_valid_rust(imp);
         assert!(server.contains("action::action_status_qos"), "{server}");
         assert!(server.contains("status_publisher: status_qos"), "{server}");
+    }
+
+    #[test]
+    fn dds_action_client_bounds_pending_results_without_evicting_live_goals() {
+        let action = Action {
+            package: "test_pkg".to_string(),
+            name: "Fibonacci".to_string(),
+            goal: empty_msg("Fibonacci_Goal"),
+            result: empty_msg("Fibonacci_Result"),
+            feedback: empty_msg("Fibonacci_Feedback"),
+        };
+        let (_decl, imp) = action.cxx_action_creation_functions("test_pkg");
+        let client = format_valid_rust(imp);
+        let compact: String = client.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("PendingDdsRequests::new(MAX_PENDING_REQUESTS,None"),
+            "DDS action client must bound pending GetResult requests without short timeout"
+        );
+        assert!(
+            compact.contains("pending.is_full()")
+                && compact.contains("pending.try_push((req_id,goal_id))"),
+            "DDS action client must refuse new result requests when full rather than evicting live goals"
+        );
     }
 }
